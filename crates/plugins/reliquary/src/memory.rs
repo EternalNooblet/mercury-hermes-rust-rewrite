@@ -13,7 +13,7 @@ use hermes_library::{
     memory_plugin::{MemorySources, MemoryStore, MemoryTurn, UserArchiveHit},
 };
 use reliquary_memory::{
-    ActivePhyRecall, EgoWorkerHandle, Gateway, HermesCopiedEcho, HermesCopiedEchoKind,
+    ActivePhyRecall, CapabilityRouter, EgoWorkerHandle, Gateway, HermesCopiedEcho, HermesCopiedEchoKind,
     HermesCopiedMessage, HermesCopiedRole, HermesCopiedSnapshot, HermesCopiedToolOutcome,
     HermesCopyScope, HostCredentialBinding, Instance, NativeImportPlan, NativeImportState,
     OwnerGrant, OwnerId, OwnerKind, OwnerProcessingJob, PhyPerceptionWorker, Phylactery,
@@ -36,6 +36,8 @@ pub(super) struct EmbeddedMemory {
     pub(super) ego_online: std::sync::atomic::AtomicBool,
     phy_perception_authority: Option<Instance>,
     pub(super) recall: ActivePhyRecall,
+    pub(super) context_history: crate::query::ContextHistory,
+    pub(super) context_router: CapabilityRouter,
     recall_online: std::sync::atomic::AtomicBool,
     profile_id: String,
     principal_id: String,
@@ -157,6 +159,9 @@ impl EmbeddedMemory {
             ));
         }
         let (adapter, _) = TrustedHostAdmission::new(credentials).install(&gateway)?;
+        let context_history = crate::query::ContextHistory::new(directory.join("memory-context"));
+        let delivery_status = context_history.clone();
+        let context_router = adapter.connect_memory_context_host(move |id| delivery_status.status(id));
         let phy_authority = phy_token
             .as_deref()
             .map(|token| adapter.authenticate(token))
@@ -173,6 +178,8 @@ impl EmbeddedMemory {
             ego_online: ego.into(),
             phy_perception_authority: phy_authority.filter(|_| phy_perception),
             recall: ActivePhyRecall::new(phy),
+            context_history,
+            context_router,
             recall_online: true.into(),
             profile_id: topology.profile_id,
             principal_id: topology.principal_id,

@@ -1,4 +1,6 @@
 //! Explicit read-only model queries against one admitted native conversation.
+mod context;
+pub(super) use context::ContextHistory;
 #[cfg(test)]
 mod tests;
 
@@ -8,7 +10,8 @@ use hermes_engine::{
     Config,
     memory_capture::{CaptureBinding, contains_inline_data},
     native_memory::{
-        MemoryQuery, MemoryRequest, MemorySelection, MemoryTool, SearchTimeBasis, redact_text,
+        ContextHandoff, ContextProjection, MemoryQuery, MemoryRequest, MemorySelection, MemoryTool,
+        SearchTimeBasis, redact_text,
     },
 };
 use hermes_library::memory_plugin::{MemorySources, MemoryTurn};
@@ -35,6 +38,8 @@ pub(super) struct GatewayMemoryQuery {
     binding: CaptureBinding,
     turn: Arc<MemoryTurn>,
     retrieval: Arc<Mutex<Option<ChatRetrieval>>>,
+    context_mode: bool,
+    context: Arc<Mutex<Option<context::ContextState>>>,
 }
 
 impl GatewayMemoryQuery {
@@ -44,12 +49,16 @@ impl GatewayMemoryQuery {
         binding: CaptureBinding,
         turn: MemoryTurn,
     ) -> Self {
+        let context_mode = hermes_engine::settings::ProfileSettings::load(&memory.home)
+            .is_ok_and(|settings| settings.memory_context_enabled);
         Self {
             memory,
             sources,
             binding,
             turn: Arc::new(turn),
             retrieval: Arc::new(Mutex::new(None)),
+            context_mode,
+            context: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -80,6 +89,9 @@ impl GatewayMemoryQuery {
 
 impl MemoryQuery for GatewayMemoryQuery {
     fn tools(&self) -> Vec<MemoryTool> {
+        if self.context_mode {
+            return self.context_tools();
+        }
         let mut tools = vec![
             MemoryTool::Query,
             MemoryTool::Refine,
@@ -96,7 +108,44 @@ impl MemoryQuery for GatewayMemoryQuery {
         tools
     }
 
+    fn context_notice(&self, prompt: &str, config: &Config) -> Result<Option<String>> {
+        if self.context_mode {
+            self.availability_notice(prompt, config)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn context_projections(&self, ids: &[String]) -> Result<Vec<ContextProjection>> {
+        if self.context_mode {
+            self.materialize_context(ids)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn prepare_context(&self, projections: &[ContextProjection]) -> Result<ContextHandoff> {
+        ensure!(self.context_mode, "Context mode is unavailable");
+        self.prepare_handoff(projections)
+    }
+
+    fn settle_context(&self, operation: &str, received: bool) -> Result<()> {
+        ensure!(self.context_mode, "Context mode is unavailable");
+        self.complete_handoff(operation, received)
+    }
+
     fn invoke(&self, request: MemoryRequest, config: &Config) -> Result<MemorySelection> {
+        if self.context_mode {
+            return self.invoke_context(request, config);
+        }
+        if matches!(
+            request,
+            MemoryRequest::Context { .. }
+                | MemoryRequest::MemoryRead { .. }
+                | MemoryRequest::ContextTraverse { .. }
+        ) {
+            anyhow::bail!("Context mode is unavailable");
+        }
         let _permit = QUERY_SLOTS
             .try_acquire()
             .context("Memory query capacity reached")?;

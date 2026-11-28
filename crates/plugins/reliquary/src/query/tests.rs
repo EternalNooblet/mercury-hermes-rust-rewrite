@@ -1,3 +1,6 @@
+#[path = "context_test.rs"]
+mod context_test;
+
 use super::*;
 use crate::{memory::save_state, storage::legacy};
 use axum::{Json, Router, routing::post};

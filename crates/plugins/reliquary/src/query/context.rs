@@ -1,0 +1,375 @@
+//! Reliquary's native turn adapter for the engine's confirmed model handoff.
+
+use super::{GatewayMemoryQuery, QUERY_SLOTS};
+use crate::memory::{ensure_directory, read_state, regular_file, save_state};
+use anyhow::{Context, Result, ensure};
+use hermes_engine::{
+    Config,
+    native_memory::{
+        ContextHandoff, ContextProjection, MemoryRequest, MemorySelection, MemoryTool,
+    },
+};
+use reliquary_memory::{
+    EarlierMemoryContextPackage, MemoryContextClock, MemoryContextDeliveryOutcome,
+    MemoryContextFollowUp, MemoryContextProjection, MemoryContextTurn, MemoryDeliveryOperation,
+    MemoryDeliveryStatus,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub(crate) struct ContextHistory(PathBuf);
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Pending,
+    Confirmed,
+    Rejected,
+}
+
+#[derive(Serialize, Deserialize)]
+struct OperationRecord {
+    turn: String,
+    operation: MemoryDeliveryOperation,
+    status: Status,
+}
+
+impl ContextHistory {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self(root)
+    }
+
+    fn path(&self, kind: &str, key: &str) -> PathBuf {
+        self.0.join(kind).join(key)
+    }
+
+    fn read(&self, id: &str) -> Result<Option<OperationRecord>> {
+        ensure!(valid_operation(id), "Invalid Context operation");
+        regular_file(&self.path("operations", id))?
+            .map(read_state)
+            .transpose()
+    }
+
+    pub(crate) fn status(&self, id: &str) -> Result<MemoryDeliveryStatus, String> {
+        let record = self
+            .read(id)
+            .map_err(|_| "Context delivery history unavailable".to_owned())?;
+        match record {
+            None => Ok(MemoryDeliveryStatus::NotFound),
+            Some(record) if record.operation.stable_id == id => Ok(match record.status {
+                Status::Pending => MemoryDeliveryStatus::Pending,
+                Status::Confirmed => MemoryDeliveryStatus::Confirmed(record.operation),
+                Status::Rejected => MemoryDeliveryStatus::Rejected,
+            }),
+            Some(_) => Err("Context delivery history identity mismatch".into()),
+        }
+    }
+
+    fn records(&self, turn: &str) -> Result<Vec<OperationRecord>> {
+        let entries = match fs::read_dir(self.path("turns", &turn_key(turn))) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let id = entry?.file_name().to_string_lossy().into_owned();
+            if valid_operation(&id)
+                && let Some(record) = self.read(&id)?.filter(|record| record.turn == turn)
+            {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    fn earlier(&self, package_id: String) -> EarlierMemoryContextPackage {
+        let delivery_id =
+            if package_id.len() == 32 && package_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                regular_file(&self.path("results", &package_id))
+                    .ok()
+                    .flatten()
+                    .and_then(|file| read_state::<String>(file).ok())
+                    .filter(|id| valid_operation(id))
+            } else {
+                None
+            }
+            .unwrap_or_default();
+        EarlierMemoryContextPackage {
+            package_id,
+            delivery_id,
+        }
+    }
+
+    fn prepare(
+        &self,
+        turn: &str,
+        operation: MemoryDeliveryOperation,
+        projections: &[ContextProjection],
+    ) -> Result<()> {
+        let id = &operation.stable_id;
+        let prior = self.read(id)?;
+        ensure!(
+            prior.as_ref().is_none_or(|record| record.turn == turn
+                && record.operation == operation
+                && record.status != Status::Confirmed),
+            "Conflicting Context delivery"
+        );
+        ensure_directory(&self.0)?;
+        for path in ["operations", "results", "turns"] {
+            ensure_directory(&self.0.join(path))?;
+        }
+        ensure_directory(&self.path("turns", &turn_key(turn)))?;
+        save_state(&self.path("turns", &turn_key(turn)).join(id), id, true)?;
+        for projection in projections {
+            save_state(&self.path("results", &projection.result_id), id, true)?;
+        }
+        if !prior.is_some_and(|record| record.status == Status::Pending) {
+            let path = self.path("operations", id);
+            let record = OperationRecord {
+                turn: turn.to_owned(),
+                operation,
+                status: Status::Pending,
+            };
+            save_state(&path, &record, true)?;
+        }
+        Ok(())
+    }
+
+    fn complete(&self, turn: &str, id: &str, received: bool) -> Result<()> {
+        let mut record = self.read(id)?.context("Unknown Context delivery")?;
+        let status = if received {
+            Status::Confirmed
+        } else {
+            Status::Rejected
+        };
+        ensure!(
+            record.turn == turn && (record.status == Status::Pending || record.status == status),
+            "Conflicting Context delivery status"
+        );
+        if record.status == Status::Pending {
+            record.status = status;
+            save_state(&self.path("operations", id), &record, true)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct ContextState {
+    core: MemoryContextTurn,
+    pending: Option<String>,
+}
+
+impl GatewayMemoryQuery {
+    fn with_context<T>(&self, run: impl FnOnce(&mut ContextState) -> Result<T>) -> Result<T> {
+        self.check_session()?;
+        let mut state = self
+            .context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Context turn lock unavailable"))?;
+        if state.is_none() {
+            let (owner, instance) = self.memory.route(&self.binding)?;
+            let mut core = instance.begin_memory_context_turn(
+                Some(owner),
+                Some(self.memory.recall.clone()),
+                &self.turn.session_id,
+                &self.turn.admission_id,
+            )?;
+            let mut pending = None;
+            for record in self
+                .memory
+                .context_history
+                .records(&self.turn.admission_id)?
+            {
+                let id = record.operation.stable_id;
+                match record.status {
+                    Status::Confirmed => {
+                        core.resolve_delivery(&id, &self.memory.context_router)?;
+                    }
+                    Status::Pending => pending = Some(id),
+                    Status::Rejected => {}
+                }
+            }
+            *state = Some(ContextState { core, pending });
+        }
+        let state = state.as_mut().expect("Context state initialized");
+        if let Some(id) = state.pending.clone()
+            && matches!(self.memory.context_history.read(&id)?, Some(record) if record.status != Status::Pending)
+        {
+            state
+                .core
+                .resolve_delivery(&id, &self.memory.context_router)?;
+            state.pending = None;
+        }
+        let result = run(state)?;
+        self.check_session()?;
+        Ok(result)
+    }
+
+    pub(super) fn context_tools(&self) -> Vec<MemoryTool> {
+        let exact = self.context.try_lock().is_ok_and(|state| {
+            state
+                .as_ref()
+                .is_some_and(|state| state.core.has_exact_tools())
+        });
+        MemoryTool::context_tools(exact)
+    }
+
+    pub(super) fn invoke_context(
+        &self,
+        request: MemoryRequest,
+        config: &Config,
+    ) -> Result<MemorySelection> {
+        let deadline = Instant::now() + Duration::from_secs(58);
+        let id = self.with_context(|state| match request {
+            MemoryRequest::Context {
+                question,
+                earlier_packages,
+            } => {
+                let _permit = QUERY_SLOTS
+                    .try_acquire()
+                    .context("Memory query capacity reached")?;
+                let (owner, instance) = self.memory.route(&self.binding)?;
+                let runtime = self
+                    .memory
+                    .runtime(owner, instance, config)?
+                    .context("Missing memory model route")?;
+                let earlier = earlier_packages
+                    .into_iter()
+                    .map(|id| self.memory.context_history.earlier(id))
+                    .collect::<Vec<_>>();
+                let clock = MemoryContextClock {
+                    request_time_ns: self.turn.admitted_ns,
+                    calendar_zone: &self.turn.calendar_zone,
+                };
+                Ok(state.core.retrieve(
+                    &question,
+                    &earlier,
+                    clock,
+                    &runtime,
+                    &self.memory.context_router,
+                    || Instant::now() < deadline,
+                )?)
+            }
+            MemoryRequest::ArchiveRead { reference } => Ok(state
+                .core
+                .exact(MemoryContextFollowUp::Archive, &reference)?),
+            MemoryRequest::EchoRead { reference } => {
+                Ok(state.core.exact(MemoryContextFollowUp::Echo, &reference)?)
+            }
+            MemoryRequest::MemoryRead { reference } => Ok(state
+                .core
+                .exact(MemoryContextFollowUp::Memory, &reference)?),
+            MemoryRequest::ContextTraverse { reference } => Ok(state
+                .core
+                .exact(MemoryContextFollowUp::Traverse, &reference)?),
+            _ => anyhow::bail!("General memory queries use memory_context_retrieval"),
+        })?;
+        Ok(MemorySelection::Context { result_id: id })
+    }
+
+    pub(super) fn availability_notice(
+        &self,
+        prompt: &str,
+        config: &Config,
+    ) -> Result<Option<String>> {
+        let _permit = QUERY_SLOTS
+            .try_acquire()
+            .context("Memory query capacity reached")?;
+        self.with_context(|state| {
+            let (owner, instance) = self.memory.route(&self.binding)?;
+            let runtime = self
+                .memory
+                .runtime(owner, instance, config)?
+                .context("Missing memory model route")?;
+            Ok(state
+                .core
+                .availability_notice(prompt, &runtime)?
+                .map(str::to_owned))
+        })
+    }
+
+    pub(super) fn materialize_context(&self, ids: &[String]) -> Result<Vec<ContextProjection>> {
+        self.with_context(|state| {
+            Ok(ids
+                .iter()
+                .filter_map(|id| {
+                    let projection = state.core.projection(id).ok()?;
+                    Some(ContextProjection {
+                        delivered: state.core.already_delivered(id),
+                        result_id: projection.result_id,
+                        content: projection.content,
+                    })
+                })
+                .collect())
+        })
+    }
+
+    pub(super) fn prepare_handoff(
+        &self,
+        projections: &[ContextProjection],
+    ) -> Result<ContextHandoff> {
+        self.with_context(|state| {
+            let attached = projections
+                .iter()
+                .map(|item| MemoryContextProjection {
+                    result_id: item.result_id.clone(),
+                    content: item.content.clone(),
+                })
+                .collect::<Vec<_>>();
+            let delivery = state
+                .core
+                .prepare_delivery(&attached, &self.memory.context_router)?;
+            let operation = delivery.operation.stable_id.clone();
+            ensure!(
+                state
+                    .pending
+                    .as_ref()
+                    .is_none_or(|pending| pending == &operation),
+                "Previous Context delivery requires reconciliation"
+            );
+            self.memory.context_history.prepare(
+                &self.turn.admission_id,
+                delivery.operation,
+                projections,
+            )?;
+            state.pending = Some(operation.clone());
+            Ok(ContextHandoff {
+                operation,
+                tools: MemoryTool::context_tools(
+                    delivery.opens_exact_tools || state.core.has_exact_tools(),
+                ),
+            })
+        })
+    }
+
+    pub(super) fn complete_handoff(&self, operation: &str, received: bool) -> Result<()> {
+        self.memory
+            .context_history
+            .complete(&self.turn.admission_id, operation, received)?;
+        self.with_context(|state| {
+            let resolution = state
+                .core
+                .resolve_delivery(operation, &self.memory.context_router)?;
+            if !matches!(resolution, MemoryContextDeliveryOutcome::Pending) {
+                state.pending = None;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn valid_operation(id: &str) -> bool {
+    id.strip_prefix("agentic-use-")
+        .is_some_and(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn turn_key(turn: &str) -> String {
+    blake3::hash(turn.as_bytes()).to_hex().to_string()
+}
