@@ -191,6 +191,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let legacy = Peer { id: "legacy".into(), tx, stop: CancellationToken::new(), canonical: false, local_native: false };
         lock(&session.peers).insert(legacy.id.clone(), legacy.clone());
+        assert_eq!(gateway.shared.snapshot(&session, &legacy, false)["pending_approval"]["prompt_id"], "1-tool");
         let reply = gateway.shared.respond(&json!({"session_id":sid,"choice":"once"}), &legacy)
             .await.unwrap_or_else(|e| panic!("{}", e.message));
         assert_eq!(reply["resolved"], 1);

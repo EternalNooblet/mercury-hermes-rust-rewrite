@@ -1121,7 +1121,15 @@ fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
 }
 
 #[derive(Default)]
-struct ResponsesStream { calls: Vec<ToolCall>, content_bytes: usize, done: bool, reasoning_summary: String, keep_items: bool, items: Vec<Value> }
+struct ResponsesStream { calls: Vec<ToolCall>, content_bytes: usize, done: bool, reasoning_summary: String, keep_items: bool, items: Vec<Value>, item_text: String, item_text_overflow: bool }
+
+fn message_text(item: &Value) -> impl Iterator<Item = &str> {
+    item["content"].as_array().into_iter().flatten().filter_map(|part| match part["type"].as_str() {
+        Some("output_text") => part["text"].as_str(),
+        Some("refusal") => part["refusal"].as_str(),
+        _ => None,
+    })
+}
 
 fn completed_output(event: &Value) -> Option<&Vec<Value>> {
     event.pointer("/response/output").and_then(Value::as_array).filter(|items| !items.is_empty())
@@ -1163,18 +1171,26 @@ impl ResponsesStream {
                 self.calls.push(ToolCall { id: item["call_id"].as_str().unwrap_or_default().to_owned(),
                     name: item["name"].as_str().unwrap_or_default().to_owned(), arguments: item["arguments"].as_str().unwrap_or("{}").to_owned() });
             }
+            "response.output_item.done" if event["item"]["type"] == "message" && self.content_bytes == 0 => {
+                for part in message_text(&event["item"]) {
+                    if part.len() > MAX_REPLY_BYTES.saturating_sub(self.item_text.len()) {
+                        self.item_text_overflow = true;
+                        break;
+                    }
+                    if !self.item_text_overflow { self.item_text.push_str(part); }
+                }
+            }
             "response.completed" | "response.done" => {
                 // A completed response can carry the answer without streaming text deltas.
                 if self.content_bytes == 0 {
-                    let items = completed_output(&event).unwrap_or(&self.items);
-                    let text = items.iter()
-                        .filter(|item| item["type"] == "message")
-                        .filter_map(|item| item["content"].as_array())
-                        .flatten()
-                        .filter(|part| part["type"] == "output_text")
-                        .filter_map(|part| part["text"].as_str());
-                    for part in text {
-                        emit_text(&mut self.content_bytes, part, emit)?;
+                    if let Some(items) = completed_output(&event) {
+                        for part in items.iter().filter(|item| item["type"] == "message").flat_map(message_text) {
+                            emit_text(&mut self.content_bytes, part, emit)?;
+                        }
+                    }
+                    if self.content_bytes == 0 {
+                        ensure!(!self.item_text_overflow, "Reply exceeded the maximum size");
+                        emit_text(&mut self.content_bytes, &self.item_text, emit)?;
                     }
                 }
                 self.done = true;

@@ -611,6 +611,10 @@ enum ApprovalAction {
     Identity { peer: String, apply: Box<dyn FnOnce() -> Result<()> + Send> },
 }
 
+fn live_tool_approvals(approvals: &BTreeMap<String, Approval>) -> impl Iterator<Item = (&String, &Approval)> {
+    approvals.iter().filter(|(_, approval)| approval.tool_is_live())
+}
+
 impl Approval {
     fn tool_is_live(&self) -> bool {
         matches!(&self.action, ApprovalAction::Tool(answer) if !answer.is_closed())
@@ -943,9 +947,10 @@ impl Shared {
         let view = lock(&session.view);
         let messages = transcript(&id, &view.history, Some(&view.authority));
         let prompts: Vec<_> = view.approvals.values().map(|p| p.payload.clone()).collect();
+        let pending = live_tool_approvals(&view.approvals).next().map(|(_, approval)| &approval.payload);
         let mut result = json!({"session_id":id,"stored_session_id":id,"message_count":messages.len(),
             "messages":if omit {vec![]} else {messages},"info":info,"running":view.running,
-            "messages_omitted":omit,"open_requests":view.clarifications.values().map(|question|&question.payload).collect::<Vec<_>>(),"pending_approval":prompts.first(),
+            "messages_omitted":omit,"open_requests":view.clarifications.values().map(|question|&question.payload).collect::<Vec<_>>(),"pending_approval":pending,
             "turn_started_at":view.started});
         if peer.canonical {
             result["authority_epoch"] = json!(self.authority_epoch);
@@ -1770,6 +1775,7 @@ impl Shared {
         if peer.canonical && requested.is_none() {
             return Err(RpcError::invalid("prompt_id is required"));
         }
+        let all = params["all"].as_bool() == Some(true);
         let mut resolved = Vec::new();
         let mut identity = Vec::new();
         {
@@ -1781,6 +1787,7 @@ impl Shared {
                 // A draft review belongs to the chat, not a turn: it is fenced by the
                 // generation it was opened at, so a turn started meanwhile does not strand it.
                 let fence = requested
+                    .filter(|_| !all)
                     .and_then(|id| view.approvals.get(id))
                     .filter(|approval| matches!(approval.action, ApprovalAction::Identity { .. }))
                     .and_then(|approval| approval.payload["execution_generation"].as_u64())
@@ -1793,14 +1800,13 @@ impl Shared {
                     ));
                 }
             }
-            let ids: Vec<_> = if params["all"].as_bool() == Some(true) {
-                view.approvals.keys().cloned().collect()
+            let ids: Vec<_> = if all {
+                live_tool_approvals(&view.approvals).map(|(id, _)| id.clone()).collect()
             } else if let Some(id) = requested {
                 vec![id.to_owned()]
             } else {
                 // "The pending approval" means a tool's: a draft review is answered only by id.
-                view.approvals.iter().find(|(_, approval)| approval.tool_is_live())
-                    .map(|(id, _)| id.clone()).into_iter().collect()
+                live_tool_approvals(&view.approvals).take(1).map(|(id, _)| id.clone()).collect()
             };
             for id in ids {
                 if Self::answer_approval(&mut view, &id, choice == "once") {
