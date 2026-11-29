@@ -909,6 +909,47 @@ fn responses_calls_meet_the_same_contract_as_other_protocols() {
 }
 
 #[test]
+fn an_empty_final_output_keeps_the_streamed_items() {
+    let call = r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","name":"measure","arguments":"{}"}}"#;
+    let text = r#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"done"}]}}"#;
+    let empty = r#"{"type":"response.completed","response":{"output":[]}}"#;
+    let mut stream = ResponsesStream { keep_items: true, ..ResponsesStream::default() };
+    let mut emit = |_: &str| Ok(());
+    for event in [call, empty] { stream.accept(event, &mut emit).unwrap(); }
+    assert_eq!(stream.items.len(), 1, "the streamed tool call is still the response");
+    assert_eq!(stream.items[0]["call_id"], "c1");
+
+    let mut stream = ResponsesStream::default();
+    let mut shown = String::new();
+    let mut emit = |part: &str| { shown.push_str(part); Ok(()) };
+    for event in [text, empty] { stream.accept(event, &mut emit).unwrap(); }
+    assert!(stream.items.is_empty(), "ordinary chat does not retain structured output");
+    assert!(stream.finish().unwrap().is_empty());
+    assert_eq!(shown, "done", "text that was never streamed as deltas is still shown");
+}
+
+#[tokio::test]
+async fn ordinary_responses_chat_shows_item_only_text() {
+    let router = Router::new().route("/responses", post(|| async {
+        sse(concat!(
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"done"}]}}"#, "\n\n",
+            r#"data: {"type":"response.completed","response":{"output":[]}}"#, "\n\n",
+        ))
+    }));
+    let (base, server) = serve(router).await;
+    let mut provider = Provider::new(config(&base)).unwrap();
+    provider.protocol = Protocol::Responses;
+    provider.endpoint = format!("{base}/responses").parse().unwrap();
+    let mut text = String::new();
+    provider.stream_with_tools(user_messages(), &[], |delta| {
+        text.push_str(delta);
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(text, "done");
+    server.abort();
+}
+
+#[test]
 fn a_responses_refusal_is_shown_as_the_answer() {
     let mut stream = ResponsesStream::default();
     let mut shown = String::new();
