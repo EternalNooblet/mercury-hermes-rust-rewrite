@@ -596,6 +596,15 @@ fn mock_ego_chat(count: usize) -> (hermes_engine::Config, std::thread::JoinHandl
 
 #[tokio::test]
 async fn native_request_renders_approved_profile_identity_and_pins_once() {
+    check_native_ego_request(false).await;
+}
+
+#[tokio::test]
+async fn native_request_keeps_the_persistent_agent_persona_with_pins() {
+    check_native_ego_request(true).await;
+}
+
+async fn check_native_ego_request(persistent_agent: bool) {
     use hermes_engine::{
         CancellationToken, Session, Status,
         native_ego::{PinPriority, PinRequest, PinScope},
@@ -620,6 +629,7 @@ async fn native_request_renders_approved_profile_identity_and_pins_once() {
     let library = Library::open(home.clone()).unwrap();
     let options = json!({
         "memory_provider":"reliquary","memory_ego_enabled":true,"timezone":"UTC",
+        "memory_persistent_agent":persistent_agent,
         "mcp_tools":false,"clock_tools":false,"terminal_tools":false,"file_tools":false,"skill_tools":false,
     });
     ProfileSettings::update(&home, options.as_object().unwrap()).unwrap();
@@ -716,9 +726,14 @@ async fn native_request_renders_approved_profile_identity_and_pins_once() {
     let prompt = |index: usize| requests[index]["messages"][0]["content"].as_str().unwrap();
     assert!(prompt(0).contains("Mercury fallback persona."));
     assert!(!prompt(0).contains(draft));
-    assert!(!prompt(1).contains("Mercury fallback persona."));
-    assert_eq!(prompt(1).matches(draft).count(), 1);
-    assert!(prompt(1).find(draft).unwrap() < prompt(1).find("User timezone: UTC.").unwrap());
+    if persistent_agent {
+        assert!(prompt(1).contains("Mercury fallback persona."));
+        assert!(!prompt(1).contains(draft));
+    } else {
+        assert!(!prompt(1).contains("Mercury fallback persona."));
+        assert_eq!(prompt(1).matches(draft).count(), 1);
+        assert!(prompt(1).find(draft).unwrap() < prompt(1).find("User timezone: UTC.").unwrap());
+    }
     assert!(prompt(1).contains("You are Hermes, a helpful desktop agent."));
     for marker in ["Profile pin alpha sentinel.", "Project pin beta sentinel."] {
         assert_eq!(prompt(1).matches(marker).count(), 1);
