@@ -112,6 +112,16 @@ pub fn has_conversation(dir: &Path) -> Result<bool> {
     Ok(dir.join(LEGACY).is_file())
 }
 
+/// How many turns a saved conversation has, without reading them.
+pub fn conversation_turns(dir: &Path) -> Result<usize> {
+    let (root, id) = db::place(dir);
+    if let Some(db) = db::open_existing(&root)? && stored(&db, &id)? {
+        let count: i64 = db.query_row("SELECT count(*) FROM turns WHERE conversation = ?1", [&id], |row| row.get(0))?;
+        return Ok(usize::try_from(count)?);
+    }
+    Ok(read_conversation(dir)?.0.turns.len())
+}
+
 /// Save a chat that does not exist yet.
 pub fn create_conversation(dir: &Path, history: &History) -> Result<()> {
     let (root, id) = db::place(dir);

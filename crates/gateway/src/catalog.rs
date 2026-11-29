@@ -156,6 +156,26 @@ mod bot_deletion_tests {
     }
 
     #[tokio::test]
+    async fn deleting_a_bot_detaches_its_viewers_without_closing_their_connections() {
+        let home = tempfile::tempdir().unwrap();
+        let config = hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+        let bot = gateway.shared.library.create_bot("Ada", "", "", "").unwrap();
+        let chat = gateway.shared.library.bot_chat(&bot.name).unwrap();
+        let live = gateway.shared.session(&chat.id).await.unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let viewer = Peer { id: "viewer".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        lock(&live.peers).insert(viewer.id.clone(), viewer.clone());
+        let (tx, _rx) = mpsc::channel(8);
+        let caller = Peer { id: "caller".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &caller).await.unwrap();
+        assert!(!viewer.stop.is_cancelled(), "the viewer's connection still serves its other chats");
+        assert!(lock(&live.peers).is_empty(), "the deleted bot's chat has no viewers left");
+        drop(live);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn bot_delete_requires_private_local_client() {
         let home = tempfile::tempdir().unwrap();
         let config = hermes_engine::Config {
@@ -305,7 +325,8 @@ impl Shared {
         }
         for session in evicted {
             if let Some(cancel) = lock(&session.view).cancel.take() { cancel.cancel(); }
-            for peer in lock(&session.peers).values() { peer.stop.cancel(); }
+            // Detach its viewers from this chat only: their connections serve other chats too.
+            lock(&session.peers).clear();
         }
         for session in groups_to_update {
             if let Ok(mut members) = session.member_engines.try_lock() { members.remove(name); }

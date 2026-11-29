@@ -42,7 +42,7 @@ pub mod starmap;
 pub mod subagents;
 pub mod petgen;
 
-pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, conversation_json, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
+pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, conversation_json, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub use provider::{Config, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC};
 pub use history::Store as ConversationWriter;
 use history::Store;
