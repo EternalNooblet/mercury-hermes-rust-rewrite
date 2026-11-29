@@ -74,9 +74,16 @@ impl GatewayMemoryQuery {
             .filter(|preview| !preview.memories.is_empty() || !preview.observations.is_empty())
         {
             let (owner, instance) = self.memory.route(&self.binding)?;
+            let scope = self.memory.knowledge_scope(Some(&self.binding));
+            let dependencies = if scope == reliquary_memory::RelDependencyScope::All {
+                Vec::new()
+            } else {
+                instance.scoped_rel_dependencies(owner, scope)?
+            };
             check_provenance(
                 preview,
                 owner,
+                &dependencies,
                 instance,
                 &self.memory,
                 self.sources.as_ref(),
@@ -157,11 +164,19 @@ impl MemoryQuery for GatewayMemoryQuery {
             .map_err(|_| anyhow::anyhow!("Memory turn lock unavailable"))?;
         if state.is_none() {
             let id = format!("hermes-{}-{}", self.turn.session_id, self.turn.admission_id);
-            *state = Some(instance.begin_scoped_chat_retrieval(
-                Some(owner),
-                self.memory.recall.clone(),
-                &id,
-            )?);
+            *state = Some(match self.memory.knowledge_scope(Some(&self.binding)) {
+                reliquary_memory::RelDependencyScope::All => instance.begin_scoped_chat_retrieval(
+                    Some(owner),
+                    self.memory.recall.clone(),
+                    &id,
+                )?,
+                scope => instance.begin_scoped_chat_retrieval_with_dependencies(
+                    owner,
+                    self.memory.recall.clone(),
+                    &id,
+                    scope,
+                )?,
+            });
         }
         let retrieval = state.as_mut().context("Memory turn unavailable")?;
         let echo = matches!(&request, MemoryRequest::EchoRead { .. });
@@ -425,6 +440,7 @@ fn temporal_required(message: String) -> MemorySelection {
 fn check_provenance(
     preview: &RetrievalPreview,
     owner: OwnerId,
+    dependencies: &[OwnerId],
     instance: &Instance,
     memory: &EmbeddedMemory,
     sources: &dyn MemorySources,
@@ -436,9 +452,13 @@ fn check_provenance(
             && preview.ranked.len() == preview.memories.len() + preview.observations.len(),
         "invalid or incomplete retrieval selection"
     );
-    let management = instance.workspace_management(owner)?;
-    let check_memory = |id: MemoryId, display_id: &str, revision: u64, body: &str| -> Result<()> {
-        let page = management.inspect(
+    let check_memory = |source: OwnerId,
+                        id: MemoryId,
+                        display_id: &str,
+                        revision: u64,
+                        body: &str|
+     -> Result<()> {
+        let page = instance.workspace_management(source)?.inspect(
             &InspectionQuery::Provenance {
                 id,
                 revision: Some(revision),
@@ -484,35 +504,38 @@ fn check_provenance(
                             && row.message_id == turn.node_id
                     })
                     .context("missing copied-source provenance")?;
-                let scope = reliquary_memory::HermesCopyScope::new(
-                    profile_id.to_owned(),
-                    imported.conversation_id.clone(),
-                )?;
-                ensure!(
-                    scope.conversation_id() == turn.conversation_id
-                        && !memory.source_change_pending(sources, &imported.conversation_id)?,
-                    "retrieval source is no longer eligible"
-                );
+                if source == owner {
+                    let scope = reliquary_memory::HermesCopyScope::new(
+                        profile_id.to_owned(),
+                        imported.conversation_id.clone(),
+                    )?;
+                    ensure!(
+                        scope.conversation_id() == turn.conversation_id
+                            && !memory.source_change_pending(sources, &imported.conversation_id)?,
+                        "retrieval source is no longer eligible"
+                    );
+                }
             }
         }
         Ok(())
     };
-    let rel_id = owner.to_string();
-    let phy_id = memory.phy.to_string();
+    let allowed_rel = |source| source == owner || dependencies.contains(&source);
     for entry in &preview.memories {
+        let source: OwnerId = entry.owner_id.parse()?;
         ensure!(
             !entry.truncated
-                && (entry.owner_id == rel_id || entry.owner_id == phy_id)
+                && (allowed_rel(source) || source == memory.phy)
                 && !contains_inline_data(&entry.content)
                 && redact_text(&entry.content) == entry.content,
             "retrieval contains incomplete or excluded content"
         );
-        if entry.owner_id == rel_id
+        if allowed_rel(source)
             && (entry.source.episode_id.is_some()
                 || entry.source.content_conversation_id.is_some()
                 || entry.source.grounding_conversation_id.is_some())
         {
             check_memory(
+                source,
                 memory_id(&entry.memory_id)?,
                 &entry.memory_id,
                 entry.revision,
@@ -523,19 +546,26 @@ fn check_provenance(
     let mut lineage = BTreeSet::new();
     for row in &preview.observations {
         let claim = &row.claim;
-        let claim_owner = OwnerId::from_bytes(claim.citation.owner_id).to_string();
+        let claim_owner = OwnerId::from_bytes(claim.citation.owner_id);
         ensure!(
-            (claim_owner == rel_id || claim_owner == phy_id)
+            (allowed_rel(claim_owner) || claim_owner == memory.phy)
                 && !contains_inline_data(&claim.proposition)
                 && redact_text(&claim.proposition) == claim.proposition,
             "Observation is unavailable for this disclosure"
         );
-        if claim_owner == rel_id {
-            lineage.extend(claim.lineage.iter().copied());
+        if allowed_rel(claim_owner) {
+            lineage.extend(
+                claim
+                    .lineage
+                    .iter()
+                    .copied()
+                    .map(|evidence| (claim_owner, evidence)),
+            );
         }
     }
-    for evidence in lineage {
+    for (source, evidence) in lineage {
         check_memory(
+            source,
             MemoryId(evidence.memory_id),
             &hex(&evidence.memory_id),
             evidence.revision,

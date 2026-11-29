@@ -120,7 +120,10 @@ async fn native_query_returns_one_owner_qualified_ranking_and_fences_a_phy_switc
                 "Fixture embedding",
                 &config,
             )?;
-            let settings = json!({"memory_embedding":{"endpoint_id":embedding.id,"dimensions":8}});
+            let settings = json!({
+                "memory_context_enabled": false,
+                "memory_embedding": {"endpoint_id": embedding.id, "dimensions": 8},
+            });
             ProfileSettings::update(home, settings.as_object().unwrap())?;
 
             let memory = Arc::new(legacy(home, "default")?.context("fixture not mounted")?);

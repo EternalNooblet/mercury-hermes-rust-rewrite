@@ -12,7 +12,7 @@ use hermes_engine::{
 use reliquary_memory::{
     EarlierMemoryContextPackage, MemoryContextClock, MemoryContextDeliveryOutcome,
     MemoryContextFollowUp, MemoryContextProjection, MemoryContextTurn, MemoryDeliveryOperation,
-    MemoryDeliveryStatus,
+    MemoryDeliveryStatus, RelDependencyScope,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -175,12 +175,22 @@ impl GatewayMemoryQuery {
             .map_err(|_| anyhow::anyhow!("Context turn lock unavailable"))?;
         if state.is_none() {
             let (owner, instance) = self.memory.route(&self.binding)?;
-            let mut core = instance.begin_memory_context_turn(
-                Some(owner),
-                Some(self.memory.recall.clone()),
-                &self.turn.session_id,
-                &self.turn.admission_id,
-            )?;
+            let phy = Some(self.memory.recall.clone());
+            let mut core = match self.memory.knowledge_scope(Some(&self.binding)) {
+                RelDependencyScope::All => instance.begin_memory_context_turn(
+                    Some(owner),
+                    phy,
+                    &self.turn.session_id,
+                    &self.turn.admission_id,
+                )?,
+                scope => instance.begin_memory_context_turn_with_dependencies(
+                    owner,
+                    phy,
+                    &self.turn.session_id,
+                    &self.turn.admission_id,
+                    scope,
+                )?,
+            };
             let mut pending = None;
             for record in self
                 .memory
