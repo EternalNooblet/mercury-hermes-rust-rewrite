@@ -1072,15 +1072,24 @@ impl Shared {
                 let session = self.attached(params, peer).await?;
                 let id = required_string(params, "admission_id")?;
                 let sid = lock(&session.summary).id.clone();
-                let view = lock(&session.view);
-                let receipt = view.authority.receipts.iter().find(|r| r.id == id).ok_or_else(|| {
-                    RpcError::new(
-                        4004,
-                        "not_found",
-                        "Admission not retained; refetch session history",
-                    )
-                })?;
-                Ok(receipt.value(&self.profile_id, &sid, self.authority_epoch, params["include_result"].as_bool().unwrap_or(false)))
+                let receipt = lock(&session.view).authority.receipts.iter().find(|r| r.id == id).cloned()
+                    .ok_or_else(|| RpcError::new(4004, "not_found", "Admission not retained; refetch session history"))?;
+                let include = params["include_result"].as_bool().unwrap_or(false);
+                let mut value = receipt.value(&self.profile_id, &sid, self.authority_epoch, include);
+                if include && let Some(retention) = receipt.memory_retention {
+                    let status = if let Some(capture) = receipt.capture.as_ref().filter(|capture| capture.memory_retention == Some(retention)) {
+                        let selected = self.selected_memory().await;
+                        selected.memory_retention_status(&capture.binding, &sid, retention.request_id)
+                            .unwrap_or(Some(json!({"status":"unavailable","reason":"source_unavailable"})))
+                            .unwrap_or_else(|| json!({"status":"pending_source"}))
+                    } else if receipt.status == "terminal" {
+                        json!({"status":"unavailable","reason":"source_unavailable"})
+                    } else {
+                        json!({"status":"pending_source"})
+                    };
+                    value["memory_retention"] = status;
+                }
+                Ok(value)
             }
             "session.interrupt" | "prompt.cancel" => {
                 self.interrupt(params, peer, method == "prompt.cancel")
@@ -2110,9 +2119,12 @@ impl Shared {
             .unwrap_or_default();
         let payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
-        let capture = if admission.ordinary_chat && self.selected_memory().await.native() {
+        let mut capture = if admission.ordinary_chat && self.selected_memory().await.native() {
             self.pending_memory_capture(&session, &admission, initial_count, &history, reasoning_summaries)
         } else { None };
+        if status != "complete" && let Some(capture) = capture.as_mut() {
+            capture.memory_retention = None;
+        }
         let has_capture = capture.is_some();
         let committed_ns = if status == "complete" {
             chrono::Utc::now().timestamp_nanos_opt().map(|ns| ns.max(admission.admitted_ns))

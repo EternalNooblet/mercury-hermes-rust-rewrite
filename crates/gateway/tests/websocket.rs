@@ -232,6 +232,9 @@ fn event(delta: Value, finish: Option<&str>) -> String {
         json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
     )
 }
+const RETENTION_REQUEST: &str = "Remember that Lantern uses the amber checklist.";
+const RETENTION_FACT: &str = "Lantern uses the amber checklist.";
+
 async fn model(
     State(memory_requests): State<Arc<AtomicUsize>>,
     headers: HeaderMap,
@@ -258,6 +261,18 @@ async fn model(
     let tool = |id: &str, name: &str, args: Value| json!({"index":0,"id":id,"function":{
         "name":name,"arguments":args.to_string()
     }});
+    if last["role"] == "user" && last["content"] == RETENTION_REQUEST {
+        assert!(request["tools"].as_array().unwrap().iter().any(|spec| {
+            spec["function"]["name"] == "create_memory"
+        }));
+        return send(json!({"tool_calls":[tool("remember-lantern", "create_memory", json!({}))]}), "tool_calls");
+    }
+    if last["tool_call_id"] == "remember-lantern" {
+        let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "pending_source", "{result}");
+        assert_eq!(result["request_id"].as_str().unwrap().len(), 64);
+        return send(json!({"content":result.to_string()}), "stop");
+    }
     if last["role"] == "user" && last["content"] == PROJECT_FACT {
         return send(json!({"content":"Checking the Amethyst Lantern clock.",
             "tool_calls":[tool("archive_fixture_clock", "get_current_time", json!({}))]}), "tool_calls");
@@ -534,7 +549,13 @@ fn structured_memory_fixture(request: &Value, schema: &Value) -> Value {
             for id in shape["turns"]["required"].as_array().unwrap() {
                 let id = id.as_str().unwrap();
                 let source = episode["turns"].as_array().unwrap().iter().find(|turn| turn["id"] == id).unwrap();
-                let clauses = if source["role"] == "user"
+                let clauses = if source["content"] == RETENTION_REQUEST {
+                    assert_eq!(episode["explicit_retention"]["source_node_id"], id);
+                    json!([{"disposition":"retain","authority_kind":"retention","category":"fact",
+                        "type":"project","lifecycle":"current","proposition":RETENTION_FACT,
+                        "authority_source_node_id":"","grounding_source_node_id":"",
+                        "reason":"The user explicitly asked to remember the checklist."}])
+                } else if source["role"] == "user"
                     && matches!(source["content"].as_str(), Some(PROJECT_FACT | PROJECT_CHALLENGE | PROJECT_CONTROL))
                 {
                     json!([{"disposition":"retain", "authority_kind":"direct", "category":"fact",
@@ -566,12 +587,14 @@ fn structured_memory_fixture(request: &Value, schema: &Value) -> Value {
                         PROJECT_FACT => "Amethyst Lantern",
                         PROJECT_CHALLENGE => "Copper Finch",
                         PROJECT_CONTROL => "Weekly smoke test",
+                        RETENTION_FACT => "Lantern checklist",
                         _ => panic!("unexpected retained proposition: {text}"),
                     };
                     json!({
-                        "authority_kind":"direct", "category":"fact", "memory_type":"project",
+                        "authority_kind":group["authority_kind"], "category":"fact", "memory_type":"project",
                         "temporal_status":"current", "ownership":"project", "title":title,
-                        "content":text, "source_node_id":group["source_node_id"], "source_quote":text,
+                        "content":text, "source_node_id":group["source_node_id"],
+                        "source_quote":if text == RETENTION_FACT { RETENTION_REQUEST } else { text },
                         "authority_source":null, "grounding_source":null, "routing_mentions":[]
                     })
                 }).collect::<Vec<_>>();
@@ -786,6 +809,87 @@ impl PortableGateway {
         hermes_gateway::owner::discover(&self.home).await.unwrap().unwrap().stop().await.unwrap();
         assert!(self.process.wait().await.unwrap().success());
     }
+}
+
+#[cfg(feature = "reliquary")]
+#[tokio::test]
+async fn explicit_memory_native_chat_receipt_reopens() {
+    use hermes_engine::{credentials::EndpointStore, settings::ProfileSettings};
+    use hermes_library::Library;
+    use hermes_reliquary_plugin::{
+        EmbeddingNormalization, HostedEmbeddingSettings, HostedModelRoute, ModelSlot,
+        save_switchboard_config,
+    };
+    use std::path::Path;
+
+    let provider = Provider::start().await;
+    let sandbox = TempDir::new().unwrap();
+    let library = Library::open(sandbox.path()).unwrap();
+    let profile = library.create_profile("retention").unwrap();
+    let library = Library::open(&profile.path).unwrap();
+    let home = library.root();
+    ProfileSettings::update(home, json!({"memory_provider":"reliquary"}).as_object().unwrap()).unwrap();
+    let vault = EndpointStore::open(&home.join("providers")).unwrap();
+    let route = |name: &str, embedding| {
+        let endpoint = vault.save(Some(name), name, &Config {
+            model: format!("saved-{name}-default"),
+            api_key: format!("fixture-{name}-key"),
+            ..provider.config()
+        }).unwrap();
+        Some(HostedModelRoute {
+            endpoint: format!("endpoint:{}", endpoint.id),
+            model: Some(format!("fixture-{name}")),
+            reasoning_effort: None,
+            embedding,
+        })
+    };
+    save_switchboard_config(home, &[
+        (ModelSlot::General, route("general", None)),
+        (ModelSlot::Insomnia, route("insomnia", None)),
+        (ModelSlot::InsomniaMetadata, route("metadata", None)),
+        (ModelSlot::MemoryRetrievalDecision, route("recall", None)),
+        (ModelSlot::Embedding, route("embedding", Some(HostedEmbeddingSettings {
+            dimensions: 2, normalization: EmbeddingNormalization::L2,
+        }))),
+    ]).unwrap();
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    let gateway = PortableGateway::start(binary, home, &provider.config()).await;
+    assert_eq!(gateway.reconcile_memory().await["enrolled"], true);
+    let mut client = gateway.client().await;
+    let chat = client.ok("session.create", json!({"title":"Explicit retention"})).await;
+    let session = chat["session_id"].as_str().unwrap();
+    let admission = client.ok("prompt.submit", json!({
+        "session_id":session,"submission_id":"remember-checklist","text":RETENTION_REQUEST
+    })).await;
+    let complete = client.event_with_timeout("message.complete", 30).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    let accepted: Value = serde_json::from_str(complete["payload"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(accepted["status"], "pending_source");
+    let record_path = library.session(session).unwrap().directory.clone();
+    memory_capture_receipt(&record_path, 0).await;
+    let record = saved_json(&record_path);
+    let attached = &record["authority"]["receipts"][0]["capture"]["memory_retention"];
+    let request_id: Vec<u8> = serde_json::from_value(attached["request_id"].clone()).unwrap();
+    let request_id: String = request_id.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(accepted["request_id"], request_id);
+    let status_request = json!({
+        "session_id":session, "admission_id":admission["admission_id"], "include_result":true
+    });
+    let receipt = client.ok("prompt.receipt", status_request.clone()).await;
+    let saved = &receipt["memory_retention"];
+    assert_eq!(saved["status"], "saved", "{receipt}");
+    assert_eq!(saved["memory"]["owner"], attached["owner"]);
+
+    drop(client);
+    gateway.shutdown().await;
+    let reopened = PortableGateway::start(binary, home, &provider.config()).await;
+    let mut client = reopened.client().await;
+    client.ok("session.resume", json!({"session_id":session})).await;
+    let receipt = client.ok("prompt.receipt", status_request).await;
+    assert_eq!(&receipt["memory_retention"], saved);
+    drop(client);
+    reopened.shutdown().await;
 }
 
 #[cfg(feature = "reliquary")]

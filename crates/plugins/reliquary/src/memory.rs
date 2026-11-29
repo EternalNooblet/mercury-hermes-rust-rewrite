@@ -48,6 +48,7 @@ pub(super) struct EmbeddedMemory {
     general: OwnerId,
     pub(super) persistent_agent: bool,
     pub(super) phy: OwnerId,
+    retention_phy: Option<OwnerId>,
     projects: BTreeMap<String, OwnerId>,
     shared_phy_setting: Option<PathBuf>,
     shared_project_settings: BTreeMap<String, PathBuf>,
@@ -166,6 +167,7 @@ impl EmbeddedMemory {
                 &token,
                 [rel_grant, OwnerGrant::ViewPhylactery(phy)]
                     .into_iter()
+                    .chain((writable && writable_phy).then_some(OwnerGrant::OperatePhylactery(phy)))
                     .chain(dependencies.clone()),
             ));
             let manager = writable.then(|| {
@@ -239,6 +241,7 @@ impl EmbeddedMemory {
             general: topology.main_rel,
             persistent_agent: topology.persistent_agent,
             phy,
+            retention_phy: writable_phy.then_some(phy),
             projects,
             shared_phy_setting: settings.memory_shared_phylactery,
             shared_project_settings: settings.memory_shared_project_rels,
@@ -553,6 +556,7 @@ impl EmbeddedMemory {
                 &runtime,
                 ProcessOptions {
                     import_id: Some(import_id.to_owned()),
+                    destination: instance.copied_import_destination(owner, import_id)?,
                     ..ProcessOptions::default()
                 },
             )?;
@@ -714,6 +718,36 @@ impl MemoryStore for EmbeddedMemory {
         }))
     }
 
+    fn prepare_memory_retention(
+        &self,
+        binding: &CaptureBinding,
+        key: [u8; 32],
+    ) -> Result<Option<hermes_engine::memory_capture::MemoryRetentionBinding>> {
+        self.check_active_phy_scope()?;
+        let (owner, instance) = self.route(binding)?;
+        let retained = instance.prepare_memory_retention(owner, key, self.retention_phy)?;
+        Ok(Some(hermes_engine::memory_capture::MemoryRetentionBinding {
+            request_id: retained.request_id,
+            owner: retained.owner,
+            history_generation: retained.history_generation,
+            phy: retained.phy,
+        }))
+    }
+
+    fn memory_retention_status(
+        &self,
+        binding: &CaptureBinding,
+        session: &str,
+        request: [u8; 32],
+    ) -> Result<Option<serde_json::Value>> {
+        self.check_active_phy_scope()?;
+        let (owner, instance) = self.route(binding)?;
+        let conversation = HermesCopyScope::new(self.profile_id.clone(), session.to_owned())?.conversation_id();
+        instance.memory_retention_status(owner, request, Some(&conversation))?
+            .map(|status| serde_json::to_value(status).map_err(Into::into))
+            .transpose()
+    }
+
     fn stage(
         &self,
         capture: &PendingMemoryCapture,
@@ -722,6 +756,10 @@ impl MemoryStore for EmbeddedMemory {
     ) -> Result<CaptureReceipt> {
         let (rel, instance) = self.route(&capture.binding)?;
         let rows = capture.verified_rows(turn)?;
+        let explicit_uid = capture.memory_retention.map(|_| {
+            rows.iter().find(|row| row.role == "user").map(|row| row.message_uid.clone())
+                .context("explicit Memory requires the admitted user row")
+        }).transpose()?;
         let snapshot = HermesCopiedSnapshot {
             scope: HermesCopyScope::new(self.profile_id.clone(), capture.session_id.clone())?,
             branch_id: None,
@@ -729,6 +767,9 @@ impl MemoryStore for EmbeddedMemory {
             messages: rows
                 .into_iter()
                 .map(|row| HermesCopiedMessage {
+                    author: (explicit_uid.as_deref() == Some(row.message_uid.as_str())).then(||
+                        reliquary_memory::HermesCopiedAuthor { id: Some(instance.principal().to_owned()), is_bot: Some(false) }
+                    ),
                     message_uid: row.message_uid,
                     role: if row.role == "user" {
                         HermesCopiedRole::User
@@ -739,7 +780,6 @@ impl MemoryStore for EmbeddedMemory {
                     },
                     timestamp_ns: row.timestamp_ns,
                     content: row.content,
-                    author: None,
                 })
                 .collect(),
         };
@@ -791,6 +831,22 @@ impl MemoryStore for EmbeddedMemory {
                 NativeImportPlan::from_hermes_copy_extension_with_echo(snapshot, previous, echo)?
             }
             (None, false) => NativeImportPlan::from_hermes_copy_with_echo(snapshot, echo)?,
+        };
+        let plan = if let (Some(retention), Some(uid)) = (capture.memory_retention, explicit_uid) {
+            let plan = match retention.phy.map(OwnerId::from_bytes) {
+                Some(phy) if self.retention_phy == Some(phy) =>
+                    plan.bind_hermes_live_source(phy, Some(uid.clone()))?,
+                Some(_) => anyhow::bail!("the admitted private Memory owner is unavailable"),
+                None => plan,
+            };
+            plan.bind_memory_retention(reliquary_memory::MemoryRetentionBinding {
+                    request_id: retention.request_id,
+                    owner: retention.owner,
+                    history_generation: retention.history_generation,
+                    phy: retention.phy,
+                }, uid)?
+        } else {
+            plan
         };
         let source_sha256 = plan.source_sha256();
         let import_id = plan.import_id(rel);

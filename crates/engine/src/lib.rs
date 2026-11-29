@@ -126,6 +126,7 @@ enum SessionInput {
 pub struct Session { processes: Option<processes::Registry>, child: bool, profile_root:PathBuf, scheduled:bool, input:SessionInput, settings:settings::ProfileSettings, directory: PathBuf, store: Arc<Store>, history: History, tools: tools::Context, memory: Option<memory::MemoryStore>,
     notes_config: memory::MemoryConfig, native_enrolled: bool, native_query: Option<Arc<dyn native_memory::MemoryQuery>>,
     native_ego: Option<Arc<dyn native_ego::EgoAccess>>,
+    memory_retention: Option<Arc<dyn Fn() -> Result<String> + Send + Sync>>,
     plugin_runtime: Option<Arc<plugins::PluginRuntime>>,
     python_memory: Option<plugins::PythonMemory>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
@@ -175,7 +176,10 @@ impl Session {
         self.native_query = query;
     }
     pub fn set_native_ego(&mut self, ego: Option<Arc<dyn native_ego::EgoAccess>>) { self.native_ego = ego; }
-    pub fn clear_native_query(&mut self) { self.native_query = None; self.native_ego = None; }
+    pub fn set_memory_retention(&mut self, retention: Option<Arc<dyn Fn() -> Result<String> + Send + Sync>>) {
+        self.memory_retention = retention;
+    }
+    pub fn clear_native_query(&mut self) { self.native_query = None; self.native_ego = None; self.memory_retention = None; }
     /// Use the profile gateway's shared plugin activations.
     pub fn set_plugin_runtime(&mut self, runtime: Arc<plugins::PluginRuntime>) {
         self.plugin_runtime = Some(runtime);
@@ -219,7 +223,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new() })
+        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -232,7 +236,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new() };
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -363,6 +367,7 @@ impl Session {
         let native = self.native_query.take().filter(|_| {
             memory_eligible && selected == settings::MemoryProvider::Reliquary && self.settings.memory_tool
         });
+        let retention = self.memory_retention.take().filter(|_| native.is_some());
         let ego = self.native_ego.take().filter(|_| {
             self.input == SessionInput::Native && !self.scheduled && !self.child && self.settings.memory_ego_enabled
                 && selected == settings::MemoryProvider::Reliquary
@@ -433,6 +438,7 @@ impl Session {
                 || native_memory::MemoryTool::from_name(name).is_none())
         }));
         if ego.is_some() && self.settings.memory_tool { specs.extend(native_ego::specs()); }
+        if retention.is_some() { specs.push(memory_capture::retention_tool()); }
         let mut pending = Vec::new();
         'round: for round in 0..=self.settings.max_turns {
             self.apply_corrections(index, controls, &mut pending, events)?;
@@ -655,6 +661,18 @@ impl Session {
                     (false, json!({"error":"This skill is unavailable for the channel"}).to_string())
                 } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call).await {
                     (false, json!({"error": message}).to_string())
+                } else if call.name == "create_memory" && retention.is_some() {
+                    let valid = serde_json::from_str::<Value>(&call.arguments).ok()
+                        .is_some_and(|value| value.as_object().is_some_and(|args| args.is_empty()));
+                    if !valid || !settings::ProfileSettings::load(&self.profile_root)?.memory_tool {
+                        (false, json!({"status":"unavailable","code":"invalid_arguments"}).to_string())
+                    } else {
+                        let retain = retention.as_ref().expect("advertised retention").clone();
+                        match tokio::task::spawn_blocking(move || retain()).await? {
+                            Ok(request) => (true, json!({"status":"pending_source","request_id":request}).to_string()),
+                            Err(_) => (false, json!({"status":"unavailable","code":"source_capture_unavailable"}).to_string()),
+                        }
+                    }
                 } else if ego.is_some() && native_ego::is_pin_tool(&call.name) {
                     if let Some(ego) = &ego {
                         native_ego::invoke(ego.clone(), &call, provider.config(), &self.settings, events).await?

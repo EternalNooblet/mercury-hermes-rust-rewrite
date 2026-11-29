@@ -255,6 +255,18 @@ impl Shared {
 }
 
 impl Selected {
+    pub(super) fn memory_retention_status(
+        &self,
+        binding: &CaptureBinding,
+        session: &str,
+        request: [u8; 32],
+    ) -> Result<Option<Value>> {
+        match &self.native {
+            Some(memory) => memory.memory_retention_status(binding, session, request),
+            None => Ok(Some(json!({"status":"unavailable","reason":"source_unavailable"}))),
+        }
+    }
+
     pub(super) fn native(&self) -> bool {
         self.native.is_some()
     }
@@ -294,12 +306,13 @@ impl Selected {
         &self,
         target: &mut Session,
         library: &Library,
-        session: &LiveSession,
+        session: &Arc<LiveSession>,
         admission: &mut Receipt,
     ) {
         let summary = lock(&session.summary).clone();
         if summary.bot.is_some() {
             target.set_native_memory(false, None);
+            target.set_memory_retention(None);
             target.set_native_ego(None);
             return;
         }
@@ -320,7 +333,7 @@ impl Selected {
                     Arc::new(memory_capture::CaptureSources(library.clone())),
                     binding,
                     MemoryTurn {
-                        session_id: summary.id,
+                        session_id: summary.id.clone(),
                         admission_id: admission.id.clone(),
                         admitted_ns: admission.admitted_ns,
                         calendar_zone: ProfileSettings::load(library.root())
@@ -332,6 +345,12 @@ impl Selected {
                 ),
             )
         });
+        let retention = query.as_ref().and_then(|_| {
+            let binding = lock(&session.settings).memory_binding.clone()?;
+            let memory = self.native.as_ref()?.clone();
+            Some(memory_capture::retention_handler(session, memory, binding, &summary.id, admission))
+        });
+        target.set_memory_retention(retention);
         target.set_native_memory(self.native(), query);
         let ego = admission
             .ordinary_chat

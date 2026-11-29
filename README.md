@@ -27,6 +27,8 @@ Enable **Reliquary Ego** under **Persistent memory** on a Reliquary profile to u
 When native Reliquary is active, general memory questions use Context retrieval by default. The chat receives an availability notice when the read-only probe finds a match. `memory_context_retrieval` answers general memory questions. Exact Archive, Echo, Memory, and Graph tools appear on the request carrying the checked package, with dispatch authorized after that request succeeds. Reliquary records admitted REL Memory use once per receiving turn. Earlier package IDs can be passed to another Context call in the same conversation. Set `memory_context_enabled` to `false` in the profile to use direct recall.
 
 
+In an eligible native Reliquary chat, ask the assistant to remember something and it can call `create_memory`. It reports pending while Gateway commits the chat. Clients can read `memory_retention` on `prompt.receipt` with `include_result` enabled. Only `saved` confirms the Memory. Personal requests require an active writable private PHY.
+
 ## Rust vs Electron benchmark (v0.1.0)
 
 The same machine, the same source baseline, and a returning user in both cases (each app's data folder was isolated and already set up).

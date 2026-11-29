@@ -32,6 +32,45 @@ pub(super) struct CommittedRewind {
     resulting_head: Option<[u8; 32]>,
 }
 
+pub(super) fn retention_handler(
+    session: &Arc<LiveSession>,
+    memory: Arc<dyn MemoryStore>,
+    binding: CaptureBinding,
+    session_id: &str,
+    admission: &Receipt,
+) -> Arc<dyn Fn() -> Result<String> + Send + Sync> {
+    let session = Arc::downgrade(session);
+    let id = admission.id.clone();
+    let generation = admission.generation;
+    let key = hermes_engine::memory_capture::retention_turn_key(session_id, &id, generation);
+    Arc::new(move || {
+        let session = session.upgrade().context("Memory source is unavailable")?;
+        let summary = lock(&session.summary);
+        ensure!(!summary.archived && !source_ended(&session.dir), "Memory source is unavailable");
+        drop(summary);
+        ensure!(lock(&session.settings).memory_binding.as_ref() == Some(&binding),
+            "Memory source binding changed");
+        let mut view = lock(&session.view);
+        ensure!(view.running && view.current_admission.as_deref() == Some(id.as_str())
+                && view.generation == generation, "Memory turn is unavailable");
+        let mut authority = view.authority.clone();
+        let receipt = authority.receipts.iter_mut().find(|row| row.id == id && row.generation == generation)
+            .filter(|row| row.ordinary_chat).context("Memory turn was not admitted")?;
+        let retention = match receipt.memory_retention {
+            Some(retention) => retention,
+            None => {
+                let retention = memory.prepare_memory_retention(&binding, key)?
+                    .context("Memory creation is unavailable")?;
+                receipt.memory_retention = Some(retention);
+                authority.persist(&session.writer, None)?;
+                view.authority = authority;
+                retention
+            }
+        };
+        Ok(retention.request_id.iter().map(|byte| format!("{byte:02x}")).collect())
+    })
+}
+
 impl Shared {
     pub(super) async fn rewind_committed(
         &self,
@@ -246,7 +285,7 @@ impl Shared {
         let committed_ns = chrono::Utc::now()
             .timestamp_nanos_opt()?
             .max(admission.admitted_ns);
-        let capture = PendingMemoryCapture::new(
+        let mut capture = PendingMemoryCapture::new(
             &binding,
             &summary.id,
             &admission.id,
@@ -259,6 +298,9 @@ impl Shared {
         .ok()?
         .with_reasoning_summaries(turn, reasoning_summaries)
         .ok()?;
+        capture.memory_retention = lock(&session.view).authority.receipts.iter()
+            .find(|row| row.id == admission.id && row.generation == admission.generation)
+            .and_then(|row| row.memory_retention);
         let config = lock(&session.config);
         if !config.api_key.is_empty()
             && capture

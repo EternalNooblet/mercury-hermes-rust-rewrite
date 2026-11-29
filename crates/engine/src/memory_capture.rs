@@ -32,6 +32,28 @@ pub struct CaptureReceipt {
     pub receipt_digest: [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRetentionBinding {
+    pub request_id: [u8; 32],
+    pub owner: [u8; 16],
+    pub history_generation: [u8; 32],
+    pub phy: Option<[u8; 16]>,
+}
+
+pub fn retention_turn_key(session: &str, admission: &str, generation: u64) -> [u8; 32] {
+    let bytes = serde_json::to_vec(&("reliquary-create-memory", session, admission, generation))
+        .expect("turn identity is serializable");
+    digest(&SHA256, &bytes).as_ref().try_into().expect("SHA-256 width")
+}
+
+pub(crate) fn retention_tool() -> serde_json::Value {
+    serde_json::json!({"type":"function","function":{
+        "name":"create_memory",
+        "description":"Request a saved Memory when the user explicitly asks to remember something from this turn. Pending means processing will happen after the turn. Confirm a save only if the status is saved.",
+        "parameters":{"type":"object","properties":{},"additionalProperties":false}
+    }})
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingMemoryCapture {
     pub binding: CaptureBinding,
@@ -49,6 +71,8 @@ pub struct PendingMemoryCapture {
     reasoning_summaries: Vec<CapturedReasoningSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<CaptureReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_retention: Option<MemoryRetentionBinding>,
     /// Persisted before staging starts, so an interrupted import keeps its source.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub staging: bool,
@@ -129,6 +153,7 @@ impl PendingMemoryCapture {
             archive_by_entry: true,
             reasoning_summaries: Vec::new(),
             receipt: None,
+            memory_retention: None,
             staging: false,
             settled: false,
         };
