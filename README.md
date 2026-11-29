@@ -24,7 +24,7 @@ Enable **Reliquary Ego** under **Persistent memory** on a Reliquary profile to u
 
 ### Reliquary memory context retrieval
 
-Enable the `memory_context_enabled` profile setting for native Reliquary retrieval. The chat receives an availability notice when the read-only probe finds a match. `memory_context_retrieval` answers general memory questions. Exact Archive, Echo, Memory, and Graph tools appear on the request carrying the checked package, with dispatch authorized after that request succeeds. Reliquary records admitted REL Memory use once per receiving turn. Earlier package IDs can be passed to another Context call in the same conversation. Direct recall remains available when Context mode is disabled.
+When native Reliquary is active, general memory questions use Context retrieval by default. The chat receives an availability notice when the read-only probe finds a match. `memory_context_retrieval` answers general memory questions. Exact Archive, Echo, Memory, and Graph tools appear on the request carrying the checked package, with dispatch authorized after that request succeeds. Reliquary records admitted REL Memory use once per receiving turn. Earlier package IDs can be passed to another Context call in the same conversation. Set `memory_context_enabled` to `false` in the profile to use direct recall.
 
 
 ## Rust vs Electron benchmark (v0.1.0)

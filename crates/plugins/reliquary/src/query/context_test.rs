@@ -158,11 +158,15 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
         .unwrap()
         .save(Some("embedding"), "Fixture embedding", &config)
         .unwrap();
-    let values = json!({
-        "memory_embedding":{"endpoint_id":embedding.id,"dimensions":8},
-        "memory_context_enabled":true, "approval_mode":"off", "mcp_tools":false,
-    });
-    ProfileSettings::update(home, values.as_object().unwrap()).unwrap();
+    save_state(
+        &home.join("agent-settings.json"),
+        &json!({
+            "memory_embedding":{"endpoint_id":embedding.id,"dimensions":8},
+            "approval_mode":"off","mcp_tools":false,
+        }),
+        false,
+    )
+    .unwrap();
     let home_for_mount = home.to_path_buf();
     let memory = tokio::task::spawn_blocking(move || {
         Arc::new(legacy(&home_for_mount, "default").unwrap().unwrap())
@@ -242,6 +246,7 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
     assert!(!calls[0]["messages"].to_string().contains(EVIDENCE));
     assert!(exact.is_subset(&names(1)) && calls[1]["messages"].to_string().contains(ANSWER));
     assert!(calls[2]["messages"].to_string().contains(EVIDENCE));
+    assert!(names(3).contains("memory_context_retrieval") && !names(3).contains("memory_query"));
     assert!(exact.is_disjoint(&names(3)) && exact.is_disjoint(&names(4)));
     assert!(!calls[4]["messages"].to_string().contains(KEY));
     assert!(session.history().turns[0].entries.iter().any(|entry| matches!(
