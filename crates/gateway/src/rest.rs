@@ -65,31 +65,44 @@ fn source_for(summary: &SessionSummary, settings: &Settings) -> String {
     }
 }
 
-async fn session_rows(
+/// A listed conversation before its transcript is read: everything the filters
+/// and paging need comes from the catalog and its settings.
+struct Candidate {
+    summary: hermes_library::SessionSummary,
+    settings: Settings,
+    source: String,
+    cwd: Option<PathBuf>,
+    // Weak, so a listing never makes a chat look in use to close or delete.
+    live: Option<std::sync::Weak<LiveSession>>,
+}
+
+/// Filter the catalog, then let `render` choose which candidates to show. Only
+/// those transcripts are read, so a page costs its own rows, not the whole catalog.
+async fn with_candidates(
     shared: &Arc<Shared>,
     query: &ListQuery,
     archive: ArchiveFilter,
     recent: bool,
-) -> Result<Vec<Value>> {
-    let live = shared
-        .sessions
-        .lock()
-        .await
-        .iter()
+    render: impl FnOnce(&Shared, Vec<Candidate>) -> Value + Send + 'static,
+) -> Result<Value> {
+    let live: HashMap<_, _> = shared.sessions.lock().await.iter()
         .map(|(id, session)| (id.clone(), Arc::downgrade(session)))
         .collect();
     let shared = Arc::clone(shared);
     let query = query.clone();
-    tokio::task::spawn_blocking(move || read_rows(&shared, &query, archive, recent, live)).await?
+    tokio::task::spawn_blocking(move || {
+        let candidates = candidates(&shared, &query, archive, recent, live)?;
+        Ok(render(&shared, candidates))
+    }).await?
 }
 
-fn read_rows(
+fn candidates(
     shared: &Shared,
     query: &ListQuery,
     archive: ArchiveFilter,
     recent: bool,
-    live: HashMap<String, std::sync::Weak<LiveSession>>,
-) -> Result<Vec<Value>> {
+    mut live: HashMap<String, std::sync::Weak<LiveSession>>,
+) -> Result<Vec<Candidate>> {
     let project_paths: HashMap<_, _> = shared
         .library
         .projects()?
@@ -114,7 +127,7 @@ fn read_rows(
     }
     let sources: Vec<_> = csv(query.sources.as_deref()).collect();
     let excluded: Vec<_> = csv(query.exclude_sources.as_deref()).collect();
-    let min_messages = query.min_messages.unwrap_or(0).max(0) as u64;
+    let min_messages = query.min_messages.unwrap_or(0).max(0) as usize;
     let mut rows = Vec::new();
     for summary in catalog {
         // One unreadable conversation is left out rather than failing the whole listing.
@@ -135,7 +148,7 @@ fn read_rows(
             .as_ref()
             .and_then(|id| project_paths.get(id))
             .cloned()
-            .or(settings.cwd);
+            .or(settings.cwd.clone());
         if query
             .cwd_prefix
             .as_deref()
@@ -144,53 +157,68 @@ fn read_rows(
         {
             continue;
         }
-        let (history, running) = match live.get(&summary.id).and_then(std::sync::Weak::upgrade) {
-            Some(session) => {
-                let view = lock(&session.view);
-                (view.history.clone(), view.running)
-            }
-            None => match read_history(&summary.directory) {
-                Ok(history) => (history, false),
-                Err(_) => continue,
-            },
+        let live = live.remove(&summary.id);
+        let session = live.as_ref().and_then(std::sync::Weak::upgrade);
+        // Every turn is at least one message, so "any messages" needs only the turn count.
+        let enough = match (min_messages, &session) {
+            (0, _) => true,
+            (_, Some(session)) => message_count(&lock(&session.view).history) >= min_messages,
+            (1, None) => hermes_engine::conversation_turns(&summary.directory).is_ok_and(|turns| turns > 0),
+            (_, None) => read_history(&summary.directory).is_ok_and(|history| message_count(&history) >= min_messages),
         };
-        let count = history
-            .turns
-            .iter()
-            .map(|turn| 1 + turn.entries.len())
-            .sum::<usize>();
-        if (count as u64) < min_messages {
-            continue;
+        if enough {
+            drop(session);
+            rows.push(Candidate { summary, settings, source, cwd, live });
         }
-        let preview = history.turns.first().map(|t| shorten(&t.prompt, 160));
-        let last_reply = history
-            .turns
-            .iter()
-            .rev()
-            .flat_map(|turn| turn.entries.iter().rev())
-            .find_map(|entry| match entry {
-                Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),
-                _ => None,
-            });
-        let tool_call_count = history
-            .turns
-            .iter()
-            .flat_map(|turn| &turn.entries)
-            .map(|entry| match entry {
-                Entry::Assistant { calls, .. } => calls.len(),
-                _ => 0,
-            })
-            .sum::<usize>();
-        rows.push(json!({
-            "id":summary.id,"title":summary.title,"source":source,"profile":shared.profile_name,
-            "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
-            "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
-            "ended_at":null,"message_count":count,"tool_call_count":tool_call_count,
-            "preview":preview,"last_reply_preview":last_reply,"model":settings.model.as_ref().unwrap_or(&shared.provider.model),
-            "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
-        }));
     }
     Ok(rows)
+}
+
+fn message_count(history: &History) -> usize {
+    history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
+}
+
+/// The listing row for one candidate, or none if its transcript cannot be read.
+fn row(shared: &Shared, candidate: &Candidate) -> Option<Value> {
+    let Candidate { summary, settings, source, cwd, live } = candidate;
+    let (history, running) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
+        Some(session) => {
+            let view = lock(&session.view);
+            (view.history.clone(), view.running)
+        }
+        None => (read_history(&summary.directory).ok()?, false),
+    };
+    let preview = history.turns.first().map(|t| shorten(&t.prompt, 160));
+    let last_reply = history
+        .turns
+        .iter()
+        .rev()
+        .flat_map(|turn| turn.entries.iter().rev())
+        .find_map(|entry| match entry {
+            Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),
+            _ => None,
+        });
+    let tool_call_count = history
+        .turns
+        .iter()
+        .flat_map(|turn| &turn.entries)
+        .map(|entry| match entry {
+            Entry::Assistant { calls, .. } => calls.len(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    Some(json!({
+        "id":summary.id,"title":summary.title,"source":source,"profile":shared.profile_name,
+        "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
+        "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
+        "ended_at":null,"message_count":message_count(&history),"tool_call_count":tool_call_count,
+        "preview":preview,"last_reply_preview":last_reply,"model":settings.model.as_ref().unwrap_or(&shared.provider.model),
+        "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
+    }))
+}
+
+fn rows<'a>(shared: &Shared, page: impl IntoIterator<Item = &'a Candidate>) -> Vec<Value> {
+    page.into_iter().filter_map(|candidate| row(shared, candidate)).collect()
 }
 
 async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Response {
@@ -234,17 +262,23 @@ async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Respon
                 );
             }
         };
-    let Ok(rows) = session_rows(&shared, &query, archive, recent).await else {
+    let listed = with_candidates(&shared, &query, archive, recent, move |shared, candidates| {
+        let all: Vec<_> = candidates.iter().collect();
+        json!({"total":all.len(),"sessions":rows(shared, pinned_page(&all, offset, limit))})
+    }).await;
+    let Ok(listed) = listed else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable");
     };
-    let total = rows.len();
-    let mut page = pinned_page(&rows, offset, limit);
+    let total = listed["total"].clone();
+    let mut page = listed["sessions"].as_array().cloned().unwrap_or_default();
     if archive == ArchiveFilter::Archived {
-        let pins = session_rows(&shared, &query, ArchiveFilter::Active, recent).await;
+        let pins = with_candidates(&shared, &query, ArchiveFilter::Active, recent, |shared, candidates| {
+            json!(rows(shared, candidates.iter().filter(|candidate| candidate.summary.pinned)))
+        }).await;
         let Ok(pins) = pins else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable");
         };
-        page.extend(pins.into_iter().filter(|row| row["pinned"] == true));
+        page.extend(pins.as_array().cloned().unwrap_or_default());
     }
     let mut result =
         json!({"sessions":page,"total":total,"limit":limit,"offset":offset,"storage":{}});
@@ -255,19 +289,19 @@ async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Respon
     protected(result)
 }
 
-fn pinned_page(rows: &[Value], offset: usize, limit: usize) -> Vec<Value> {
-    let mut page: Vec<_> = rows.iter().skip(offset).take(limit).cloned().collect();
+/// A page, plus the pinned rows just past its end on the first page.
+fn pinned_page<'a>(rows: &[&'a Candidate], offset: usize, limit: usize) -> Vec<&'a Candidate> {
+    let mut page: Vec<_> = rows.iter().skip(offset).take(limit).copied().collect();
     if offset == 0 && limit > 0 {
         page.extend(
             rows.iter()
                 .skip(limit)
-                .take_while(|row| row["pinned"] == true)
-                .cloned(),
+                .take_while(|row| row.summary.pinned)
+                .copied(),
         );
     }
     page
 }
-
 pub(super) async fn sessions(
     _: Access,
     State(shared): State<Arc<Shared>>,
@@ -312,41 +346,42 @@ pub(super) async fn sidebar(
         min_messages: Some(1),
         ..Default::default()
     };
-    let Ok(rows) = session_rows(&shared, &q, ArchiveFilter::Active, true).await else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable");
-    };
-    let recents_excluded: Vec<_> = csv(query.recents_exclude.as_deref()).collect();
-    let messaging_excluded: Vec<_> = csv(query.messaging_exclude.as_deref()).collect();
-    let recents: Vec<_> = rows
-        .iter()
-        .filter(|r| {
-            r["source"]
-                .as_str()
-                .is_some_and(|s| !recents_excluded.contains(&s))
-        })
-        .cloned()
-        .collect();
-    let cron: Vec<_> = rows
-        .iter()
-        .filter(|r| r["source"] == "cron")
-        .cloned()
-        .collect();
-    let messaging: Vec<_> = rows
-        .into_iter()
-        .filter(|r| {
-            r["source"]
-                .as_str()
-                .is_some_and(|s| !messaging_excluded.contains(&s))
-        })
-        .collect();
+    let recents_excluded: Vec<String> = csv(query.recents_exclude.as_deref()).map(str::to_owned).collect();
+    let messaging_excluded: Vec<String> = csv(query.messaging_exclude.as_deref()).map(str::to_owned).collect();
     let recents_limit = query.recents_limit.unwrap_or(20).clamp(1, 500) as usize;
-    protected(json!({
-        "recents":{"sessions":pinned_page(&recents, 0, recents_limit),
-            "profiles_truncated":{&shared.profile_name:recents.len()>=recents_limit},"profiles_usage":{}},
-        "cron":{"sessions":pinned_page(&cron, 0, query.cron_limit.unwrap_or(50).clamp(1, 500) as usize)},
-        "messaging":{"sessions":pinned_page(&messaging, 0, query.messaging_limit.unwrap_or(100).clamp(1, 500) as usize),
-            "total":messaging.len()},"errors":[],"storage":{}
-    }))
+    let cron_limit = query.cron_limit.unwrap_or(50).clamp(1, 500) as usize;
+    let messaging_limit = query.messaging_limit.unwrap_or(100).clamp(1, 500) as usize;
+    let sidebar = with_candidates(&shared, &q, ArchiveFilter::Active, true, move |shared, candidates| {
+        let bucket = |keep: &dyn Fn(&str) -> bool| -> Vec<&Candidate> {
+            candidates.iter().filter(|c| keep(&c.source)).collect()
+        };
+        let recents = bucket(&|source| !recents_excluded.iter().any(|s| s == source));
+        let cron = bucket(&|source| source == "cron");
+        let messaging = bucket(&|source| !messaging_excluded.iter().any(|s| s == source));
+        // The buckets overlap. Render each selected session once so its snapshot
+        // is consistent across the response and its transcript is only read once.
+        let mut rendered = HashMap::new();
+        let mut render = |page: Vec<&Candidate>| -> Vec<Value> {
+            page.into_iter().filter_map(|candidate| {
+                rendered.entry(candidate.summary.id.clone())
+                    .or_insert_with(|| row(shared, candidate)).clone()
+            }).collect()
+        };
+        let recent_rows = render(pinned_page(&recents, 0, recents_limit));
+        let cron_rows = render(pinned_page(&cron, 0, cron_limit));
+        let messaging_rows = render(pinned_page(&messaging, 0, messaging_limit));
+        json!({
+            "recents":{"sessions":recent_rows,
+                "profiles_truncated":{&shared.profile_name:recents.len()>=recents_limit},"profiles_usage":{}},
+            "cron":{"sessions":cron_rows},
+            "messaging":{"sessions":messaging_rows,
+                "total":messaging.len()},"errors":[],"storage":{}
+        })
+    }).await;
+    match sidebar {
+        Ok(sidebar) => protected(sidebar),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -444,4 +479,52 @@ pub(super) async fn history(
         json!({"session_id":id,"profile":shared.profile_name,"messages":page,
         "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start}}),
     )
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    fn turn(prompt: &str) -> hermes_engine::Turn {
+        hermes_engine::Turn {
+            prompt: prompt.into(), context: String::new(), attachments: vec![], model: "fixture".into(),
+            entries: vec![Entry::Assistant { text: format!("re: {prompt}"), calls: vec![] }],
+            status: hermes_engine::Status::Complete,
+        }
+    }
+
+    #[tokio::test]
+    async fn listings_filter_and_page_without_reading_every_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = hermes_library::Library::open(dir.path()).unwrap();
+        let mut ids = Vec::new();
+        for (title, turns) in [("one", 1), ("empty", 0), ("two", 2), ("three", 1)] {
+            let chat = library.create_session(None, Some(title)).unwrap();
+            let mut history = History::default();
+            history.turns.extend((0..turns).map(|n| turn(&format!("{title} {n}"))));
+            hermes_engine::restore_conversation(&chat.directory, serde_json::to_value(&history).unwrap()).unwrap();
+            ids.push(chat.id);
+        }
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+        })).await.unwrap();
+        let get = |path: &str| {
+            let url = format!("{}{path}", gateway.http_url());
+            let token = gateway.token().to_owned();
+            async move { reqwest::Client::new().get(url).bearer_auth(token).send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        let page = get("/api/sessions?min_messages=1&limit=2").await;
+        assert_eq!(page["total"], 3, "the empty chat is left out: {page}");
+        let listed: Vec<_> = page["sessions"].as_array().unwrap().iter().map(|row| row["title"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(listed, ["three", "two"], "{page}");
+        assert_eq!(page["sessions"][1]["message_count"], 4);
+        assert_eq!(page["sessions"][1]["preview"], "two 0");
+        assert_eq!(get("/api/sessions?limit=100").await["total"], 4);
+        assert_eq!(get("/api/sessions?min_messages=3").await["total"], 1);
+        let sidebar = get("/api/profiles/sessions/sidebar?recents_limit=1").await;
+        assert_eq!(sidebar["recents"]["sessions"].as_array().unwrap().len(), 1, "{sidebar}");
+        assert_eq!(sidebar["messaging"]["total"], 3, "{sidebar}");
+        assert_eq!(sidebar["recents"]["sessions"][0], sidebar["messaging"]["sessions"][0]);
+        gateway.shutdown().await.unwrap();
+    }
 }

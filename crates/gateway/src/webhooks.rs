@@ -17,13 +17,23 @@ fn event_name(headers: &HeaderMap, body: &serde_json::Value) -> String {
 }
 
 pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    // Serialize webhook reads and writes within the gateway, including filters.
-    let _creation = shared.creates.lock().await;
-    let Ok(hooks) = shared.library.webhooks() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
-    let Some(hook) = hooks.into_iter().find(|w| w.name == name && w.enabled) else { return StatusCode::NOT_FOUND.into_response() };
     if body.len() > 1024 * 1024 { return StatusCode::PAYLOAD_TOO_LARGE.into_response(); }
     let signature = ["x-hub-signature-256", "x-hermes-signature", "x-webhook-signature"].iter()
         .find_map(|h| headers.get(*h).and_then(|v| v.to_str().ok())).unwrap_or_default();
+    let enabled = |hooks: Vec<hermes_library::webhooks::Webhook>| hooks.into_iter().find(|w| w.name == name && w.enabled);
+    // Check the signature before taking any shared lock: an unsigned request must not
+    // hold up chat creation for everyone else.
+    match shared.library.webhooks().map(enabled) {
+        Ok(Some(hook)) if verify(&hook.secret, &body, signature) => {}
+        Ok(Some(_)) => return (StatusCode::UNAUTHORIZED, "invalid signature").into_response(),
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    // Serialize webhook reads and writes within the gateway, including filters. Read the
+    // hook again under the lock, and check it again in case its secret just changed.
+    let creation = shared.creates.lock().await;
+    let Ok(hooks) = shared.library.webhooks() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+    let Some(hook) = enabled(hooks) else { return StatusCode::NOT_FOUND.into_response() };
     if !verify(&hook.secret, &body, signature) { return (StatusCode::UNAUTHORIZED, "invalid signature").into_response(); }
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&body).into_owned()));
     let event = event_name(&headers, &payload);
@@ -84,6 +94,9 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
     if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, Some(summary.id.clone())).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    // The chat and its delivery record exist: admission is keyed by the delivery, so it
+    // needs no lock, and a slow admission must not delay other chats being created.
+    drop(creation);
     let prompt = match prompt(&hook, &event, &payload, &body) {
         Ok(prompt) => prompt,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -186,6 +199,28 @@ async fn watch(shared: &Arc<Shared>, session: Arc<super::LiveSession>, name: Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unsigned_delivery_is_refused_without_waiting_for_chat_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let hook = gateway.shared.library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), ..Default::default() }).unwrap();
+        // A chat being created elsewhere holds the creation lock.
+        let creating = gateway.shared.creates.lock().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-hub-signature-256", "sha256=00".parse().unwrap());
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(5),
+            receive(State(gateway.shared.clone()), Path(hook.name.clone()), headers, Bytes::from_static(b"{}"))).await
+            .expect("an unsigned request does not wait on the creation lock");
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let missing = tokio::time::timeout(std::time::Duration::from_secs(5),
+            receive(State(gateway.shared.clone()), Path("unknown".into()), HeaderMap::new(), Bytes::from_static(b"{}"))).await
+            .expect("an unknown hook does not wait on the creation lock");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        drop(creating);
+        gateway.shutdown().await.unwrap();
+    }
 
     #[test]
     fn a_payload_cannot_read_files_or_links_but_the_owner_prompt_can() {
