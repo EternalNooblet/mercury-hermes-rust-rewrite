@@ -1123,6 +1123,10 @@ fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
 #[derive(Default)]
 struct ResponsesStream { calls: Vec<ToolCall>, content_bytes: usize, done: bool, reasoning_summary: String, keep_items: bool, items: Vec<Value> }
 
+fn completed_output(event: &Value) -> Option<&Vec<Value>> {
+    event.pointer("/response/output").and_then(Value::as_array).filter(|items| !items.is_empty())
+}
+
 pub(crate) struct ProviderOutput {
     pub calls: Vec<ToolCall>,
     pub reasoning_summary: String,
@@ -1137,7 +1141,9 @@ impl ResponsesStream {
                     if let Some(item) = event.get("item") { self.items.push(item.clone()); }
                 }
                 Some("response.completed" | "response.done") => {
-                    if let Some(items) = event.pointer("/response/output").and_then(Value::as_array) {
+                    // Some providers end the stream with an empty output list: the items already
+                    // streamed are then the response.
+                    if let Some(items) = completed_output(&event) {
                         self.items.clone_from(items);
                     }
                 }
@@ -1160,10 +1166,7 @@ impl ResponsesStream {
             "response.completed" | "response.done" => {
                 // A completed response can carry the answer without streaming text deltas.
                 if self.content_bytes == 0 {
-                    let items = event
-                        .pointer("/response/output")
-                        .and_then(Value::as_array)
-                        .unwrap_or(&self.items);
+                    let items = completed_output(&event).unwrap_or(&self.items);
                     let text = items.iter()
                         .filter(|item| item["type"] == "message")
                         .filter_map(|item| item["content"].as_array())

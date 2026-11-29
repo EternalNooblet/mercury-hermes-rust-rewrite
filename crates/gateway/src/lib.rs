@@ -1778,7 +1778,14 @@ impl Shared {
                 let generation = params["execution_generation"]
                     .as_u64()
                     .ok_or_else(|| RpcError::invalid("execution_generation is required"))?;
-                if generation != view.generation {
+                // A draft review belongs to the chat, not a turn: it is fenced by the
+                // generation it was opened at, so a turn started meanwhile does not strand it.
+                let fence = requested
+                    .and_then(|id| view.approvals.get(id))
+                    .filter(|approval| matches!(approval.action, ApprovalAction::Identity { .. }))
+                    .and_then(|approval| approval.payload["execution_generation"].as_u64())
+                    .unwrap_or(view.generation);
+                if generation != fence {
                     return Err(RpcError::fenced(
                         "stale_generation",
                         "This approval belongs to an older turn",
@@ -1791,7 +1798,9 @@ impl Shared {
             } else if let Some(id) = requested {
                 vec![id.to_owned()]
             } else {
-                view.approvals.keys().next().cloned().into_iter().collect()
+                // "The pending approval" means a tool's: a draft review is answered only by id.
+                view.approvals.iter().find(|(_, approval)| approval.tool_is_live())
+                    .map(|(id, _)| id.clone()).into_iter().collect()
             };
             for id in ids {
                 if Self::answer_approval(&mut view, &id, choice == "once") {
@@ -1801,7 +1810,6 @@ impl Shared {
                 let can_review = view.approvals.get(&id).is_some_and(|approval| {
                     matches!(&approval.action, ApprovalAction::Identity { peer: actor, .. }
                         if actor == &peer.id && requested == Some(id.as_str()) && peer.local_native
-                            && approval.payload["execution_generation"] == view.generation
                             && approval.expires_ms > chrono::Utc::now().timestamp_millis())
                 });
                 if can_review
@@ -2155,7 +2163,11 @@ impl Shared {
             let questions: Vec<_> = std::mem::take(&mut view.clarifications).into_keys().collect();
             self.messaging.close_requests(&id, &questions);
             view.corrections = None;
-            let approvals = std::mem::take(&mut view.approvals);
+            // The turn's tool approvals end with it. A draft review outlives it until answered or expired.
+            let (reviews, approvals): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut view.approvals)
+                .into_iter()
+                .partition(|(_, approval)| matches!(approval.action, ApprovalAction::Identity { .. }));
+            view.approvals = reviews;
             for approval in approvals.values() {
                 approval.timeout.cancel();
                 approval.decline();
