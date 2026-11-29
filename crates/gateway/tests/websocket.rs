@@ -819,7 +819,8 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     let project = library.add_project(&workspace).unwrap();
     let old = library.create_session(Some(&project.id), Some("Before enrollment")).unwrap();
 
-    let disabled = json!({"memory_provider":"off"});
+    // Keep this fixture on the explicitly selected Direct path for Memory, Archive and Echo.
+    let disabled = json!({"memory_provider":"off","memory_context_enabled":false});
     ProfileSettings::update(library.root(), disabled.as_object().unwrap()).unwrap();
     let gateway = PortableGateway::start(&binary, library.root(), &provider.config()).await;
     assert_eq!(gateway.reconcile_memory().await["enrolled"], false);

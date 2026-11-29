@@ -11,8 +11,8 @@ use hermes_engine::{
 };
 use hermes_library::memory_plugin::MemorySources;
 use reliquary_memory::{
-    EgoIdentity, EgoIdentityDraft, EgoPin, EgoPinId, EgoPinPatch, EgoPinPriority, EgoScope,
-    Instance, OwnerId,
+    EgoContextOptions, EgoIdentity, EgoIdentityDraft, EgoIdentityPolicy, EgoPin, EgoPinId,
+    EgoPinPatch, EgoPinPriority, EgoScope, Instance, OwnerId,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
@@ -57,7 +57,8 @@ impl Access {
                 && settings.memory_provider.resolve(true) == MemoryProvider::Reliquary,
             "Native Ego is no longer active for this profile"
         );
-        self.sources.check_ego_session(&self.session_id, self.binding.as_ref())?;
+        self.sources
+            .check_ego_session(&self.session_id, self.binding.as_ref())?;
         self.memory.check_active_phy_scope()?;
         self.memory
             .ego_authority
@@ -103,12 +104,20 @@ fn active(instance: &Instance, owner: OwnerId) -> Result<(u64, Option<EgoIdentit
 
 impl EgoAccess for Access {
     fn context(&self, query: &str, budget: usize) -> Result<EgoPackage> {
-        let package = self.authority()?.ego_context(
+        let package = self.authority()?.ego_context_with_options(
             self.rel,
             self.memory.phy,
             query,
             None,
-            budget,
+            EgoContextOptions {
+                budget,
+                identity: if self.memory.persistent_agent {
+                    EgoIdentityPolicy::Exclude
+                } else {
+                    EgoIdentityPolicy::Include
+                },
+                dependencies: self.memory.knowledge_scope(self.binding.as_ref()),
+            },
             count_context,
         )?;
         self.authority()?;

@@ -13,21 +13,24 @@ use hermes_library::{
     memory_plugin::{MemorySources, MemoryStore, MemoryTurn, UserArchiveHit},
 };
 use reliquary_memory::{
-    ActivePhyRecall, EgoWorkerHandle, Gateway, HermesCopiedEcho, HermesCopiedEchoKind,
-    HermesCopiedMessage, HermesCopiedRole, HermesCopiedSnapshot, HermesCopiedToolOutcome,
-    HermesCopyScope, HostCredentialBinding, Instance, NativeImportPlan, NativeImportState,
-    OwnerGrant, OwnerId, OwnerKind, OwnerProcessingJob, PhyPerceptionWorker, Phylactery,
-    ProcessOptions, ProductErrorKind, Rel, TrustedHostAdmission,
+    ActivePhyRecall, CapabilityRouter, EgoWorkerHandle, Gateway, HermesCopiedEcho,
+    HermesCopiedEchoKind, HermesCopiedMessage, HermesCopiedRole, HermesCopiedSnapshot,
+    HermesCopiedToolOutcome, HermesCopyScope, HostCredentialBinding, Instance, NativeImportPlan,
+    NativeImportState, OwnerGrant, OwnerId, OwnerKind, OwnerProcessingJob, PhyPerceptionWorker,
+    ProcessOptions, ProductErrorKind, RelDependencyScope, TrustedHostAdmission,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
+
+#[cfg(test)]
+use reliquary_memory::{Phylactery, Rel};
 
 pub(super) struct EmbeddedMemory {
     phy_perception_worker: Mutex<Option<PhyPerceptionWorker>>,
@@ -36,13 +39,18 @@ pub(super) struct EmbeddedMemory {
     pub(super) ego_online: std::sync::atomic::AtomicBool,
     phy_perception_authority: Option<Instance>,
     pub(super) recall: ActivePhyRecall,
+    pub(super) context_history: crate::query::ContextHistory,
+    pub(super) context_router: CapabilityRouter,
     recall_online: std::sync::atomic::AtomicBool,
     profile_id: String,
     principal_id: String,
     cutoff: f64,
     general: OwnerId,
+    pub(super) persistent_agent: bool,
     pub(super) phy: OwnerId,
     projects: BTreeMap<String, OwnerId>,
+    shared_phy_setting: Option<PathBuf>,
+    shared_project_settings: BTreeMap<String, PathBuf>,
     pub(super) instances: BTreeMap<OwnerId, Instance>,
     gateway: Gateway,
     _managers: Vec<Instance>,
@@ -106,16 +114,25 @@ impl EmbeddedMemory {
             ensure!(owner.kind == kind, "invalid registered owner");
             topology.owner_path(&directory, owner)
         };
-        let phy = gateway.mount_phylactery(
-            &Phylactery::open(owner_path(topology.active_phy, OwnerKind::Phylactery)?)?,
-            ego || phy_perception,
-        )?;
+        let phy_path = owner_path(topology.active_phy, OwnerKind::Phylactery)?;
+        let writable_phy = ego || phy_perception;
+        let phy = if topology.persistent_agent || settings.memory_shared_phylactery.is_some() {
+            gateway.mount_shared_phylactery_path(
+                &phy_path,
+                writable_phy,
+                Some(topology.active_phy),
+            )?
+        } else {
+            gateway.mount_owner_path(
+                &phy_path,
+                OwnerKind::Phylactery,
+                writable_phy,
+                Some(topology.active_phy),
+            )?
+        };
         ensure!(phy == topology.active_phy, "private owner identity changed");
-        let projects: BTreeMap<_, _> = topology
-            .projects
-            .iter()
-            .map(|(id, v)| (id.clone(), v.rel_id))
-            .collect();
+        let projects = topology.project_owners();
+        let project_owners = projects.values().copied().collect::<BTreeSet<_>>();
         let mut instances = BTreeMap::new();
         let mut credentials = Vec::new();
         let mut tokens = BTreeMap::new();
@@ -123,22 +140,43 @@ impl EmbeddedMemory {
             if tokens.contains_key(&id) {
                 continue;
             }
-            let mounted = gateway.mount_rel(&Rel::open(owner_path(id, OwnerKind::Rel)?)?, true)?;
+            let writable = !topology.persistent_agent || id == topology.main_rel;
+            let mounted = gateway.mount_owner_path(
+                &owner_path(id, OwnerKind::Rel)?,
+                OwnerKind::Rel,
+                writable,
+                Some(id),
+            )?;
             ensure!(mounted == id, "project owner identity changed");
             let token = Uuid::new_v4().simple().to_string();
-            let manager = Uuid::new_v4().simple().to_string();
-            credentials.extend([
-                HostCredentialBinding::new(
-                    &topology.principal_id,
-                    &token,
-                    [OwnerGrant::OperateRel(id), OwnerGrant::ViewPhylactery(phy)],
-                ),
-                HostCredentialBinding::new(
+            let rel_grant = if writable {
+                OwnerGrant::OperateRel(id)
+            } else {
+                OwnerGrant::ViewRel(id)
+            };
+            let dependencies = project_owners
+                .iter()
+                .copied()
+                .filter(|&project| {
+                    topology.persistent_agent && id == topology.main_rel && id != project
+                })
+                .map(OwnerGrant::ViewRel);
+            credentials.push(HostCredentialBinding::new(
+                &topology.principal_id,
+                &token,
+                [rel_grant, OwnerGrant::ViewPhylactery(phy)]
+                    .into_iter()
+                    .chain(dependencies.clone()),
+            ));
+            let manager = writable.then(|| {
+                let manager = Uuid::new_v4().simple().to_string();
+                credentials.push(HostCredentialBinding::new(
                     &topology.principal_id,
                     &manager,
-                    [OwnerGrant::ManageRel(id)],
-                ),
-            ]);
+                    std::iter::once(OwnerGrant::ManageRel(id)).chain(dependencies),
+                ));
+                manager
+            });
             tokens.insert(id, (token, manager));
         }
         let phy_token = (ego || phy_perception).then(|| Uuid::new_v4().simple().to_string());
@@ -157,6 +195,10 @@ impl EmbeddedMemory {
             ));
         }
         let (adapter, _) = TrustedHostAdmission::new(credentials).install(&gateway)?;
+        let context_history = crate::query::ContextHistory::new(directory.join("memory-context"));
+        let delivery_status = context_history.clone();
+        let context_router =
+            adapter.connect_memory_context_host(move |id| delivery_status.status(id));
         let phy_authority = phy_token
             .as_deref()
             .map(|token| adapter.authenticate(token))
@@ -164,7 +206,22 @@ impl EmbeddedMemory {
         let mut managers = Vec::with_capacity(tokens.len());
         for (id, (token, manager)) in tokens {
             instances.insert(id, adapter.authenticate(&token)?);
-            managers.push(adapter.authenticate(&manager)?);
+            if let Some(manager) = manager {
+                let manager = adapter.authenticate(&manager)?;
+                if topology.persistent_agent && id == topology.main_rel {
+                    let workspace = manager.workspace_management(id)?;
+                    let declared = workspace.rel_dependencies()?;
+                    let mut dependencies = project_owners.clone();
+                    dependencies.extend(declared.dependencies.iter().copied().filter(|owner| {
+                        !topology.owners.contains_key(owner) || project_owners.contains(owner)
+                    }));
+                    let dependencies = dependencies.into_iter().collect::<Vec<_>>();
+                    if declared.dependencies != dependencies {
+                        workspace.replace_rel_dependencies(declared.generation, &dependencies)?;
+                    }
+                }
+                managers.push(manager);
+            }
         }
         Ok(Self {
             phy_perception_worker: Mutex::new(None),
@@ -173,13 +230,18 @@ impl EmbeddedMemory {
             ego_online: ego.into(),
             phy_perception_authority: phy_authority.filter(|_| phy_perception),
             recall: ActivePhyRecall::new(phy),
+            context_history,
+            context_router,
             recall_online: true.into(),
             profile_id: topology.profile_id,
             principal_id: topology.principal_id,
             cutoff: enrollment.cutoff,
             general: topology.main_rel,
+            persistent_agent: topology.persistent_agent,
             phy,
             projects,
+            shared_phy_setting: settings.memory_shared_phylactery,
+            shared_project_settings: settings.memory_shared_project_rels,
             instances,
             gateway,
             _managers: managers,
@@ -201,11 +263,26 @@ impl EmbeddedMemory {
             "memory belongs to another principal or private owner"
         );
         let owner = binding.rel_id.parse()?;
+        ensure!(
+            !self.persistent_agent || owner == self.general,
+            "This conversation predates the agent's dedicated REL binding"
+        );
         let instance = self
             .instances
             .get(&owner)
             .context("original memory owner unavailable")?;
         Ok((owner, instance))
+    }
+
+    pub(super) fn knowledge_scope(&self, binding: Option<&CaptureBinding>) -> RelDependencyScope {
+        if !self.persistent_agent {
+            return RelDependencyScope::All;
+        }
+        binding
+            .and_then(|binding| binding.project_id.as_ref())
+            .and_then(|project| self.projects.get(project))
+            .copied()
+            .map_or(RelDependencyScope::PrimaryOnly, RelDependencyScope::Project)
     }
 
     /// Fence outstanding private access when the profile changes its active PHY.
@@ -231,7 +308,9 @@ impl EmbeddedMemory {
         let active = Topology::read(&self.directory)?;
         Ok(active.profile_id == self.profile_id
             && active.principal_id == self.principal_id
-            && active.active_phy == self.phy)
+            && active.active_phy == self.phy
+            && active.persistent_agent == self.persistent_agent
+            && active.project_owners() == self.projects)
     }
 
     pub(super) fn runtime(
@@ -518,13 +597,20 @@ impl MemoryStore for EmbeddedMemory {
             runtime
         };
         for (&owner, instance) in &self.instances {
-            self.check_embedding_identity(owner, instance, &identity)?;
+            if !self.persistent_agent || owner == self.general {
+                self.check_embedding_identity(owner, instance, &identity)?;
+            }
         }
         if perception.is_some() {
             self.gateway.set_perception_runtime(Some(&runtime))?;
         }
         if let Some(authority) = ego_authority {
-            let owners = self.instances.keys().copied().collect::<Vec<_>>();
+            let owners = self
+                .instances
+                .keys()
+                .copied()
+                .filter(|&owner| !self.persistent_agent || owner == self.general)
+                .collect::<Vec<_>>();
             match authority.start_ego_worker(self.phy, &owners, &self.directory, &runtime, |text| {
                 count_context(text) as u64
             }) {
@@ -548,6 +634,9 @@ impl MemoryStore for EmbeddedMemory {
         let phy_perception =
             settings.memory_phy_perception_enabled && settings.memory_perception_endpoint.is_some();
         Ok(!self.active_phy_unchanged()?
+            || settings.memory_persistent_agent && !self.persistent_agent
+            || settings.memory_shared_phylactery != self.shared_phy_setting
+            || settings.memory_shared_project_rels != self.shared_project_settings
             || !self
                 .recall_online
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -603,13 +692,18 @@ impl MemoryStore for EmbeddedMemory {
         {
             return Ok(None);
         }
-        let rel = match summary.project_id.as_ref() {
+        let workspace_rel = match summary.project_id.as_ref() {
             Some(project) => match self.projects.get(project) {
                 Some(owner) => *owner,
                 None if self.managed_projects.is_none() => self.general,
                 None => anyhow::bail!("Project memory is being prepared. Retry creating the chat."),
             },
             None => self.general,
+        };
+        let rel = if self.persistent_agent {
+            self.general
+        } else {
+            workspace_rel
         };
         Ok(Some(CaptureBinding {
             principal_id: self.principal_id.clone(),

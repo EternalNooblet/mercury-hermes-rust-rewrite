@@ -358,11 +358,23 @@ pub(super) async fn sidebar(
         let recents = bucket(&|source| !recents_excluded.iter().any(|s| s == source));
         let cron = bucket(&|source| source == "cron");
         let messaging = bucket(&|source| !messaging_excluded.iter().any(|s| s == source));
+        // The buckets overlap. Render each selected session once so its snapshot
+        // is consistent across the response and its transcript is only read once.
+        let mut rendered = HashMap::new();
+        let mut render = |page: Vec<&Candidate>| -> Vec<Value> {
+            page.into_iter().filter_map(|candidate| {
+                rendered.entry(candidate.summary.id.clone())
+                    .or_insert_with(|| row(shared, candidate)).clone()
+            }).collect()
+        };
+        let recent_rows = render(pinned_page(&recents, 0, recents_limit));
+        let cron_rows = render(pinned_page(&cron, 0, cron_limit));
+        let messaging_rows = render(pinned_page(&messaging, 0, messaging_limit));
         json!({
-            "recents":{"sessions":rows(shared, pinned_page(&recents, 0, recents_limit)),
+            "recents":{"sessions":recent_rows,
                 "profiles_truncated":{&shared.profile_name:recents.len()>=recents_limit},"profiles_usage":{}},
-            "cron":{"sessions":rows(shared, pinned_page(&cron, 0, cron_limit))},
-            "messaging":{"sessions":rows(shared, pinned_page(&messaging, 0, messaging_limit)),
+            "cron":{"sessions":cron_rows},
+            "messaging":{"sessions":messaging_rows,
                 "total":messaging.len()},"errors":[],"storage":{}
         })
     }).await;
@@ -512,6 +524,7 @@ mod listing_tests {
         let sidebar = get("/api/profiles/sessions/sidebar?recents_limit=1").await;
         assert_eq!(sidebar["recents"]["sessions"].as_array().unwrap().len(), 1, "{sidebar}");
         assert_eq!(sidebar["messaging"]["total"], 3, "{sidebar}");
+        assert_eq!(sidebar["recents"]["sessions"][0], sidebar["messaging"]["sessions"][0]);
         gateway.shutdown().await.unwrap();
     }
 }

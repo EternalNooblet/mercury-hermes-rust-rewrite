@@ -16,11 +16,16 @@ The Linux link is for the `linux-v0.2.0` prerelease, which also includes a Debia
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
-Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/bb887b70aba2b414ec5c371fa144fcd076b282cc).
+Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/cc912af2301dd7e38f7d957e0e3eb4896abd4c5b).
 
 To enable Perception for a Reliquary profile, save a provider endpoint under Models with the native decisions URL and model `typesafe/jev-1.13`. Select it under **Persistent memory → Perception decision** and configure the General and Embedding routes. Mercury runs Perception on the profile’s writable General and project RELs. Enable **Private PHY Perception** to publish Observations in the active private PHY. Ordinary memory queries search Memories and current Observations across the chat’s assigned REL and active PHY using one ranked selection with exact owner-qualified references. Archive and Echo reads remain explicit REL operations.
 
 Enable **Reliquary Ego** under **Persistent memory** on a Reliquary profile to use its approved Identity, Pins and verified summaries in native chats. The Identity occupies the profile's existing persona slot, which uses `SOUL.md` when there is no approved Identity. Enter `/identity` to view the current Identity or `/identity <exact text>` to open a draft for approval. The active PHY contains the approved Identity and the summary history. [Ego controls and profile admission](crates/gateway/README.md#reliquary-ego)
+
+### Reliquary memory context retrieval
+
+When native Reliquary is active, general memory questions use Context retrieval by default. The chat receives an availability notice when the read-only probe finds a match. `memory_context_retrieval` answers general memory questions. Exact Archive, Echo, Memory, and Graph tools appear on the request carrying the checked package, with dispatch authorized after that request succeeds. Reliquary records admitted REL Memory use once per receiving turn. Earlier package IDs can be passed to another Context call in the same conversation. Set `memory_context_enabled` to `false` in the profile to use direct recall.
+
 
 ## Rust vs Electron benchmark (v0.1.0)
 

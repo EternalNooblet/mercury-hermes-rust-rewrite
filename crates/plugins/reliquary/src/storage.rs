@@ -4,6 +4,7 @@ use super::memory::{
     EmbeddedMemory, ensure_directory, read_state, regular_file, save_new_state, save_state,
 };
 use anyhow::{Context, Result, ensure};
+use hermes_engine::settings::ProfileSettings;
 use hermes_library::{Library, Project};
 use reliquary_memory::{OwnerId, OwnerKind, Phylactery, Rel};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,12 @@ pub(super) struct Topology {
     pub(super) owners: BTreeMap<OwnerId, RegisteredOwner>,
     #[serde(default)]
     managed: bool,
+    #[serde(default)]
+    pub(super) persistent_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_phy: Option<OwnerId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shared_projects: BTreeMap<String, OwnerId>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,7 +109,7 @@ impl Topology {
             owner.pending_path.is_none(),
             "Reliquary owner move is still pending"
         );
-        if self.managed {
+        if self.managed && !owner.path.is_absolute() {
             let path = managed_path(directory, &owner.path)?;
             ensure!(
                 regular_file(&path)?.is_some(),
@@ -115,6 +122,97 @@ impl Topology {
             "Invalid registered Reliquary owner path"
         );
         Ok(owner.path.clone())
+    }
+
+    pub(super) fn project_owners(&self) -> BTreeMap<String, OwnerId> {
+        let mut projects = self
+            .projects
+            .iter()
+            .map(|(id, owner)| (id.clone(), owner.rel_id))
+            .collect::<BTreeMap<_, _>>();
+        projects.extend(self.shared_projects.clone());
+        projects
+    }
+
+    fn apply_profile_registration(&mut self, home: &Path, directory: &Path) -> Result<()> {
+        let settings = ProfileSettings::load(home)?;
+        let mut changed = settings.memory_persistent_agent && !self.persistent_agent;
+        self.persistent_agent |= settings.memory_persistent_agent;
+        let mut projects = BTreeMap::new();
+        for (project, path) in &settings.memory_shared_project_rels {
+            ensure!(
+                self.persistent_agent && self.projects.contains_key(project),
+                "Shared knowledge requires a registered agent workspace"
+            );
+            let owner = self.register_shared_owner(directory, path, OwnerKind::Rel)?;
+            ensure!(
+                owner != self.main_rel,
+                "An agent's primary REL cannot be shared project knowledge"
+            );
+            projects.insert(project.clone(), owner);
+        }
+        changed |= projects != self.shared_projects;
+        self.shared_projects = projects;
+
+        let next_phy = match settings.memory_shared_phylactery {
+            Some(path) => {
+                let owner = self.register_shared_owner(directory, &path, OwnerKind::Phylactery)?;
+                if owner != self.active_phy && self.profile_phy.is_none() {
+                    self.profile_phy = Some(self.active_phy);
+                }
+                owner
+            }
+            None => self.profile_phy.take().unwrap_or(self.active_phy),
+        };
+        changed |= next_phy != self.active_phy;
+        self.active_phy = next_phy;
+        if changed {
+            save_state(&directory.join(TOPOLOGY), self, true)?;
+        }
+        Ok(())
+    }
+
+    fn register_shared_owner(
+        &mut self,
+        directory: &Path,
+        path: &Path,
+        kind: OwnerKind,
+    ) -> Result<OwnerId> {
+        ensure!(
+            path.is_absolute() && regular_file(path)?.is_some(),
+            "Shared owner requires an absolute regular file"
+        );
+        let path = fs::canonicalize(path)?;
+        for (&id, owner) in &self.owners {
+            if owner.kind == kind
+                && self
+                    .owner_path(directory, owner)
+                    .is_ok_and(|old| fs::canonicalize(old).is_ok_and(|old| old == path))
+            {
+                return Ok(id);
+            }
+        }
+        let owner = match kind {
+            OwnerKind::Rel => Rel::verify(&path)?.owner_id,
+            OwnerKind::Phylactery => Phylactery::verify(&path)?.owner_id,
+        };
+        if let Some(previous) = self.owners.get(&owner) {
+            ensure!(
+                previous.kind == kind
+                    && fs::canonicalize(self.owner_path(directory, previous)?)? == path,
+                "Shared owner conflicts with an existing registration"
+            );
+        } else {
+            self.owners.insert(
+                owner,
+                RegisteredOwner {
+                    kind,
+                    path,
+                    pending_path: None,
+                },
+            );
+        }
+        Ok(owner)
     }
 }
 
@@ -493,6 +591,7 @@ fn sync_managed_projects(
     let service = lease(&directory, "service.lock")?;
     let mut topology = Topology::load(&directory, &location.profile_id(), true)?;
     reconcile_projects(&directory, &mut topology, projects)?;
+    topology.apply_profile_registration(home, &directory)?;
     Ok((directory, topology, service))
 }
 
@@ -505,7 +604,8 @@ pub(super) fn legacy(home: &Path, name: &str) -> Result<Option<EmbeddedMemory>> 
     check_directory(&directory)?;
     let service = lease(&directory, "service.lock")?;
     let profile_id = legacy_profile_id(&directory, name)?;
-    let topology = Topology::load(&directory, &profile_id, false)?;
+    let mut topology = Topology::load(&directory, &profile_id, false)?;
+    topology.apply_profile_registration(&home, &directory)?;
     EmbeddedMemory::mount(
         home,
         directory,
@@ -538,7 +638,10 @@ fn open_root(root: &Path) -> Result<(PathBuf, File)> {
 
 fn provision(home: &Path, name: &str, root: &Path) -> Result<Location> {
     ensure_directory(&home.join("plugin-data"))?;
-    ensure_directory(root.parent().context("Reliquary storage has no parent directory")?)?;
+    ensure_directory(
+        root.parent()
+            .context("Reliquary storage has no parent directory")?,
+    )?;
     let (root, _root_lock) = open_root(root)?;
     let replace_locator = match Location::load(home)? {
         Some(location) if location.belongs_to(home) => return Ok(location),
@@ -603,6 +706,9 @@ fn provision(home: &Path, name: &str, root: &Path) -> Result<Location> {
             ),
         ]),
         managed: true,
+        persistent_agent: false,
+        profile_phy: None,
+        shared_projects: BTreeMap::new(),
     };
     save_new_state(&staged.path().join(TOPOLOGY), &topology)?;
     save_new_state(
@@ -809,13 +915,15 @@ fn finish_profile_rename(home: &Path, name: &str, location: &mut Location) -> Re
     }
     check_directory(&to)?;
     let mut topology = Topology::load(&to, &profile_id, true)?;
-    let phy = topology.active_phy;
-    move_owner(
-        &to,
-        &mut topology,
-        phy,
-        PathBuf::from(format!("{}.phy", portable_stem(name))),
-    )?;
+    let phy = topology.profile_phy.unwrap_or(topology.active_phy);
+    if !topology.owners[&phy].path.is_absolute() {
+        move_owner(
+            &to,
+            &mut topology,
+            phy,
+            PathBuf::from(format!("{}.phy", portable_stem(name))),
+        )?;
+    }
     location.home = home.to_owned();
     location.folder = rename.folder.clone();
     location.rename = None;

@@ -368,6 +368,12 @@ impl Session {
                 && selected == settings::MemoryProvider::Reliquary
         });
         let ego_query = ego.as_ref().map(|_| turn.prompt.clone()).unwrap_or_default();
+        let context_notice = match &native {
+            Some(query) if self.settings.memory_context_enabled => {
+                native_memory::memory_notice(query, &turn.prompt, provider.config()).await
+            }
+            _ => None,
+        };
         let mut memory_results = Vec::new();
         let mut python_results = Vec::new();
         let mut mcp = Vec::new();
@@ -506,7 +512,7 @@ impl Session {
                 if self.settings.redact_secrets {privacy::redact_messages(&mut messages);}
                 String::new()
             };
-            let native_tools = native.as_ref().map(|query| query.tools()).unwrap_or_default();
+            let mut native_tools = native.as_ref().map(|query| query.tools()).unwrap_or_default();
             let advertised: Vec<_> = specs.iter().cloned()
                 .chain(active_python.filter(|(_, enabled)| *enabled).into_iter().flat_map(|(memory, _)| memory.tools.iter().cloned()))
                 .chain(native_tools.iter().copied().map(native_memory::MemoryTool::spec)).collect();
@@ -524,9 +530,25 @@ impl Session {
                     resolve_quote()?.append_to_request(&mut request)?;
                     if self.settings.redact_secrets {privacy::redact_messages(&mut request);}
                 }
-                let request_size = context::estimate(&request, &advertised);
+                let mut attempt_tools = advertised.clone();
+                let context_query = if self.settings.memory_context_enabled {
+                    native.as_ref().filter(|_| {
+                        settings::ProfileSettings::load(&self.profile_root).is_ok_and(|profile|
+                            profile.memory_context_enabled && profile.memory_tool
+                            && profile.memory_provider.resolve(self.native_enrolled) == settings::MemoryProvider::Reliquary)
+                    })
+                } else { None };
+                let handoff = if let Some(query) = context_query {
+                    if let Some(notice) = &context_notice
+                        && let Some(prompt) = request[0]["content"].as_str()
+                    {
+                        request[0]["content"] = Value::String(format!("{prompt}\n\n{notice}"));
+                    }
+                    native_memory::attach_context(query, &mut request, &mut attempt_tools, provider.config(), &self.settings).await
+                } else { None };
+                let request_size = context::estimate(&request, &attempt_tools);
                 let mut streamed = false;
-                let reply = provider.stream_with_evidence(request, &advertised, |delta| {
+                let reply = provider.stream_with_evidence(request, &attempt_tools, |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
                         text.push_str(delta);
@@ -560,6 +582,18 @@ impl Session {
                     }
                     continue 'round;
                 };
+                if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {
+                    match &reply {
+                        Ok(_) => {
+                            native_memory::settle_context(query, handoff, true).await;
+                            native_tools = query.tools();
+                        }
+                        Err(error) if context::is_overflow(error) && !streamed => {
+                            native_memory::settle_context(query, handoff, false).await;
+                        }
+                        _ => {}
+                    }
+                }
                 match reply {
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
