@@ -3,6 +3,163 @@ use hermes_engine::memory_capture::CaptureBinding;
 use serde_json::{Value, json};
 use std::{sync::mpsc, thread, time::Duration};
 
+#[test]
+fn persistent_native_profiles_keep_distinct_rel_ids_when_sharing_owners_and_renaming() {
+    use hermes_library::memory_plugin::MemoryStore;
+    use reliquary_memory::{
+        EgoContextOptions, EgoIdentityPolicy, EgoScope, Gateway, HostCredentialBinding, OwnerGrant,
+        RelDependencyScope, TrustedHostAdmission,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Library::open(temp.path().join("profiles-root")).unwrap();
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let shared = Rel::create(temp.path().join("shared.rel")).unwrap();
+    let private = Phylactery::create(temp.path().join("shared.phy")).unwrap();
+    let phy = private.owner_id();
+    let project_rel = shared.owner_id();
+    let token = "mercury-project-fixture-000000000000";
+    {
+        let gateway = Gateway::new();
+        gateway.mount_rel(&shared, true).unwrap();
+        let (auth, _control) = TrustedHostAdmission::new([HostCredentialBinding::new(
+            "publisher",
+            token,
+            [OwnerGrant::OperateRel(project_rel)],
+        )])
+        .install(&gateway)
+        .unwrap();
+        auth.authenticate(token)
+            .unwrap()
+            .pin_anchor(
+                EgoScope::Rel(project_rel),
+                "Shared project pin".into(),
+                None,
+            )
+            .unwrap();
+    }
+    let ordinary = Library::open(catalog.create_profile("ordinary").unwrap().path).unwrap();
+    let write_settings = |library: &Library, persistent, project: Option<&Project>| {
+        let mut settings = ProfileSettings {
+            memory_ego_enabled: true,
+            memory_persistent_agent: persistent,
+            memory_shared_phylactery: Some(private.path().to_path_buf()),
+            ..ProfileSettings::default()
+        };
+        if let Some(project) = project {
+            settings
+                .memory_shared_project_rels
+                .insert(project.id.clone(), shared.path().to_path_buf());
+        }
+        fs::write(
+            library.root().join("agent-settings.json"),
+            serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+    };
+    write_settings(&ordinary, false, None);
+    let ordinary = open(&ordinary, "ordinary", true).unwrap().unwrap();
+    let editor = ordinary.ego_authority.as_ref().unwrap();
+    let identity = editor
+        .create_ego_identity(
+            phy,
+            "Saved identity".into(),
+            "Only ordinary assistants receive this Identity.".into(),
+        )
+        .unwrap();
+    editor
+        .select_ego_identity(phy, 0, Some((identity.id, identity.revision)))
+        .unwrap();
+    assert_eq!(
+        editor
+            .ego_context(None, phy, "", None, 500, str::len)
+            .unwrap()
+            .identity,
+        Some(identity.text.clone())
+    );
+
+    let agent = |name| {
+        let library = Library::open(catalog.create_profile(name).unwrap().path).unwrap();
+        let project = library.add_project(&workspace).unwrap();
+        write_settings(&library, true, Some(&project));
+        let memory = open(&library, name, true).unwrap().unwrap();
+        let session = library.create_session(Some(&project.id), None).unwrap();
+        let binding = memory.binding_for_new_session(&session).unwrap().unwrap();
+        (library, project, memory, binding)
+    };
+    let (a_home, project, a, binding) = agent("agent-a");
+    let (_, _, b, other) = agent("agent-b");
+    assert_ne!(binding.rel_id, other.rel_id);
+    assert_ne!(binding.profile_id, other.profile_id);
+    for (memory, bound, text) in [(&a, &binding, "Agent A pin"), (&b, &other, "Agent B pin")] {
+        let (owner, instance) = memory.route(bound).unwrap();
+        assert_ne!(owner, project_rel);
+        assert_eq!(bound.phy_id, phy.to_string());
+        instance
+            .pin_anchor(EgoScope::Rel(owner), text.into(), None)
+            .unwrap();
+        let scope = memory.knowledge_scope(Some(bound));
+        assert_eq!(scope, RelDependencyScope::Project(project_rel));
+        let result = memory
+            .ego_authority
+            .as_ref()
+            .unwrap()
+            .ego_context_with_options(
+                Some(owner),
+                phy,
+                "",
+                None,
+                EgoContextOptions {
+                    budget: 400,
+                    identity: EgoIdentityPolicy::Exclude,
+                    dependencies: scope,
+                },
+                str::len,
+            )
+            .unwrap();
+        assert_eq!(result.identity, None);
+        assert!(result.standing_context.contains(text));
+        assert!(result.standing_context.contains("Shared project pin"));
+        assert!(!result.standing_context.contains(&identity.text));
+    }
+    assert!(a.route(&other).is_err());
+    let no_project = a_home.create_session(None, None).unwrap();
+    let unscoped = a.binding_for_new_session(&no_project).unwrap().unwrap();
+    assert_eq!(unscoped.rel_id, binding.rel_id);
+    assert_eq!(
+        a.knowledge_scope(Some(&unscoped)),
+        RelDependencyScope::PrimaryOnly
+    );
+    drop(a);
+    rename_profile(&catalog, "agent-a", "agent-renamed").unwrap();
+    let renamed = Library::open(catalog.profile_path("agent-renamed").unwrap()).unwrap();
+    write_settings(&renamed, false, None);
+    let reopened = open(&renamed, "agent-renamed", true).unwrap().unwrap();
+    assert!(reopened.persistent_agent);
+    assert_eq!(
+        reopened.route(&binding).unwrap().0.to_string(),
+        binding.rel_id
+    );
+    let location = Location::load(renamed.root()).unwrap().unwrap();
+    let topology = Topology::read(&location.profile_directory()).unwrap();
+    assert_eq!(
+        reopened.knowledge_scope(Some(&binding)),
+        RelDependencyScope::Project(topology.projects[&project.id].rel_id)
+    );
+
+    let cloned = Library::open(catalog.create_profile("agent-clone").unwrap().path).unwrap();
+    ensure_directory(&cloned.root().join("plugin-data")).unwrap();
+    fs::copy(location_path(renamed.root()), location_path(cloned.root())).unwrap();
+    write_settings(&cloned, true, None);
+    let clone = open(&cloned, "agent-clone", true).unwrap().unwrap();
+    let session = cloned.create_session(None, None).unwrap();
+    let cloned_binding = clone.binding_for_new_session(&session).unwrap().unwrap();
+    assert_ne!(cloned_binding.profile_id, binding.profile_id);
+    assert_ne!(cloned_binding.rel_id, binding.rel_id);
+    assert_eq!(cloned_binding.phy_id, binding.phy_id);
+}
+
 fn legacy_profile(temp: &Path) -> (Library, PathBuf, OwnerId, OwnerId, OwnerId) {
     let catalog = Library::open(temp.join("data")).unwrap();
     let profile = catalog.create_profile("work").unwrap();
@@ -439,6 +596,15 @@ fn mock_ego_chat(count: usize) -> (hermes_engine::Config, std::thread::JoinHandl
 
 #[tokio::test]
 async fn native_request_renders_approved_profile_identity_and_pins_once() {
+    check_native_ego_request(false).await;
+}
+
+#[tokio::test]
+async fn native_request_keeps_the_persistent_agent_persona_with_pins() {
+    check_native_ego_request(true).await;
+}
+
+async fn check_native_ego_request(persistent_agent: bool) {
     use hermes_engine::{
         CancellationToken, Session, Status,
         native_ego::{PinPriority, PinRequest, PinScope},
@@ -463,6 +629,7 @@ async fn native_request_renders_approved_profile_identity_and_pins_once() {
     let library = Library::open(home.clone()).unwrap();
     let options = json!({
         "memory_provider":"reliquary","memory_ego_enabled":true,"timezone":"UTC",
+        "memory_persistent_agent":persistent_agent,
         "mcp_tools":false,"clock_tools":false,"terminal_tools":false,"file_tools":false,"skill_tools":false,
     });
     ProfileSettings::update(&home, options.as_object().unwrap()).unwrap();
@@ -559,9 +726,14 @@ async fn native_request_renders_approved_profile_identity_and_pins_once() {
     let prompt = |index: usize| requests[index]["messages"][0]["content"].as_str().unwrap();
     assert!(prompt(0).contains("Mercury fallback persona."));
     assert!(!prompt(0).contains(draft));
-    assert!(!prompt(1).contains("Mercury fallback persona."));
-    assert_eq!(prompt(1).matches(draft).count(), 1);
-    assert!(prompt(1).find(draft).unwrap() < prompt(1).find("User timezone: UTC.").unwrap());
+    if persistent_agent {
+        assert!(prompt(1).contains("Mercury fallback persona."));
+        assert!(!prompt(1).contains(draft));
+    } else {
+        assert!(!prompt(1).contains("Mercury fallback persona."));
+        assert_eq!(prompt(1).matches(draft).count(), 1);
+        assert!(prompt(1).find(draft).unwrap() < prompt(1).find("User timezone: UTC.").unwrap());
+    }
     assert!(prompt(1).contains("You are Hermes, a helpful desktop agent."));
     for marker in ["Profile pin alpha sentinel.", "Project pin beta sentinel."] {
         assert_eq!(prompt(1).matches(marker).count(), 1);
