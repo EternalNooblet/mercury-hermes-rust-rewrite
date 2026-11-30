@@ -324,6 +324,110 @@ async fn capture_routines() {
 /// The HUD band takes clicks and typing like the main window's composer.
 #[tokio::test]
 #[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
+async fn model_id_remains_usable_when_settings_shrink() {
+    use iced::{Event, Rectangle, keyboard, mouse};
+    use iced_core::widget::{
+        Id,
+        operation::{self, Focusable, Operation},
+    };
+    use iced_runtime::{UserInterface, user_interface::Cache};
+
+    #[derive(Default)]
+    struct Controls {
+        input: Option<(Rectangle, bool)>,
+        apply: Option<Rectangle>,
+    }
+
+    impl Operation for Controls {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+            if id.is_some_and(|id| *id == Id::new(models::MODEL_ID_INPUT)) {
+                self.input = Some((bounds, state.is_focused()));
+            }
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+            if value == "Use ID" {
+                self.apply = Some(bounds);
+            }
+        }
+    }
+
+    let (mut app, _) = Hermes::new();
+    app.onboarding.open = false;
+    app.screen = Screen::Provider;
+    app.config.model = "original-model".into();
+    let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)
+        .await
+        .unwrap();
+    let mut ui = UserInterface::build(
+        app.view(),
+        iced::Size::new(900.0, 620.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let id = Id::new(models::MODEL_ID_INPUT);
+    ui.operate(&renderer, &mut operation::focusable::focus(id.clone()));
+    ui.operate(&renderer, &mut operation::text_input::select_all(id));
+
+    ui = ui.relayout(iced::Size::new(600.0, 620.0), &mut renderer);
+    let mut clipboard = iced_core::clipboard::Null;
+    let mut messages = Vec::new();
+    let key = keyboard::Key::Character("x".into());
+    let _ = ui.update(
+        &[Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        })],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(
+        matches!(messages.as_slice(), [Message::Model(model)] if model == "x"),
+        "typing after resize replaces the selection",
+    );
+
+    let minimum = iced::Size::new(400.0 / 1.25, 620.0 / 1.25);
+    ui = ui.relayout(minimum, &mut renderer);
+    let mut controls = Controls::default();
+    ui.operate(&renderer, &mut controls);
+    let (input, focused) = controls.input.expect("Model ID input");
+    let apply = controls.apply.expect("Use ID label");
+    assert!(focused);
+    assert!(input.width >= 140.0 && input.x + input.width <= minimum.width, "{input:?}");
+    assert!(apply.width >= 20.0 && apply.x + apply.width <= minimum.width, "{apply:?}");
+
+    messages.clear();
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(apply.center()),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Models(models::Action::ApplyProvider(false))]
+    ));
+}
+
+#[tokio::test]
+#[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
 async fn hud_band_takes_clicks_and_typing() {
     use iced::{Point, keyboard, mouse, Event as E};
     let (mut app, _) = Hermes::new();
