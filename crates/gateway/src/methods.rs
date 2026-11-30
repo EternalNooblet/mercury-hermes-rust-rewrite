@@ -514,7 +514,7 @@ mod tests {
         fs::write(folder.join("notes.md"), "x").unwrap();
         let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
-        let shared = gateway.shared.clone();
+        let shared = &gateway.shared;
         let local = peer(true);
         let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
 
@@ -582,7 +582,7 @@ mod tests {
         let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config))
             .await
             .unwrap();
-        let shared = gateway.shared.clone();
+        let shared = &gateway.shared;
         let local = peer(true);
         let call =
             async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;

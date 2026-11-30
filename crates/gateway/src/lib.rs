@@ -189,6 +189,7 @@ pub struct RunningGateway {
     shared: Arc<Shared>,
     task: Option<JoinHandle<Result<()>>>,
     scheduler_task: Option<JoinHandle<()>>,
+    profile_released: CancellationToken,
 }
 
 impl RunningGateway {
@@ -266,6 +267,7 @@ impl RunningGateway {
     pub async fn restore_messaging_route(&self, route: String) -> Result<bool> {
         self.shared.messaging.restore_route(route).await
     }
+    /// Stop the gateway and wait for its profile lock to be released.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.shutdown.cancel();
         self.shared.stop_turns().await;
@@ -273,6 +275,10 @@ impl RunningGateway {
         if let Some(task) = self.task.take() {
             task.await.context("Gateway task stopped unexpectedly")??;
         }
+        // Closing HTTP connections can still hold the router state after the listener finishes.
+        let profile_released = self.profile_released.clone();
+        drop(self);
+        profile_released.cancelled().await;
         Ok(())
     }
 }
@@ -318,6 +324,7 @@ impl Gateway {
         let address = listener.local_addr()?;
         let auth = auth::Auth::load(library.root(), &config.token, address)?;
         let shutdown = CancellationToken::new();
+        let profile_released = CancellationToken::new();
         #[cfg(not(test))]
         let telegram = telegram_host::Host::new(library.root(), shutdown.clone());
         #[cfg(test)]
@@ -328,6 +335,7 @@ impl Gateway {
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let shared = Arc::new(Shared {
             _owner_lock: owner_lock,
+            _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
             profile_id,
             memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, config.provider.clone()),
@@ -424,6 +432,7 @@ impl Gateway {
             shared,
             task: Some(task),
             scheduler_task: Some(scheduler_task),
+            profile_released,
         })
     }
 }
@@ -495,6 +504,8 @@ struct Shared {
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: File,
+    // Fields drop in declaration order. Notify shutdown only after releasing the lock.
+    _signal_profile_release: tokio_util::sync::DropGuard,
 }
 
 #[derive(Clone)]
