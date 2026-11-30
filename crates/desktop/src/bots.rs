@@ -242,9 +242,25 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 }
 
 fn avatar(bot: &Bot, size: u16, p: ui::Palette) -> Element<'static, Message> {
-    let glyph = if bot.emoji.is_empty() { bot.display_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default() } else { bot.emoji.clone() };
-    container(text(glyph).size(size as f32 * 0.55)).width(size as f32).height(size as f32).center_x(size as f32).center_y(size as f32)
-        .style(move |_| ui::panel(Color { a: 0.12, ..p.accent }, size as f32 / 2.0, None)).into()
+    let glyph_size = f32::from(size) * 0.55;
+    let glyph: Element<'static, Message> = if bot.emoji.is_empty() {
+        let initial = bot.display_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+        text(initial).size(glyph_size).into()
+    } else if bot.emoji.chars().all(char::is_alphanumeric) {
+        text(bot.emoji.clone()).size(glyph_size).into()
+    } else if let Some(face) = super::appearance::emoji_font(&bot.emoji) {
+        iced::widget::text(bot.emoji.clone())
+            .font(face)
+            .shaping(iced::widget::text::Shaping::Advanced)
+            .size(glyph_size)
+            .into()
+    } else {
+        ui::icon("robot", glyph_size.round() as u16, p.foreground).into()
+    };
+    let size = f32::from(size);
+    container(glyph).center_x(size).center_y(size)
+        .style(move |_| ui::panel(Color { a: 0.12, ..p.accent }, size / 2.0, None))
+        .into()
 }
 
 /// The roster that replaces the session list while the BOTS tab is active

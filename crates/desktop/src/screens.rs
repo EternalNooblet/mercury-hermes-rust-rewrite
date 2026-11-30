@@ -6,14 +6,24 @@ use iced_core::renderer::Headless;
 
 async fn shoot(app: &Hermes, renderer: &mut iced::Renderer, name: &str) { shoot_element(app.view(), app, renderer, name).await }
 async fn shoot_element(element: Element<'_, Message>, app: &Hermes, renderer: &mut iced::Renderer, name: &str) {
+    shoot_at_width(element, app, renderer, name, 1220).await;
+}
+
+async fn shoot_at_width(
+    element: Element<'_, Message>,
+    app: &Hermes,
+    renderer: &mut iced::Renderer,
+    name: &str,
+    width: u32,
+) {
     let out = PathBuf::from(std::env::var_os("HERMES_SHOTS").expect("Set HERMES_SHOTS"));
-    let size = iced::Size::new(1220.0, 800.0);
+    let size = iced::Size::new(width as f32, 800.0);
     let theme = ui::theme_for(app.dark);
     let cache = iced_runtime::user_interface::Cache::new();
     let mut tree = iced_runtime::UserInterface::build(element, size, cache, renderer);
     tree.draw(renderer, &theme, &iced_core::renderer::Style { text_color: theme.palette().text }, iced::mouse::Cursor::Unavailable);
-    let pixels = Headless::screenshot(renderer, iced::Size::new(1220, 800), 1.0, iced::Color::WHITE);
-    image::save_buffer(out.join(format!("{name}.png")), &pixels, 1220, 800, image::ColorType::Rgba8).unwrap();
+    let pixels = Headless::screenshot(renderer, iced::Size::new(width, 800), 1.0, iced::Color::WHITE);
+    image::save_buffer(out.join(format!("{name}.png")), &pixels, width, 800, image::ColorType::Rgba8).unwrap();
 }
 
 #[tokio::test]
@@ -72,6 +82,7 @@ async fn capture_screens() {
     shoot(&app, &mut renderer, "03f-capabilities-connectors").await;
     let _ = app.update(Message::Navigate(Screen::Provider));
     shoot(&app, &mut renderer, "04-settings").await;
+    shoot_at_width(app.view(), &app, &mut renderer, "04-settings-compact", 600).await;
     let _ = app.update(Message::Navigate(Screen::Chat));
     // Reasoning picker: a catalog model with an effort control shows the pill;
     // a pick is saved and survives a restart.

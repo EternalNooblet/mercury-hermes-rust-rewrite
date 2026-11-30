@@ -15,7 +15,7 @@ use std::{
     fmt,
     path::Path,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -386,15 +386,47 @@ pub(super) fn text<'a>(value: impl widget::text::IntoFragment<'a>) -> widget::Te
     // wrong glyph. Labels with key symbols use a face that has every one of them: Menlo, on
     // every Mac (the only platform whose labels use them).
     // Emoji (a bot's icon) likewise come from the color emoji face.
-    let font = if has_emoji(&value) { EMOJI_FONT } else if has_key_symbols(&value) { KEY_SYMBOL_FONT } else { font() };
-    widget::text(value).font(font)
+    if has_emoji(&value) {
+        let face = emoji_font(&value).unwrap_or_else(font);
+        return widget::text(value).font(face).shaping(widget::text::Shaping::Advanced);
+    }
+    let face = if cfg!(target_os = "macos") && has_key_symbols(&value) {
+        Font::with_name("Menlo")
+    } else {
+        font()
+    };
+    widget::text(value).font(face)
 }
 
-const KEY_SYMBOL_FONT: Font = if cfg!(target_os = "macos") { Font::with_name("Menlo") } else { Font::DEFAULT };
-const EMOJI_FONT: Font = if cfg!(target_os = "macos") { Font::with_name("Apple Color Emoji") } else { Font::DEFAULT };
+pub(super) fn emoji_font(value: &str) -> Option<Font> {
+    use iced::advanced::graphics::text::{cosmic_text, font_system};
+    use cosmic_text::fontdb::{Family, Query, Weight};
+
+    const FAMILY: &str = if cfg!(target_os = "macos") {
+        "Apple Color Emoji"
+    } else if cfg!(target_os = "windows") {
+        "Segoe UI Emoji"
+    } else {
+        "Noto Color Emoji"
+    };
+    static FACE: OnceLock<Option<Arc<cosmic_text::Font>>> = OnceLock::new();
+
+    let face = FACE.get_or_init(|| {
+        let mut fonts = font_system().write().ok()?;
+        let fonts = fonts.raw();
+        let id = fonts.db().query(&Query { families: &[Family::Name(FAMILY)], ..Query::default() })?;
+        fonts.get_font(id, Weight::NORMAL)
+    }).as_ref()?;
+    let glyphs = face.as_swash().charmap();
+    value
+        .chars()
+        .filter(|c| !matches!(*c, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' | '\u{e0020}'..='\u{e007f}'))
+        .all(|c| glyphs.map(c) != 0)
+        .then_some(Font::with_name(FAMILY))
+}
 
 pub(super) fn has_key_symbols(value: &str) -> bool {
-    value.chars().any(|c| matches!(c, '⌘' | '⇧' | '⌥' | '⌃' | '⌄' | '↵' | '⌫' | '⎋' | '⇥' | '↪' | '▦' | '◇'))
+    value.chars().any(|c| matches!(c, '⌘' | '⇧' | '⌥' | '⌃' | '⌄' | '↵' | '⌫' | '⎋' | '⇥' | '↪' | '▦' | '◇' | '↑' | '↓' | '←' | '→'))
 }
 
 fn has_emoji(value: &str) -> bool {

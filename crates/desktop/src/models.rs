@@ -7,8 +7,8 @@ use hermes_engine::{
     portal,
 };
 use iced::{
-    Alignment, Border, Element, Fill, Font, Task,
-    widget::{Space, button, column, container, row, scrollable, text_input},
+    Alignment, Border, Element, Fill, Font, Length, Task,
+    widget::{Space, button, column, container, responsive, row, scrollable, text_input},
 };
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf};
@@ -718,23 +718,36 @@ pub(super) fn model_rows(app: &Hermes) -> Element<'_, Message> {
             .placeholder("Choose a model").text_size(13).padding([7, 10]).width(288).into()
     };
     let model = row![text("Model").size(13), Space::new().width(Fill), picker].align_y(Alignment::Center);
-    // The picker names a model; this is the same choice as its exact ID, for models the
-    // catalog does not list. Labelled, with its own action, so the two never read as rival values.
-    let manual = text_input("Custom model ID", &app.config.model)
-        .on_input_maybe((!app.running).then_some(Message::Model))
-        .size(12)
-        .padding([7, 10])
+    let manual = responsive(move |size| {
+        let label = column![
+            text("Model ID").size(13),
+            text("The exact ID sent to the provider.").size(11).color(p.muted),
+        ]
+        .spacing(2)
         .width(Fill);
-    let manual = row![
-        column![text("Model ID").size(13), text("The exact ID sent to the provider.").size(11).color(p.muted)].spacing(2).width(Fill),
-        row![
-            manual,
-            button(text("Use ID").size(12))
-                .on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false))))
-                .padding([7, 12]),
-        ].spacing(6).align_y(Alignment::Center).width(288),
-    ]
-    .align_y(Alignment::Center);
+        let input = text_input("Custom model ID", &app.config.model)
+            .on_input_maybe((!app.running).then_some(Message::Model))
+            .size(12)
+            .padding([7, 10])
+            .width(Fill);
+        let apply = button(text("Use ID").size(12))
+            .on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false))))
+            .padding([7, 12]);
+        if size.width < 460.0 {
+            column![label, input, row![Space::new().width(Fill), apply]]
+                .spacing(6)
+                .into()
+        } else {
+            row![
+                label,
+                row![input, apply].spacing(6).align_y(Alignment::Center).width(288),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        }
+    })
+    .height(Length::Shrink);
     let mut content = column![provider, model, manual].spacing(8);
     if let Some(model) = app.models.current_model(&app.config) {
         if let Some(limit) = model.context_length {

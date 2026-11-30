@@ -569,7 +569,7 @@ impl Commands {
                 .map(|(_, combos)| combos.first().map(String::as_str))
                 .unwrap_or(item.combo);
             if let Some(combo) = combo {
-                contents = contents.push(text(shortcut_label(combo)).size(10).color(p.muted));
+                contents = contents.push(text(crate::shortcuts::format_combo(combo)).size(10).color(p.muted));
             }
             let action = button(contents)
                 .on_press(Message::Choose(command))
@@ -666,28 +666,6 @@ fn score(label: &str, keywords: &[&str], needle: &str) -> u8 {
     }
     40
 }
-
-fn shortcut_label(combo: &str) -> String {
-    let platform = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl"
-    };
-    combo
-        .split('+')
-        .map(|part| match part {
-            "mod" => platform,
-            "ctrl" => "Ctrl",
-            "shift" => "⇧",
-            "alt" => "Alt",
-            "enter" => "↵",
-            "escape" => "Esc",
-            other => other,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 
 /// Route these only while the palette is open, before composer/global shortcuts.
 pub fn key_message(event: &keyboard::Event) -> Option<Message> {
