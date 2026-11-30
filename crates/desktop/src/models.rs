@@ -329,9 +329,11 @@ impl Hermes {
             Action::Open => {
                 self.models.picker = true;
                 self.models.query.clear();
+                let focus = iced::widget::operation::focus(SEARCH_INPUT);
                 if self.models.catalog.is_empty() {
-                    return self.discover_models();
+                    return Task::batch([self.discover_models(), focus]);
                 }
+                return focus;
             }
             Action::Close => self.models.picker = false,
             Action::Query(value) => self.models.query = value,
@@ -623,6 +625,7 @@ pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
     ]
     .align_y(Alignment::Center);
     let search = text_input("Search models…", &app.models.query)
+        .id(SEARCH_INPUT)
         .on_input(|value| Message::Models(Action::Query(value)))
         .size(13)
         .padding(9);
@@ -705,18 +708,35 @@ pub(super) fn model_rows(app: &Hermes) -> Element<'_, Message> {
                 text_color: p.foreground, border: iced::Border { color: iced::Color { a: 0.1, ..p.foreground }, width: 1.0, radius: 3.0.into() }, ..Default::default() })
     ]
     .align_y(Alignment::Center);
-    // A dropdown of the provider's catalog (model-select.tsx). Until the catalog
-    // loads it shows the current model and offers a refresh.
-    let options: Vec<ModelOption> = app.models.catalog.iter().map(|m| ModelOption { id: m.id.clone(), label: if m.name.is_empty() { m.id.clone() } else { m.name.clone() } }).collect();
-    let selected = options.iter().find(|o| o.id == app.config.model).cloned()
-        .or_else(|| Some(ModelOption { id: app.config.model.clone(), label: app.models.model_label(&app.config).to_owned() }));
-    let picker: Element<'_, Message> = if options.is_empty() {
-        button(text(if app.models.loading { "Loading models…".to_owned() } else { format!("{} · Load models", app.models.model_label(&app.config)) }).size(13))
-            .on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7, 10]).width(288).style(button::secondary).into()
+    // Open the searchable model picker so large provider catalogs can be filtered.
+    let model_label = if app.models.loading && app.models.catalog.is_empty() {
+        "Loading models…".to_owned()
     } else {
-        iced::widget::pick_list(options, selected, |o: ModelOption| Message::Models(Action::Select(o.id)))
-            .placeholder("Choose a model").text_size(13).padding([7, 10]).width(288).into()
+        app.models.model_label(&app.config).to_owned()
     };
+    let picker = button(
+        row![text(model_label).size(13).width(Fill), ui::icon("chevron-down", 11, p.muted)]
+            .align_y(Alignment::Center),
+    )
+    .on_press_maybe((!app.running).then_some(Message::Models(Action::Open)))
+    .padding([7, 10])
+    .width(288)
+    .style(move |_, status| button::Style {
+        background: Some(
+            iced::Color {
+                a: if status == button::Status::Hovered { 0.07 } else { 0.04 },
+                ..p.foreground
+            }
+            .into(),
+        ),
+        text_color: p.foreground,
+        border: iced::Border {
+            color: iced::Color { a: 0.1, ..p.foreground },
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        ..Default::default()
+    });
     let model = row![text("Model").size(13), Space::new().width(Fill), picker].align_y(Alignment::Center);
     let manual = text_input("Custom model ID", &app.config.model)
         .on_input_maybe((!app.running).then_some(Message::Model))
@@ -960,11 +980,7 @@ fn medium() -> Font {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ModelOption { id: String, label: String }
-impl std::fmt::Display for ModelOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.label) }
-}
+const SEARCH_INPUT: &str = "models-search";
 
 #[cfg(test)]
 mod tests {
