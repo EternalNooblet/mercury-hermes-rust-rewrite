@@ -25,9 +25,18 @@ use tokio_util::sync::CancellationToken;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const SUPERVISOR: &str = "none";
 
-pub(super) fn try_profile_lock(root: &Path) -> Result<Option<File>> {
+pub(super) struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A forked child can still hold this open file description while it starts.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn try_profile_lock(root: &Path) -> Result<Option<ProfileLock>> {
     let _renames = lock_profile_renames(root)?;
-    try_local_owner_lock(root)
+    Ok(try_local_owner_lock(root)?.map(ProfileLock))
 }
 
 /// Serialize startup with profile moves. The file is outside the directory
@@ -599,6 +608,49 @@ mod tests {
         assert!(late.is_err());
         assert!(super::super::lock(&session.view).authority.receipts.is_empty());
         gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_the_last_profile_lock_holder() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let config = Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+        };
+        let mut gateway = Gateway::start(GatewayConfig::new(home, config)).await.unwrap();
+        let closing_connection = gateway.shared.clone();
+        closing_connection.shutdown.cancel();
+        gateway.scheduler_task.take().unwrap().await.unwrap();
+        gateway.task.take().unwrap().await.unwrap().unwrap();
+
+        let shutdown = gateway.shutdown();
+        tokio::pin!(shutdown);
+        assert!(
+            futures_util::poll!(shutdown.as_mut()).is_pending(),
+            "shutdown finished while a closing connection still held the profile lock"
+        );
+        assert!(try_profile_lock(home).unwrap().is_none());
+        drop(closing_connection);
+
+        timeout(Duration::from_secs(5), shutdown).await.unwrap().unwrap();
+        assert!(try_profile_lock(home).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_owner_unlocks_a_profile_with_an_inherited_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let owner = try_profile_lock(home).unwrap().unwrap();
+        let inherited = owner.0.try_clone().unwrap();
+        assert!(try_profile_lock(home).unwrap().is_none());
+
+        drop(owner);
+
+        assert!(try_profile_lock(home).unwrap().is_some());
+        drop(inherited);
     }
 
     #[tokio::test]

@@ -558,7 +558,11 @@ fn switchboard_route_row(app: &Hermes, slot: ModelSlot) -> Element<'_, Message> 
         ModelSlot::Embedding => "Choose the endpoint used for indexing and recall.",
         _ => "Optional override. Reliquary applies its fallback when this slot is unset.",
     };
-    super::settings::card_row(slot_name(slot), description, controls.into(), app.dark)
+    if current.is_some() {
+        super::settings::card_row_stacked(slot_name(slot), description, controls.into(), app.dark)
+    } else {
+        super::settings::card_row(slot_name(slot), description, controls.into(), app.dark)
+    }
 }
 
 #[cfg(feature = "reliquary")]

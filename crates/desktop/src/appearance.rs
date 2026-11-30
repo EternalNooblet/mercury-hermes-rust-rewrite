@@ -381,7 +381,24 @@ pub(super) fn chat_size(base: f32) -> f32 {
     base * ACTIVE_SCALE.load(Ordering::Relaxed) as f32 / 100.0
 }
 pub(super) fn text<'a>(value: impl widget::text::IntoFragment<'a>) -> widget::Text<'a> {
-    widget::text(value).font(font())
+    let value = value.into_fragment();
+    // The UI typefaces have no keyboard symbols, and text that falls back from them draws a
+    // wrong glyph. Labels with key symbols use a face that has every one of them: Menlo, on
+    // every Mac (the only platform whose labels use them).
+    // Emoji (a bot's icon) likewise come from the color emoji face.
+    let font = if has_emoji(&value) { EMOJI_FONT } else if has_key_symbols(&value) { KEY_SYMBOL_FONT } else { font() };
+    widget::text(value).font(font)
+}
+
+const KEY_SYMBOL_FONT: Font = if cfg!(target_os = "macos") { Font::with_name("Menlo") } else { Font::DEFAULT };
+const EMOJI_FONT: Font = if cfg!(target_os = "macos") { Font::with_name("Apple Color Emoji") } else { Font::DEFAULT };
+
+pub(super) fn has_key_symbols(value: &str) -> bool {
+    value.chars().any(|c| matches!(c, '⌘' | '⇧' | '⌥' | '⌃' | '⌄' | '↵' | '⌫' | '⎋' | '⇥' | '↪' | '▦' | '◇'))
+}
+
+fn has_emoji(value: &str) -> bool {
+    value.chars().any(|c| matches!(u32::from(c), 0x1F000..=0x1FAFF))
 }
 fn family(value: &str, fallback: Font) -> Font {
     let name = value

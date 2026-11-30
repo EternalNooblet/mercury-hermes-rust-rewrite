@@ -292,17 +292,25 @@ impl GatewayMemoryQuery {
         let _permit = QUERY_SLOTS
             .try_acquire()
             .context("Memory query capacity reached")?;
-        self.with_context(|state| {
-            let (owner, instance) = self.memory.route(&self.binding)?;
-            let runtime = self
-                .memory
-                .runtime(owner, instance, config)?
-                .context("Missing memory model route")?;
-            Ok(state
-                .core
-                .availability_notice(prompt, &runtime)?
-                .map(str::to_owned))
-        })
+        self.check_session()?;
+        let (owner, instance) = self.memory.route(&self.binding)?;
+        let runtime = self
+            .memory
+            .runtime(owner, instance, config)?
+            .context("Missing memory model route")?;
+        let notice = self
+            .memory
+            .notice_instance
+            .memory_context_availability_notice(
+                owner,
+                self.memory.recall.clone(),
+                &self.memory.notice_rel_labels,
+                &self.turn.admission_id,
+                prompt,
+                &runtime,
+            )?;
+        self.check_session()?;
+        Ok(notice)
     }
 
     pub(super) fn materialize_context(&self, ids: &[String]) -> Result<Vec<ContextProjection>> {

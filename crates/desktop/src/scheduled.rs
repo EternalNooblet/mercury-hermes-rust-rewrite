@@ -618,7 +618,7 @@ impl Scheduled {
             return scrollable(container(form).padding(16).max_width(680)).height(Fill).into();
         }
         let mut col = column![row![text("Start from a template").size(15).font(semibold()), Space::new().width(Fill),
-            button(text("Start from scratch").size(12)).on_press(Action::Scratch).style(quiet), button(text("Cancel").size(12)).on_press(Action::TemplatesClose).style(quiet)].spacing(8).align_y(Alignment::Center)].spacing(10);
+            button(text("Start from scratch").size(12).style(strong)).on_press(Action::Scratch).style(quiet), button(text("Cancel").size(12).style(strong)).on_press(Action::TemplatesClose).style(quiet)].spacing(8).align_y(Alignment::Center)].spacing(10);
         let mut categories: Vec<&str> = TEMPLATES.iter().map(|t| t.category.as_str()).collect();
         categories.sort(); categories.dedup();
         for category in categories {
@@ -627,14 +627,15 @@ impl Scheduled {
             for chunk in items.chunks(2) {
                 let mut line = row![].spacing(10);
                 for (i, t) in chunk {
-                    line = line.push(button(column![text(t.title.clone()).size(13).font(semibold()), text(t.description.clone()).size(11).style(muted)].spacing(4))
+                    line = line.push(button(column![text(t.title.clone()).size(13).font(semibold()).style(strong), text(t.description.clone()).size(11).style(muted)].spacing(4))
                         .width(Fill).padding(12).on_press(Action::TemplatePick(*i)).style(move |theme, status| list_row(theme, status, false)));
                 }
                 if chunk.len() == 1 { line = line.push(Space::new().width(Fill)); }
                 col = col.push(line);
             }
         }
-        scrollable(col).height(Fill).into()
+        // Keep the header's actions and the cards clear of the scrollbar.
+        scrollable(container(col).padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill).into()
     }
 
     pub fn view(&self) -> Element<'_, Action> {
@@ -651,7 +652,7 @@ impl Scheduled {
             ]
             .spacing(3)
             .width(Fill),
-            button(text("⟳").size(15))
+            button(text("\u{eb37}").font(iced::Font::with_name("codicon")).size(15))
                 .on_press_maybe((!self.loading).then_some(Action::Refresh))
                 .padding([3, 6])
                 .style(quiet),
@@ -1031,6 +1032,12 @@ fn short(value: &str, max: usize) -> String {
         result.push('…');
     }
     result
+}
+/// Full-ink text from the same palette as `muted`, so a title never reads lighter than its description.
+fn strong(theme: &Theme) -> text_widget::Style {
+    text_widget::Style {
+        color: Some(ui::palette(theme.palette().background.r < 0.5).foreground),
+    }
 }
 fn muted(theme: &Theme) -> text_widget::Style {
     text_widget::Style {
