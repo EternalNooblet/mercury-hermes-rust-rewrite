@@ -320,7 +320,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, session_filter_menu: bool, archive_filter: ArchiveFilter, modifiers: keyboard::Modifiers,
+    session_menu: Option<String>, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -371,7 +371,7 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, modifiers: keyboard::Modifiers::default(),
+            session_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(),
             appearance: appearance::State::default(), system_dark: false,
@@ -596,6 +596,12 @@ impl Hermes {
                 Err(error) => self.error(format!("Could not list chats: {error:#}")),
             }
         }
+        self.has_archived_sessions = self.archive_filter == ArchiveFilter::Active
+            && self.sessions.is_empty()
+            && self.library.as_ref().is_some_and(|library| {
+                library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: ArchiveFilter::Archived, hide_empty: true, ..Default::default() })
+                    .is_ok_and(|archived| !archived.is_empty())
+            });
         for summary in &self.sessions { self.tabs.summary(summary); }
         if let Some(current) = &self.current { self.tabs.summary(current); }
         if matches!(self.screen, Screen::CommandCenter | Screen::Agents) { self.refresh_command_center(); }
