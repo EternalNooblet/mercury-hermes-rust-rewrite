@@ -56,7 +56,9 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let state = &app.webhooks; let p = ui::palette(app.dark);
     let base = app.local_gateway.http_url().map(str::to_owned);
-    let url = |name: &str| base.as_ref().map_or_else(|| format!("(start the local gateway) /webhooks/{name}"), |b| format!("{b}/webhooks/{name}"));
+    // Only a running gateway has an address. Without one there is nothing real to copy.
+    let url = |name: &str| base.as_ref().map(|b| format!("{b}/webhooks/{name}"));
+    let shown_url = |name: &str| url(name).unwrap_or_else(|| format!("/webhooks/{name} · start the local gateway for its address"));
     let act = Message::Webhook;
     let mut col = column![
         row![text(format!("{} subscription{}", state.list.len(), if state.list.len() == 1 { "" } else { "s" })).size(13).color(p.muted), Space::new().width(Fill),
@@ -69,7 +71,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     if let Some((name, secret)) = &state.created {
         col = col.push(container(column![
             text(format!("Created “{name}”")).size(14).font(ui::medium()),
-            row![text("URL").size(12).width(80), text(url(name)).size(12).width(Fill), button(text("Copy").size(11)).style(ui::quiet_button).on_press(act(Action::Copy(url(name))))].align_y(Alignment::Center),
+            row![text("URL").size(12).width(80), text(shown_url(name)).size(12).width(Fill), button(text("Copy").size(11)).style(ui::quiet_button).on_press_maybe(url(name).map(|u| act(Action::Copy(u))))].align_y(Alignment::Center),
             row![text("Secret").size(12).width(80), text(secret.clone()).size(12).font(iced::Font::MONOSPACE).width(Fill), button(text("Copy").size(11)).style(ui::quiet_button).on_press(act(Action::Copy(secret.clone())))].align_y(Alignment::Center),
             row![text("The secret is shown only now. Store it with the sender.").size(11).color(p.muted).width(Fill), button(text("Done").size(12)).padding([5, 12]).on_press(act(Action::DismissCreated))].align_y(Alignment::Center),
         ].spacing(8)).padding(14).style(move |_| ui::panel(p.card, 8.0, Some(Color { a: 0.5, ..p.accent }))));
@@ -100,13 +102,13 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         let mut card = column![
             row![text(hook.name.clone()).size(14).font(ui::medium()), text(if hook.deliver_only { "log only" } else { "runs agent" }).size(11).color(p.muted), Space::new().width(Fill),
                 toggler(hook.enabled).on_toggle({ let n = hook.name.clone(); move |v| act(Action::Enable(n.clone(), v)) }).size(16)].spacing(10).align_y(Alignment::Center),
-            text(url(&hook.name)).size(12).font(iced::Font::MONOSPACE).color(p.muted),
+            text(shown_url(&hook.name)).size(12).font(iced::Font::MONOSPACE).color(p.muted),
             text(format!("Events: {events}{}", if hook.skills.is_empty() { String::new() } else { format!(" · Skills: {}", hook.skills.join(", ")) })).size(12).color(p.muted),
         ].spacing(6);
         if !hook.description.is_empty() { card = card.push(text(hook.description.clone()).size(12)); }
         if !hook.prompt.is_empty() { card = card.push(container(text(hook.prompt.clone()).size(12)).padding([6, 9]).width(Fill).style(move |_| ui::panel(p.secondary, 4.0, None))); }
         for d in hook.deliveries.iter().take(3) { card = card.push(text(format!("{} · {} · {}", d.at.get(..19).unwrap_or(&d.at).replace('T', " "), if d.event.is_empty() { "—" } else { &d.event }, d.status)).size(11).color(p.muted)); }
-        let mut actions = row![button(text("Copy URL").size(11)).style(ui::quiet_button).on_press(act(Action::Copy(url(&hook.name))))].spacing(6).align_y(Alignment::Center);
+        let mut actions = row![button(text("Copy URL").size(11)).style(ui::quiet_button).on_press_maybe(url(&hook.name).map(|u| act(Action::Copy(u))))].spacing(6).align_y(Alignment::Center);
         if let Some(id) = &hook.session_id { actions = actions.push(button(text("Open chat").size(11)).style(ui::quiet_button).on_press(act(Action::OpenChat(id.clone())))); }
         actions = actions.push(Space::new().width(Fill));
         actions = if state.deleting.as_deref() == Some(&hook.name) {

@@ -716,14 +716,13 @@ pub fn view(app: &Hermes) -> Element<'_, AppMessage> {
         .map(|combo| format_combo(combo))
         .unwrap_or_default();
     let header = row![
-        column![
-            text(format!(
-                "Click a shortcut to rebind it · {opener} reopens this panel."
-            ))
-            .size(11)
-            .color(p.muted)
+        // Only the shortcut itself is set in the key-symbol face.
+        row![
+            text("Click a shortcut to rebind it · ").size(11).color(p.muted),
+            text(opener).size(11).color(p.muted),
+            text(" reopens this panel.").size(11).color(p.muted),
         ]
-        .spacing(5),
+        .align_y(Alignment::Center),
         Space::new().width(Fill),
         button(text("Reset all").size(12))
             .on_press(AppMessage::Shortcuts(Message::ResetAll))
@@ -768,7 +767,7 @@ pub fn view(app: &Hermes) -> Element<'_, AppMessage> {
             body = body.push(
                 button(
                     row![
-                        text(if expanded { "⌄" } else { "›" }).size(12),
+                        ui::icon(if expanded { "chevron-down" } else { "chevron-right" }, 12, p.muted),
                         text(category.label().to_uppercase())
                             .size(10)
                             .color(p.muted)

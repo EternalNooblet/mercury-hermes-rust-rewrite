@@ -929,7 +929,8 @@ pub fn view(app: &Hermes) -> Element<'_, AppMessage> {
             body = body.push(rule::horizontal(1));
         }
     }
-    body.push(text("Native development vault · Browser autofill, agent access and password manager connections are not connected yet.").size(11).color(p.muted)).width(Fill).into()
+    // The same column, gutters and scrolling as every other settings page.
+    super::settings::settings_content(body.push(text("Native development vault · Browser autofill, agent access and password manager connections are not connected yet.").size(11).color(p.muted)).width(Fill).into())
 }
 fn editor(app: &Hermes) -> Element<'_, AppMessage> {
     let state = &app.vault;

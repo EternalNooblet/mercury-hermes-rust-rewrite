@@ -718,26 +718,24 @@ pub(super) fn model_rows(app: &Hermes) -> Element<'_, Message> {
             .placeholder("Choose a model").text_size(13).padding([7, 10]).width(288).into()
     };
     let model = row![text("Model").size(13), Space::new().width(Fill), picker].align_y(Alignment::Center);
+    // The picker names a model; this is the same choice as its exact ID, for models the
+    // catalog does not list. Labelled, with its own action, so the two never read as rival values.
     let manual = text_input("Custom model ID", &app.config.model)
         .on_input_maybe((!app.running).then_some(Message::Model))
         .size(12)
-        .padding(8);
-    let mut content = column![
-        provider,
-        model,
-        Space::new().height(8),
-        manual,
+        .padding([7, 10])
+        .width(Fill);
+    let manual = row![
+        column![text("Model ID").size(13), text("The exact ID sent to the provider.").size(11).color(p.muted)].spacing(2).width(Fill),
         row![
-            Space::new().width(Fill),
-            button(text("Apply").size(12))
-                .on_press_maybe(
-                    (!app.running).then_some(Message::Models(Action::ApplyProvider(false)))
-                )
-                .padding([7, 14])
-        ]
-        .spacing(6)
+            manual,
+            button(text("Use ID").size(12))
+                .on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false))))
+                .padding([7, 12]),
+        ].spacing(6).align_y(Alignment::Center).width(288),
     ]
-    .spacing(8);
+    .align_y(Alignment::Center);
+    let mut content = column![provider, model, manual].spacing(8);
     if let Some(model) = app.models.current_model(&app.config) {
         if let Some(limit) = model.context_length {
             content = content.push(

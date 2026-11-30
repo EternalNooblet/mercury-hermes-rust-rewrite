@@ -340,7 +340,9 @@ fn pressed(action: Action) -> Message { Message::Capability(action) }
 pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let skills_count = state.status.installed.len();
-    let tools_count = tools::tool_specs().iter().filter(|s| app.profile_settings.saved.tool_enabled(s["function"]["name"].as_str().unwrap_or_default())).count();
+    // The Tools page lists toolsets, so its badge counts the toolsets that are switched on.
+    let saved = serde_json::to_value(&app.profile_settings.saved).unwrap_or_default();
+    let tools_count = TOOLSETS.iter().filter(|(key, _, _)| saved[*key].as_bool().unwrap_or(false)).count();
     let mut tabs = row![].spacing(4).align_y(Alignment::Center);
     for (page, name, meta) in [(Page::Skills, "Skills", Some(skills_count)), (Page::Plugins, "Plugins", None), (Page::Connectors, "Connectors", None), (Page::Toolsets, "Tools", Some(tools_count))] {
         let active = state.page == page;
@@ -628,7 +630,7 @@ fn plugins(app: &Hermes) -> Element<'_, Message> {
         && terms.iter().all(|term| "reliquary stock memory plugin".contains(term));
     let mut col = column![
         search_bar("Search plugins…", &state.search, p, pick_list(options, selected, |f| pressed(Action::PluginCategory(f))).text_size(12).padding([4, 8]).into()),
-        row![text(format!("{} plugins · {} installed · Agent Plugins packages run here; Python plugins run in the built-in Python.", fmt_count(rows.len() + usize::from(show_reliquary)), state.plugins_installed.len() + usize::from(stock))).size(12).color(p.muted).width(Fill),
+        row![text(format!("{} plugins · {} installed · Agent Plugins packages run here; Python plugins run in the built-in Python.", fmt_count(rows.len() + usize::from(show_reliquary)), rows.iter().filter(|plugin| installed(&plugin.name).is_some()).count() + usize::from(show_reliquary))).size(12).color(p.muted).width(Fill),
             toggler(state.plugins_installed_only).label("Installed only").text_size(12).size(16).on_toggle(|v| pressed(Action::PluginsInstalledOnly(v)))].align_y(Alignment::Center),
     ].spacing(14);
     if let Some(error) = &state.error { col = col.push(text(error.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
@@ -682,8 +684,10 @@ fn plugins(app: &Hermes) -> Element<'_, Message> {
             };
             let body = column![
                 row![container(text(plugin.category.clone()).size(10).color(p.muted)).padding([2, 6]).style(move |_| ui::panel(p.secondary, 4.0, None)), Space::new().width(Fill), control].align_y(Alignment::Center),
-                text(display(plugin)).size(14).font(ui::medium()),
-                text(clip(&plugin.description, 130)).size(12).color(p.muted).height(Length::Fixed(48.0)),
+                // Fixed slots keep every card in a row the same height: two lines of title,
+                // three of description.
+                text(display(plugin)).size(14).font(ui::medium()).height(Length::Fixed(38.0)),
+                text(clip(&plugin.description, 100)).size(12).color(p.muted).height(Length::Fixed(48.0)),
             ].spacing(7);
             let open = if installed(&plugin.name).is_some() { Some(pressed(Action::PluginOpen(plugin.name.clone()))) } else { (!plugin.url.is_empty()).then(|| Message::Link(plugin.url.clone())) };
             line = line.push(button(body).padding(14).width(Fill).on_press_maybe(open)
