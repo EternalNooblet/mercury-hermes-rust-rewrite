@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    fs::{self, File},
+    fs,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -455,7 +455,7 @@ impl State {
             file.as_file().sync_all().map_err(|e| e.to_string())?;
             file.persist(path).map_err(|e| e.to_string())?;
             #[cfg(unix)]
-            File::open(parent)
+            fs::File::open(parent)
                 .and_then(|file| file.sync_all())
                 .map_err(|e| e.to_string())?;
             Ok(())
