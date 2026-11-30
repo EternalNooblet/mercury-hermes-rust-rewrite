@@ -84,6 +84,7 @@ struct OptionEntry {
 
 pub(super) struct State {
     pub picker: bool,
+    pub return_focus: Option<&'static str>,
     pub query: String,
     pub catalog: Vec<Model>,
     pub loading: bool,
@@ -107,6 +108,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             picker: false,
+            return_focus: None,
             query: String::new(),
             catalog: Vec::new(),
             loading: false,
@@ -324,18 +326,33 @@ impl Hermes {
         Task::none()
     }
 
+    pub(super) fn close_model_picker(&mut self) -> Task<Message> {
+        self.models.picker = false;
+        match self.models.return_focus.take() {
+            Some(id) => iced::widget::operation::focus(id),
+            None => Task::none(),
+        }
+    }
+
     pub(super) fn models_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
                 self.models.picker = true;
                 self.models.query.clear();
+                self.models.return_focus = if self.screen == Screen::Chat || self.hud.on {
+                    Some(super::COMPOSER_ID)
+                } else if self.screen == Screen::Provider && self.settings_view == settings::View::Models {
+                    Some(SETTINGS_MODEL_INPUT)
+                } else {
+                    None
+                };
                 let focus = iced::widget::operation::focus(SEARCH_INPUT);
                 if self.models.catalog.is_empty() {
                     return Task::batch([self.discover_models(), focus]);
                 }
                 return focus;
             }
-            Action::Close => self.models.picker = false,
+            Action::Close => return self.close_model_picker(),
             Action::Query(value) => self.models.query = value,
             Action::Refresh => return self.discover_models(),
             Action::Loaded(generation, source, result) => {
@@ -368,12 +385,13 @@ impl Hermes {
                 {
                     self.config.model = id;
                     self.models.load_options(&self.config);
-                    self.models.picker = false;
+                    let restore = self.close_model_picker();
                     if let Err(error) = self.persist_provider(false) {
                         self.models.error = Some(error);
                     } else {
                         self.note("Model selected");
                     }
+                    return restore;
                 }
             }
             Action::Preset(preset) if !self.running => {
@@ -739,6 +757,7 @@ pub(super) fn model_rows(app: &Hermes) -> Element<'_, Message> {
     });
     let model = row![text("Model").size(13), Space::new().width(Fill), picker].align_y(Alignment::Center);
     let manual = text_input("Custom model ID", &app.config.model)
+        .id(SETTINGS_MODEL_INPUT)
         .on_input_maybe((!app.running).then_some(Message::Model))
         .size(12)
         .padding(8);
@@ -981,6 +1000,7 @@ fn medium() -> Font {
 }
 
 const SEARCH_INPUT: &str = "models-search";
+const SETTINGS_MODEL_INPUT: &str = "settings-model-input";
 
 #[cfg(test)]
 mod tests {
