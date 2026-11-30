@@ -1,6 +1,7 @@
 use super::*;
 use axum::{http::header, response::IntoResponse};
 use hermes_engine::{CancellationToken, Entry, Session, Status};
+use reliquary_memory::{Gateway, HostCredentialBinding, OwnerGrant, TrustedHostAdmission};
 use std::sync::Mutex;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -130,14 +131,43 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
     fs::copy(fixture.join("fixture.phy"), &phy_file).unwrap();
     let rel = Rel::open(rel_file).unwrap();
     let phy = Phylactery::open(phy_file).unwrap();
+    let project = Rel::create(directory.join("Quasar project.rel")).unwrap();
+    const PROJECT_EVIDENCE: &str = "The Quasar packet has a check in a separate REL.";
+    {
+        let gateway = Gateway::new();
+        let owner = gateway.mount_rel(&project, true).unwrap();
+        let token = "synthetic-context-project-editor-token";
+        let (adapter, _) = TrustedHostAdmission::new([HostCredentialBinding::new(
+            "editor",
+            token,
+            [OwnerGrant::ManageRel(owner)],
+        )])
+        .install(&gateway)
+        .unwrap();
+        adapter
+            .authenticate(token)
+            .unwrap()
+            .workspace_management(owner)
+            .unwrap()
+            .create_memory(
+                "Quasar packet project".into(),
+                PROJECT_EVIDENCE.into(),
+                "fact".into(),
+                "note".into(),
+                1,
+            )
+            .unwrap();
+    }
     save_state(
         &directory.join("topology-v1.json"),
         &json!({
             "version":2,"profile_id":"default","principal_id":"context-fixture",
-            "main_rel":rel.owner_id(),"active_phy":phy.owner_id(),"projects":{},
+            "main_rel":rel.owner_id(),"active_phy":phy.owner_id(),
+            "projects":{"quasar-project":{"rel_id":project.owner_id()}},
             "owners":{
                 rel.owner_id().to_string():{"kind":"rel","path":rel.path()},
                 phy.owner_id().to_string():{"kind":"phylactery","path":phy.path()},
+                project.owner_id().to_string():{"kind":"rel","path":project.path()},
             }
         }),
         false,
@@ -243,6 +273,10 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
             .to_string()
             .contains("Information relevant to this prompt may be available in memory.")
     );
+    let first_prompt = calls[0]["messages"].to_string();
+    assert!(first_prompt.contains("The matching RELs are "));
+    assert!(first_prompt.contains("fixture.rel") && first_prompt.contains("Quasar project.rel"));
+    assert!(!first_prompt.contains(PROJECT_EVIDENCE));
     assert!(!calls[0]["messages"].to_string().contains(EVIDENCE));
     assert!(exact.is_subset(&names(1)) && calls[1]["messages"].to_string().contains(ANSWER));
     assert!(calls[2]["messages"].to_string().contains(EVIDENCE));
