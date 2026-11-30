@@ -296,7 +296,12 @@ impl Gateway {
         let name = hermes_library::profiles::name_for_home(&config.library_root).to_owned();
         Self::start_profile(config, "default".into(), name, lock).await
     }
-    async fn start_profile(mut config: GatewayConfig, profile_id: String, profile_name: String, owner_lock: File) -> Result<RunningGateway> {
+    async fn start_profile(
+        mut config: GatewayConfig,
+        profile_id: String,
+        profile_name: String,
+        owner_lock: owner::ProfileLock,
+    ) -> Result<RunningGateway> {
         ensure!(
             config.bind.ip().is_loopback(),
             "The Rust gateway only binds to a loopback address"
@@ -503,7 +508,7 @@ struct Shared {
     scheduler_notify: tokio::sync::Notify,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     // Drop the scheduler and other owned resources before the profile becomes available.
-    _owner_lock: File,
+    _owner_lock: owner::ProfileLock,
     // Fields drop in declaration order. Notify shutdown only after releasing the lock.
     _signal_profile_release: tokio_util::sync::DropGuard,
 }
