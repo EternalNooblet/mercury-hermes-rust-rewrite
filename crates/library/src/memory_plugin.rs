@@ -4,7 +4,7 @@ use crate::{Library, Project, SessionSummary};
 use anyhow::Result;
 use hermes_engine::{
     Config, Turn,
-    memory_capture::{CaptureBinding, CaptureReceipt, PendingMemoryCapture},
+    memory_capture::{CaptureBinding, CaptureReceipt, MemoryRetentionBinding, PendingMemoryCapture},
     native_ego::EgoAccess,
     native_memory::MemoryQuery,
 };
@@ -58,6 +58,16 @@ pub trait MemoryStore: Send + Sync {
     /// Called before binding a new chat. Existing chats retain their stored binding.
     fn binding_for_new_session(&self, summary: &SessionSummary) -> Result<Option<CaptureBinding>>;
     fn projects_changed(&self, projects: &[Project]) -> bool;
+    fn prepare_memory_retention(
+        &self, _binding: &CaptureBinding, _key: [u8; 32],
+    ) -> Result<Option<MemoryRetentionBinding>> {
+        Ok(None)
+    }
+    fn memory_retention_status(
+        &self, _binding: &CaptureBinding, _session: &str, _request: [u8; 32],
+    ) -> Result<Option<serde_json::Value>> {
+        Ok(None)
+    }
     fn stage(
         &self,
         capture: &PendingMemoryCapture,

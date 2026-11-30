@@ -53,6 +53,8 @@ pub(super) struct Receipt {
     pub(super) channel: Option<ChannelExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) capture: Option<PendingMemoryCapture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) memory_retention: Option<hermes_engine::memory_capture::MemoryRetentionBinding>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) ordinary_chat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +197,7 @@ impl Authority {
                 channel: None,
                 ordinary_chat: false,
                 capture: None,
+                memory_retention: None,
                 group: None,
             });
         }
@@ -478,7 +481,7 @@ impl Shared {
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
-            capture: None, ordinary_chat: false, legacy_turn_hint: None, group: None,
+            capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None,
         });
         authority.persist(&session.writer, Some(&history))?;
         engine.accept_committed_history(history.clone());
@@ -559,6 +562,7 @@ impl Shared {
             // Freeze native memory admission at submission. REL access also checks the binding.
             ordinary_chat,
             capture: None,
+            memory_retention: None,
             group: None,
         };
         let first = {
