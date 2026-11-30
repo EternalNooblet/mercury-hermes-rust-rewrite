@@ -182,14 +182,31 @@ impl Drop for FdReader {
 }
 
 #[cfg(windows)]
+unsafe extern "system" {
+    fn SetHandleInformation(object: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+}
+
+#[cfg(windows)]
 fn detach_mcp_stdin() -> Result<FdReader, &'static str> {
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
     // SAFETY: called while single-threaded, before Python or the MCP read pump starts.
     // Move the inherited MCP pipe off fd 0 / STD_INPUT_HANDLE and point fd 0 at NUL so
     // Windows DLLs (e.g. OpenBLAS/MinGW CRT) calling GetFileType(STD_INPUT_HANDLE) cannot
     // deadlock behind the read pump's pending synchronous ReadFile on the MCP pipe.
+    // Disable inheritance on the duplicate so child processes cannot hold the pipe open.
     let dup = unsafe { libc::dup(0) };
     if dup < 0 {
         return Err("could not duplicate stdin");
+    }
+    let handle = unsafe { libc::get_osfhandle(dup) };
+    if handle == -1
+        || unsafe { SetHandleInformation(handle as *mut std::ffi::c_void, HANDLE_FLAG_INHERIT, 0) }
+            == 0
+    {
+        unsafe {
+            libc::close(dup);
+        }
+        return Err("could not disable handle inheritance on stdin");
     }
     if let Err(error) = redirect_worker_stdin() {
         unsafe {
