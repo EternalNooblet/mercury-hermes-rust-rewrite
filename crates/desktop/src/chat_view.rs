@@ -370,7 +370,12 @@ impl Hermes {
         let Some(conn) = self.chat.connection.clone() else {
             return;
         };
-        let query = json!({"scope":"stored","query":self.search,"limit":1000});
+        let archive = match self.archive_filter {
+            ArchiveFilter::Active => "active",
+            ArchiveFilter::Archived => "archived",
+            ArchiveFilter::All => "all",
+        };
+        let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
         let epoch = self.run_id;
         self.chat.tasks.push(Task::perform(
             async move { conn.request("session.list", query).await },

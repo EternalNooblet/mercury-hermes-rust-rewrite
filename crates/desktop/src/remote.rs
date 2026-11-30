@@ -369,7 +369,7 @@ pub fn remote_summary(
         last_active: None,
         bot: None,
         source: hermes_library::SessionSource::Native,
-        archived: false,
+        archived: row["archived"].as_bool().unwrap_or(false),
         pinned: false,
     })
 }

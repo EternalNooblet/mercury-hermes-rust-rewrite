@@ -277,9 +277,7 @@ impl Hermes {
         let mut pinned = column![section_label("PINNED", None, p)].spacing(2);
         let mut chats = column![].spacing(1);
         let query = self.search.to_lowercase();
-        let visible: Vec<_> = self.sessions.iter().filter(|s| {
-            !(self.fresh_draft && self.current.as_ref().is_some_and(|current| current.id == s.id))
-        }).collect();
+        let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
         if visible.is_empty() {
             let empty = if !query.is_empty() {
                 "No sessions match this search."
@@ -312,7 +310,7 @@ impl Hermes {
         if !self.sessions.iter().any(|summary| summary.pinned) {
             pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text("Shift-click a chat to pin").size(12).color(p.muted)].spacing(7)).padding([4, 8]));
         }
-        let count = format!("{}", self.sessions.iter().filter(|s| !s.pinned && !(self.fresh_draft && self.current.as_ref().is_some_and(|current| current.id == s.id))).count());
+        let count = format!("{}", self.sessions.iter().filter(|s| !s.pinned && self.visible_session(s)).count());
         let sessions_header = row![section_label(if self.search.is_empty() { "SESSIONS" } else { "RESULTS" }, Some(count), p),
             Space::new().width(Fill), icon_button("add", "New project", Message::Navigate(Screen::Workspaces), p),
             icon_button("list-filter", "Session filters", Message::ToggleSessionFilter, p)].align_y(Alignment::Center);
@@ -335,7 +333,11 @@ impl Hermes {
             let body = column![top, tabs, bots::sidebar(self), container(rail).padding([2, 12])];
             return container(body).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into();
         }
-        let no_sessions = !self.has_archived_sessions && self.search.is_empty() && self.archive_filter == ArchiveFilter::Active && self.sessions.iter().all(|s| self.fresh_draft && self.current.as_ref().is_some_and(|current| current.id == s.id));
+        let no_sessions = self.connections.config.mode == connections::Mode::Local
+            && !self.has_archived_sessions
+            && self.search.is_empty()
+            && self.archive_filter == ArchiveFilter::Active
+            && self.sessions.iter().all(|s| !self.visible_session(s));
         let mut body = column![top, tabs, container(nav).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 })];
         if no_sessions {
             body = body.push(container(column![icon("root-folder", 20, Color { a: 0.36, ..p.foreground }),
@@ -411,12 +413,12 @@ impl Hermes {
             let tabs_row=row![scrollable(strip).id("hermes-session-tabs").direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1))).width(visible),
                 icon_button("add","New session",Message::NewChat,p)].align_y(Alignment::Center);
             if let Some((id,index)) = self.tabs.menu.as_ref().and_then(|id|self.tabs.entries.iter().position(|tab|&tab.id==id).map(|index|(id,index))) {
-                let mut menu=row![menu_action("close","Close",Message::Tab(tabs::Action::Close(id.clone())),p)].spacing(1);
+                let mut menu=column![menu_action("close","Close",Message::Tab(tabs::Action::Close(id.clone())),p)].spacing(1);
                 if self.tabs.entries.len()>1 { menu=menu.push(menu_action("close","Close others",Message::Tab(tabs::Action::CloseOthers(id.clone())),p)); }
                 if index+1<self.tabs.entries.len() { menu=menu.push(menu_action("chevron-right","Close to the right",Message::Tab(tabs::Action::CloseToRight(id.clone())),p)); }
                 menu=menu.push(menu_action("close","Close all",Message::Tab(tabs::Action::CloseAll),p))
-                    .push(icon_button("close","Dismiss",Message::Tab(tabs::Action::Dismiss),p));
-                tab_menu = Some(container(menu.align_y(Alignment::Center)).padding(3).style(move |_| panel(p.background, 5.0, Some(p.border))).into());
+                    .push(menu_action("close","Dismiss",Message::Tab(tabs::Action::Dismiss),p));
+                tab_menu = Some(container(menu).width(180).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border))).into());
             }
             tabs_row.into()
         };

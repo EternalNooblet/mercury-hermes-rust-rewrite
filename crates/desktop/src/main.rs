@@ -585,8 +585,12 @@ impl Hermes {
         self.rendered.truncate(next.len());
         self.history=history;
     }
+    fn visible_session(&self, summary: &SessionSummary) -> bool {
+        !(self.fresh_draft && self.current.as_ref().is_some_and(|current| current.id == summary.id))
+    }
     fn refresh_sessions(&mut self) {
         if self.connections.config.mode != connections::Mode::Local {
+            self.has_archived_sessions = false;
             self.list_gateway_chats();
             return;
         }
@@ -597,7 +601,7 @@ impl Hermes {
             }
         }
         self.has_archived_sessions = self.archive_filter == ArchiveFilter::Active
-            && self.sessions.is_empty()
+            && self.sessions.iter().all(|s| !self.visible_session(s))
             && self.library.as_ref().is_some_and(|library| {
                 library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: ArchiveFilter::Archived, hide_empty: true, ..Default::default() })
                     .is_ok_and(|archived| !archived.is_empty())
