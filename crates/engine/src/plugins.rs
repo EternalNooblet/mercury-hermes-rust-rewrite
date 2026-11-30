@@ -53,6 +53,17 @@ fn open_install_lock(root: &Path) -> Result<fs::File> {
 
 struct InstallationLock(fs::File);
 
+/// A held profile install or deletion fence. Like `InstallationLock` it unlocks before closing:
+/// a program being started at that moment shares the open file until it runs, so closing alone
+/// can leave the fence held long enough to refuse the next installer or deletion.
+pub struct FenceLock(fs::File);
+
+impl Drop for FenceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Drop for InstallationLock {
     fn drop(&mut self) {
         // A concurrently spawned child can retain the open file description
@@ -75,7 +86,7 @@ fn open_profile_install_fence(home: &Path, parent: &Path) -> Result<fs::File> {
 
 /// Fence profile deletion against dependency staging and plugin publication.
 /// Keep the guard until deletion finishes. The file is outside the profile.
-pub fn lock_profile_plugin_deletion(home: &Path) -> Result<Option<fs::File>> {
+pub fn lock_profile_plugin_deletion(home: &Path) -> Result<Option<FenceLock>> {
     let home = match home.canonicalize() {
         Ok(home) => home,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -96,10 +107,10 @@ pub fn lock_profile_plugin_deletion(home: &Path) -> Result<Option<fs::File>> {
     };
     let lock = open_profile_install_fence(&home, parent)?;
     crate::file_lock::exclusive(&lock).context("A plugin installation is in progress for this profile")?;
-    Ok(Some(lock))
+    Ok(Some(FenceLock(lock)))
 }
 
-fn lock_profile_plugin_install(home: &Path) -> Result<Vec<fs::File>> {
+fn lock_profile_plugin_install(home: &Path) -> Result<Vec<FenceLock>> {
     let mut scopes = Vec::new();
     let mut current = home;
     while let Some(parent) = profile_parent(current) {
@@ -111,7 +122,7 @@ fn lock_profile_plugin_install(home: &Path) -> Result<Vec<fs::File>> {
     let locks = scopes.into_iter().rev().map(|(home, parent)| {
         let lock = open_profile_install_fence(home, parent)?;
         crate::file_lock::shared(&lock).context("The profile is being deleted")?;
-        Ok(lock)
+        Ok(FenceLock(lock))
     }).collect::<Result<Vec<_>>>()?;
     ensure!(home.is_dir(), "The plugin profile no longer exists");
     Ok(locks)
@@ -787,6 +798,19 @@ mod tests {
         assert!(lock_installation(fixture.path()).is_err());
         drop(second);
         let _writer = lock_installation(fixture.path()).unwrap();
+    }
+
+    #[test]
+    fn a_released_fence_frees_the_profile_even_while_another_handle_shares_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("profiles/work");
+        fs::create_dir_all(&home).unwrap();
+        let deleting = lock_profile_plugin_deletion(&home).unwrap().unwrap();
+        // A program being started shares open files until it runs.
+        let shared_by_child = deleting.0.try_clone().unwrap();
+        drop(deleting);
+        assert!(lock_profile_plugin_install(&home).is_ok(), "the fence is released when dropped");
+        drop(shared_by_child);
     }
 
     #[test]

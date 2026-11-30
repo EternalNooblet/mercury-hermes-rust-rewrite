@@ -208,10 +208,16 @@ fn service_response(id: &str, result: Result<Value>) -> Value {
     }
 }
 
-async fn send(pipe: &mut ChildStdin, message: Value, stop: &CancellationToken) -> Result<()> {
-    let mut bytes = serde_json::to_vec(&message)?;
-    ensure!(bytes.len() <= MAX_FRAME, "Python host request exceeds the frame limit");
+/// One newline-terminated frame. The host's limit counts the newline too.
+fn frame(message: &Value) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(message)?;
     bytes.push(b'\n');
+    ensure!(bytes.len() <= MAX_FRAME, "Python host request exceeds the frame limit");
+    Ok(bytes)
+}
+
+async fn send(pipe: &mut ChildStdin, message: Value, stop: &CancellationToken) -> Result<()> {
+    let bytes = frame(&message)?;
     tokio::select! {
         _ = stop.cancelled() => bail!("Python host stopped"),
         result = pipe.write_all(&bytes) => result?,
@@ -247,6 +253,13 @@ async fn receive(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_frame_fits_the_host_limit_with_its_newline() {
+        let sized = |length: usize| serde_json::Value::String("x".repeat(length - 2));
+        assert_eq!(frame(&sized(MAX_FRAME - 1)).unwrap().len(), MAX_FRAME);
+        assert!(frame(&sized(MAX_FRAME)).is_err(), "a frame one byte over the host limit is refused here");
+    }
+
     use super::*;
     use fs2::FileExt;
     use std::{fs::OpenOptions, thread};

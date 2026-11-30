@@ -1044,7 +1044,9 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 
 fn name_matches(pattern: &str, path: &Path, case_sensitive: bool) -> bool {
     let name = if pattern.contains('/') {
-        display(path)
+        // A walk from the default `.` yields `./src/a.rs`; a pattern like `src/*.rs` names `src/a.rs`.
+        let shown = display(path);
+        shown.strip_prefix("./").map(str::to_owned).unwrap_or(shown)
     } else {
         path.file_name()
             .unwrap_or_else(|| OsStr::new(""))
@@ -1543,6 +1545,16 @@ mod tests {
         ] {
             assert!(specs.iter().any(|spec| spec["function"]["name"] == name));
         }
+    }
+
+    #[test]
+    fn a_path_glob_matches_from_the_default_search_folder() {
+        let (directory, context) = workspace();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/a.rs"), "foo\n").unwrap();
+        std::fs::write(directory.path().join("b.rs"), "foo\n").unwrap();
+        let found = invoke("search_files", &json!({"pattern":"foo","file_glob":"src/*.rs"}), &context).unwrap().to_string();
+        assert!(found.contains("a.rs") && !found.contains("b.rs"), "{found}");
     }
 
     #[test]

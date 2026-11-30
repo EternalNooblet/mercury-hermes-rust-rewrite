@@ -85,6 +85,17 @@ async fn read(stream: Option<impl AsyncRead + Unpin>, kept: std::sync::Arc<std::
     }
 }
 
+/// The kept output, redacted. Output cut at the limit can end inside a secret that redaction
+/// would no longer recognize, so the cut line is dropped, as shell capture does.
+fn finished_output(mut bytes: Vec<u8>) -> String {
+    let cut = bytes.len() >= MAX_OUTPUT;
+    if cut { bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0)); }
+    let mut text = String::from_utf8_lossy(&bytes).trim().to_owned();
+    privacy::redact(&mut text);
+    if cut { text.push_str("\n… (output truncated)"); }
+    text
+}
+
 /// Run a script to completion. `cancelled` is asked while it runs.
 pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<String> {
     let path = resolve(profile, script)?;
@@ -126,10 +137,7 @@ pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, ti
     let drained = tokio::time::timeout(DRAIN, async { let _ = (&mut output).await; let _ = (&mut errors).await; }).await;
     if drained.is_err() { output.abort(); errors.abort(); }
     let text = |kept: &std::sync::Mutex<Vec<u8>>| {
-        let bytes = std::mem::take(&mut *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        let mut text = String::from_utf8_lossy(&bytes).trim().to_owned();
-        privacy::redact(&mut text);
-        text
+        finished_output(std::mem::take(&mut *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner)))
     };
     let (output, errors) = (text(&output_kept), text(&errors_kept));
     if !status.success() {
@@ -242,6 +250,19 @@ mod tests {
         fs::create_dir(dir.path().join("scripts")).unwrap();
         fs::write(dir.path().join("scripts").join(name), text).unwrap();
         dir
+    }
+
+    #[test]
+    fn output_cut_at_the_limit_never_keeps_part_of_a_secret() {
+        let secret = format!("ghp_{}", "a".repeat(36));
+        let mut bytes = b"result line\n".to_vec();
+        bytes.resize(MAX_OUTPUT - 20, b'x');
+        bytes.extend_from_slice(b"\ntoken=");
+        bytes.extend_from_slice(secret.as_bytes());
+        bytes.truncate(MAX_OUTPUT);
+        let text = finished_output(bytes);
+        assert!(!text.contains("ghp_a"), "a cut secret is not passed on");
+        assert!(text.starts_with("result line") && text.ends_with("(output truncated)"));
     }
 
     #[tokio::test]

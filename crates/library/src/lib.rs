@@ -442,7 +442,8 @@ impl Library {
             catalog.active_session = catalog
                 .sessions
                 .iter()
-                .filter(|session| !session.archived && session.project_id.as_deref() == id)
+                // Bot chats are not in the session list, so one must not become the open chat.
+                .filter(|session| !session.archived && session.bot.is_none() && session.project_id.as_deref() == id)
                 .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
                 .map(|session| session.id.clone());
             Ok(())

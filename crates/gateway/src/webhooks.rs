@@ -75,20 +75,36 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
     }
     // Serialize chat creation and its mapping. A retry after a crash can find the
     // same session even if the process died before acknowledging admission.
-    let summary = match hook.session_id.as_deref() {
+    let submission_id = format!("webhook:{}:{}", hook.name, delivery_id);
+    let current = match hook.session_id.as_deref() {
         Some(id) => match shared.library.session(id) {
-            Ok(summary) => summary,
+            Ok(summary) => Some(summary),
             // Never turn a retry into a new admission after its receipt store is lost.
             Err(_) => return (StatusCode::CONFLICT, "webhook chat is unavailable").into_response(),
         },
-        None => {
-            // A background chat never takes over the user's open "New chat" or selection.
-            let result = shared.library.create_background_session(&format!("Webhook · {}", hook.name),
-                &format!("webhook-chat:{}", hook.name), |_| Ok(()));
-            match result {
-                Ok(summary) => summary,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
+        None => None,
+    };
+    let summary = match current {
+        // A retry of a delivery the archived chat already admitted stays there, so it never runs twice.
+        Some(summary) if !summary.archived || admitted(&summary.directory, &submission_id) => summary,
+        // An archived chat is put away: new deliveries start its successor, as routines do. A new
+        // subscription (no chat yet) gets its own chat even if an earlier one had the same name.
+        previous => {
+            let mut predecessor = previous.map(|summary| summary.id);
+            let title = format!("Webhook · {}", hook.name);
+            let summary = loop {
+                let key = match &predecessor {
+                    Some(id) => format!("webhook-chat:{}:after:{id}", hook.name),
+                    None => format!("webhook-chat:{}:{}", hook.name, hook.created_at),
+                };
+                // A background chat never takes over the user's open "New chat" or selection.
+                match shared.library.create_background_session(&title, &key, |_| Ok(())) {
+                    Ok(summary) if summary.archived => predecessor = Some(summary.id),
+                    Ok(summary) => break summary,
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            };
+            summary
         }
     };
     if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, Some(summary.id.clone())).is_err() {
@@ -105,7 +121,6 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
         Ok(session) => session,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let submission_id = format!("webhook:{}:{}", hook.name, delivery_id);
     match shared.submit_background(session.clone(), prompt, submission_id, true).await {
         Ok(receipt) => {
             watch(&shared, session, hook.name.clone(), hook.secret.clone(), delivery_id.clone(), destination).await;
@@ -114,6 +129,12 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
         Err(error) if error.data["reason"] == "admission_conflict" => (StatusCode::CONFLICT, "delivery ID reused with different content").into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+/// Whether this chat already holds the admission for a delivery.
+fn admitted(directory: &std::path::Path, submission_id: &str) -> bool {
+    super::read_record(directory).is_ok_and(|record| record.authority.is_some_and(|authority|
+        authority.receipts.iter().any(|receipt| receipt.input_id.as_deref() == Some(submission_id))))
 }
 
 fn prompt(hook: &hermes_library::webhooks::Webhook, event: &str, payload: &serde_json::Value, body: &[u8]) -> anyhow::Result<String> {
@@ -199,6 +220,39 @@ async fn watch(shared: &Arc<Shared>, session: Arc<super::LiveSession>, name: Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_archived_webhook_chat_gets_a_successor_and_keeps_its_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let library = gateway.shared.library.clone();
+        let hook = library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), ..Default::default() }).unwrap();
+        let deliver = |id: &'static str| {
+            let shared = gateway.shared.clone();
+            let (name, secret) = (hook.name.clone(), hook.secret.clone());
+            async move {
+                let body = Bytes::from(format!("{{\"n\":\"{id}\"}}"));
+                let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+                let tag: String = ring::hmac::sign(&key, &body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                let mut headers = HeaderMap::new();
+                headers.insert("x-hub-signature-256", format!("sha256={tag}").parse().unwrap());
+                headers.insert("x-hermes-delivery-id", id.parse().unwrap());
+                receive(State(shared), Path(name), headers, body).await.status()
+            }
+        };
+        let chat = |library: &hermes_library::Library| library.webhooks().unwrap()[0].session_id.clone().unwrap();
+        assert_eq!(deliver("first").await, StatusCode::ACCEPTED);
+        let archived = chat(&library);
+        library.set_archived(&archived, true).unwrap();
+        assert_eq!(deliver("first").await, StatusCode::ACCEPTED, "a retry of an admitted delivery");
+        assert_eq!(chat(&library), archived, "stays in the chat that admitted it");
+        assert_eq!(deliver("second").await, StatusCode::ACCEPTED);
+        let successor = chat(&library);
+        assert_ne!(successor, archived, "a new delivery starts a chat you can see");
+        assert!(!library.session(&successor).unwrap().archived);
+        gateway.shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn an_unsigned_delivery_is_refused_without_waiting_for_chat_creation() {

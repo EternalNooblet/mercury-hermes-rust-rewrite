@@ -81,6 +81,14 @@ impl Wire {
             line.clear();
             match (&mut input).take((MAX_MESSAGE + 1) as u64).read_until(b'\n', &mut line) {
                 Ok(1..=MAX_MESSAGE) => {}
+                // An oversized message is dropped, not the connection: skip to its end and go on.
+                Ok(_) if line.last() != Some(&b'\n') => {
+                    let mut rest = Vec::new();
+                    match input.read_until(b'\n', &mut rest) {
+                        Ok(n) if n > 0 && rest.last() == Some(&b'\n') => continue,
+                        _ => break,
+                    }
+                }
                 _ => break,
             }
             let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
