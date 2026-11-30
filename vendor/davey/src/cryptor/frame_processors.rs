@@ -145,9 +145,8 @@ pub fn do_reconstruct(
 
 /// A frame processor for inbound (recieving) frames.
 pub struct InboundFrameProcessor {
-  pub encrypted: bool,
   original_size: usize,
-  pub truncated_nonce: u32,
+  pub truncated_nonce: Option<u32>,
   unencrypted_ranges: Ranges,
   pub authenticated: Vec<u8>,
   pub ciphertext: Vec<u8>,
@@ -158,9 +157,8 @@ pub struct InboundFrameProcessor {
 impl InboundFrameProcessor {
   pub fn new() -> Self {
     Self {
-      encrypted: false,
       original_size: 0,
-      truncated_nonce: u32::MAX,
+      truncated_nonce: None,
       unencrypted_ranges: Vec::new(),
       authenticated: Vec::new(),
       ciphertext: Vec::new(),
@@ -170,9 +168,8 @@ impl InboundFrameProcessor {
   }
 
   pub fn clear(&mut self) {
-    self.encrypted = false;
     self.original_size = 0;
-    self.truncated_nonce = u32::MAX;
+    self.truncated_nonce = None;
     self.unencrypted_ranges.clear();
     self.authenticated.clear();
     self.ciphertext.clear();
@@ -220,13 +217,10 @@ impl InboundFrameProcessor {
     // Read the nonce
     let nonce_buffer = &supplemental_bytes_buffer[AES_GCM_127_TRUNCATED_TAG_BYTES..];
     let read_at = &nonce_buffer[..nonce_buffer.len() - MARKER_BYTES.len() - 1];
-    let nonce_read = read_leb128(read_at);
-    if nonce_read.is_none() {
+    let Some((truncated_nonce, nonce_size)) = read_leb128(read_at) else {
       warn!("Failed to read truncated nonce");
       return;
-    }
-    let (truncated_nonce, nonce_size) = nonce_read.unwrap();
-    self.truncated_nonce = truncated_nonce as u32;
+    };
 
     // Read the unencrypted ranges
     let mut unencrypted_ranges = Vec::new();
@@ -272,13 +266,11 @@ impl InboundFrameProcessor {
     // Make sure the plaintext buffer is the same size as the ciphertext buffer
     self.plaintext.resize(self.ciphertext.len(), 0);
 
-    // We've successfully parsed the frame
-    // Mark the frame as encrypted
-    self.encrypted = true;
+    self.truncated_nonce = Some(truncated_nonce as u32);
   }
 
   pub fn reconstruct_frame(&self, frame: &mut [u8]) -> usize {
-    if !self.encrypted {
+    if self.truncated_nonce.is_none() {
       warn!("Cannot reconstruct an invalid encrypted frame");
       return 0;
     }

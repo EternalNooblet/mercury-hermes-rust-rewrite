@@ -68,7 +68,8 @@ impl Mixer {
             .expect("Failed to connect to local dest port.");
 
         let mode = CryptoMode::Aes256Gcm;
-        let cipher = mode.cipher_from_key(&[0u8; 32]).unwrap();
+        let key: [u8; 32] = rand::random();
+        let cipher = mode.cipher_from_key(&key).unwrap();
         let crypto_state = mode.into();
         let dave_protocol_version = Arc::new(AtomicU16::new(davey::DAVE_PROTOCOL_VERSION));
         let dave_session = Arc::new(RwLock::new(Some(

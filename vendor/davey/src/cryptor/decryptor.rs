@@ -99,27 +99,24 @@ impl Decryptor {
     let mut local_frame = self.get_or_create_frame_processor();
     local_frame.parse_frame(encrypted_frame);
 
-    // If the frame is not encrypted and we can pass it through, do it
-    if !local_frame.encrypted && self.can_passthrough() {
-      frame[..encrypted_frame.len()].clone_from_slice(encrypted_frame);
-      let stats = self.stats.get_mut(&media_type).unwrap();
-      stats.passthroughs += 1;
+    let Some(truncated_nonce) = local_frame.truncated_nonce else {
+      let passthrough = self.can_passthrough();
       self.return_frame_processor(local_frame);
-      return Ok(encrypted_frame.len());
-    }
+      let stats = self.stats.get_mut(&media_type).unwrap();
+      if passthrough {
+        frame[..encrypted_frame.len()].clone_from_slice(encrypted_frame);
+        stats.passthroughs += 1;
+        return Ok(encrypted_frame.len());
+      }
+      stats.failures += 1;
+      return Err(DecryptorDecryptError::UnencryptedWhenPassthroughDisabled);
+    };
 
     let stats = self.stats.get_mut(&media_type).unwrap();
-    // If the frame is not encrypted, and we can't pass it through, fail
-    if !local_frame.encrypted {
-      stats.failures += 1;
-      self.return_frame_processor(local_frame);
-      return Err(DecryptorDecryptError::UnencryptedWhenPassthroughDisabled);
-    }
-
     let success = self.cryptor_managers.iter_mut().any(|cryptor_manager| {
       stats.attempts += 1;
 
-      Self::decrypt_impl(cryptor_manager, &mut local_frame)
+      Self::decrypt_impl(cryptor_manager, &mut local_frame, truncated_nonce)
     });
 
     let result = if success {
@@ -147,16 +144,11 @@ impl Decryptor {
   fn decrypt_impl(
     cipher_manager: &mut CipherManager,
     encrypted_frame: &mut InboundFrameProcessor,
+    truncated_nonce: u32,
   ) -> bool {
-    // expand the truncated nonce to the full sized one needed for decryption
-    let mut nonce_buffer = [0u8; AES_GCM_128_NONCE_BYTES];
-    nonce_buffer[AES_GCM_128_TRUNCATED_SYNC_NONCE_OFFSET
-      ..AES_GCM_128_TRUNCATED_SYNC_NONCE_OFFSET + AES_GCM_128_TRUNCATED_SYNC_NONCE_BYTES]
-      .copy_from_slice(&encrypted_frame.truncated_nonce.to_le_bytes());
-
-    let generation = cipher_manager
-      .compute_wrapped_generation(encrypted_frame.truncated_nonce >> RATCHET_GENERATION_SHIFT_BITS);
-    if !cipher_manager.can_process_nonce(generation, encrypted_frame.truncated_nonce) {
+    let generation =
+      cipher_manager.compute_wrapped_generation(truncated_nonce >> RATCHET_GENERATION_SHIFT_BITS);
+    if !cipher_manager.can_process_nonce(generation, truncated_nonce) {
       trace!("decryption failed, cannot process nonce");
       return false;
     }
@@ -179,14 +171,14 @@ impl Decryptor {
 
     let result = cipher.as_mut().unwrap().decrypt(
       &mut encrypted_frame.plaintext,
-      &nonce_buffer,
+      &expand_nonce(truncated_nonce),
       &encrypted_frame.authenticated,
       &encrypted_frame.tag,
     );
     let success = result.is_ok();
 
     if success {
-      cipher_manager.report_cipher_success(generation, encrypted_frame.truncated_nonce);
+      cipher_manager.report_cipher_success(generation, truncated_nonce);
     }
 
     success

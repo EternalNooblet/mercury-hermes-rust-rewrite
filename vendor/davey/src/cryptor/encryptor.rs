@@ -120,8 +120,6 @@ impl Encryptor {
     let frame_size =
       frame_processor.encrypted_bytes.len() + frame_processor.unencrypted_bytes.len();
 
-    let mut nonce_buffer = [0u8; AES_GCM_128_NONCE_BYTES];
-
     const MAX_CIPHERTEXT_VALIDATION_RETRIES: usize = 10;
 
     // some codecs (e.g. H26X) have packetizers that cannot handle specific byte sequences
@@ -145,9 +143,7 @@ impl Encryptor {
 
       let curr_cryptor = self.cryptor.as_mut().unwrap();
 
-      nonce_buffer[AES_GCM_128_TRUNCATED_SYNC_NONCE_OFFSET
-        ..AES_GCM_128_TRUNCATED_SYNC_NONCE_OFFSET + AES_GCM_128_TRUNCATED_SYNC_NONCE_BYTES]
-        .copy_from_slice(&truncated_nonce.to_le_bytes());
+      let nonce_buffer = expand_nonce(truncated_nonce);
 
       // ciphertext_bytes should be resized properly already
       if frame_processor.ciphertext_bytes.len() != plaintext_buffer.len() {

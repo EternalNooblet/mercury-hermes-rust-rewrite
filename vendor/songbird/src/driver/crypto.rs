@@ -509,7 +509,8 @@ mod test {
 
         for mode in modes {
             // Coincidentally, these are all 32B for now.
-            let cipher = mode.cipher_from_key(&[1u8; 32]).unwrap();
+            let key: [u8; 32] = rand::random();
+            let cipher = mode.cipher_from_key(&key).unwrap();
             // AIM: should error, and not panic.
             assert!(cipher.decrypt_rtp_in_place(&mut pkt).is_err());
         }
@@ -528,7 +529,8 @@ mod test {
             ];
 
             buf.fill(0);
-            let cipher = mode.cipher_from_key(&[7u8; 32]).unwrap();
+            let key: [u8; 32] = rand::random();
+            let cipher = mode.cipher_from_key(&key).unwrap();
             let mut pkt = MutableRtpPacket::new(&mut buf[..]).unwrap();
             let mut crypto_state = CryptoState::from(mode);
             let payload = pkt.payload_mut();

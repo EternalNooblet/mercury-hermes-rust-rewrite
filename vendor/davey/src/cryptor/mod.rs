@@ -32,6 +32,46 @@ pub const MAX_MISSING_NONCES: u64 = 1000;
 pub const GENERATION_WRAP: u32 = 1 << (8 * RATCHET_GENERATION_BYTES);
 pub const MAX_FRAMES_PER_SECOND: u64 = 50 + 2 * 60; // 50 audio frames + 2 * 60fps video streams
 
+pub(crate) fn expand_nonce(truncated_nonce: u32) -> [u8; AES_GCM_128_NONCE_BYTES] {
+  // DAVE places the little-endian synchronization nonce after eight zero bytes.
+  let padded = u128::from(truncated_nonce) << (8 * AES_GCM_128_TRUNCATED_SYNC_NONCE_OFFSET);
+  *padded
+    .to_le_bytes()
+    .first_chunk::<AES_GCM_128_NONCE_BYTES>()
+    .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{
+    AES_GCM_127_TRUNCATED_TAG_BYTES, MARKER_BYTES, expand_nonce,
+    frame_processors::InboundFrameProcessor,
+  };
+
+  #[test]
+  fn expands_the_synchronization_nonce_in_dave_wire_order() {
+    assert_eq!(
+      expand_nonce(0x11223344),
+      [0, 0, 0, 0, 0, 0, 0, 0, 0x44, 0x33, 0x22, 0x11]
+    );
+  }
+
+  #[test]
+  fn reparsing_a_plain_frame_discards_the_previous_nonce() {
+    let mut frame = vec![0; AES_GCM_127_TRUNCATED_TAG_BYTES];
+    let supplemental_size = frame.len() + 1 + 1 + MARKER_BYTES.len();
+    frame.extend_from_slice(&[0x44, supplemental_size as u8]);
+    frame.extend_from_slice(&MARKER_BYTES);
+
+    let mut processor = InboundFrameProcessor::new();
+    processor.parse_frame(&frame);
+    assert_eq!(processor.truncated_nonce, Some(0x44));
+
+    processor.parse_frame(&[1]);
+    assert_eq!(processor.truncated_nonce, None);
+  }
+}
+
 /// The type of media being referenced.
 #[cfg_attr(feature = "napi", napi)]
 #[cfg_attr(
