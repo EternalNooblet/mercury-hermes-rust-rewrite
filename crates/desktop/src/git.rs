@@ -200,7 +200,7 @@ impl GitPanel {
     /// file's diff. The shell supplies its right-hand placement and close action.
     pub fn view(&self) -> Element<'_, GitMessage> {
         let refresh = tooltip(
-            button(text("⟳").size(14))
+            button(text("\u{eb37}").font(iced::Font::with_name("codicon")).size(14))
                 .width(20)
                 .height(20)
                 .padding(0)

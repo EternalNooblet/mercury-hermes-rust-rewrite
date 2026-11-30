@@ -93,7 +93,8 @@ fn shell<'a>(
         (View::Billing, "Billing", "card", "account credit balance spending payment method"),
     ] { nav = push(nav, glyph, name, keywords, !importing && view == page, false, Message::SettingsView(page)); }
     let providers = matches!(view, View::Accounts | View::ApiKeys | View::CustomEndpoints);
-    nav = push(nav, "bolt", "Providers", "accounts api keys custom endpoints", !importing && providers, false, Message::SettingsView(View::Accounts));
+    // While its pages are listed beneath it, the selected page carries the highlight, not the group.
+    nav = push(nav, "bolt", "Providers", "accounts api keys custom endpoints", false, false, Message::SettingsView(View::Accounts));
     if providers || !query.is_empty() {
         for (glyph, name, page) in [("account", "Accounts", View::Accounts), ("key", "API keys", View::ApiKeys), ("globe", "Custom Endpoints", View::CustomEndpoints)] {
             nav = push(nav, glyph, name, "providers", !importing && view == page, true, Message::SettingsView(page));
@@ -393,6 +394,14 @@ pub(super) fn card_row<'a>(title: &'a str, description: &'a str, control: Elemen
     container(row![label, control].spacing(24).align_y(Alignment::Center)).padding([12, 16]).width(Fill).height(Length::Shrink)
         .style(|_| container::Style::default()).into()
 }
+/// `card_row` for a control too wide to share a line with its description: the controls
+/// go on their own line below, aligned to the right edge like a single control would be.
+pub(super) fn card_row_stacked<'a>(title: &'a str, description: &'a str, control: Element<'a, Message>, dark: bool) -> Element<'a, Message> {
+    let p = ui::palette(dark);
+    let mut label = column![text(title).size(14).font(medium())].spacing(2).width(Fill);
+    if !description.is_empty() { label = label.push(text(description).size(13).color(Color { a: 0.6, ..p.foreground }).line_height(1.4)); }
+    container(column![label, row![Space::new().width(Fill), control]].spacing(10)).padding([12, 16]).width(Fill).into()
+}
 /// `card_row` for titles built at runtime (saved connection names and details).
 pub(super) fn card_row_owned<'a>(title: String, description: String, control: Element<'a, Message>, dark: bool) -> Element<'a, Message> {
     let p = ui::palette(dark);
@@ -467,8 +476,9 @@ fn nav_item<'a>(
     let glyph = Color { a: if active { 1.0 } else { 0.4 }, ..p.foreground };
     let label = if nested && !active { p.muted } else { p.foreground };
     button(
-        row![icon(name, if nested { 14.0 } else { 16.0 }, glyph), text(title).size(if nested { 13 } else { 14 }).font(semibold()).color(label)]
-            .spacing(12).align_y(Alignment::Center),
+        // A fixed-height button keeps its content at the top: center the row in it.
+        container(row![icon(name, if nested { 14.0 } else { 16.0 }, glyph), text(title).size(if nested { 13 } else { 14 }).font(semibold()).color(label)]
+            .spacing(12).align_y(Alignment::Center)).height(Fill).center_y(Fill),
     )
     .on_press(message)
     .height(if nested { 34 } else { 40 })
@@ -558,7 +568,8 @@ fn about(app:&Hermes)->Element<'_,Message>{
         column![text("Hermes").size(18).font(ui::medium()),text(format!("Version {version} · Native (Rust)")).size(12).color(p.muted)].spacing(4).align_x(Alignment::Center)]
         .spacing(12).align_x(Alignment::Center).width(Fill).padding(Padding{top:24.0,bottom:8.0,..Padding::ZERO});
     let card=|content:Element<'static,Message>|container(content).padding([12,12]).width(Fill)
-        .style(move|_|container::Style{background:Some(Color{a:0.35,..p.secondary}.into()),border:Border{radius:8.0.into(),width:1.0,color:Color{a:0.7,..p.border}},..Default::default()});
+        // The card surface every other settings page uses, so text and links keep their contrast.
+        .style(move|_|container::Style{background:Some(p.card.into()),border:Border{radius:8.0.into(),width:1.0,color:p.border},..Default::default()});
     let heading=|label:&'static str,glyph:&'static str|row![icon(glyph,16.0,p.muted),text(label).size(14).font(ui::medium())].spacing(8).align_y(Alignment::Center);
     let state=&app.updates;
     let act=|action|Message::Updates(action);

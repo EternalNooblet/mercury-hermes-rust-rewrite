@@ -431,7 +431,7 @@ impl Hermes {
         let sb = &self.statusbar;
         let backend_ready = self.library.is_some() && self.chat.ready;
         // Left: command center, backend health, workspace, agents, scheduled jobs.
-        let command = tooltip(button(container(text("⌘").size(12).font(Font::DEFAULT).color(p.muted)).center_x(Fill).center_y(Fill))
+        let command = tooltip(button(container(text("⌘").size(12).color(p.muted)).center_x(Fill).center_y(Fill))
                 .on_press(Message::Navigate(Screen::CommandCenter)).padding(0).width(28).height(20)
                 .style(move |t, s| bar_button(t, s, self.screen == Screen::CommandCenter)),
             text("Open Command Center").size(11), tooltip::Position::Top);
@@ -916,7 +916,8 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 /// hair spaces, so labels are drawn as-is.
 fn spaced(label: &str) -> String { label.to_owned() }
 fn keycap<'a>(label: &'a str, p: Palette) -> Element<'a, Message> {
-    container(text(label).size(10).font(Font::DEFAULT).color(p.muted)).width(18).height(18).center_x(18).center_y(18)
+    // Full ink: the muted tone on the keycap fill left ⌘ barely visible.
+    container(text(label).size(10).color(Color { a: 0.8, ..p.foreground })).width(18).height(18).center_x(18).center_y(18)
         .style(move |_| panel(Color { a: 0.5, ..p.secondary }, 4.0, Some(p.border))).into()
 }
 /// Pane divider: a single hairline in the border ink (flat, not boxed).

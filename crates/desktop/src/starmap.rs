@@ -104,8 +104,13 @@ impl canvas::Program<Message> for Map<'_> {
         }
         for (ci, (name, count)) in self.graph.clusters.iter().enumerate() {
             let angle = ci as f32 / self.graph.clusters.len().max(1) as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-            let at = center + Vector::new((ring * 1.38) * angle.cos(), (ring * 1.38) * angle.sin());
-            frame.fill_text(canvas::Text { content: format!("{} · {count}", name.to_uppercase()), position: at, color: hue(name), size: 10.0.into(),
+            let mut at = center + Vector::new((ring * 1.38) * angle.cos(), (ring * 1.38) * angle.sin());
+            let label = format!("{} · {count}", name.to_uppercase());
+            // Centered labels near the left or right edge would run off the canvas: keep the
+            // whole label inside it (uppercase 10px text is at most about 7px per character).
+            let half = label.chars().count() as f32 * 3.5 + 6.0;
+            at.x = at.x.clamp(half.min(frame.width() / 2.0), (frame.width() - half).max(frame.width() / 2.0));
+            frame.fill_text(canvas::Text { content: label, position: at, color: hue(name), size: 10.0.into(),
                 align_x: iced::advanced::text::Alignment::Center, align_y: iced::alignment::Vertical::Center, ..Default::default() });
         }
         for (i, (point, ci)) in positions.iter().enumerate() {

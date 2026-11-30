@@ -174,6 +174,8 @@ async fn capture_screens() {
         let _ = app.update(Message::SettingsView(view));
         shoot(&app, &mut renderer, &format!("22-dark-settings-{name}")).await;
     }
+    // The connection modes are shown on the Gateways page.
+    let _ = app.update(Message::SettingsView(settings::View::Gateways));
     let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Ssh)));
     shoot(&app, &mut renderer, "22-dark-settings-gateways-ssh").await;
     let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Remote)));
