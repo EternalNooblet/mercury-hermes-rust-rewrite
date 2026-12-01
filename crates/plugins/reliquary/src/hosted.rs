@@ -1,5 +1,6 @@
 //! Execute Reliquary Switchboard routes through Hermes' authenticated inference.
 
+use super::switchboard::general_decision_route;
 use anyhow::{Context, Result};
 use hermes_engine::{
     Config,
@@ -7,14 +8,14 @@ use hermes_engine::{
 };
 use reliquary_memory::{
     ConfiguredRuntime, ConfiguredRuntimeError, EmbeddingEndpoint, EmbeddingEndpointError,
-    EmbeddingNormalization, GeneralEndpoint, GeneralEndpointError, GeneralTool,
+    EmbeddingNormalization, GeneralEndpoint, GeneralEndpointError, GeneralTool, HostedModelRoute,
     HostedSwitchboardConfig, ModelSlot, SwitchboardEmbeddingMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::runtime::Handle;
@@ -80,6 +81,43 @@ impl GeneralEndpoint for Completion {
             .map_err(|_| {
                 GeneralEndpointError::Failure("Hermes structured tool completion failed".into())
             })
+    }
+}
+
+struct GeneralDecisionCompletion {
+    home: PathBuf,
+    route: HostedModelRoute,
+    endpoint: Arc<dyn GeneralEndpoint>,
+}
+
+impl GeneralDecisionCompletion {
+    fn check_route(&self) -> Result<(), GeneralEndpointError> {
+        if general_decision_route(&self.home).is_ok_and(|saved| saved.as_ref() == Some(&self.route))
+        {
+            return Ok(());
+        }
+        Err(GeneralEndpointError::Failure(
+            "The saved General Decision route changed".into(),
+        ))
+    }
+}
+
+impl GeneralEndpoint for GeneralDecisionCompletion {
+    fn model(&self) -> &str {
+        self.endpoint.model()
+    }
+
+    fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+        name: &str,
+        schema: &Value,
+    ) -> Result<Value, GeneralEndpointError> {
+        self.check_route()?;
+        let result = self.endpoint.complete_json(system, user, name, schema)?;
+        self.check_route()?;
+        Ok(result)
     }
 }
 
@@ -223,12 +261,22 @@ pub(super) fn from_switchboard(
     let runtime = ConfiguredRuntime::hosted_switchboard(
         config,
         |slot, route| {
-            completions
+            let (provider, endpoint) = completions
                 .get(&(&route.endpoint, &route.model, &route.reasoning_effort))
                 .cloned()
                 .ok_or(ConfiguredRuntimeError::Setup {
                     route: slot.object_key(),
+                })?;
+            let endpoint: Arc<dyn GeneralEndpoint> = if slot == ModelSlot::GeneralDecision {
+                Arc::new(GeneralDecisionCompletion {
+                    home: home.to_owned(),
+                    route: route.clone(),
+                    endpoint,
                 })
+            } else {
+                endpoint
+            };
+            Ok((provider, endpoint))
         },
         |_, _| Ok((metadata.provider.clone(), embedding.clone())),
     )?;

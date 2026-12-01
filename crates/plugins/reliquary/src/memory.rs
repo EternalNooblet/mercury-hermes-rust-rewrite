@@ -1,5 +1,5 @@
 //! Capture, processing and retrieval against a mounted Reliquary profile.
-use super::switchboard::{ModelSlot, perception_decision_configured, switchboard_config};
+use super::switchboard::{HostedModelRoute, ModelSlot, general_decision_route, switchboard_config};
 use crate::storage::{Enrollment, Topology};
 use anyhow::{Context, Result, ensure};
 use hermes_engine::{
@@ -33,8 +33,14 @@ use uuid::Uuid;
 #[cfg(test)]
 use reliquary_memory::{Phylactery, Rel};
 
+#[derive(Default)]
+struct ManagedPerception {
+    decision: Option<HostedModelRoute>,
+    phy_worker: Option<PhyPerceptionWorker>,
+}
+
 pub(super) struct EmbeddedMemory {
-    phy_perception_worker: Mutex<Option<PhyPerceptionWorker>>,
+    perception: Mutex<ManagedPerception>,
     ego_worker: Mutex<Option<EgoWorkerHandle>>,
     pub(super) ego_authority: Option<Instance>,
     pub(super) ego_online: std::sync::atomic::AtomicBool,
@@ -109,7 +115,7 @@ impl EmbeddedMemory {
         let settings = ProfileSettings::load(&home)?;
         let ego = settings.memory_ego_enabled;
         let phy_perception =
-            settings.memory_phy_perception_enabled && perception_decision_configured(&home)?;
+            settings.memory_phy_perception_enabled && general_decision_route(&home)?.is_some();
         let owner_path = |id: OwnerId, kind: OwnerKind| -> Result<PathBuf> {
             let owner = topology
                 .owners
@@ -243,7 +249,7 @@ impl EmbeddedMemory {
             }
         }
         Ok(Self {
-            phy_perception_worker: Mutex::new(None),
+            perception: Mutex::default(),
             ego_worker: Mutex::new(None),
             ego_authority: phy_authority.clone().filter(|_| ego),
             ego_online: ego.into(),
@@ -590,32 +596,30 @@ impl EmbeddedMemory {
 
 impl MemoryStore for EmbeddedMemory {
     fn configure_profile_runtime(&self, config: &Config) -> Result<()> {
-        let mut phy = self
-            .phy_perception_worker
-            .lock()
-            .expect("PHY Perception worker lock");
-        if let Some(mut worker) = phy.take() {
+        let mut perception = self.perception.lock().expect("Perception runtime lock");
+        self.gateway.set_perception_runtime(None)?;
+        perception.decision = None;
+        if let Some(mut worker) = perception.phy_worker.take() {
             worker.stop()?;
         }
         let mut ego = self.ego_worker.lock().expect("Ego worker lock");
         ego.take();
-        self.gateway.set_perception_runtime(None)?;
         let settings = ProfileSettings::load(&self.home)?;
         let phy_perception = settings.memory_phy_perception_enabled;
         let switchboard = switchboard_config(&self.home)?;
-        let perception = switchboard.model(ModelSlot::GeneralDecision).is_some();
+        let decision = switchboard.model(ModelSlot::GeneralDecision);
         let ego_authority = self
             .ego_authority
             .as_ref()
             .filter(|_| settings.memory_ego_enabled);
-        if !perception && ego_authority.is_none() {
+        if decision.is_none() && ego_authority.is_none() {
             return Ok(());
         }
         let Some((runtime, identity)) =
             super::hosted::from_switchboard(&self.home, config, &switchboard)?
         else {
             ensure!(
-                !perception,
+                decision.is_none(),
                 "Configure the Reliquary embedding route before enabling Perception"
             );
             return Ok(());
@@ -625,8 +629,9 @@ impl MemoryStore for EmbeddedMemory {
                 self.check_embedding_identity(owner, instance, &identity)?;
             }
         }
-        if perception {
+        if let Some(decision) = decision {
             self.gateway.set_perception_runtime(Some(&runtime))?;
+            perception.decision = Some(decision.clone());
         }
         if let Some(authority) = ego_authority {
             let owners = self
@@ -644,10 +649,23 @@ impl MemoryStore for EmbeddedMemory {
             }
         }
         if phy_perception
-            && perception
+            && decision.is_some()
             && let Some(authority) = &self.phy_perception_authority
         {
-            *phy = Some(authority.start_phy_perception(self.phy)?);
+            perception.phy_worker = Some(authority.start_phy_perception(self.phy)?);
+        }
+        Ok(())
+    }
+
+    fn refresh_profile_runtime(&self, config: &Config) -> Result<()> {
+        let saved = general_decision_route(&self.home).ok().flatten();
+        let changed = self
+            .perception
+            .lock()
+            .expect("Perception runtime lock")
+            .decision != saved;
+        if changed {
+            self.configure_profile_runtime(config)?;
         }
         Ok(())
     }
@@ -655,8 +673,8 @@ impl MemoryStore for EmbeddedMemory {
     fn needs_profile_remount(&self) -> Result<bool> {
         let settings = ProfileSettings::load(&self.home)?;
         let ego = settings.memory_ego_enabled;
-        let phy_perception =
-            settings.memory_phy_perception_enabled && perception_decision_configured(&self.home)?;
+        let phy_perception = settings.memory_phy_perception_enabled
+            && general_decision_route(&self.home)?.is_some();
         Ok(!self.active_phy_unchanged()?
             || settings.memory_persistent_agent && !self.persistent_agent
             || settings.memory_shared_phylactery != self.shared_phy_setting
@@ -671,9 +689,10 @@ impl MemoryStore for EmbeddedMemory {
 
     fn pause_for_remount(&self) {
         self.invalidate_recall();
-        self.phy_perception_worker
+        self.perception
             .lock()
-            .expect("PHY Perception worker lock")
+            .expect("Perception runtime lock")
+            .phy_worker
             .take();
         self.pause_ego();
     }

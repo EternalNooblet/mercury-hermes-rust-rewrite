@@ -173,6 +173,7 @@ struct Provider {
 #[derive(Default)]
 struct ObservationReview {
     verifications: AtomicUsize,
+    original_decision_calls: AtomicUsize,
     challenged: AtomicBool,
     held: AtomicBool,
     started: Notify,
@@ -244,12 +245,18 @@ async fn model(
             "insomnia_authority_disposition_ledger" | "insomnia_memory_wording" => "insomnia",
             "insomnia_memory_ownership" => "metadata",
             "decision_response" => "recall",
+            "decision_answers" if request["model"] == "fixture-replacement-decision" => {
+                "replacement-decision"
+            }
             "decision_answers" => "decision",
             _ => "general",
         };
         assert_memory_route(&headers, &request, route);
         memory_requests.fetch_add(1, Ordering::Relaxed);
-        if route == "decision" {
+        if schema["name"] == "decision_answers" {
+            if route == "decision" {
+                review.original_decision_calls.fetch_add(1, Ordering::Relaxed);
+            }
             let payload = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
             let value = perception_decision_fixture(&payload, &review).await;
             return Json(json!({"choices":[{"message":{"content":value.to_string()}}]})).into_response();
@@ -1002,6 +1009,7 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     };
     let general = route("general", None);
     let decision = route("decision", None);
+    let replacement_decision = route("replacement-decision", None);
     save_switchboard_config(
         library.root(),
         &[
@@ -1169,7 +1177,6 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert_eq!(restarted.reconcile_memory().await["enrolled"], true);
     assert_eq!(memory_provider.observation_review.verifications.load(Ordering::Relaxed), 0);
     save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, decision)]).unwrap();
-    assert_eq!(restarted.reconcile_memory().await["enrolled"], true);
     tokio::time::timeout(Duration::from_secs(25), async {
         while memory_provider.observation_review.verifications.load(Ordering::Relaxed) == 0 {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1223,6 +1230,10 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert_eq!(paraphrase["observations"], lexical["observations"]);
     assert!(paraphrase["memories"].as_array().unwrap().contains(control), "{paraphrase}");
 
+    // Save edits directly while the gateway is running, as a gateway-only profile does.
+    save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, None)]).unwrap();
+    let review = &memory_provider.observation_review;
+    let original_calls = review.original_decision_calls.load(Ordering::Relaxed);
     let challenge = next.ok("session.create",
         json!({"project_id":project.id,"title":"New evidence"})).await;
     let challenge_id = challenge["session_id"].as_str().unwrap();
@@ -1230,8 +1241,14 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
         "session_id":challenge_id, "submission_id":"challenge", "text":PROJECT_CHALLENGE
     })).await;
     assert_eq!(next.event("message.complete").await["payload"]["status"], "complete");
-    timeout(Duration::from_secs(40), memory_provider.observation_review.started.notified())
+    let challenge_record = library.session(challenge_id).unwrap().directory.clone();
+    memory_capture_receipt(&challenge_record, 0).await;
+    assert_eq!(review.original_decision_calls.load(Ordering::Relaxed), original_calls);
+
+    save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, replacement_decision)]).unwrap();
+    timeout(Duration::from_secs(40), review.started.notified())
         .await.expect("material challenge never reached Verify for the pending claim");
+    assert_eq!(review.original_decision_calls.load(Ordering::Relaxed), original_calls);
 
     let pending = next.ok("session.create",
         json!({"project_id":project.id,"title":"Observation pending review"})).await;
@@ -1243,13 +1260,11 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert_ne!(withheld["search_id"], paraphrase["search_id"]);
     assert_eq!(withheld.get("observations"), None, "{withheld}");
     assert!(withheld["memories"].as_array().unwrap().contains(control), "{withheld}");
-    memory_provider.observation_review.finish.notify_one();
+    review.finish.notify_one();
 
     let restored = wait_for_observation(&mut next, pending_id, REQUEST_OBSERVATION).await;
     assert_eq!(restored["observations"], lexical["observations"]);
 
-    let challenge_record = library.session(challenge_id).unwrap().directory.clone();
-    memory_capture_receipt(&challenge_record, 0).await;
     let before_rewind = restarted.private_request("plugins.memory.archive_search", json!({
         "session_id":pending_id, "query":"Copper Finch 862"
     })).await;

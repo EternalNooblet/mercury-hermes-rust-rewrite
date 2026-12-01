@@ -47,10 +47,10 @@ pub fn switchboard_config(home: &Path) -> Result<HostedSwitchboardConfig> {
     Ok(config)
 }
 
-pub(super) fn perception_decision_configured(home: &Path) -> Result<bool> {
+pub(super) fn general_decision_route(home: &Path) -> Result<Option<HostedModelRoute>> {
     Ok(switchboard_config(home)?
         .model(ModelSlot::GeneralDecision)
-        .is_some())
+        .cloned())
 }
 
 /// Update only the edited slots, then atomically save the credential-free CVCFG.
