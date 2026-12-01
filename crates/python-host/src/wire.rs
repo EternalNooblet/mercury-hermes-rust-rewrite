@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    io::{BufRead, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -66,21 +66,28 @@ pub struct Wire {
 
 impl Wire {
     /// Requests, and cancellation callbacks to run outside the read pump.
-    pub fn read_requests(self: &Arc<Self>) -> (Receiver<Request>, Receiver<Cancel>) {
+    pub fn read_requests(self: &Arc<Self>, input: impl Read + Send + 'static) -> (Receiver<Request>, Receiver<Cancel>) {
         let (send, requests) = mpsc::sync_channel(64);
         let (cancel, cancelled) = mpsc::channel();
         let wire = self.clone();
-        std::thread::spawn(move || wire.read(send, cancel));
+        std::thread::spawn(move || wire.read(BufReader::new(input), send, cancel));
         (requests, cancelled)
     }
 
-    fn read(self: &Arc<Self>, requests: SyncSender<Request>, cancelled: mpsc::Sender<Cancel>) {
-        let mut input = std::io::stdin().lock();
+    fn read(self: &Arc<Self>, mut input: impl BufRead, requests: SyncSender<Request>, cancelled: mpsc::Sender<Cancel>) {
         let mut line = Vec::new();
         loop {
             line.clear();
             match (&mut input).take((MAX_MESSAGE + 1) as u64).read_until(b'\n', &mut line) {
                 Ok(1..=MAX_MESSAGE) => {}
+                // An oversized message is dropped, not the connection: skip to its end and go on.
+                Ok(_) if line.last() != Some(&b'\n') => {
+                    let mut rest = Vec::new();
+                    match input.read_until(b'\n', &mut rest) {
+                        Ok(n) if n > 0 && rest.last() == Some(&b'\n') => continue,
+                        _ => break,
+                    }
+                }
                 _ => break,
             }
             let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };

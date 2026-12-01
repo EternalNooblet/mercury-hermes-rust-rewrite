@@ -53,6 +53,8 @@ pub(super) struct EmbeddedMemory {
     shared_phy_setting: Option<PathBuf>,
     shared_project_settings: BTreeMap<String, PathBuf>,
     pub(super) instances: BTreeMap<OwnerId, Instance>,
+    pub(super) notice_instance: Instance,
+    pub(super) notice_rel_labels: BTreeMap<OwnerId, String>,
     gateway: Gateway,
     _managers: Vec<Instance>,
     pub(super) home: PathBuf,
@@ -137,18 +139,20 @@ impl EmbeddedMemory {
         let mut instances = BTreeMap::new();
         let mut credentials = Vec::new();
         let mut tokens = BTreeMap::new();
+        let mut notice_rel_labels = BTreeMap::new();
         for id in std::iter::once(topology.main_rel).chain(projects.values().copied()) {
             if tokens.contains_key(&id) {
                 continue;
             }
             let writable = !topology.persistent_agent || id == topology.main_rel;
-            let mounted = gateway.mount_owner_path(
-                &owner_path(id, OwnerKind::Rel)?,
-                OwnerKind::Rel,
-                writable,
-                Some(id),
-            )?;
+            let path = owner_path(id, OwnerKind::Rel)?;
+            let mounted = gateway.mount_owner_path(&path, OwnerKind::Rel, writable, Some(id))?;
             ensure!(mounted == id, "project owner identity changed");
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            notice_rel_labels.insert(id, label);
             let token = Uuid::new_v4().simple().to_string();
             let rel_grant = if writable {
                 OwnerGrant::OperateRel(id)
@@ -181,6 +185,17 @@ impl EmbeddedMemory {
             });
             tokens.insert(id, (token, manager));
         }
+        let notice_token = Uuid::new_v4().simple().to_string();
+        let notice_grants = tokens
+            .keys()
+            .copied()
+            .map(OwnerGrant::ViewRel)
+            .chain([OwnerGrant::ViewPhylactery(phy)]);
+        credentials.push(HostCredentialBinding::new(
+            &topology.principal_id,
+            &notice_token,
+            notice_grants,
+        ));
         let phy_token = (ego || phy_perception).then(|| Uuid::new_v4().simple().to_string());
         if let Some(token) = &phy_token {
             let grants = std::iter::once(OwnerGrant::OperatePhylactery(phy)).chain(
@@ -197,6 +212,7 @@ impl EmbeddedMemory {
             ));
         }
         let (adapter, _) = TrustedHostAdmission::new(credentials).install(&gateway)?;
+        let notice_instance = adapter.authenticate(&notice_token)?;
         let context_history = crate::query::ContextHistory::new(directory.join("memory-context"));
         let delivery_status = context_history.clone();
         let context_router =
@@ -246,6 +262,8 @@ impl EmbeddedMemory {
             shared_phy_setting: settings.memory_shared_phylactery,
             shared_project_settings: settings.memory_shared_project_rels,
             instances,
+            notice_instance,
+            notice_rel_labels,
             gateway,
             _managers: managers,
             home,

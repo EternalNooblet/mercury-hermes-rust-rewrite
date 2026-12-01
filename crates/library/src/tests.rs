@@ -593,3 +593,16 @@ fn existing_catalog_backfills_activity_once() {
     let visible = reopened.list_sessions(&SessionQuery { hide_empty: true, ..Default::default() }).unwrap();
     assert_eq!(visible.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [used.id.as_str()]);
 }
+
+#[test]
+fn choosing_no_project_never_opens_a_bot_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let chat = library.create_session(None, Some("mine")).unwrap();
+    library.touch_session(&chat.id).unwrap();
+    let bot = library.create_bot("Ada", "", "", "").unwrap();
+    let bot_chat = library.bot_chat(&bot.name).unwrap();
+    library.touch_session(&bot_chat.id).unwrap();
+    library.select_project(None).unwrap();
+    assert_eq!(library.active_session().unwrap().map(|s| s.id), Some(chat.id));
+}

@@ -75,23 +75,55 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
     }
     // Serialize chat creation and its mapping. A retry after a crash can find the
     // same session even if the process died before acknowledging admission.
-    let summary = match hook.session_id.as_deref() {
+    let submission_id = format!("webhook:{}:{}", hook.name, delivery_id);
+    let current = match hook.session_id.as_deref() {
         Some(id) => match shared.library.session(id) {
-            Ok(summary) => summary,
+            Ok(summary) => Some(summary),
             // Never turn a retry into a new admission after its receipt store is lost.
             Err(_) => return (StatusCode::CONFLICT, "webhook chat is unavailable").into_response(),
         },
-        None => {
-            // A background chat never takes over the user's open "New chat" or selection.
-            let result = shared.library.create_background_session(&format!("Webhook · {}", hook.name),
-                &format!("webhook-chat:{}", hook.name), |_| Ok(()));
-            match result {
-                Ok(summary) => summary,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
+        None => None,
+    };
+    // A retry goes back to the chat it was sent to, so it never runs twice. A delivery older than
+    // the bindings kept is looked for in the chats the subscription used before.
+    let bound = hook.bindings.iter().find(|binding| binding.delivery == delivery_id);
+    let earlier = match bound {
+        Some(binding) => match shared.library.session(&binding.chat) {
+            Ok(summary) => Some(summary),
+            // Its chat, and the record of what it ran, was deleted: running it again is not a retry.
+            Err(_) => return (StatusCode::CONFLICT, "this delivery's chat was deleted").into_response(),
+        },
+        None => hook.earlier_sessions.iter().rev()
+            .filter_map(|id| shared.library.session(id).ok())
+            .find(|summary| admitted(&summary.directory, &submission_id)),
+    };
+    let rebind = earlier.is_none();
+    let summary = match (earlier, current) {
+        (Some(summary), _) => summary,
+        // A retry of a delivery the archived chat already admitted stays there, so it never runs twice.
+        (None, Some(summary)) if !summary.archived || admitted(&summary.directory, &submission_id) => summary,
+        // An archived chat is put away: new deliveries start its successor, as routines do. A new
+        // subscription (no chat yet) gets its own chat even if an earlier one had the same name.
+        (None, previous) => {
+            let mut predecessor = previous.map(|summary| summary.id);
+            let title = format!("Webhook · {}", hook.name);
+            let summary = loop {
+                let key = match &predecessor {
+                    Some(id) => format!("webhook-chat:{}:after:{id}", hook.name),
+                    None => format!("webhook-chat:{}:{}", hook.name, hook.created_at),
+                };
+                // A background chat never takes over the user's open "New chat" or selection.
+                match shared.library.create_background_session(&title, &key, |_| Ok(())) {
+                    Ok(summary) if summary.archived => predecessor = Some(summary.id),
+                    Ok(summary) => break summary,
+                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            };
+            summary
         }
     };
-    if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, Some(summary.id.clone())).is_err() {
+    let chat = rebind.then(|| summary.id.clone());
+    if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, chat).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     // The chat and its delivery record exist: admission is keyed by the delivery, so it
@@ -105,7 +137,6 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
         Ok(session) => session,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let submission_id = format!("webhook:{}:{}", hook.name, delivery_id);
     match shared.submit_background(session.clone(), prompt, submission_id, true).await {
         Ok(receipt) => {
             watch(&shared, session, hook.name.clone(), hook.secret.clone(), delivery_id.clone(), destination).await;
@@ -114,6 +145,12 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
         Err(error) if error.data["reason"] == "admission_conflict" => (StatusCode::CONFLICT, "delivery ID reused with different content").into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+/// Whether this chat already holds the admission for a delivery.
+fn admitted(directory: &std::path::Path, submission_id: &str) -> bool {
+    super::read_record(directory).is_ok_and(|record| record.authority.is_some_and(|authority|
+        authority.receipts.iter().any(|receipt| receipt.input_id.as_deref() == Some(submission_id))))
 }
 
 fn prompt(hook: &hermes_library::webhooks::Webhook, event: &str, payload: &serde_json::Value, body: &[u8]) -> anyhow::Result<String> {
@@ -136,29 +173,39 @@ fn prompt(hook: &hermes_library::webhooks::Webhook, event: &str, payload: &serde
 /// Restore projections after a restart; admission remains the authority.
 pub(super) async fn recover(shared: &Arc<Shared>) -> anyhow::Result<()> {
     for hook in shared.library.webhooks()? {
-        let Some(id) = hook.session_id.as_deref() else { continue };
-        let mut pending: std::collections::BTreeSet<_> = hook.deliveries.iter().filter_map(|delivery| {
-            let id = delivery.id.clone()?;
-            (!delivery.status.starts_with("ran (")).then_some(id)
-        }).collect();
-        // The display log keeps only the newest deliveries; the chat's own admissions name every
-        // one still outstanding, so an older queued turn still gets its reply delivered.
-        if let Ok(directory) = shared.library.session_dir(id)
-            && let (_, Some(authority)) = hermes_engine::read_conversation(&directory)?
-        {
-            let authority: super::Authority = serde_json::from_value(authority)?;
-            let prefix = format!("webhook:{}:", hook.name);
-            pending.extend(authority.receipts.iter().filter(|receipt| receipt.status != "terminal")
-                .filter_map(|receipt| receipt.input_id.as_deref()?.strip_prefix(&prefix).map(str::to_owned)));
+        // A chat the subscription rotated away from can still owe a delivery its status or reply.
+        for id in hook.session_id.iter().chain(hook.earlier_sessions.iter()) {
+            recover_chat(shared, &hook, id, hook.session_id.as_deref() == Some(id)).await?;
         }
-        if pending.is_empty() { continue; }
-        let Ok(session) = shared.session(id).await else { continue; };
-        for id in pending {
-            let submission = format!("webhook:{}:{}", hook.name, id);
-            if shared.submission_receipt(&session, &submission).is_some() {
-                watch(shared, session.clone(), hook.name.clone(), hook.secret.clone(), id,
-                    hook.deliver.strip_prefix("channel:").map(str::to_owned)).await;
-            }
+    }
+    Ok(())
+}
+
+async fn recover_chat(shared: &Arc<Shared>, hook: &hermes_library::webhooks::Webhook, id: &str, current: bool) -> anyhow::Result<()> {
+    // A delivery from before bindings were kept went to the current chat.
+    let sent_here = |delivery: &str| hook.bindings.iter().find(|binding| binding.delivery == delivery)
+        .map_or(current, |binding| binding.chat == id);
+    let mut pending: std::collections::BTreeSet<_> = hook.deliveries.iter().filter_map(|delivery| {
+        let id = delivery.id.clone()?;
+        (!delivery.status.starts_with("ran (") && sent_here(&id)).then_some(id)
+    }).collect();
+    // The display log keeps only the newest deliveries; the chat's own admissions name every
+    // one still outstanding, so an older queued turn still gets its reply delivered.
+    if let Ok(directory) = shared.library.session_dir(id)
+        && let (_, Some(authority)) = hermes_engine::read_conversation(&directory)?
+    {
+        let authority: super::Authority = serde_json::from_value(authority)?;
+        let prefix = format!("webhook:{}:", hook.name);
+        pending.extend(authority.receipts.iter().filter(|receipt| receipt.status != "terminal")
+            .filter_map(|receipt| receipt.input_id.as_deref()?.strip_prefix(&prefix).map(str::to_owned)));
+    }
+    if pending.is_empty() { return Ok(()); }
+    let Ok(session) = shared.session(id).await else { return Ok(()); };
+    for id in pending {
+        let submission = format!("webhook:{}:{}", hook.name, id);
+        if shared.submission_receipt(&session, &submission).is_some() {
+            watch(shared, session.clone(), hook.name.clone(), hook.secret.clone(), id,
+                hook.deliver.strip_prefix("channel:").map(str::to_owned)).await;
         }
     }
     Ok(())
@@ -199,6 +246,76 @@ async fn watch(shared: &Arc<Shared>, session: Arc<super::LiveSession>, name: Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_archived_webhook_chat_gets_a_successor_and_keeps_its_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let library = gateway.shared.library.clone();
+        let hook = library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), ..Default::default() }).unwrap();
+        let deliver = |id: &'static str| {
+            let shared = gateway.shared.clone();
+            let (name, secret) = (hook.name.clone(), hook.secret.clone());
+            async move {
+                let body = Bytes::from(format!("{{\"n\":\"{id}\"}}"));
+                let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+                let tag: String = ring::hmac::sign(&key, &body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                let mut headers = HeaderMap::new();
+                headers.insert("x-hub-signature-256", format!("sha256={tag}").parse().unwrap());
+                headers.insert("x-hermes-delivery-id", id.parse().unwrap());
+                receive(State(shared), Path(name), headers, body).await.status()
+            }
+        };
+        let chat = |library: &hermes_library::Library| library.webhooks().unwrap()[0].session_id.clone().unwrap();
+        assert_eq!(deliver("first").await, StatusCode::ACCEPTED);
+        let archived = chat(&library);
+        library.set_archived(&archived, true).unwrap();
+        assert_eq!(deliver("first").await, StatusCode::ACCEPTED, "a retry of an admitted delivery");
+        assert_eq!(chat(&library), archived, "stays in the chat that admitted it");
+        assert_eq!(deliver("second").await, StatusCode::ACCEPTED);
+        let successor = chat(&library);
+        assert_ne!(successor, archived, "a new delivery starts a chat you can see");
+        assert!(!library.session(&successor).unwrap().archived);
+        // After the rotation, a late retry of the first delivery still finds its admission.
+        assert_eq!(deliver("first").await, StatusCode::ACCEPTED, "a late retry");
+        assert_eq!(chat(&library), successor, "a retry never moves the subscription back");
+        let holds = |id: &str| admitted(&library.session(id).unwrap().directory, "webhook:deploys:first");
+        assert!(holds(&archived) && !holds(&successor), "the first delivery is admitted once");
+        // A restart between a run finishing and its status being written finishes it from the
+        // chat that ran it, even after the subscription moved on.
+        until(|| library.webhooks().unwrap()[0].deliveries.iter().all(|delivery| delivery.status.starts_with("ran ("))).await;
+        gateway.shutdown().await.unwrap();
+        library.update_delivery_status("deploys", &hook.secret, "first", "received").unwrap();
+        let restarted = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), test_config())).await.unwrap();
+        let status = |library: &hermes_library::Library| library.webhooks().unwrap()[0].deliveries.iter()
+            .find(|delivery| delivery.id.as_deref() == Some("first")).unwrap().status.clone();
+        until(|| status(&library).starts_with("ran (")).await;
+        restarted.shutdown().await.unwrap();
+        // Once the chat that ran it is deleted, a retry is refused instead of running again.
+        library.delete_archived(&archived).unwrap();
+        let restarted = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), test_config())).await.unwrap();
+        let shared = restarted.shared.clone();
+        let body = Bytes::from("{\"n\":\"first\"}");
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, hook.secret.as_bytes());
+        let tag: String = ring::hmac::sign(&key, &body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-hub-signature-256", format!("sha256={tag}").parse().unwrap());
+        headers.insert("x-hermes-delivery-id", "first".parse().unwrap());
+        assert_eq!(receive(State(shared), Path(hook.name.clone()), headers, body).await.status(), StatusCode::CONFLICT);
+        assert!(!holds(&successor), "the deleted chat's delivery never runs in its successor");
+        restarted.shutdown().await.unwrap();
+    }
+
+    fn test_config() -> hermes_engine::Config {
+        hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
+    }
+
+    async fn until(ready: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !ready() { tokio::time::sleep(std::time::Duration::from_millis(25)).await; }
+        }).await.expect("condition within 30s");
+    }
 
     #[tokio::test]
     async fn an_unsigned_delivery_is_refused_without_waiting_for_chat_creation() {

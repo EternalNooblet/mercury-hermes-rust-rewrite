@@ -6,14 +6,24 @@ use iced_core::renderer::Headless;
 
 async fn shoot(app: &Hermes, renderer: &mut iced::Renderer, name: &str) { shoot_element(app.view(), app, renderer, name).await }
 async fn shoot_element(element: Element<'_, Message>, app: &Hermes, renderer: &mut iced::Renderer, name: &str) {
+    shoot_at_width(element, app, renderer, name, 1220).await;
+}
+
+async fn shoot_at_width(
+    element: Element<'_, Message>,
+    app: &Hermes,
+    renderer: &mut iced::Renderer,
+    name: &str,
+    width: u32,
+) {
     let out = PathBuf::from(std::env::var_os("HERMES_SHOTS").expect("Set HERMES_SHOTS"));
-    let size = iced::Size::new(1220.0, 800.0);
+    let size = iced::Size::new(width as f32, 800.0);
     let theme = ui::theme_for(app.dark);
     let cache = iced_runtime::user_interface::Cache::new();
     let mut tree = iced_runtime::UserInterface::build(element, size, cache, renderer);
     tree.draw(renderer, &theme, &iced_core::renderer::Style { text_color: theme.palette().text }, iced::mouse::Cursor::Unavailable);
-    let pixels = Headless::screenshot(renderer, iced::Size::new(1220, 800), 1.0, iced::Color::WHITE);
-    image::save_buffer(out.join(format!("{name}.png")), &pixels, 1220, 800, image::ColorType::Rgba8).unwrap();
+    let pixels = Headless::screenshot(renderer, iced::Size::new(width, 800), 1.0, iced::Color::WHITE);
+    image::save_buffer(out.join(format!("{name}.png")), &pixels, width, 800, image::ColorType::Rgba8).unwrap();
 }
 
 #[tokio::test]
@@ -72,6 +82,7 @@ async fn capture_screens() {
     shoot(&app, &mut renderer, "03f-capabilities-connectors").await;
     let _ = app.update(Message::Navigate(Screen::Provider));
     shoot(&app, &mut renderer, "04-settings").await;
+    shoot_at_width(app.view(), &app, &mut renderer, "04-settings-compact", 600).await;
     let _ = app.update(Message::Navigate(Screen::Chat));
     // Reasoning picker: a catalog model with an effort control shows the pill;
     // a pick is saved and survives a restart.
@@ -174,6 +185,8 @@ async fn capture_screens() {
         let _ = app.update(Message::SettingsView(view));
         shoot(&app, &mut renderer, &format!("22-dark-settings-{name}")).await;
     }
+    // The connection modes are shown on the Gateways page.
+    let _ = app.update(Message::SettingsView(settings::View::Gateways));
     let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Ssh)));
     shoot(&app, &mut renderer, "22-dark-settings-gateways-ssh").await;
     let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Remote)));
@@ -309,6 +322,110 @@ async fn capture_routines() {
 }
 
 /// The HUD band takes clicks and typing like the main window's composer.
+#[tokio::test]
+#[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
+async fn model_id_remains_usable_when_settings_shrink() {
+    use iced::{Event, Rectangle, keyboard, mouse};
+    use iced_core::widget::{
+        Id,
+        operation::{self, Focusable, Operation},
+    };
+    use iced_runtime::{UserInterface, user_interface::Cache};
+
+    #[derive(Default)]
+    struct Controls {
+        input: Option<(Rectangle, bool)>,
+        apply: Option<Rectangle>,
+    }
+
+    impl Operation for Controls {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+            if id.is_some_and(|id| *id == Id::new(models::MODEL_ID_INPUT)) {
+                self.input = Some((bounds, state.is_focused()));
+            }
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, value: &str) {
+            if value == "Use ID" {
+                self.apply = Some(bounds);
+            }
+        }
+    }
+
+    let (mut app, _) = Hermes::new();
+    app.onboarding.open = false;
+    app.screen = Screen::Provider;
+    app.config.model = "original-model".into();
+    let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)
+        .await
+        .unwrap();
+    let mut ui = UserInterface::build(
+        app.view(),
+        iced::Size::new(900.0, 620.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let id = Id::new(models::MODEL_ID_INPUT);
+    ui.operate(&renderer, &mut operation::focusable::focus(id.clone()));
+    ui.operate(&renderer, &mut operation::text_input::select_all(id));
+
+    ui = ui.relayout(iced::Size::new(600.0, 620.0), &mut renderer);
+    let mut clipboard = iced_core::clipboard::Null;
+    let mut messages = Vec::new();
+    let key = keyboard::Key::Character("x".into());
+    let _ = ui.update(
+        &[Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        })],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(
+        matches!(messages.as_slice(), [Message::Model(model)] if model == "x"),
+        "typing after resize replaces the selection",
+    );
+
+    let minimum = iced::Size::new(400.0 / 1.25, 620.0 / 1.25);
+    ui = ui.relayout(minimum, &mut renderer);
+    let mut controls = Controls::default();
+    ui.operate(&renderer, &mut controls);
+    let (input, focused) = controls.input.expect("Model ID input");
+    let apply = controls.apply.expect("Use ID label");
+    assert!(focused);
+    assert!(input.width >= 140.0 && input.x + input.width <= minimum.width, "{input:?}");
+    assert!(apply.width >= 20.0 && apply.x + apply.width <= minimum.width, "{apply:?}");
+
+    messages.clear();
+    let _ = ui.update(
+        &[
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(apply.center()),
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Models(models::Action::ApplyProvider(false))]
+    ));
+}
+
 #[tokio::test]
 #[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
 async fn hud_band_takes_clicks_and_typing() {

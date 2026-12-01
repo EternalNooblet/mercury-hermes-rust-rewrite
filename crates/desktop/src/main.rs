@@ -221,7 +221,7 @@ enum Message {
     Scrolled(bool), JumpToLatest,
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
     SystemTheme(iced::theme::Mode), ToggleSidebar, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
-    SettingsView(settings::View),
+    SettingsView(settings::View), ToggleSettingsNavigation,
     SettingsSearch(String), ProfileSetting(profile_settings::Action), Checkpoint(checkpoint_ui::Action),
     Terminal(terminal::Action), OpenAgentTerminal(String), Artifacts(artifacts::Message), Scheduled(scheduled::Action), Messaging(messaging::Message), LocalGateway(local_gateway::Action), Backup(backup::Action),
     Attachment(attachments::Action),
@@ -268,6 +268,7 @@ impl fmt::Debug for Message {
             Self::Scrolled(_) => "Scrolled", Self::JumpToLatest => "JumpToLatest",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::FlipPanes => "FlipPanes",
+            Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
             Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
@@ -316,7 +317,7 @@ struct Hermes {
     files: files::Files, git: git::GitPanel, imports: imports::ImportPanel, terminal: terminal::TerminalPane, artifacts: artifacts::Artifacts,
     dark: bool, sidebar_open: bool, flipped: bool, right_pane: Option<RightPane>, layout_menu: bool, attach_menu: bool,
     capabilities:capabilities::State, billing:billing::State, notifications:notifications::State, profile_settings:profile_settings::State, settings_view: settings::View,
-    settings_query: String, fresh_draft: bool,
+    settings_query: String, settings_navigation_open: bool, fresh_draft: bool,
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
@@ -367,7 +368,7 @@ impl Hermes {
             files: files::Files::new(), git: git::GitPanel::new(PathBuf::new()), imports: imports::ImportPanel::default(), terminal: terminal::TerminalPane::new(), artifacts: artifacts::Artifacts::default(),
             dark: false, sidebar_open: true, flipped: false, right_pane: None, layout_menu: false, attach_menu: false,
             capabilities:capabilities::State::default(), billing:billing::State::default(), notifications:notifications::State::default(), profile_settings:profile_settings::State::default(), settings_view: settings::View::default(),
-            settings_query: String::new(), fresh_draft: false,
+            settings_query: String::new(), settings_navigation_open: false, fresh_draft: false,
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
@@ -831,6 +832,7 @@ impl Hermes {
         if status == iced::event::Status::Ignored && let keyboard::Event::KeyPressed { key, modifiers, .. } = event {
             if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                 if self.running { return self.update(Message::Stop); }
+                self.settings_navigation_open = false;
                 self.screen = Screen::Chat; self.layout_menu = false; self.attach_menu = false;
             }
             if modifiers.command() && modifiers.shift() && matches!(key.as_ref(), keyboard::Key::Character("k" | "K")) { return self.update(Message::QueueResume); }
@@ -1068,6 +1070,7 @@ impl Hermes {
             }
             Message::Navigate(screen) => {
                 self.shortcuts.cancel_capture();
+                self.settings_navigation_open = false;
                 if screen==Screen::Provider { self.portal_connected=portal::is_available(); }
                 self.rename = None; self.attach_menu = false; self.layout_menu = false;
                 if screen == Screen::Webhooks { let _ = webhooks::update(self, webhooks::Action::Refresh); }
@@ -1545,6 +1548,7 @@ impl Hermes {
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) => {
                 self.shortcuts.cancel_capture();
+                self.settings_navigation_open = false;
                 if view==settings::View::Vault { self.profile_settings.feedback=None; self.settings_view=view; self.screen=Screen::Provider; return vault::update(self,vault::Message::Refresh); }
                 if view==settings::View::Sessions && let Some(lib)=&self.library {self.profile_settings.archived(lib);}
                 self.profile_settings.feedback=None; self.settings_view = view; self.screen = Screen::Provider;
@@ -1553,6 +1557,10 @@ impl Hermes {
                 if view==settings::View::Memory{return profile_settings::load_memory_providers(self);}
                 if view==settings::View::Models && self.models.catalog.is_empty() && !self.models.loading && self.ready() {return self.update(Message::Models(models::Action::Refresh));} }
             Message::SettingsSearch(query) => self.settings_query = query,
+            Message::ToggleSettingsNavigation => {
+                self.shortcuts.cancel_capture();
+                self.settings_navigation_open = !self.settings_navigation_open;
+            }
             Message::Statusbar(statusbar::Action::Memory(None)) if self.statusbar.shows("system-resources") => {
                 return Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_memory).await.ok().flatten() },
                     |sample| Message::Statusbar(sample.map_or(statusbar::Action::Tick, |s| statusbar::Action::Memory(Some(s)))));

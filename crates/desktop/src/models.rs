@@ -7,8 +7,8 @@ use hermes_engine::{
     portal,
 };
 use iced::{
-    Alignment, Border, Element, Fill, Font, Task,
-    widget::{Space, button, column, container, row, scrollable, text_input},
+    Alignment, Border, Element, Fill, Font, Length, Task,
+    widget::{Space, button, column, container, responsive, row, scrollable, text_input},
 };
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf};
@@ -16,6 +16,7 @@ use std::{io::Write, path::PathBuf};
 #[derive(Clone)]
 pub(super) enum Action {
     Open,
+    CapturedFocus(&'static str, bool),
     Close,
     Query(String),
     Refresh,
@@ -339,19 +340,21 @@ impl Hermes {
             Action::Open => {
                 self.models.picker = true;
                 self.models.query.clear();
-                self.models.return_focus = if self.screen == Screen::Chat || self.hud.on {
-                    Some(super::COMPOSER_ID)
-                } else if self.screen == Screen::Provider && self.settings_view == settings::View::Models {
-                    Some(SETTINGS_MODEL_INPUT)
-                } else {
-                    None
-                };
-                let focus = iced::widget::operation::focus(SEARCH_INPUT);
+                self.models.return_focus = None;
+                let probe = Task::batch(FOCUS_TARGETS.into_iter().map(|id| {
+                    iced::widget::operation::is_focused(id)
+                        .map(move |focused| Message::Models(Action::CapturedFocus(id, focused)))
+                }));
+                let capture_then_focus = probe.chain(iced::widget::operation::focus(SEARCH_INPUT));
                 if self.models.catalog.is_empty() {
-                    return Task::batch([self.discover_models(), focus]);
+                    return Task::batch([self.discover_models(), capture_then_focus]);
                 }
-                return focus;
+                return capture_then_focus;
             }
+            Action::CapturedFocus(id, true) if self.models.picker => {
+                self.models.return_focus = Some(id);
+            }
+            Action::CapturedFocus(_, _) => {}
             Action::Close => return self.close_model_picker(),
             Action::Query(value) => self.models.query = value,
             Action::Refresh => return self.discover_models(),
@@ -713,70 +716,113 @@ pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
         .into()
 }
 
-pub(super) fn model_rows(app: &Hermes) -> Element<'_, Message> {
+pub(super) const MODEL_ID_INPUT: &str = "settings-model-id";
+
+pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
-    let provider = row![
-        text("Provider").size(13),
-        Space::new().width(Fill),
-        button(row![text(provider_label(app)).size(13).width(Fill), ui::icon("chevron-right", 11, p.muted)].align_y(Alignment::Center))
-            .on_press(Message::SettingsView(settings::View::Accounts))
-            .padding([7, 10])
-            .width(288)
-            .style(move |_, status| button::Style { background: Some(iced::Color { a: if status == button::Status::Hovered { 0.07 } else { 0.04 }, ..p.foreground }.into()),
-                text_color: p.foreground, border: iced::Border { color: iced::Color { a: 0.1, ..p.foreground }, width: 1.0, radius: 3.0.into() }, ..Default::default() })
-    ]
-    .align_y(Alignment::Center);
-    // Open the searchable model picker so large provider catalogs can be filtered.
-    let model_label = if app.models.loading && app.models.catalog.is_empty() {
-        "Loading models…".to_owned()
-    } else {
-        app.models.model_label(&app.config).to_owned()
-    };
-    let picker = button(
-        row![text(model_label).size(13).width(Fill), ui::icon("chevron-down", 11, p.muted)]
+    let fields = responsive(move |size| {
+        let stacked = compact || size.width < 460.0;
+        let control_width = if stacked { Fill } else { Length::Fixed(288.0) };
+        let field = |label: &'static str, control: Element<'a, Message>| -> Element<'a, Message> {
+            let label = text(label).size(13).width(Fill);
+            if stacked {
+                column![label, control].spacing(6).into()
+            } else {
+                row![label, control].align_y(Alignment::Center).into()
+            }
+        };
+        let provider = button(
+            row![
+                text(provider_label(app)).size(13).width(Fill),
+                ui::icon("chevron-right", 11, p.muted),
+            ]
             .align_y(Alignment::Center),
-    )
-    .on_press_maybe((!app.running).then_some(Message::Models(Action::Open)))
-    .padding([7, 10])
-    .width(288)
-    .style(move |_, status| button::Style {
-        background: Some(
-            iced::Color {
+        )
+        .on_press(Message::SettingsView(settings::View::Accounts))
+        .padding([7, 10])
+        .width(control_width)
+        .style(move |_, status| button::Style {
+            background: Some(iced::Color {
                 a: if status == button::Status::Hovered { 0.07 } else { 0.04 },
                 ..p.foreground
-            }
-            .into(),
-        ),
-        text_color: p.foreground,
-        border: iced::Border {
-            color: iced::Color { a: 0.1, ..p.foreground },
-            width: 1.0,
-            radius: 3.0.into(),
-        },
-        ..Default::default()
-    });
-    let model = row![text("Model").size(13), Space::new().width(Fill), picker].align_y(Alignment::Center);
-    let manual = text_input("Custom model ID", &app.config.model)
-        .id(SETTINGS_MODEL_INPUT)
-        .on_input_maybe((!app.running).then_some(Message::Model))
-        .size(12)
-        .padding(8);
-    let mut content = column![
-        provider,
-        model,
-        Space::new().height(8),
-        manual,
-        row![
-            Space::new().width(Fill),
-            button(text("Apply").size(12))
-                .on_press_maybe(
-                    (!app.running).then_some(Message::Models(Action::ApplyProvider(false)))
-                )
-                .padding([7, 14])
+            }.into()),
+            text_color: p.foreground,
+            border: Border {
+                color: iced::Color { a: 0.1, ..p.foreground },
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        });
+        // Open the searchable model picker so large provider catalogs can be filtered.
+        let model_label = if app.models.loading && app.models.catalog.is_empty() {
+            "Loading models…".to_owned()
+        } else {
+            app.models.model_label(&app.config).to_owned()
+        };
+        let picker: Element<'_, Message> = button(
+            row![
+                text(model_label).size(13).width(Fill),
+                ui::icon("chevron-down", 11, p.muted),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .on_press_maybe((!app.running).then_some(Message::Models(Action::Open)))
+        .padding([7, 10])
+        .width(control_width)
+        .style(move |_, status| button::Style {
+            background: Some(iced::Color {
+                a: if status == button::Status::Hovered { 0.07 } else { 0.04 },
+                ..p.foreground
+            }.into()),
+            text_color: p.foreground,
+            border: Border {
+                color: iced::Color { a: 0.1, ..p.foreground },
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        })
+        .into();
+        let label = column![
+            text("Model ID").size(13),
+            text("The exact ID sent to the provider.").size(11).color(p.muted),
         ]
-        .spacing(6)
-    ]
-    .spacing(8);
+        .spacing(2)
+        .width(Fill);
+        let input = text_input("Custom model ID", &app.config.model)
+            .id(MODEL_ID_INPUT)
+            .on_input_maybe((!app.running).then_some(Message::Model))
+            .size(12)
+            .padding([7, 10])
+            .width(Fill);
+        let apply = container(
+            button(text("Use ID").size(12))
+                .on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false))))
+                .padding([7, 12]),
+        )
+        .width(if stacked { Fill } else { Length::Shrink })
+        .align_x(iced::alignment::Horizontal::Right);
+        // Row and Column diff the same child positions, keeping the input's state on resize.
+        let manual: Element<'_, Message> = if stacked {
+            column![label, column![input, apply].spacing(6)]
+                .spacing(6)
+                .into()
+        } else {
+            row![
+                label,
+                row![input, apply].spacing(6).align_y(Alignment::Center).width(control_width),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        column![field("Provider", provider.into()), field("Model", picker), manual]
+            .spacing(8)
+            .into()
+    })
+    .height(Length::Shrink);
+    let mut content = column![fields].spacing(8);
     if let Some(model) = app.models.current_model(&app.config) {
         if let Some(limit) = model.context_length {
             content = content.push(
@@ -1000,7 +1046,12 @@ fn medium() -> Font {
 }
 
 const SEARCH_INPUT: &str = "models-search";
-const SETTINGS_MODEL_INPUT: &str = "settings-model-input";
+const FOCUS_TARGETS: [&str; 4] = [
+    super::COMPOSER_ID,
+    "hermes-session-search",
+    MODEL_ID_INPUT,
+    "hermes-terminal-surface",
+];
 
 #[cfg(test)]
 mod tests {

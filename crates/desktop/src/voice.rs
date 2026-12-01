@@ -47,7 +47,9 @@ impl std::fmt::Debug for Action {
 }
 #[derive(Debug, Clone)]
 pub(super) enum Signal {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SpeechPermission(bool),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MicrophonePermission(bool),
     Transcript(String, bool),
     Failure(String),
