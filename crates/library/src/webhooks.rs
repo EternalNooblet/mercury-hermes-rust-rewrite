@@ -14,6 +14,14 @@ pub struct Delivery {
     pub id: Option<String>,
 }
 
+/// The chat a delivery was sent to.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Binding { pub delivery: String, pub chat: String }
+
+/// Bindings kept per subscription, newest first: far more than the display log, so a sender's
+/// late redelivery still finds its chat.
+const MAX_BINDINGS: usize = 500;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Webhook {
     pub name: String,
@@ -32,6 +40,9 @@ pub struct Webhook {
     /// Chats this subscription ran in before `session_id`. A late retry is found in the
     /// one that admitted it, so rotating the chat never runs a delivery twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub earlier_sessions: Vec<String>,
+    /// Which chat each recent delivery went to. A retry goes back there, and a retry whose
+    /// chat was deleted is refused instead of running again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub bindings: Vec<Binding>,
     #[serde(default)] pub deliveries: Vec<Delivery>,
 }
 fn log() -> String { "log".into() }
@@ -87,7 +98,8 @@ impl Library {
         ensure!(list.len() < before, "No such webhook");
         self.save_webhooks(&list)
     }
-    /// Remember a delivery (newest first, 20 kept) and the chat its runs go to.
+    /// Remember a delivery (newest first, 20 kept). A chat binds the delivery to it, and makes it
+    /// the subscription's chat.
     pub fn record_delivery(&self, name: &str, delivery: Delivery, session_id: Option<String>) -> Result<()> {
         self.record_delivery_inner(name, None, delivery, session_id)
     }
@@ -100,6 +112,12 @@ impl Library {
         let mut list = self.webhooks()?;
         let hook = list.iter_mut().find(|w| w.name == name).context("No such webhook")?;
         if let Some(secret) = expected_secret { ensure!(hook.enabled && hook.secret == secret, "Webhook changed while processing delivery"); }
+        if let (Some(chat), Some(id)) = (&session_id, &delivery.id)
+            && !hook.bindings.iter().any(|binding| &binding.delivery == id)
+        {
+            hook.bindings.insert(0, Binding { delivery: id.clone(), chat: chat.clone() });
+            hook.bindings.truncate(MAX_BINDINGS);
+        }
         if !delivery.id.as_ref().is_some_and(|id| hook.deliveries.iter().any(|item| item.id.as_ref() == Some(id))) {
             hook.deliveries.insert(0, delivery);
         }
