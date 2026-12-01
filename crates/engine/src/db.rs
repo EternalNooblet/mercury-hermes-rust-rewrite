@@ -116,7 +116,12 @@ fn connect(path: &Path) -> Result<Connection> {
     // Most connections last for one small change. Moving the log into the database at each close
     // would flush the disk several more times; SQLite does it when the log has grown.
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    if version(&db)? != SCHEMA_VERSION {
+    // A database from a newer version is refused before anything is written to it.
+    let found = version(&db)?;
+    ensure!(found <= SCHEMA_VERSION, "The chat database was made by a newer version of Hermes (format {found})");
+    // A copy made with VACUUM INTO, such as a restored profile's, starts in the rollback journal.
+    let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if found != SCHEMA_VERSION || !journal.eq_ignore_ascii_case("wal") {
         // One process sets the database up while others wait.
         let setup = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(path.with_extension("db.setup")).context("Could not set up the chat database")?;
@@ -355,5 +360,29 @@ mod tests {
         assert_eq!(place(Path::new("/p/sessions/chat-1")), ("/p".into(), "sessions/chat-1".into()));
         assert_eq!(place(Path::new("/p/subagents/a")), ("/p".into(), "subagents/a".into()));
         assert_eq!(place(Path::new("/p")), ("/p".into(), ".".into()));
+    }
+
+    #[test]
+    fn a_database_from_a_newer_version_is_refused_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=99;").unwrap();
+        drop(db);
+        let before = fs::read(&path).unwrap();
+        let error = open(dir.path()).err().unwrap().to_string();
+        assert!(error.contains("newer version"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!path.with_extension("db.setup").exists());
+    }
+
+    #[test]
+    fn a_copied_database_is_put_back_in_wal_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()).unwrap());
+        // A VACUUM INTO copy, as a profile export makes, starts in the rollback journal.
+        Connection::open(dir.path().join(FILE)).unwrap().execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+        let journal: String = open(dir.path()).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
+        assert_eq!(journal, "wal");
     }
 }

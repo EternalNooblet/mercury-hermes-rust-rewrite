@@ -576,16 +576,18 @@ impl Library {
         Ok(group)
     }
     pub fn delete_group(&self, id: &str) -> Result<()> {
-        let lock = self.lock_groups()?;
+        // The chat is released before the group is removed: stopped in between, the group is still
+        // listed and deleting it again finishes, rather than its chat being left owned by nothing.
+        let _lock = self.lock_groups()?;
         let mut all = self.groups()?;
         all.retain(|g| g.id != id);
-        atomic_json(&self.groups_path(), &Groups { groups: all })?;
-        drop(lock);
-        let owner = format!("group:{id}");
-        self.with_catalog(true, |catalog| { for r in catalog.sessions.iter_mut().filter(|r| r.bot.as_deref() == Some(owner.as_str())) { r.archived = true; r.bot = None; } Ok(()) })
+        self.with_catalog(true, |catalog| { release_group_chats(catalog, &all); Ok(()) })?;
+        atomic_json(&self.groups_path(), &Groups { groups: all })
     }
     /// The group's one chat, resolved by owner every time (created when missing).
     pub fn group_chat(&self, id: &str) -> Result<SessionSummary> {
+        // Held while the chat is found or made, so a deletion cannot remove the group in between.
+        let _lock = self.lock_groups()?;
         let group = self.groups()?.into_iter().find(|g| g.id == id).context("This group chat no longer exists")?;
         let owner = format!("group:{id}");
         self.with_catalog(true, |catalog| {
@@ -601,6 +603,15 @@ impl Library {
             catalog.sessions.push(record);
             Ok(summary)
         })
+    }
+}
+
+/// Archive and release every chat whose group is not in `groups`, so it shows in the chat list.
+pub(crate) fn release_group_chats(catalog: &mut Catalog, groups: &[Group]) {
+    let orphaned = |owner: &str| owner.strip_prefix("group:").is_some_and(|id| !groups.iter().any(|group| group.id == id));
+    for record in catalog.sessions.iter_mut().filter(|record| record.bot.as_deref().is_some_and(orphaned)) {
+        record.archived = true;
+        record.bot = None;
     }
 }
 

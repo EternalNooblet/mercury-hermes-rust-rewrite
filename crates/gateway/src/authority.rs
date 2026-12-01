@@ -92,6 +92,10 @@ pub(super) struct Authority {
     imported_queue: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     staged: BTreeMap<String,Attachment>,
+    /// When each turn of a restored chat was sent, by turn index. A restore keeps no receipts, which
+    /// belong to the gateway that admitted the work.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) restored_times: BTreeMap<usize, i64>,
 }
 
 impl Default for Authority {
@@ -103,6 +107,7 @@ impl Default for Authority {
             source_rewinds: Vec::new(),
             imported_queue: false,
             staged: BTreeMap::new(),
+            restored_times: BTreeMap::new(),
         }
     }
 }
@@ -766,28 +771,36 @@ impl Shared {
 
     pub(super) async fn recover_queued(self: &Arc<Self>) -> Result<()> {
         for summary in self.library.authority_sessions()? {
-            let settings = Settings::read(&summary.directory)?;
-            if settings.channel_route.is_some() || settings.is_telegram_session() {
-                continue;
+            // A chat that cannot be read keeps its queue until it is repaired; the others still run.
+            if let Err(error) = self.recover_session_queue(&summary).await {
+                eprintln!("Skipped the queue of conversation {}: {error:#}", summary.id);
             }
-            // Only acquire the session lock for work owned by this gateway.
-            let (_, authority) = hermes_engine::read_conversation(&summary.directory)?;
-            let authority: Option<Authority> = authority.map(serde_json::from_value).transpose()?;
-            if !authority.is_some_and(|a| {
-                a.receipts
-                    .iter()
-                    .find(|r| r.status != "terminal")
-                    .is_some_and(|r| r.status == "queued")
-            }) {
-                continue;
-            }
-            let session = self
-                .session(&summary.id)
-                .await
-                .map_err(|e| anyhow::anyhow!(e.message))?;
-            if let Some(first) = self.claim_next(&session)? {
-                self.spawn_worker(session, first).await;
-            }
+        }
+        Ok(())
+    }
+
+    async fn recover_session_queue(self: &Arc<Self>, summary: &hermes_library::SessionSummary) -> Result<()> {
+        let settings = Settings::read(&summary.directory)?;
+        if settings.channel_route.is_some() || settings.is_telegram_session() {
+            return Ok(());
+        }
+        // Only acquire the session lock for work owned by this gateway.
+        let (_, authority) = hermes_engine::read_conversation(&summary.directory)?;
+        let authority: Option<Authority> = authority.map(serde_json::from_value).transpose()?;
+        if !authority.is_some_and(|a| {
+            a.receipts
+                .iter()
+                .find(|r| r.status != "terminal")
+                .is_some_and(|r| r.status == "queued")
+        }) {
+            return Ok(());
+        }
+        let session = self
+            .session(&summary.id)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        if let Some(first) = self.claim_next(&session)? {
+            self.spawn_worker(session, first).await;
         }
         Ok(())
     }

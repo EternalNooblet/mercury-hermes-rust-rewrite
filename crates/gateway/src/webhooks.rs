@@ -175,7 +175,10 @@ pub(super) async fn recover(shared: &Arc<Shared>) -> anyhow::Result<()> {
     for hook in shared.library.webhooks()? {
         // A chat the subscription rotated away from can still owe a delivery its status or reply.
         for id in hook.session_id.iter().chain(hook.earlier_sessions.iter()) {
-            recover_chat(shared, &hook, id, hook.session_id.as_deref() == Some(id)).await?;
+            // One chat that cannot be read must not stop the gateway from starting.
+            if let Err(error) = recover_chat(shared, &hook, id, hook.session_id.as_deref() == Some(id)).await {
+                eprintln!("Skipped webhook deliveries of conversation {id}: {error:#}");
+            }
         }
     }
     Ok(())

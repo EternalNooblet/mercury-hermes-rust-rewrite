@@ -230,9 +230,17 @@ impl Library {
         // Chats made by a restore that then fails are removed again, so none is left unlisted.
         let mut created = Vec::new();
         let restored = self.with_catalog(true, |catalog| {
+            // A retry of a restore whose chats were already added (say, its completion marker could
+            // not be written) adds no second copy: each restored chat names its archive and original.
+            let done: HashSet<String> = catalog.sessions.iter()
+                .filter_map(|record| fs::read(self.root.join("sessions").join(&record.id).join("backup-source.json")).ok())
+                .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .filter(|source| source["archive_sha256"] == plan.digest.as_str())
+                .filter_map(|source| source["original_session_id"].as_str().map(str::to_owned))
+                .collect();
             let mut imported = 0;
             let mut pins = HashMap::new();
-            for saved in &plan.archive.sessions {
+            for saved in plan.archive.sessions.iter().filter(|saved| !done.contains(&saved.record.id)) {
                 let mut record = saved.record.clone();
                 let original_id = record.id.clone();
                 record.id = new_id("chat");
@@ -251,7 +259,26 @@ impl Library {
                         // Admission receipts belong to the gateway that accepted the work. Kept,
                         // a queued one would make this gateway run the prompt at its next start.
                         let mut saved: serde_json::Value = serde_json::from_slice(&decode(blob)?)?;
-                        if let Some(record) = saved.as_object_mut() { record.remove("authority"); }
+                        let authority = saved.as_object_mut().and_then(|record| record.remove("authority"));
+                        let receipts = authority.as_ref().and_then(|authority| authority["receipts"].as_array()).cloned().unwrap_or_default();
+                        // Work the old gateway had accepted but not finished is kept as an inert
+                        // recovery copy, as the older queued-prompts.json is.
+                        let waiting: Vec<_> = receipts.iter().filter(|receipt| receipt["status"] != "terminal")
+                            .map(|receipt| serde_json::json!({"text":receipt["text"],"attachments":receipt["attachments"],
+                                "model":receipt["model"],"admitted_ns":receipt["admitted_ns"]}))
+                            .collect();
+                        if !waiting.is_empty() {
+                            let queue = recovery.join("sessions").join(&record.id);
+                            private_directory(&queue)?;
+                            atomic_json(&queue.join("queued-receipts.json"), &waiting)?;
+                        }
+                        // When each turn was sent is all that is kept of the receipts.
+                        let times: serde_json::Map<_, _> = receipts.iter()
+                            .filter_map(|receipt| Some((receipt["turn_index"].as_u64()?.to_string(), receipt["admitted_ns"].as_i64().filter(|ns| *ns > 0)?.into())))
+                            .collect();
+                        if !times.is_empty() && let Some(record) = saved.as_object_mut() {
+                            record.insert("authority".into(), serde_json::json!({"version":1,"generation":0,"receipts":[],"restored_times":times}));
+                        }
                         hermes_engine::restore_conversation(&directory, saved)?;
                     } else {
                         write_blob(&directory, blob, &blob.path)?;
@@ -433,7 +460,7 @@ fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
     let mut projects = HashSet::new();
     for project in &archive.projects {
         ensure!(
-            safe_id(&project.id) && projects.insert(&project.id) && project.path.is_absolute(),
+            safe_id(&project.id) && projects.insert(&project.id) && portable_absolute(&project.path),
             "Invalid backup project metadata"
         );
     }
@@ -493,11 +520,24 @@ fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
                 == Some(1),
             "Unsupported backup transcript version"
         );
+        // Unsent work restored as a recovery copy must find its files too.
+        let waiting: Vec<hermes_engine::Attachment> = transcript["authority"]["receipts"].as_array().into_iter().flatten()
+            .filter(|receipt| receipt["status"] != "terminal")
+            .filter(|receipt| !receipt["attachments"].is_null())
+            .map(|receipt| serde_json::from_value::<Vec<hermes_engine::Attachment>>(receipt["attachments"].clone()))
+            .collect::<serde_json::Result<Vec<_>>>().context("Invalid queued attachment in backup")?
+            .into_iter().flatten().collect();
         let history: History =
             serde_json::from_value(transcript).context("Invalid native transcript in backup")?;
-        for turn in &history.turns {
-            hermes_engine::Attachment::validate_set(&turn.attachments)?;
-            for attachment in &turn.attachments {
+        let draft: Vec<hermes_engine::Attachment> = match files.get("draft-attachments.json") {
+            Some(bytes) => serde_json::from_slice(bytes).context("Invalid draft attachments in backup")?,
+            None => Vec::new(),
+        };
+        let referenced = history.turns.iter().map(|turn| turn.attachments.as_slice())
+            .chain([draft.as_slice(), waiting.as_slice()]);
+        for attachments in referenced {
+            hermes_engine::Attachment::validate_set(attachments)?;
+            for attachment in attachments {
                 let value = serde_json::to_value(attachment)?;
                 let key = value
                     .get("digest")
@@ -549,6 +589,14 @@ fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
         files: file_count,
         content_bytes: total,
     })
+}
+/// An absolute path on any system: a backup made on Windows names `C:\…` projects, and their
+/// paths are only kept as recovery metadata.
+fn portable_absolute(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let drive = text.as_bytes();
+    path.is_absolute() || text.starts_with('/') || text.starts_with("\\\\")
+        || (drive.len() >= 3 && drive[0].is_ascii_alphabetic() && drive[1] == b':' && matches!(drive[2], b'\\' | b'/'))
 }
 fn private_directory(path: &Path) -> Result<()> {
     if path.exists() {
@@ -672,5 +720,90 @@ mod tests {
         assert!(target.list_sessions(&SessionQuery::default()).unwrap().is_empty());
         let sessions = dir.path().join("target/sessions");
         assert!(fs::read_dir(&sessions).map_or(true, |mut entries| entries.next().is_none()), "no chat folder is left");
+    }
+
+    fn queued_chat(library: &Library) -> SessionSummary {
+        let chat = library.create_session(None, Some("Queued")).unwrap();
+        let file = hermes_engine::Attachment::capture_bytes(&chat.directory, "plan.txt".into(), b"the plan").unwrap();
+        let receipt = |id: &str, status: &str, turn: Option<usize>, ns: i64| serde_json::json!({"id":id,"input_id":id,"text":format!("{id} prompt"),
+            "attachments":[file],"model":"test","options":{},"sequence":1,"generation":0,"status":status,"outcome":null,"result":null,
+            "turn_index":turn,"admitted_ns":ns});
+        let mut history = History::default();
+        history.turns.push(hermes_engine::Turn { prompt: "sent".into(), context: String::new(), attachments: vec![], model: "test".into(),
+            entries: vec![], status: hermes_engine::Status::Complete });
+        let mut saved = serde_json::to_value(&history).unwrap();
+        saved["authority"] = serde_json::json!({"version":1,"generation":0,"receipts":[
+            receipt("sent", "terminal", Some(0), 1_700_000_000_000_000_000), receipt("waiting", "queued", None, 1_700_000_100_000_000_000)]});
+        hermes_engine::restore_conversation(&chat.directory, saved).unwrap();
+        chat
+    }
+
+    #[test]
+    fn a_restore_keeps_waiting_work_and_send_times_without_running_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        queued_chat(&source);
+        let archive = dir.path().join("backup.json");
+        source.export_native_backup(&archive).unwrap();
+        let target = Library::open(dir.path().join("target")).unwrap();
+        let report = target.import_native_backup(&inspect_native_backup(&archive).unwrap()).unwrap();
+        let chat = target.sessions(None).unwrap().pop().unwrap();
+        let waiting: serde_json::Value = serde_json::from_slice(&fs::read(report.recovery_directory.join("sessions").join(&chat.id).join("queued-receipts.json")).unwrap()).unwrap();
+        assert_eq!(waiting.as_array().unwrap().len(), 1);
+        assert_eq!(waiting[0]["text"], "waiting prompt");
+        let file: hermes_engine::Attachment = serde_json::from_value(waiting[0]["attachments"][0].clone()).unwrap();
+        assert_eq!(file.data(&chat.directory).unwrap(), b"the plan", "its file is restored with the chat");
+        let (_, authority) = hermes_engine::read_conversation(&chat.directory).unwrap();
+        let authority = authority.unwrap();
+        assert_eq!(authority["receipts"], serde_json::json!([]), "nothing is admitted to this gateway");
+        assert_eq!(authority["restored_times"], serde_json::json!({"0":1_700_000_000_000_000_000_i64}));
+    }
+
+    #[test]
+    fn a_retried_restore_adds_each_chat_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        source.create_session(None, Some("Once")).unwrap();
+        let archive = dir.path().join("backup.json");
+        source.export_native_backup(&archive).unwrap();
+        let plan = inspect_native_backup(&archive).unwrap();
+        let target = Library::open(dir.path().join("target")).unwrap();
+        assert_eq!(target.import_native_backup(&plan).unwrap().sessions, 1);
+        // As if the first restore's completion marker could not be written and it was tried again.
+        assert_eq!(target.import_native_backup(&plan).unwrap().sessions, 0);
+        assert_eq!(target.sessions(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn inspection_checks_draft_files_and_accepts_another_systems_project_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("data")).unwrap();
+        let project = library.add_project(dir.path()).unwrap();
+        let chat = library.create_session(Some(&project.id), Some("Portable")).unwrap();
+        let archive = dir.path().join("native.json");
+        library.export_native_backup(&archive).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+        value["projects"][0]["path"] = serde_json::json!(r"C:\Users\Example\Project");
+        fs::write(&archive, serde_json::to_vec(&value).unwrap()).unwrap();
+        inspect_native_backup(&archive).unwrap();
+        let file = hermes_engine::Attachment::capture_bytes(&chat.directory, "hello.txt".into(), b"hello").unwrap();
+        fs::write(chat.directory.join("draft-attachments.json"), serde_json::to_vec(&[&file]).unwrap()).unwrap();
+        fs::remove_file(file.snapshot_path(&chat.directory).unwrap()).unwrap();
+        // Export runs the same checks, so the broken backup is never written.
+        let broken = dir.path().join("broken.json");
+        let error = library.export_native_backup(&broken).unwrap_err().to_string();
+        assert!(error.contains("missing an attachment"), "{error}");
+        // One edited afterwards is refused at inspection.
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
+        value["sessions"][0]["files"].as_array_mut().unwrap().push(serde_json::json!({"path":"draft-attachments.json",
+            "bytes":0,"sha256":"","base64":""}));
+        let draft = serde_json::to_vec(&[&file]).unwrap();
+        let blob = value["sessions"][0]["files"].as_array_mut().unwrap().last_mut().unwrap();
+        blob["bytes"] = draft.len().into();
+        blob["sha256"] = sha256(&draft).into();
+        blob["base64"] = STANDARD.encode(&draft).into();
+        fs::write(&broken, serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = inspect_native_backup(&broken).err().unwrap().to_string();
+        assert!(error.contains("missing an attachment"), "{error}");
     }
 }
