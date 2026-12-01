@@ -281,6 +281,7 @@ impl Hermes {
         self.session_menu = None;
         self.rename = None;
         self.follow_stream = true;
+        self.chat_scroll = None;
         let draft =
             std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap_or_default();
         self.composer = text_editor::Content::with_text(&draft);
@@ -662,7 +663,8 @@ impl Hermes {
                 self.accept_snapshot(history);
                 let plugin= self.chat.sid.clone().map(|sid|self.dispatch_pending_plugin(&sid)).unwrap_or_else(Task::none);
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
-                followup = Task::batch([plugin, super::slash::refresh(self), reply]);
+                let scroll = if self.follow_stream { Self::schedule_chat_scroll_restore() } else { Task::none() };
+                followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll]);
                 self.approvals = snapshot["prompts"]
                     .as_array()
                     .map(|v| v.iter().collect::<Vec<_>>())

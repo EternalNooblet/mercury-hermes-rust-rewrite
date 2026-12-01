@@ -707,7 +707,7 @@ impl Hermes {
         }
         for approval in &self.approvals { messages = messages.push(self.approval_view(approval)); }
         scrollable(container(messages).width(Fill)).id(SCROLL_ID).height(Fill)
-            .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset_reversed().y < 48.0)).into()
+            .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset_reversed().y < 48.0, viewport.absolute_offset())).into()
     }
 
     fn approval_view<'a>(&self, approval: &'a Approval) -> Element<'a, Message> {
