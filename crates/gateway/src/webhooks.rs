@@ -68,9 +68,11 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
-        let _ = shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery {
+        if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery {
             at, event, status: "logged".into(), id: Some(delivery_id),
-        }, None);
+        }, None).is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         return (StatusCode::ACCEPTED, "logged").into_response();
     }
     // Serialize chat creation and its mapping. A retry after a crash can find the
@@ -199,8 +201,18 @@ async fn recover_chat(shared: &Arc<Shared>, hook: &hermes_library::webhooks::Web
     {
         let authority: super::Authority = serde_json::from_value(authority)?;
         let prefix = format!("webhook:{}:", hook.name);
-        pending.extend(authority.receipts.iter().filter(|receipt| receipt.status != "terminal")
-            .filter_map(|receipt| receipt.input_id.as_deref()?.strip_prefix(&prefix).map(str::to_owned)));
+        for receipt in &authority.receipts {
+            let Some(delivery) = receipt.input_id.as_deref().and_then(|input| input.strip_prefix(&prefix)) else { continue };
+            if receipt.status != "terminal" {
+                pending.insert(delivery.to_owned());
+            } else if receipt.outcome.as_deref() == Some("complete")
+                && let Some(route) = hook.deliver.strip_prefix("channel:")
+                && receipt.result.as_ref().and_then(|v| v["text"].as_str()).is_some_and(|text| !text.trim().is_empty())
+                && shared.messaging.notification_text(route, &("webhook", &hook.name, delivery))?.is_none()
+            {
+                pending.insert(delivery.to_owned());
+            }
+        }
     }
     if pending.is_empty() { return Ok(()); }
     let Ok(session) = shared.session(id).await else { return Ok(()); };
@@ -308,6 +320,28 @@ mod tests {
         assert_eq!(receive(State(shared), Path(hook.name.clone()), headers, body).await.status(), StatusCode::CONFLICT);
         assert!(!holds(&successor), "the deleted chat's delivery never runs in its successor");
         restarted.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_log_only_hook_requests_retry_when_its_delivery_cannot_be_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), test_config())).await.unwrap();
+        let lib = &gateway.shared.library;
+        let hook = lib.create_webhook(hermes_library::webhooks::Webhook {
+            name:"log".into(), deliver_only:true, ..Default::default()
+        }).unwrap();
+        let lock = lib.root().join(".webhooks.lock");
+        std::fs::rename(&lock, lock.with_extension("saved")).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let body = Bytes::from_static(b"{}");
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256,hook.secret.as_bytes());
+        let signature: String = ring::hmac::sign(&key,&body).as_ref().iter().map(|b|format!("{b:02x}")).collect();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-hub-signature-256",signature.parse().unwrap());
+        let response = receive(State(gateway.shared.clone()), Path(hook.name), headers, body).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(lib.webhooks().unwrap()[0].deliveries.is_empty());
+        gateway.shutdown().await.unwrap();
     }
 
     fn test_config() -> hermes_engine::Config {

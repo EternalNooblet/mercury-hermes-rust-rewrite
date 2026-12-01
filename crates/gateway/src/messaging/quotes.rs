@@ -221,13 +221,13 @@ impl Store {
         })
     }
 
-    pub(super) fn refuse_quoted_input(&self, route: &Route, event: &str) -> Result<()> {
+    pub(super) fn refuse_withdrawn_input(&self, route: &Route, event: &str, reason: &str) -> Result<()> {
         self.write(|tx| {
             tx.execute(
                 "UPDATE messaging_ingress
-                 SET stage = 'refused', disposition = ?3, reason = 'quote_authorization_changed', input = NULL
+                 SET stage = 'refused', disposition = ?3, reason = ?4, input = NULL
                  WHERE route = ?1 AND event = ?2 AND stage NOT IN ('done','refused')",
-                params![route.id, event, serde_json::to_string(&Disposition::Forbidden)?],
+                params![route.id, event, serde_json::to_string(&Disposition::Forbidden)?, reason],
             )?;
             Ok(())
         })
