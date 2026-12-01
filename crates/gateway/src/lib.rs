@@ -477,6 +477,7 @@ struct ListFilter {
     title: Option<String>,
     query: Option<String>,
     workspace: Option<PathBuf>,
+    archive: hermes_library::ArchiveFilter,
     live_only: bool,
     canonical: bool,
     compact: bool,
@@ -1660,11 +1661,18 @@ impl Shared {
         if !matches!(scope, "live" | "stored") {
             return Err(RpcError::invalid("scope must be live or stored"));
         }
+        let archive = match optional_string(params, "archive")? {
+            None | Some("active") => hermes_library::ArchiveFilter::Active,
+            Some("archived") => hermes_library::ArchiveFilter::Archived,
+            Some("all") => hermes_library::ArchiveFilter::All,
+            Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
+        };
         let filter = ListFilter {
             limit,
             title: title.map(str::to_owned),
             query,
             workspace,
+            archive,
             live_only: active || (peer.canonical && scope == "live"),
             canonical: peer.canonical,
             compact: active && !peer.canonical,
@@ -1689,7 +1697,14 @@ impl Shared {
         filter: &ListFilter,
     ) -> Result<Vec<Value>, RpcError> {
         let mut rows = Vec::new();
-        for summary in self.library.sessions(None).map_err(RpcError::internal)? {
+        for summary in self
+            .library
+            .list_sessions(&hermes_library::SessionQuery {
+                archive: filter.archive,
+                ..Default::default()
+            })
+            .map_err(RpcError::internal)?
+        {
             if rows.len() >= filter.limit {
                 break;
             }
@@ -1752,7 +1767,7 @@ impl Shared {
                     "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["running"] = json!(running);

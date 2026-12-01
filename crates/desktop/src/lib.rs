@@ -337,7 +337,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, session_filter_menu: bool, archive_filter: ArchiveFilter, modifiers: keyboard::Modifiers,
+    session_menu: Option<String>, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -388,7 +388,7 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, modifiers: keyboard::Modifiers::default(),
+            session_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(),
             appearance: appearance::State::default(), system_dark: false,
@@ -602,8 +602,21 @@ impl Hermes {
         self.rendered.truncate(next.len());
         self.history=history;
     }
+    fn visible_session(&self, summary: &SessionSummary) -> bool {
+        !(self.fresh_draft && self.current.as_ref().is_some_and(|current| current.id == summary.id))
+    }
+    fn refresh_archived_availability(&mut self) {
+        self.has_archived_sessions = self.connections.config.mode == connections::Mode::Local
+            && self.archive_filter == ArchiveFilter::Active
+            && self.sessions.iter().all(|s| !self.visible_session(s))
+            && self.library.as_ref().is_some_and(|library| {
+                library.list_sessions(&SessionQuery { project_id: self.project.as_ref().map(|p| p.id.clone()), archive: ArchiveFilter::Archived, hide_empty: true, ..Default::default() })
+                    .is_ok_and(|archived| !archived.is_empty())
+            });
+    }
     fn refresh_sessions(&mut self) {
         if self.connections.config.mode != connections::Mode::Local {
+            self.has_archived_sessions = false;
             self.list_gateway_chats();
             return;
         }
@@ -613,6 +626,7 @@ impl Hermes {
                 Err(error) => self.error(format!("Could not list chats: {error:#}")),
             }
         }
+        self.refresh_archived_availability();
         for summary in &self.sessions { self.tabs.summary(summary); }
         if let Some(current) = &self.current { self.tabs.summary(current); }
         if matches!(self.screen, Screen::CommandCenter | Screen::Agents) { self.refresh_command_center(); }
@@ -712,6 +726,7 @@ impl Hermes {
                 if self.current.as_ref().is_some_and(|current| current.id == id) {
                     self.screen = Screen::Chat; self.tabs.active = Some(id.clone()); self.tabs.menu = None;
                     self.fresh_draft = self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history));
+                    self.refresh_archived_availability();
                 } else {
                     if self.running { self.note("Stop the current response before switching session tabs."); return Task::none(); }
                     if self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before switching tabs."); return Task::none(); }
@@ -980,6 +995,7 @@ impl Hermes {
                 if self.current.as_ref().is_some_and(|current| current.id == id) {
                     self.screen = Screen::Chat;
                     self.fresh_draft = self.current.as_ref().is_some_and(|summary| draft_surface(summary, &self.history));
+                    self.refresh_archived_availability();
                 }
                 else if let Some(summary) = self.find_chat(&id) {
                     self.banner = None; self.open_chat(summary);
