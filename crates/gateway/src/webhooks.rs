@@ -84,12 +84,18 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
         },
         None => None,
     };
-    let summary = match current {
+    // A retry of a delivery an earlier chat admitted goes back there, so it never runs twice.
+    let earlier = hook.earlier_sessions.iter().rev()
+        .filter_map(|id| shared.library.session(id).ok())
+        .find(|summary| admitted(&summary.directory, &submission_id));
+    let rebind = earlier.is_none();
+    let summary = match (earlier, current) {
+        (Some(summary), _) => summary,
         // A retry of a delivery the archived chat already admitted stays there, so it never runs twice.
-        Some(summary) if !summary.archived || admitted(&summary.directory, &submission_id) => summary,
+        (None, Some(summary)) if !summary.archived || admitted(&summary.directory, &submission_id) => summary,
         // An archived chat is put away: new deliveries start its successor, as routines do. A new
         // subscription (no chat yet) gets its own chat even if an earlier one had the same name.
-        previous => {
+        (None, previous) => {
             let mut predecessor = previous.map(|summary| summary.id);
             let title = format!("Webhook · {}", hook.name);
             let summary = loop {
@@ -107,7 +113,8 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
             summary
         }
     };
-    if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, Some(summary.id.clone())).is_err() {
+    let chat = rebind.then(|| summary.id.clone());
+    if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, chat).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     // The chat and its delivery record exist: admission is keyed by the delivery, so it
@@ -251,6 +258,11 @@ mod tests {
         let successor = chat(&library);
         assert_ne!(successor, archived, "a new delivery starts a chat you can see");
         assert!(!library.session(&successor).unwrap().archived);
+        // After the rotation, a late retry of the first delivery still finds its admission.
+        assert_eq!(deliver("first").await, StatusCode::ACCEPTED, "a late retry");
+        assert_eq!(chat(&library), successor, "a retry never moves the subscription back");
+        let holds = |id: &str| admitted(&library.session(id).unwrap().directory, "webhook:deploys:first");
+        assert!(holds(&archived) && !holds(&successor), "the first delivery is admitted once");
         gateway.shutdown().await.unwrap();
     }
 

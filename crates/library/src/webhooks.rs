@@ -29,6 +29,9 @@ pub struct Webhook {
     pub secret: String,
     #[serde(default)] pub created_at: String,
     #[serde(default)] pub session_id: Option<String>,
+    /// Chats this subscription ran in before `session_id`. A late retry is found in the
+    /// one that admitted it, so rotating the chat never runs a delivery twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub earlier_sessions: Vec<String>,
     #[serde(default)] pub deliveries: Vec<Delivery>,
 }
 fn log() -> String { "log".into() }
@@ -101,7 +104,13 @@ impl Library {
             hook.deliveries.insert(0, delivery);
         }
         hook.deliveries.truncate(20);
-        if session_id.is_some() { hook.session_id = session_id; }
+        if let Some(id) = session_id
+            && let Some(previous) = hook.session_id.replace(id)
+            && Some(&previous) != hook.session_id.as_ref()
+            && !hook.earlier_sessions.contains(&previous)
+        {
+            hook.earlier_sessions.push(previous);
+        }
         self.save_webhooks(&list)
     }
     /// Update a retained delivery without replacing another subscription's log.

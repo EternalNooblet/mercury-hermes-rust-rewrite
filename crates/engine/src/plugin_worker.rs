@@ -4,8 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::Instant,
@@ -134,8 +133,8 @@ impl Worker {
 }
 
 async fn exchange(
-    mut input: ChildStdin,
-    output: ChildStdout,
+    mut input: impl AsyncWrite + Unpin,
+    output: impl AsyncRead + Unpin,
     mut inbox: mpsc::Receiver<Request>,
     root: PathBuf,
     config: Option<Config>,
@@ -165,9 +164,14 @@ async fn exchange(
                 let frame = json!({
                     "jsonrpc":"2.0", "id":next_id, "method":request.method, "params":request.params
                 });
+                // A request too large for the host fails alone; the worker and its other callers go on.
+                let bytes = match encode(&frame) {
+                    Ok(bytes) => bytes,
+                    Err(error) => { let _ = request.reply.send(Err(error)); continue; }
+                };
                 let tool = request.method == "tools/call";
                 pending.insert(next_id, Pending { tool, since: tool.then(Instant::now), cancelled: false, reply: request.reply });
-                send(&mut input, frame, stop).await?;
+                write(&mut input, &bytes, stop).await?;
             }
             message = receive(&mut output, &mut bytes) => {
                 let Some(message) = message? else { return Ok(()) };
@@ -194,7 +198,12 @@ async fn exchange(
             }
             result = services.join_next(), if !services.is_empty() => {
                 if let Some(Ok(response)) = result {
-                    send(&mut input, response, stop).await?;
+                    // An answer too large for the host is replaced by an error the plugin can read.
+                    let bytes = encode(&response).or_else(|_| encode(&service_response(
+                        response["id"].as_str().unwrap_or_default(),
+                        Err(anyhow::anyhow!("Plugin service result exceeds the frame limit")),
+                    )))?;
+                    write(&mut input, &bytes, stop).await?;
                 }
             }
         }
@@ -209,18 +218,21 @@ fn service_response(id: &str, result: Result<Value>) -> Value {
 }
 
 /// One newline-terminated frame. The host's limit counts the newline too.
-fn frame(message: &Value) -> Result<Vec<u8>> {
+fn encode(message: &Value) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(message)?;
     bytes.push(b'\n');
     ensure!(bytes.len() <= MAX_FRAME, "Python host request exceeds the frame limit");
     Ok(bytes)
 }
 
-async fn send(pipe: &mut ChildStdin, message: Value, stop: &CancellationToken) -> Result<()> {
-    let bytes = frame(&message)?;
+async fn send(pipe: &mut (impl AsyncWrite + Unpin), message: Value, stop: &CancellationToken) -> Result<()> {
+    write(pipe, &encode(&message)?, stop).await
+}
+
+async fn write(pipe: &mut (impl AsyncWrite + Unpin), bytes: &[u8], stop: &CancellationToken) -> Result<()> {
     tokio::select! {
         _ = stop.cancelled() => bail!("Python host stopped"),
-        result = pipe.write_all(&bytes) => result?,
+        result = pipe.write_all(bytes) => result?,
     }
     Ok(())
 }
@@ -256,8 +268,40 @@ mod tests {
     #[test]
     fn a_frame_fits_the_host_limit_with_its_newline() {
         let sized = |length: usize| serde_json::Value::String("x".repeat(length - 2));
-        assert_eq!(frame(&sized(MAX_FRAME - 1)).unwrap().len(), MAX_FRAME);
-        assert!(frame(&sized(MAX_FRAME)).is_err(), "a frame one byte over the host limit is refused here");
+        assert_eq!(encode(&sized(MAX_FRAME - 1)).unwrap().len(), MAX_FRAME);
+        assert!(encode(&sized(MAX_FRAME)).is_err(), "a frame one byte over the host limit is refused here");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_request_fails_alone_and_the_worker_keeps_serving() {
+        let (engine_in, plugin_in) = tokio::io::duplex(64 * 1024);
+        let (mut plugin_out, engine_out) = tokio::io::duplex(64 * 1024);
+        let (requests, inbox) = mpsc::channel(MAX_REQUESTS);
+        let stop = CancellationToken::new();
+        let running = stop.clone();
+        let worker = tokio::spawn(async move {
+            exchange(engine_in, engine_out, inbox, PathBuf::new(), None, &running).await
+        });
+        let ask = |params: Value| {
+            let requests = requests.clone();
+            async move {
+                let (reply, response) = oneshot::channel();
+                requests.send(Request { method: "hooks/run".into(), params, reply }).await.unwrap();
+                response.await.unwrap()
+            }
+        };
+        let error = ask(json!("x".repeat(MAX_FRAME))).await.unwrap_err();
+        assert!(error.to_string().contains("frame limit"), "{error:#}");
+        let plugin = tokio::spawn(async move {
+            let mut lines = BufReader::new(plugin_in).lines();
+            let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":request["params"]});
+            plugin_out.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        });
+        assert_eq!(ask(json!("small")).await.unwrap(), "small", "the next request is still answered");
+        plugin.await.unwrap();
+        stop.cancel();
+        worker.await.unwrap().unwrap();
     }
 
     use super::*;
