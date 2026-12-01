@@ -99,8 +99,8 @@ mod rollover_tests {
     #[test]
     fn the_spring_clock_change_keeps_the_four_am_calendar_boundary() {
         crate::interaction_tests::isolated_ui_test(|| {
-            let after = DateTime::parse_from_rfc3339("2026-03-08T04:30:00-04:00").unwrap();
-            let before = DateTime::parse_from_rfc3339("2026-03-08T03:59:00-04:00").unwrap();
+            let after = Local.with_ymd_and_hms(2026, 3, 8, 4, 30, 0).unwrap();
+            let before = Local.with_ymd_and_hms(2026, 3, 8, 3, 59, 0).unwrap();
             assert_eq!(nominal_day(after.timestamp_millis()), after.date_naive());
             assert_eq!(nominal_day(before.timestamp_millis()), before.date_naive().pred_opt().unwrap());
         });
