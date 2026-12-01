@@ -24,6 +24,7 @@ struct Running {
     pty: Option<(Core, Terminal)>,
     turn: usize,
     persist_on_release: bool,
+    started: std::time::Instant,
 }
 
 impl Running {
@@ -36,8 +37,9 @@ impl Running {
         let mut cmd = self.command.clone();
         crate::privacy::redact(&mut cmd);
         json!({"session_id":self.id,"command":cmd,"cwd":self.cwd,"pid":self.pid,
-            "status":if exit.is_some() {"exited"} else {"running"},"exit_code":exit.and_then(|e|e.code),
-            "output_tail":&text[start..],"session_scoped":true,"persist_on_release":self.persist_on_release})
+            "status":if exit.is_some() {"exited"} else {"running"},"exit_code":exit.as_ref().and_then(|e|e.code),
+            "output_tail":&text[start..],"session_scoped":true,"persist_on_release":self.persist_on_release,
+            "uptime":exit.is_none().then(|| self.started.elapsed().as_secs())})
     }
 }
 
@@ -67,6 +69,7 @@ impl ProcessControls {
             pty: job.pty.clone(),
             turn: job.turn,
             persist_on_release: job.persist_on_release,
+            started: std::time::Instant::now(),
         });
     }
 
@@ -166,5 +169,26 @@ impl ProcessControls {
             }
         }
         Ok(killed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn process_list_reports_elapsed_seconds_for_a_live_job() {
+        let (finished, done) = watch::channel(None);
+        let controls = ProcessControls::default();
+        let job = Job {
+            id: "fixture".into(), pid: None, stdin: None, pty: None,
+            stop: CancellationToken::new(), done, log: Default::default(), cursor: 0,
+            turn: 0, persist_on_release: false,
+        };
+        controls.register(&job, Path::new("."), "test process");
+        controls.entries.lock().unwrap()[0].started -= Duration::from_secs(3);
+        assert!(controls.list().await.unwrap()[0]["uptime"].as_u64().unwrap() >= 3);
+        finished.send(Some(Exit { code: Some(0), error: None })).unwrap();
+        assert!(controls.list().await.unwrap()[0]["uptime"].is_null());
     }
 }

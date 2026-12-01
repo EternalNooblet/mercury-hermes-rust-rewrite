@@ -36,6 +36,16 @@ const PROJECTION_APPLICATION_ID: i64 = 0x4852_5048;
 const PROJECTION_VERSION: i64 = 1;
 
 impl Library {
+    /// The library that holds every profile. A named profile's home is `<root>/profiles/<name>`;
+    /// its own folder holds no other profiles, so listing or creating them there would make a
+    /// nested registry.
+    pub fn registry(&self) -> Result<Library> {
+        if name_for_home(self.root()) == "default" {
+            return Ok(self.clone());
+        }
+        let root = self.root().parent().and_then(Path::parent).context("A profile folder has no registry")?;
+        Library::open(root)
+    }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
     pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
         let path = self.root().join("profiles.lock");

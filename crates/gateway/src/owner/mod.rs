@@ -180,7 +180,8 @@ impl OwnerConnection {
             // A draining owner can close a control connection without answering it (on Unix
             // the listener's backlog is dropped), which means it is not gone yet.
             match discover(Path::new(&self.profile)).await {
-                Ok(owner) if owner.as_ref().is_none_or(|o| o.instance != self.instance) => return Ok(()),
+                Ok(Some(owner)) if owner.instance != self.instance => return Ok(()),
+                Ok(None) if try_profile_lock(Path::new(&self.profile))?.is_some() => return Ok(()),
                 Err(e) if Instant::now() >= deadline => return Err(refused.unwrap_or(e).context("Gateway is still shutting down")),
                 Ok(_) if Instant::now() >= deadline => return Err(refused.unwrap_or_else(|| anyhow::anyhow!("Gateway is still shutting down"))),
                 _ => {}
@@ -566,6 +567,36 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
 mod tests {
     use super::*;
     use crate::{Gateway, GatewayConfig, client::ClientOptions};
+
+    #[tokio::test]
+    async fn a_closed_control_endpoint_waits_for_profile_unlock() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let held = try_profile_lock(root).unwrap().unwrap();
+        let owner = OwnerConnection {
+            origin: String::new(), profile: profile_id(root).unwrap(), control_home: root.into(),
+            instance: "draining".into(), authority_epoch: 1, native: true,
+        };
+        let mut stopped = Box::pin(owner.wait_stopped(None));
+        assert!(timeout(Duration::from_millis(200), &mut stopped).await.is_err());
+        drop(held);
+        timeout(Duration::from_secs(2), stopped).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_webhook_registry_releases_the_profile_before_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let config = || GatewayConfig::new(root, Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+        });
+        fs::write(root.join("webhooks.json"), "{").unwrap();
+        let error = timeout(Duration::from_secs(30), Gateway::start(config())).await.expect("startup did not release its workers").err().unwrap();
+        assert!(format!("{error:#}").contains("Invalid webhooks.json"));
+        fs::write(root.join("webhooks.json"), "[]").unwrap();
+        let gateway = Gateway::start(config()).await.unwrap();
+        gateway.shutdown().await.unwrap();
+    }
 
     #[test]
     fn provider_comparison_is_instance_scoped_and_ignores_model_selection() {
