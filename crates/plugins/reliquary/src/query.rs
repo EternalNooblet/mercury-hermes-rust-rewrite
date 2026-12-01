@@ -142,6 +142,25 @@ impl MemoryQuery for GatewayMemoryQuery {
     }
 
     fn invoke(&self, request: MemoryRequest, config: &Config) -> Result<MemorySelection> {
+        if !self.context_mode && let MemoryRequest::Query { query } = &request {
+            let first = self.invoke_once(MemoryRequest::Query { query: query.clone() }, config);
+            let stale = first.as_ref().err().is_some_and(|error| {
+                error.downcast_ref::<reliquary_memory::ProductError>()
+                    .is_some_and(|error| error.kind() == ProductErrorKind::Stale)
+            });
+            if stale {
+                // Query captures a fresh cut and replaces its undisclosed selection. Recheck all
+                // session, owner and provenance gates, and stop after this single fresh attempt.
+                return self.invoke_once(request, config);
+            }
+            return first;
+        }
+        self.invoke_once(request, config)
+    }
+}
+
+impl GatewayMemoryQuery {
+    fn invoke_once(&self, request: MemoryRequest, config: &Config) -> Result<MemorySelection> {
         if self.context_mode {
             return self.invoke_context(request, config);
         }

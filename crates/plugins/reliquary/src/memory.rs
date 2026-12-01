@@ -32,6 +32,12 @@ use uuid::Uuid;
 #[cfg(test)]
 use reliquary_memory::{Phylactery, Rel};
 
+struct HistoricalCaptureOwner {
+    path: PathBuf,
+    knowledge_manager: Option<Instance>,
+    detached: Mutex<bool>,
+}
+
 pub(super) struct EmbeddedMemory {
     phy_perception_worker: Mutex<Option<PhyPerceptionWorker>>,
     ego_worker: Mutex<Option<EgoWorkerHandle>>,
@@ -53,6 +59,8 @@ pub(super) struct EmbeddedMemory {
     shared_phy_setting: Option<PathBuf>,
     shared_project_settings: BTreeMap<String, PathBuf>,
     pub(super) instances: BTreeMap<OwnerId, Instance>,
+    historical_projects: BTreeMap<String, OwnerId>,
+    historical_owners: BTreeMap<OwnerId, HistoricalCaptureOwner>,
     pub(super) notice_instance: Instance,
     pub(super) notice_rel_labels: BTreeMap<OwnerId, String>,
     gateway: Gateway,
@@ -105,6 +113,10 @@ impl EmbeddedMemory {
         enrollment.validate()?;
         HermesCopyScope::new(topology.profile_id.clone(), "profile-check".into())?;
         let gateway = Gateway::new();
+        if topology.persistent_agent {
+            let primary = topology.main_rel;
+            gateway.set_perception_owner_guard(Arc::new(move |owner| owner == primary))?;
+        }
         let settings = ProfileSettings::load(&home)?;
         let ego = settings.memory_ego_enabled;
         let phy_perception =
@@ -211,7 +223,24 @@ impl EmbeddedMemory {
                 grants,
             ));
         }
+        // Historical project captures remain owned by this profile even when their REL is now
+        // read-only knowledge or is hidden by a shared project assignment. These grants stay private.
+        let historical_projects = topology.projects.iter().filter(|_| topology.persistent_agent)
+            .map(|(project, owner)| (project.clone(), owner.rel_id)).collect::<BTreeMap<_, _>>();
+        let mut historical_tokens = BTreeMap::new();
+        for owner in historical_projects.values().copied().filter(|owner| *owner != topology.main_rel) {
+            if historical_tokens.contains_key(&owner) { continue; }
+            let token = tokens.contains_key(&owner).then(|| Uuid::new_v4().simple().to_string());
+            if let Some(token) = &token {
+                credentials.push(HostCredentialBinding::new(&topology.principal_id, token, [OwnerGrant::ManageRel(owner)]));
+            }
+            historical_tokens.insert(owner, (owner_path(owner, OwnerKind::Rel)?, token));
+        }
         let (adapter, _) = TrustedHostAdmission::new(credentials).install(&gateway)?;
+        let historical_owners = historical_tokens.into_iter().map(|(owner, (path, token))| {
+            Ok((owner, HistoricalCaptureOwner { path, knowledge_manager: token.as_deref()
+                .map(|token| adapter.authenticate(token)).transpose()?, detached: Mutex::new(false) }))
+        }).collect::<Result<BTreeMap<_, _>>>()?;
         let notice_instance = adapter.authenticate(&notice_token)?;
         let context_history = crate::query::ContextHistory::new(directory.join("memory-context"));
         let delivery_status = context_history.clone();
@@ -262,6 +291,8 @@ impl EmbeddedMemory {
             shared_phy_setting: settings.memory_shared_phylactery,
             shared_project_settings: settings.memory_shared_project_rels,
             instances,
+            historical_projects,
+            historical_owners,
             notice_instance,
             notice_rel_labels,
             gateway,
@@ -293,6 +324,88 @@ impl EmbeddedMemory {
             .get(&owner)
             .context("original memory owner unavailable")?;
         Ok((owner, instance))
+    }
+
+    fn copied_source_owner(&self, binding: &CaptureBinding) -> Result<OwnerId> {
+        ensure!(binding.profile_id == self.profile_id && binding.principal_id == self.principal_id,
+            "Copied source belongs to another profile or principal");
+        let owner = binding.rel_id.parse()?;
+        if self.persistent_agent && owner != self.general {
+            ensure!(binding.project_id.as_ref().and_then(|project| self.historical_projects.get(project)) == Some(&owner)
+                && self.historical_owners.contains_key(&owner), "Original copied source owner unavailable");
+        } else {
+            ensure!(self.instances.contains_key(&owner), "Original memory owner unavailable");
+        }
+        Ok(owner)
+    }
+
+    fn with_copied_source_owner(&self, owner: OwnerId, operation: impl FnOnce(&Instance) -> Result<bool>) -> Result<bool> {
+        if !self.persistent_agent || owner == self.general {
+            return operation(self.instances.get(&owner).context("Original memory owner unavailable")?);
+        }
+        let historical = self.historical_owners.get(&owner).context("Original copied source owner unavailable")?;
+        let mut detached = historical.detached.lock().expect("historical memory owner lock");
+        let knowledge = historical.knowledge_manager.as_ref().map(|manager| manager.workspace_management(owner)).transpose()?;
+        if let Some(knowledge) = &knowledge && !*detached {
+            knowledge.quiesce()?;
+            *detached = true;
+        }
+        // Reader and writer leases are mutually exclusive. Release the knowledge reader only
+        // during reconciliation, and grant this temporary instance access to this exact owner.
+        let result = (|| {
+            let gateway = Gateway::new();
+            gateway.mount_owner_path(&historical.path, OwnerKind::Rel, true, Some(owner))?;
+            let token = Uuid::new_v4().simple().to_string();
+            let (admission, _) = TrustedHostAdmission::new([HostCredentialBinding::new(
+                &self.principal_id, &token, [OwnerGrant::OperateRel(owner)],
+            )]).install(&gateway)?;
+            operation(&admission.authenticate(&token)?)
+        })();
+        // Settled imports may only need their final completion. Release their worker's writer
+        // before restoring the read-only knowledge mount, including when deletion needs a retry.
+        let job = self.jobs.lock().expect("memory jobs lock").remove(&owner);
+        if let Some((_, job)) = job { let _ = job.join(); }
+        if let Some(knowledge) = knowledge {
+            knowledge.reopen()?;
+            *detached = false;
+        }
+        result
+    }
+
+    fn archive_routes<'a>(&self, projects: &'a [Project], project_id: Option<&str>, include_related: bool) -> Result<Vec<(OwnerId, &'a str)>> {
+        let mut routes = Vec::new();
+        if self.persistent_agent || project_id.is_none() || include_related {
+            routes.push((self.general, "General"));
+        }
+        if let Some(project_id) = project_id {
+            let project = projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .context("The current project is unavailable")?;
+            if let Some(owner) = self.projects.get(project_id) {
+                routes.push((*owner, project.name.as_str()));
+            } else if self.managed_projects.is_none() {
+                if !routes.iter().any(|(owner, _)| *owner == self.general) { routes.push((self.general, "General")); }
+            } else {
+                anyhow::bail!("The current project has no assigned Archive");
+            }
+        } else if include_related {
+            routes.extend(projects.iter().filter_map(|project| {
+                self.projects
+                    .get(&project.id)
+                    .map(|owner| (*owner, project.name.as_str()))
+            }));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        routes.retain(|(owner, _)| seen.insert(*owner));
+        Ok(routes)
+    }
+
+    fn archive_source_visible(&self, source: &CopiedSource, projects: &[Project], project: Option<&str>, related: bool) -> bool {
+        let origin = source.binding.project_id.as_deref();
+        source.binding.profile_id == self.profile_id && source.binding.principal_id == self.principal_id
+            && source.binding.rel_id == self.general.to_string()
+            && (origin == project || related && (origin.is_none() || project.is_none() && projects.iter().any(|p| Some(p.id.as_str()) == origin)))
     }
 
     pub(super) fn knowledge_scope(&self, binding: Option<&CaptureBinding>) -> RelDependencyScope {
@@ -470,30 +583,35 @@ impl EmbeddedMemory {
             source.terminal = true;
             save_state(path, source, true)?;
         }
-        let Ok((owner, instance)) = self.route(&source.binding) else {
+        // Cleanup operates on the original REL. Chats can outlive the PHY selected for new admissions.
+        let Ok(owner) = self.copied_source_owner(&source.binding) else {
             return Ok(false);
         };
-        self.stop_before_removal(owner, instance, source, config)?;
-        if let Some(status) = instance.native_import_status(owner, &source.import_id)? {
-            if status.source_key != hex(&source.source_sha256) || status.receipt_digest.is_none() {
-                return Ok(false);
+        let removed = self.with_copied_source_owner(owner, |instance| {
+            self.stop_before_removal(owner, instance, source, config)?;
+            if let Some(status) = instance.native_import_status(owner, &source.import_id)? {
+                if status.source_key != hex(&source.source_sha256) || status.receipt_digest.is_none() {
+                    return Ok(false);
+                }
+                let scope = HermesCopyScope::new(self.profile_id.clone(), source.session_id.clone())?;
+                // An open Root import epoch may defer this operation. The host
+                // fence already prevents further source extensions.
+                if instance
+                    .apply_hermes_copy_source_change(
+                        owner,
+                        &scope,
+                        source.source_sha256,
+                        &format!("delete-{}", source.session_id),
+                        reliquary_memory::HermesCopySourceChange::Delete,
+                    )
+                    .is_err()
+                {
+                    return Ok(false);
+                }
             }
-            let scope = HermesCopyScope::new(self.profile_id.clone(), source.session_id.clone())?;
-            // An open Root import epoch may defer this operation. The host
-            // fence already prevents further source extensions.
-            if instance
-                .apply_hermes_copy_source_change(
-                    owner,
-                    &scope,
-                    source.source_sha256,
-                    &format!("delete-{}", source.session_id),
-                    reliquary_memory::HermesCopySourceChange::Delete,
-                )
-                .is_err()
-            {
-                return Ok(false);
-            }
-        }
+            Ok(true)
+        })?;
+        if !removed { return Ok(false); }
         source.tombstoned = true;
         save_state(path, source, true)?;
         Ok(true)
@@ -1104,39 +1222,9 @@ impl MemoryStore for EmbeddedMemory {
             config.api_key.is_empty() || !query.contains(&config.api_key),
             "Invalid Archive query"
         );
-        let mut routes = Vec::new();
-        if project_id.is_none() || include_related {
-            routes.push((None, self.general, "General"));
-        }
-        if let Some(project_id) = project_id {
-            let project = projects
-                .iter()
-                .find(|project| project.id == project_id)
-                .context("The current project is unavailable")?;
-            if let Some(owner) = self.projects.get(project_id) {
-                routes.push((Some(project_id), *owner, project.name.as_str()));
-            } else if self.managed_projects.is_none() {
-                routes.push((Some(project_id), self.general, "General"));
-            } else {
-                anyhow::bail!("The current project has no assigned Archive");
-            }
-        } else if include_related {
-            routes.extend(projects.iter().filter_map(|project| {
-                self.projects
-                    .get(&project.id)
-                    .map(|owner| (Some(project.id.as_str()), *owner, project.name.as_str()))
-            }));
-        }
         let mut hits = Vec::new();
-        for (project, owner, name) in routes {
-            let binding = CaptureBinding {
-                profile_id: self.profile_id.clone(),
-                principal_id: self.principal_id.clone(),
-                project_id: project.map(str::to_owned),
-                rel_id: owner.to_string(),
-                phy_id: self.phy.to_string(),
-            };
-            let (_, instance) = self.route(&binding)?;
+        for (owner, name) in self.archive_routes(projects, project_id, include_related)? {
+            let instance = self.instances.get(&owner).context("Archive owner unavailable")?;
             let runtime = self
                 .runtime(owner, instance, config)?
                 .context("Configure an Archive embedding endpoint first")?;
@@ -1169,7 +1257,16 @@ impl MemoryStore for EmbeddedMemory {
                 };
                 let mut pending = false;
                 for row in &rows {
-                    if row.source.profile_id != binding.profile_id
+                    if self.persistent_agent && owner == self.general {
+                        let path = self.source_path(&row.source.session_id)?;
+                        let Some(file) = regular_file(&path)? else { pending = true; break };
+                        let copied: CopiedSource = read_state(file)?;
+                        if copied.session_id != row.source.session_id || !self.archive_source_visible(&copied, projects, project_id, include_related) {
+                            pending = true;
+                            break;
+                        }
+                    }
+                    if row.source.profile_id != self.profile_id
                         || self.source_change_pending(sources, &row.source.session_id)?
                     {
                         pending = true;
@@ -1271,6 +1368,254 @@ mod tests {
     use hermes_engine::{Entry, Status};
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn project_archive_search_uses_the_primary_capture_rel_and_honors_source_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+        let mut projects = Vec::new();
+        for name in ["first", "second"] {
+            let path = temp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            projects.push(library.add_project(&path).unwrap());
+        }
+        ProfileSettings::update(library.root(),json!({"memory_persistent_agent":true}).as_object().unwrap()).unwrap();
+        let memory = crate::storage::open(&library, "default", true).unwrap().unwrap();
+        let chat = library.create_session(Some(&projects[0].id),None).unwrap();
+        let binding = memory.binding_for_new_session(&chat).unwrap().unwrap();
+        let routes = memory.archive_routes(&projects,Some(&projects[0].id),false).unwrap();
+        assert!(routes.iter().any(|(owner,_)| owner.to_string()==binding.rel_id));
+        assert!(routes.iter().any(|(owner,_)| *owner==memory.projects[&projects[0].id]));
+        let copied = CopiedSource { binding, session_id:chat.id, source_sha256:[0;32],
+            import_id:"fixture".into(),latest_import:None,terminal:false,tombstoned:false };
+        assert!(memory.archive_source_visible(&copied,&projects,Some(&projects[0].id),false));
+        assert!(!memory.archive_source_visible(&copied,&projects,Some(&projects[1].id),true));
+        assert!(memory.archive_source_visible(&copied,&projects,None,true));
+    }
+
+    #[test]
+    fn cleanup_after_switching_topologies_deletes_the_original_copied_archive() {
+        use reliquary_memory::{ConfiguredRuntime, EmbeddingEndpoint, EmbeddingEndpointError, EmbeddingNormalization,
+            GeneralEndpoint, GeneralEndpointError, HostedEmbeddingInputSemantics, HostedInferenceIdentity, SwitchboardEmbeddingMode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Endpoint(AtomicUsize);
+        impl GeneralEndpoint for Endpoint {
+            fn model(&self) -> &str { "fixture" }
+            fn complete_json(&self, _: &str, _: &str, name: &str, schema: &serde_json::Value) -> std::result::Result<serde_json::Value, GeneralEndpointError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(name, "insomnia_authority_disposition_ledger");
+                let turns = schema["properties"]["turns"]["required"].as_array().unwrap().iter().map(|uid| {
+                    (uid.as_str().unwrap().to_owned(), json!([{"disposition":"omit", "authority_kind":"direct", "category":"fact",
+                        "type":"project", "lifecycle":"current", "proposition":"Temporary note", "authority_source_node_id":"",
+                        "grounding_source_node_id":"", "reason":"Transient fixture content"}]))
+                }).collect::<serde_json::Map<_, _>>();
+                Ok(json!({"turns":turns,"evidence_requests":[]}))
+            }
+        }
+        impl EmbeddingEndpoint for Endpoint {
+            fn model(&self) -> Option<&str> { Some("fixture") }
+            fn dimensions(&self) -> u32 { 2 }
+            fn normalization(&self) -> EmbeddingNormalization { EmbeddingNormalization::None }
+            fn supports_bounded_embedding(&self) -> bool { true }
+            fn embed(&self, _: SwitchboardEmbeddingMode, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![vec![1.0,0.0];texts.len()])
+            }
+            fn embed_bounded(&self, mode: SwitchboardEmbeddingMode, texts: &[String], _: usize) -> std::result::Result<Vec<Vec<f32>>, EmbeddingEndpointError> {
+                self.embed(mode,texts)
+            }
+        }
+        let endpoint = Arc::new(Endpoint::default());
+        let identity = HostedInferenceIdentity::new("fixture","fixture","fixture","fixture",2,
+            HostedEmbeddingInputSemantics::Shared,EmbeddingNormalization::None).unwrap();
+        let runtime = ConfiguredRuntime::hosted(endpoint.clone(),endpoint.clone(),identity).unwrap();
+        for (persistent, shared_project) in [(false,false),(true,false),(true,true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+            fs::create_dir(temp.path().join("workspace")).unwrap();
+            let project = library.add_project(&temp.path().join("workspace")).unwrap();
+            let memory = crate::storage::open(&library,"default",true).unwrap().unwrap();
+            let chat = library.create_session(Some(&project.id),None).unwrap();
+            let binding = memory.binding_for_new_session(&chat).unwrap().unwrap();
+            let (owner, instance) = memory.route(&binding).unwrap();
+            let topology = Topology::read(&memory.directory).unwrap();
+            let original_path = topology.owner_path(&memory.directory,&topology.owners[&owner]).unwrap();
+            let scope = HermesCopyScope::new(binding.profile_id.clone(),chat.id.clone()).unwrap();
+            let turn = Turn {prompt:"Temporary note".into(),entries:vec![Entry::Assistant {continuation:None,text:"Noted".into(),calls:vec![]}],
+                status:Status::Complete,model:"fixture".into(),attachments:vec![],context:String::new()};
+            let capture = PendingMemoryCapture::new(&binding,&chat.id,"admission",1,0,10,11,&turn).unwrap();
+            let message = capture.verified_rows(&turn).unwrap()[0].message_uid.clone();
+            let imported = memory.stage(&capture,&turn,None).unwrap();
+            let report = instance.process_and_drain(owner,&runtime,ProcessOptions {import_id:Some(imported.import_id.clone()),
+                destination:None,max_episodes:1}).unwrap();
+            assert_eq!(report.state,reliquary_memory::ProcessingState::Ready,"{report:?}");
+            assert_eq!(instance.native_import_status(owner,&imported.import_id).unwrap().unwrap().state,NativeImportState::Completed);
+            assert!(instance.read_hermes_copy_source(owner,&scope,imported.source_sha256,&message,&message).unwrap().is_some());
+            let path = memory.source_path(&chat.id).unwrap();
+            drop(memory);
+            let replacement = Phylactery::create(temp.path().join("another.phy")).unwrap();
+            let knowledge = Rel::create(temp.path().join("shared.rel")).unwrap();
+            let shared = if shared_project { json!({project.id.clone():knowledge.path()}) } else { json!({}) };
+            ProfileSettings::update(library.root(),json!({"memory_shared_phylactery":replacement.path(),
+                "memory_persistent_agent":persistent,"memory_shared_project_rels":shared}).as_object().unwrap()).unwrap();
+            let memory = crate::storage::open(&library,"default",true).unwrap().unwrap();
+            assert!(memory.route(&binding).is_err());
+            let mut foreign = binding.clone();
+            foreign.principal_id = "another principal".into();
+            assert!(memory.copied_source_owner(&foreign).is_err());
+            if persistent {
+                let mut wrong_project = binding.clone();
+                wrong_project.project_id = Some("another project".into());
+                assert!(memory.copied_source_owner(&wrong_project).is_err());
+            }
+            let config = Config {base_url:String::new(),model:String::new(),api_key:String::new()};
+            let contacts = endpoint.0.load(Ordering::Relaxed);
+            if persistent {
+                // A rejected Core operation must restore the knowledge reader before returning.
+                let mut source: CopiedSource = read_state(File::open(&path).unwrap()).unwrap();
+                let latest = source.latest_import.replace("invalid".into());
+                save_state(&path,&source,true).unwrap();
+                assert!(memory.terminal_source(&chat.id,&config).is_err());
+                let query_owner = memory.projects[&project.id];
+                assert!(memory.instances[&query_owner].rel_info(query_owner).is_ok());
+                let mut source: CopiedSource = read_state(File::open(&path).unwrap()).unwrap();
+                source.latest_import = latest;
+                save_state(&path,&source,true).unwrap();
+            }
+            assert!(memory.terminal_source(&chat.id,&config).unwrap());
+            assert!(read_state::<CopiedSource>(File::open(path).unwrap()).unwrap().tombstoned);
+            assert_eq!(endpoint.0.load(Ordering::Relaxed),contacts,"deletion must not contact a provider");
+            if persistent {
+                let query_owner = memory.projects[&project.id];
+                assert_eq!(memory.instances[&query_owner].pin_anchor(reliquary_memory::EgoScope::Rel(query_owner),"forbidden".into(),None)
+                    .unwrap_err().kind(),ProductErrorKind::Unauthorized);
+                let token = "read-only-knowledge-mount-verification-token";
+                let (auth,_) = TrustedHostAdmission::new([HostCredentialBinding::new(&binding.principal_id,token,
+                    [OwnerGrant::OperateRel(query_owner)])]).install(&memory.gateway).unwrap();
+                assert_eq!(auth.authenticate(token).unwrap().pin_anchor(reliquary_memory::EgoScope::Rel(query_owner),"forbidden".into(),None)
+                    .unwrap_err().kind(),ProductErrorKind::WriterUnavailable);
+            }
+            drop(memory);
+            let gateway = Gateway::new();
+            gateway.mount_owner_path(&original_path,OwnerKind::Rel,false,Some(owner)).unwrap();
+            let token = "historical-copy-deletion-verification-token";
+            let (admission,_) = TrustedHostAdmission::new([HostCredentialBinding::new(binding.principal_id,token,[OwnerGrant::ViewRel(owner)])])
+                .install(&gateway).unwrap();
+            assert!(admission.authenticate(token).unwrap().read_hermes_copy_source(owner,&scope,imported.source_sha256,&message,&message)
+                .unwrap().is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_restarts_once_from_a_new_cut_and_rechecks_the_session() {
+        use axum::{Json, Router, routing::post};
+        use hermes_engine::credentials::EndpointStore;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+        #[derive(Default)]
+        struct Gate { entered: Notify, release: Notify, hold: AtomicBool, queries: AtomicUsize }
+        struct Source { session: String, binding: CaptureBinding, valid: AtomicBool }
+        impl MemorySources for Source {
+            fn check_session(&self, session: &str, binding: &CaptureBinding) -> Result<()> {
+                ensure!(self.valid.load(Ordering::Acquire) && session == self.session && binding == &self.binding,"Fixture session changed");
+                Ok(())
+            }
+            fn copied_source_change_pending(&self, _: &str) -> Result<bool> { Ok(false) }
+        }
+        let gate = Arc::new(Gate::default());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let embeddings = gate.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener,Router::new()
+                .route("/v1/embeddings",post(move |Json(request):Json<serde_json::Value>| {
+                    let gate=embeddings.clone();
+                    async move {
+                        let inputs=request["input"].as_array().unwrap();
+                        if inputs.iter().any(|input| input.as_str()==Some("needle")) {
+                            gate.queries.fetch_add(1,Ordering::Relaxed);
+                            if gate.hold.swap(false,Ordering::AcqRel) {
+                                gate.entered.notify_one();
+                                gate.release.notified().await;
+                            }
+                        }
+                        let data=inputs.iter().enumerate().map(|(index,_)| json!({"index":index,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]})).collect::<Vec<_>>();
+                        Json(json!({"model":request["model"],"data":data}))
+                    }
+                }))
+                .route("/v1/chat/completions",post(|| async {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":
+                        json!({"version":1,"approved":[]}).to_string()},"finish_reason":"stop"}]}))
+                }))).await.unwrap();
+        });
+        let (temp,memory,binding,session,config,manager,owner)=tokio::task::spawn_blocking(move || {
+            let temp=tempfile::tempdir().unwrap();
+            let library=hermes_library::Library::open(temp.path().join("profile")).unwrap();
+            let config=Config {base_url:format!("http://{address}/v1"),model:"fixture".into(),api_key:String::new()};
+            let endpoint=EndpointStore::open(&library.root().join("providers")).unwrap().save(Some("embedding"),"Fixture",&config).unwrap();
+            ProfileSettings::update(library.root(),json!({"memory_context_enabled":false,
+                "memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}}).as_object().unwrap()).unwrap();
+            let memory=Arc::new(crate::storage::open(&library,"default",true).unwrap().unwrap());
+            let chat=library.create_session(None,None).unwrap();
+            let binding=memory.binding_for_new_session(&chat).unwrap().unwrap();
+            let (owner,instance)=memory.route(&binding).unwrap();
+            let token="query-cut-fixture-management-token";
+            let (auth,_)=TrustedHostAdmission::new([HostCredentialBinding::new(&binding.principal_id,token,
+                [OwnerGrant::ManageRel(owner),OwnerGrant::OperateRel(owner)])]).install(&memory.gateway).unwrap();
+            let manager=auth.authenticate(token).unwrap();
+            manager.workspace_management(owner).unwrap().create_memory("Seed".into(),"Stored content".into(),"fact".into(),"project".into(),1).unwrap();
+            let runtime=memory.runtime(owner,instance,&config).unwrap().unwrap();
+            manager.build_vectors(owner,&runtime,16).unwrap();
+            (temp,memory,binding,chat.id,config,manager,owner)
+        }).await.unwrap();
+        let sources=Arc::new(Source {session:session.clone(),binding:binding.clone(),valid:AtomicBool::new(true)});
+        for (case,writes,revoked) in [("fresh",1,false),("bounded",2,false),("revoked",1,true)] {
+            let query=memory.clone().query(sources.clone(),binding.clone(),MemoryTurn {session_id:session.clone(),
+                admission_id:format!("cut-fixture-{case}"),admitted_ns:1,calendar_zone:"UTC".into()});
+            gate.queries.store(0,Ordering::Relaxed);
+            gate.hold.store(true,Ordering::Release);
+            let config=config.clone();
+            let operation=tokio::task::spawn_blocking(move || query.invoke(hermes_engine::native_memory::MemoryRequest::Query {query:"needle".into()},&config));
+            for write in 0..writes {
+                tokio::time::timeout(std::time::Duration::from_secs(10),gate.entered.notified()).await.expect("Query never reached its held embedding");
+                let manager=manager.clone();
+                tokio::task::spawn_blocking(move || {
+                    let before=manager.semantic_graph_inspection_cut(owner,OwnerKind::Rel).unwrap();
+                    manager.workspace_management(owner).unwrap().create_memory(format!("Concurrent {case} write {write}"),
+                        "Another stored item".into(),"fact".into(),"project".into(),2+write).unwrap();
+                    let after=manager.semantic_graph_inspection_cut(owner,OwnerKind::Rel).unwrap();
+                    assert_ne!(before,after,"Write must advance the captured cut");
+                }).await.unwrap();
+                if revoked { sources.valid.store(false,Ordering::Release); }
+                gate.hold.store(write+1<writes,Ordering::Release);
+                gate.release.notify_one();
+            }
+            let result=operation.await.unwrap();
+            match case {
+                "fresh" => {
+                    let hermes_engine::native_memory::MemorySelection::Result {count,content,check_disclosure}=result.unwrap() else {
+                        panic!("Fresh query must return a valid selection");
+                    };
+                    assert_eq!(count,0);
+                    assert!(content["search_id"].is_string() && content["result_id"].is_string());
+                    check_disclosure().unwrap();
+                    assert_eq!(gate.queries.load(Ordering::Relaxed),2);
+                }
+                "bounded" => {
+                    let error=result.err().expect("A second changed cut must stop the retry");
+                    assert_eq!(error.downcast_ref::<reliquary_memory::ProductError>().unwrap().kind(),ProductErrorKind::Stale);
+                    assert_eq!(gate.queries.load(Ordering::Relaxed),2);
+                }
+                _ => {
+                    assert!(result.err().expect("A revoked session must remain unavailable").to_string().contains("Fixture session changed"));
+                    assert_eq!(gate.queries.load(Ordering::Relaxed),1);
+                }
+            }
+        }
+        drop((manager,memory,temp));
+        server.abort();
+    }
 
     /// Deleting a chat must not hand its text to a model on the way out.
     #[tokio::test(flavor = "multi_thread")]

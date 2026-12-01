@@ -163,7 +163,8 @@ impl Library {
                 }
             }
             if members.is_empty() { members.push(PathBuf::from(name)); }
-            let status = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
+            // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
+            let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
             let _ = fs::remove_file(&copy);
             ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
             Ok(archive)
@@ -202,7 +203,8 @@ impl Library {
         // chmod or overwrite a file outside it, so nothing appears until the whole tree passes.
         // The staging name is not a valid profile name, so the profile list never shows it.
         let staging = tempfile::Builder::new().prefix(".import-").tempdir_in(self.profiles_dir())?;
-        let status = Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(staging.path()).status()?;
+        // The managed store is installation-local. An archive restores the profile, which enrolls anew.
+        let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-xzf").arg(archive).arg("-C").arg(staging.path()).status()?;
         ensure!(status.success(), "Could not unpack the profile archive");
         let unpacked = staging.path().join(name);
         ensure!(fs::symlink_metadata(&unpacked)?.is_dir(), "A profile archive holds one profile folder, not a file");
@@ -326,6 +328,39 @@ fn only_folders_and_files(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn import_at_the_original_path_leaves_native_memory_ready_for_fresh_enrollment() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let existing = root.path().join("export/work/plugin-data");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("reliquary-storage.json"), "retired registration").unwrap();
+        fs::write(existing.join("preferences.json"), "{}").unwrap();
+        let archive = root.path().join("work.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(root.path().join("export"))
+            .arg("work").status().unwrap().success());
+        library.import_profile(&archive).unwrap();
+        let data = library.profile_path("work").unwrap().join("plugin-data");
+        assert!(!data.join("reliquary-storage.json").exists());
+        assert!(data.join("preferences.json").is_file());
+    }
+
+    #[test]
+    fn an_export_leaves_out_the_native_memory_enrollment() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let data = library.create_profile("work").unwrap().path.join("plugin-data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("reliquary-storage.json"), "installation-local registration").unwrap();
+        fs::write(data.join("preferences.json"), "{}").unwrap();
+        let archive = root.path().join("work.tar.gz");
+        library.export_profile("work", &archive).unwrap();
+        let listing = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        assert!(listing.lines().any(|path| path == "work/plugin-data/preferences.json"));
+        assert!(!listing.lines().any(|path| path == "work/plugin-data/reliquary-storage.json"));
+    }
+
     #[test]
     fn create_rename_soul_export_import_delete() {
         let dir = tempfile::tempdir().unwrap();
