@@ -273,7 +273,11 @@ impl ProfileSettings {
                     *clipped=true;
                 }
                 serde_json::Value::Array(values)=>for value in values{clip(value,settings,clipped)},
-                serde_json::Value::Object(values)=>for value in values.values_mut(){clip(value,settings,clipped)},
+                serde_json::Value::Object(values)=>for (key,value) in values.iter_mut(){
+                    // A terminal ID is a continuation handle, even below its 43-character width.
+                    if matches!(key.as_str(),"session_id"|"terminal_id") && value.as_str().is_some_and(crate::herdr::valid_id){continue}
+                    clip(value,settings,clipped)
+                },
                 _=>{}
             }
         }

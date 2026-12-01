@@ -822,6 +822,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         };
         if settings.needs_approval(&call.name,request.mutates(),false)
             && !request_approval(call.clone(),events,settings.approval_timeout).await? { return Ok(denied()); }
+        registry.configure_output(settings);
         let result=registry.invoke(request,index,&call.id).await.unwrap_or_else(|e|json!({"error":format!("{e:#}")}));
         return Ok((true,result.to_string()));
     }

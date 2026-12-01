@@ -1,5 +1,6 @@
 //! Pipe-backed commands owned by a single gateway session. Only the gateway
 //! grants a session this registry. Dropping it stops pipe jobs and detaches PTY readers.
+use crate::settings::ProfileSettings;
 use anyhow::{Context, Result, bail, ensure};
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 mod controls;
@@ -51,7 +52,7 @@ pub(crate) fn specs() -> [Value; 2] {
             "Manage a process created by this conversation. Poll consumes new output, log reads the retained output, wait waits for exit, write sends raw text, submit adds a newline, close sends EOF, and kill terminates the managed process group.",
             json!({"action":{"enum":["list","poll","log","wait","write","submit","close","kill"]},
                 "session_id":{"type":"string"},"data":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":MAX_SECONDS},
-                "offset":{"type":"integer"},"limit":{"type":"integer","minimum":1,"maximum":2000}}),
+                "offset":{"type":"integer"},"byte_offset":{"type":"integer","minimum":0,"description":"Resume the selected log lines at next_byte_offset."},"limit":{"type":"integer","minimum":1,"maximum":2000}}),
             json!(["action"]),
         ),
     ]
@@ -103,6 +104,7 @@ pub(crate) struct Manage {
     data: Option<String>,
     timeout: Option<u64>,
     offset: Option<i64>,
+    byte_offset: Option<usize>,
     limit: Option<usize>,
 }
 
@@ -178,15 +180,26 @@ impl Request {
 #[derive(Default)]
 struct Log {
     chunks: VecDeque<(bool, Vec<u8>)>,
+    tails: [Vec<u8>; 2],
     bytes: usize,
     end: u64,
 }
 
 impl Log {
     fn push(&mut self, stderr: bool, bytes: &[u8]) {
+        let tail = &mut self.tails[usize::from(stderr)];
+        let mut chunk = std::mem::take(tail);
+        chunk.extend_from_slice(bytes);
+        let complete = chunk.len() - incomplete_tail(&chunk);
+        *tail = chunk.split_off(complete);
+        if chunk.is_empty() { return; }
+        self.append(stderr, chunk);
+    }
+
+    fn append(&mut self, stderr: bool, bytes: Vec<u8>) {
         self.end += bytes.len() as u64;
         self.bytes += bytes.len();
-        self.chunks.push_back((stderr, bytes.to_vec()));
+        self.chunks.push_back((stderr, bytes));
         while self.bytes > MAX_OUTPUT {
             let (_, removed) = self.chunks.pop_front().unwrap();
             self.bytes -= removed.len();
@@ -197,15 +210,13 @@ impl Log {
     /// next poll so incremental output never shows a replacement character.
     fn snapshot(&self, from: u64, running: bool) -> (Value, u64) {
         let start = self.end - self.bytes as u64;
-        let held = match self.chunks.back() {
-            Some((_, last)) if running => incomplete_tail(last),
-            _ => 0,
-        };
-        let end = self.end - held as u64;
+        let tails = self.tails.iter().enumerate().filter(|_| !running);
+        let end = self.end + tails.clone().map(|(_, bytes)| bytes.len() as u64).sum::<u64>();
         let mut skip = from.saturating_sub(start) as usize;
         let mut remaining = end.saturating_sub(from.max(start)) as usize;
         let (mut combined, mut stdout, mut stderr) = (Vec::new(), Vec::new(), Vec::new());
-        for (is_error, bytes) in &self.chunks {
+        let committed = self.chunks.iter().map(|(err, bytes)| (*err, bytes));
+        for (is_error, bytes) in committed.chain(tails.map(|(i, bytes)| (i == 1, bytes))) {
             if remaining == 0 {
                 break;
             }
@@ -217,7 +228,7 @@ impl Log {
             skip = 0;
             remaining -= data.len();
             combined.extend_from_slice(data);
-            if *is_error {
+            if is_error {
                 stderr.extend_from_slice(data);
             } else {
                 stdout.extend_from_slice(data);
@@ -258,6 +269,9 @@ async fn drain(
     loop {
         let n = reader.read(&mut block).await?;
         if n == 0 {
+            let mut log = log.lock().expect("process log");
+            let tail = std::mem::take(&mut log.tails[usize::from(stderr)]);
+            if !tail.is_empty() { log.append(stderr, tail); }
             return Ok(());
         }
         log.lock().expect("process log").push(stderr, &block[..n]);
@@ -279,6 +293,7 @@ struct Job {
     done: watch::Receiver<Option<Exit>>,
     log: Arc<Mutex<Log>>,
     cursor: u64,
+    unread: OutputTail,
     turn: usize,
     persist_on_release: bool,
 }
@@ -364,6 +379,7 @@ impl Job {
             done,
             log,
             cursor: 0,
+            unread: OutputTail::default(),
             turn,
             persist_on_release,
         })
@@ -384,13 +400,30 @@ impl Job {
         }
     }
 
+    fn poll_page(&mut self, limits: OutputLimits, timed_out: Option<bool>) -> Value {
+        let mut data = if self.unread.is_empty() {
+            let mut data = self.result(true);
+            self.unread = OutputTail::take(&mut data);
+            data
+        } else {
+            self.describe(json!({}))
+        };
+        if let Some(timed_out) = timed_out { data["timed_out"] = json!(timed_out); }
+        self.unread.page(&mut data, limits);
+        data
+    }
+
     fn result(&mut self, incremental: bool) -> Value {
         let start = if incremental { self.cursor } else { 0 };
         let running = self.done.borrow().is_none();
-        let (mut data, end) = self.log.lock().expect("process log").snapshot(start, running);
+        let (data, end) = self.log.lock().expect("process log").snapshot(start, running);
         if incremental {
             self.cursor = end;
         }
+        self.describe(data)
+    }
+
+    fn describe(&self, mut data: Value) -> Value {
         let exit = self.done.borrow();
         data["session_id"] = json!(self.id);
         data["pid"] = json!(self.pid);
@@ -414,7 +447,8 @@ pub(crate) struct Registry {
     controls: ProcessControls,
     directory: PathBuf,
     pty_owner: Option<(crate::herdr::Core, String)>,
-    restored_polls: VecDeque<String>,
+    restored_polls: VecDeque<(String, OutputTail)>,
+    output_limits: OutputLimits,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
 }
@@ -458,6 +492,7 @@ impl Registry {
             directory: directory.into(),
             pty_owner: None,
             restored_polls: VecDeque::new(),
+            output_limits: OutputLimits::from(&ProfileSettings::default()),
             cwd: workspace.into(),
             env,
         }
@@ -479,6 +514,10 @@ impl Registry {
     }
 
     pub fn controls(&self) -> ProcessControls { self.controls.clone() }
+
+    pub fn configure_output(&mut self, profile: &ProfileSettings) {
+        self.output_limits = OutputLimits::from(profile);
+    }
 
     pub async fn invoke(&mut self, request: Request, turn: usize, call: &str) -> Result<Value> {
         match request {
@@ -517,14 +556,16 @@ impl Registry {
                 "-c".into(),
                 a.command,
             ];
+            let mut pending = pty::PendingLaunch::new(core, core.agent_launch_id(conversation, &key)?)?;
             let id = core
-                .launch_agent_pty(conversation, &key, &cwd, &args)
+                .launch_agent_pty_for_turn(conversation, &key, &cwd, &args, (!a.persist_on_release).then_some(turn))
                 .await?;
             let controls = self.controls.clone();
             let job = self.pty_job(&id).await?;
             job.turn = turn;
             job.persist_on_release = a.persist_on_release;
             controls.register(job, &cwd, args.last().context("Missing command")?);
+            pending.attached();
             return Ok(job.result(false));
         }
         let state = if a.background {
@@ -626,14 +667,13 @@ impl Registry {
 
     async fn manage(&mut self, a: Manage) -> Result<Value> {
         if matches!(a.action, Action::List) {
-            return Ok(
-                json!({"processes":self.jobs.iter().map(|j|json!({"session_id":j.id,"pid":j.pid,"status":if j.done.borrow().is_some() {"exited"} else {"running"}})).collect::<Vec<_>>()}),
-            );
+            return Ok(json!({"processes":self.controls.list().await?}));
         }
+        let limits = self.output_limits;
         let id = a.session_id.as_deref().context("session_id is required")?;
         if crate::herdr::valid_id(id) {
             let job = self.pty_job(id).await?;
-            return Self::manage_job(job, a).await;
+            return Self::manage_job(job, a, limits).await;
         }
         let token = id.strip_prefix("proc_").unwrap_or(id);
         ensure!(!token.is_empty(), "Empty process ID");
@@ -648,36 +688,33 @@ impl Registry {
                 && let Some(mut saved) = receipt.read()?
             {
                 if matches!(a.action, Action::Log) {
-                    return Ok(log_page(&saved, &a));
+                    return Ok(log_page(&saved, &a, limits));
                 }
-                if self.restored_polls.iter().any(|previous| previous == id) {
-                    for key in ["output", "stdout", "stderr"] {
-                        saved[key] = json!("");
-                    }
+                let tail = if let Some((_, tail)) = self.restored_polls.iter_mut().find(|(key, _)| key == id) {
+                    tail
                 } else {
-                    self.restored_polls.push_back(id.to_owned());
-                    if self.restored_polls.len() > MAX_JOBS {
-                        self.restored_polls.pop_front();
-                    }
-                }
+                    if self.restored_polls.len() == MAX_JOBS { self.restored_polls.pop_front(); }
+                    self.restored_polls.push_back((id.to_owned(), OutputTail::take(&mut saved)));
+                    &mut self.restored_polls.back_mut().unwrap().1
+                };
+                if matches!(a.action, Action::Wait) { saved["timed_out"] = json!(false); }
+                tail.page(&mut saved, limits);
                 return Ok(saved);
             }
             bail!("Process not found in this conversation");
         };
         ensure!(matches.next().is_none(), "Ambiguous process ID");
-        Self::manage_job(job, a).await
+        Self::manage_job(job, a, limits).await
     }
 
-    async fn manage_job(job: &mut Job, a: Manage) -> Result<Value> {
+    async fn manage_job(job: &mut Job, a: Manage, limits: OutputLimits) -> Result<Value> {
         match a.action {
             Action::List => unreachable!(),
-            Action::Poll => Ok(job.result(true)),
-            Action::Log => Ok(log_page(&job.result(false), &a)),
+            Action::Poll => Ok(job.poll_page(limits, None)),
+            Action::Log => Ok(log_page(&job.result(false), &a, limits)),
             Action::Wait => {
                 let finished = job.wait(a.timeout.unwrap_or(30)).await?;
-                let mut result = job.result(true);
-                result["timed_out"] = json!(!finished);
-                Ok(result)
+                Ok(job.poll_page(limits, Some(!finished)))
             }
             Action::Kill => {
                 if job.done.borrow().is_none() {
@@ -688,7 +725,7 @@ impl Registry {
                     }
                     ensure!(job.wait(10).await?, "Process termination pending");
                 }
-                Ok(job.result(true))
+                Ok(job.poll_page(limits, None))
             }
             Action::Close => {
                 if let Some(Input::Pty(input)) = job.stdin.as_mut() {
@@ -716,7 +753,55 @@ impl Registry {
     }
 }
 
-fn log_page(data: &Value, a: &Manage) -> Value {
+#[derive(Clone, Copy)]
+struct OutputLimits { bytes: usize, lines: usize, columns: usize }
+
+impl From<&ProfileSettings> for OutputLimits {
+    fn from(settings: &ProfileSettings) -> Self {
+        Self { bytes:settings.tool_output_bytes, lines:settings.tool_output_lines, columns:settings.tool_output_line_length }
+    }
+}
+
+impl OutputLimits {
+    fn prefix(self, text: &str, budget: usize) -> usize {
+        let (mut length, mut encoded, mut columns, mut lines) = (0, 0, 0, 1);
+        for ch in text.chars() {
+            if lines > self.lines || ch != '\n' && columns == self.columns { break; }
+            encoded += match ch { '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2, c if c < ' ' => 6, c => c.len_utf8() };
+            if encoded > budget { break; }
+            length += ch.len_utf8();
+            if ch == '\n' { lines += 1; columns = 0; } else { columns += 1; }
+        }
+        length
+    }
+}
+
+const OUTPUT_FIELDS: [&str; 3] = ["output", "stdout", "stderr"];
+
+#[derive(Default)]
+struct OutputTail([String; 3]);
+
+impl OutputTail {
+    fn take(data: &mut Value) -> Self {
+        Self(OUTPUT_FIELDS.map(|field| match data[field].take() { Value::String(s) => s, _ => String::new() }))
+    }
+
+    fn is_empty(&self) -> bool { self.0.iter().all(String::is_empty) }
+
+    fn page(&mut self, data: &mut Value, limits: OutputLimits) {
+        for field in OUTPUT_FIELDS { data[field] = json!(""); }
+        data["more_output"] = json!(false);
+        let fields = self.0.iter().filter(|text| !text.is_empty()).count().max(1);
+        let budget = limits.bytes.saturating_sub(data.to_string().len()) / fields;
+        for (field, text) in OUTPUT_FIELDS.into_iter().zip(&mut self.0) {
+            let cut = limits.prefix(text, budget);
+            data[field] = Value::String(text.drain(..cut).collect());
+        }
+        data["more_output"] = json!(!self.is_empty());
+    }
+}
+
+fn log_page(data: &Value, a: &Manage, limits: OutputLimits) -> Value {
     let text = data["output"].as_str().unwrap_or_default();
     let lines: Vec<_> = text.lines().collect();
     let limit = a.limit.unwrap_or(200);
@@ -737,8 +822,14 @@ fn log_page(data: &Value, a: &Manage) -> Value {
         .copied()
         .collect::<Vec<_>>()
         .join("\n");
-    json!({"session_id":data["session_id"],"status":data["status"],"exit_code":data["exit_code"],
-        "output":output,"offset":offset,"total_lines":lines.len(),"truncated":data["truncated"]})
+    let mut page = json!({"session_id":data["session_id"],"status":data["status"],"exit_code":data["exit_code"],
+        // Reserve enough room for either the numeric continuation or null at the end.
+        "output":"","offset":offset,"total_lines":lines.len(),"truncated":data["truncated"],"next_byte_offset":output.len().max(1000)});
+    let start = output.floor_char_boundary(a.byte_offset.unwrap_or(0).min(output.len()));
+    let cut = start + limits.prefix(&output[start..], limits.bytes.saturating_sub(page.to_string().len()));
+    page["output"] = json!(&output[start..cut]);
+    page["next_byte_offset"] = if cut < output.len() {json!(cut)} else {Value::Null};
+    page
 }
 
 pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
@@ -876,6 +967,24 @@ mod tests {
         assert_eq!(ended.snapshot(0, false).1, split as u64);
     }
 
+    #[test]
+    fn a_partial_character_survives_three_reads_and_an_interleaved_stream() {
+        let mut log = Log::default();
+        let emoji = "😀".as_bytes();
+        log.push(false, &emoji[..1]);
+        log.push(true, b"notice");
+        let (notice, cursor) = log.snapshot(0, true);
+        assert_eq!(notice["stderr"], "notice");
+        assert_eq!(notice["stdout"], "");
+        log.push(false, &emoji[1..2]);
+        let (waiting, next) = log.snapshot(cursor, true);
+        assert_eq!(waiting["output"], "");
+        log.push(false, &emoji[2..]);
+        let (done, _) = log.snapshot(next, false);
+        assert_eq!(done["stdout"], "😀");
+        assert_eq!(done["output"], "😀");
+    }
+
     async fn call(r: &mut Registry, name: &str, args: Value) -> Result<Value> {
         static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let id = CALL
@@ -931,6 +1040,91 @@ mod tests {
         )
         .await?;
         assert_eq!(two["stdout"], "remembered:next", "{two}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn polling_and_log_pages_keep_the_tail_of_long_lines_across_restart() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let settings = ProfileSettings {tool_output_line_length:40, tool_output_bytes:512, ..Default::default()};
+        let mut live = Registry::new(workspace.path(), workspace.path());
+        live.configure_output(&settings);
+        let text = "x".repeat(121);
+        let launch = call(&mut live,"terminal",json!({"command":format!("printf %s {text}"),"background":true})).await?;
+        let id = &launch["session_id"];
+        for process in [&mut live, &mut Registry::new(workspace.path(),workspace.path())] {
+            process.configure_output(&settings);
+            let mut output = String::new();
+            for action in ["wait","poll","poll","poll"] {
+                let page = call(process,"process_manage",json!({"action":action,"session_id":id,"timeout":5})).await?;
+                let shown: Value = serde_json::from_str(&settings.bound_tool_result(page.to_string()))?;
+                output.push_str(shown["output"].as_str().expect("missing visible output"));
+            }
+            assert_eq!(output,text);
+            let mut position = 0;
+            let mut log = String::new();
+            loop {
+                let page = call(process,"process_manage",json!({"action":"log","session_id":id,"offset":0,"byte_offset":position})).await?;
+                let shown: Value = serde_json::from_str(&settings.bound_tool_result(page.to_string()))?;
+                log.push_str(shown["output"].as_str().expect("missing log output"));
+                let Some(next) = shown["next_byte_offset"].as_u64() else { break };
+                assert!(next > position);
+                position = next;
+            }
+            assert_eq!(log,text);
+        }
+
+        let settings = ProfileSettings {tool_output_line_length:32, tool_output_bytes:512, ..Default::default()};
+        let core = crate::herdr::Core::new(workspace.path())?;
+        let id = core.agent_launch_id("chat", "7:call")?;
+        let terminal = serde_json::from_value(json!({"id":id,"cwd":workspace.path(),"shell":"sh","name":"fixture",
+            "conversation_id":"chat","tool_call_id":"7:call"}))?;
+        let (_, done) = watch::channel(Some(Exit {code:Some(0), error:None}));
+        let log = Arc::new(Mutex::new(Log::default()));
+        log.lock().unwrap().push(false, text.as_bytes());
+        let job = Job {id:id.clone(), pid:Some(42), stdin:None, pty:Some((core.clone(), terminal)),
+            stop:CancellationToken::new(), done, log, cursor:0, unread:OutputTail::default(), turn:7, persist_on_release:false};
+        let mut pty = Registry::new(workspace.path(), workspace.path()).with_terminals(Some((core,"chat".into())));
+        pty.configure_output(&settings);
+        pty.jobs.push_back(job);
+        let (mut next_id, mut output) = (id.clone(), String::new());
+        for _ in 0..10 {
+            let page = call(&mut pty,"process_manage",json!({"action":"poll","session_id":next_id})).await?;
+            let encoded = settings.bound_tool_result(page.to_string());
+            assert!(encoded.len() <= settings.tool_output_bytes);
+            let shown: Value = serde_json::from_str(&encoded)?;
+            assert_eq!(shown["session_id"], id);
+            assert_eq!(shown["terminal_id"], id);
+            assert_eq!(shown["exit_code"], 0);
+            next_id = shown["session_id"].as_str().expect("missing continuation ID").to_owned();
+            output.push_str(shown["output"].as_str().expect("missing PTY output"));
+            if shown["more_output"] == false { break; }
+        }
+        assert_eq!(output, text);
+        let oversized = json!({"session_id":id,"terminal_id":id,"output":vec!["x".repeat(32); 30]});
+        assert!(settings.bound_tool_result(oversized.to_string()).len() <= settings.tool_output_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_log_page_keeps_its_output_when_the_byte_budget_is_exact() -> Result<()> {
+        let settings = ProfileSettings {tool_output_bytes:512, ..Default::default()};
+        let text = format!("{}xxxxx", "\u{1}".repeat(61));
+        let data = json!({"session_id":"proc_fixture","status":"exited","exit_code":0,
+            "output":text,"truncated":false});
+        let (mut position, mut output) = (0, String::new());
+        loop {
+            let Request::Manage(request) = Request::parse("process_manage", json!({"action":"log","session_id":"proc_fixture","byte_offset":position}))?
+                else { unreachable!() };
+            let page = log_page(&data, &request, OutputLimits::from(&settings));
+            let shown: Value = serde_json::from_str(&settings.bound_tool_result(page.to_string()))?;
+            assert_eq!(shown["session_id"], "proc_fixture");
+            output.push_str(shown["output"].as_str().context("Missing visible output")?);
+            let Some(next) = shown["next_byte_offset"].as_u64() else { break };
+            assert!(next > position);
+            position = next;
+        }
+        assert_eq!(output, text);
         Ok(())
     }
 

@@ -144,12 +144,25 @@ impl ProcessControls {
         Ok(None)
     }
 
+    fn owned_by_turn(&self, turn: usize) -> Result<Vec<String>> {
+        let entries = self.entries.lock().expect("process controls");
+        let mut ids: Vec<_> = entries.iter()
+            .filter(|entry| entry.turn == turn && !entry.persist_on_release && entry.done.borrow().is_none())
+            .map(|entry| entry.id.clone()).collect();
+        if let Some((core, owner)) = &self.owner {
+            // Core commits the owner before launching the command. An attach failure can leave
+            // only this durable binding, even after the gateway has restarted.
+            ids.extend(core.agent_terminals(owner)?.into_iter()
+                .filter(|terminal| terminal.release_turn == Some(turn) && !entries.iter().any(|entry| entry.id == terminal.id))
+                .map(|terminal| terminal.id));
+        }
+        Ok(ids)
+    }
+
     /// An abandoned turn releases only the jobs it started. Explicitly
     /// persisted jobs survive; an explicit kill or stop still reaches them.
     pub async fn release_turn(&self, turn: usize) -> Result<usize> {
-        let ids: Vec<_> = self.entries.lock().expect("process controls").iter()
-            .filter(|entry| entry.turn == turn && !entry.persist_on_release && entry.done.borrow().is_none())
-            .map(|entry| entry.id.clone()).collect();
+        let ids = self.owned_by_turn(turn)?;
         let mut released = 0;
         for id in ids {
             if self.kill(&id).await?.is_some_and(|result| result["status"] == "killed") { released += 1; }
@@ -183,12 +196,29 @@ mod tests {
         let job = Job {
             id: "fixture".into(), pid: None, stdin: None, pty: None,
             stop: CancellationToken::new(), done, log: Default::default(), cursor: 0,
-            turn: 0, persist_on_release: false,
+            turn: 0, persist_on_release: false, unread: Default::default(),
         };
         controls.register(&job, Path::new("."), "test process");
         controls.entries.lock().unwrap()[0].started -= Duration::from_secs(3);
         assert!(controls.list().await.unwrap()[0]["uptime"].as_u64().unwrap() >= 3);
         finished.send(Some(Exit { code: Some(0), error: None })).unwrap();
         assert!(controls.list().await.unwrap()[0]["uptime"].is_null());
+    }
+
+    #[test]
+    fn release_recovers_turn_ownership_without_an_attached_reader() {
+        let profile = tempfile::tempdir().unwrap();
+        let core = Core::new(profile.path()).unwrap();
+        let active = core.shell_launch_id("active");
+        let persistent = core.shell_launch_id("persistent");
+        let foreign = core.shell_launch_id("foreign");
+        for (id, owner, turn) in [(&active,"chat",Some(7)), (&persistent,"chat",None), (&foreign,"elsewhere",Some(7))] {
+            let record = json!({"id":id,"cwd":profile.path(),"shell":"sh","name":"fixture","conversation_id":owner,
+                "tool_call_id":"7:call","release_turn":turn});
+            std::fs::write(profile.path().join("terminal-host").join(format!("{id}.json")), record.to_string()).unwrap();
+        }
+        let controls = ProcessControls {owner:Some((core, "chat".into())), ..Default::default()};
+        assert_eq!(controls.owned_by_turn(7).unwrap(), [active]);
+        assert!(controls.owned_by_turn(8).unwrap().is_empty());
     }
 }
