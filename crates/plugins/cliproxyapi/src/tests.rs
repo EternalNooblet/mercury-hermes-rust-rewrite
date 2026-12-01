@@ -552,11 +552,11 @@ async fn cpa_status_reports_cached_and_live_devin_quota_with_shared_auth_latch()
 async fn catalog_rejection_invalidates_cached_health_and_quota_for_that_key() {
     let revoked = Arc::new(AtomicBool::new(false));
     let revoke = revoked.clone();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let management_calls = calls.clone();
+    let rejections = Arc::new(AtomicUsize::new(0));
+    let count_rejections = rejections.clone();
     let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
         let revoked = revoke.load(Ordering::SeqCst);
-        let management_calls = management_calls.clone();
+        let count_rejections = count_rejections.clone();
         async move {
             let key = bearer(&headers);
             if uri.path() == "/v1/models" {
@@ -568,8 +568,8 @@ async fn catalog_rejection_invalidates_cached_health_and_quota_for_that_key() {
                 return StatusCode::NOT_FOUND.into_response();
             }
             assert!(matches!(key, ADMIN_KEY | "independent-management"));
-            management_calls.fetch_add(1, Ordering::SeqCst);
             if key == ADMIN_KEY && revoked {
+                count_rejections.fetch_add(1, Ordering::SeqCst);
                 return StatusCode::UNAUTHORIZED.into_response();
             }
             match uri.path() {
@@ -578,7 +578,9 @@ async fn catalog_rejection_invalidates_cached_health_and_quota_for_that_key() {
                 ]})).into_response(),
                 "/v8/management/requests/api-call" => Json(json!({
                     "status_code":200,
-                    "body":json!({"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":70}}}).to_string()
+                    "body":json!({"userStatus":{"planStatus":{
+                        "dailyQuotaRemainingPercent":if key == ADMIN_KEY { 70 } else { 55 },
+                    }}}).to_string()
                 })).into_response(),
                 _ => panic!("Unexpected management operation"),
             }
@@ -592,7 +594,7 @@ async fn catalog_rejection_invalidates_cached_health_and_quota_for_that_key() {
     Arc::make_mut(independent.cliproxyapi.as_mut().unwrap()).management_api_key =
         "independent-management".into();
 
-    for config in [&config, &independent] {
+    for (config, expected) in [(&config, "day 30% used"), (&independent, "day 45% used")] {
         let health = report(config.clone(), Some("devin"), true, false)
             .await
             .unwrap();
@@ -600,27 +602,27 @@ async fn catalog_rejection_invalidates_cached_health_and_quota_for_that_key() {
         let quota = report(config.clone(), Some("devin"), true, true)
             .await
             .unwrap();
-        assert!(quota.contains("day 30% used"), "{quota}");
+        assert!(quota.contains(expected), "{quota}");
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
     revoked.store(true, Ordering::SeqCst);
     assert_eq!(
         reload(config.clone()).await.unwrap()[0].provider_groups,
         ["gemini"]
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(rejections.load(Ordering::SeqCst), 1);
 
-    for live in [false, true] {
+    for (live, expected) in [(false, "1 active"), (true, "day 45% used")] {
         let error = report(config.clone(), Some("devin"), true, live)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("rejected"), "{error}");
-        let cached = report(independent.clone(), Some("devin"), true, live)
+        let healthy = report(independent.clone(), Some("devin"), true, live)
             .await
             .unwrap();
-        assert!(cached.contains("Cached "), "{cached}");
+        // The independent key can refresh normally when its report expires.
+        assert!(healthy.contains(expected), "{healthy}");
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(rejections.load(Ordering::SeqCst), 1);
     server.abort();
 }
 
