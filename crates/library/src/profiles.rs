@@ -346,6 +346,22 @@ mod tests {
     }
 
     #[test]
+    fn an_export_leaves_out_the_native_memory_enrollment() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let data = library.create_profile("work").unwrap().path.join("plugin-data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("reliquary-storage.json"), "installation-local registration").unwrap();
+        fs::write(data.join("preferences.json"), "{}").unwrap();
+        let archive = root.path().join("work.tar.gz");
+        library.export_profile("work", &archive).unwrap();
+        let listing = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        assert!(listing.lines().any(|path| path == "work/plugin-data/preferences.json"));
+        assert!(!listing.lines().any(|path| path == "work/plugin-data/reliquary-storage.json"));
+    }
+
+    #[test]
     fn create_rename_soul_export_import_delete() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
