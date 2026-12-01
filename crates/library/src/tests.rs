@@ -614,11 +614,11 @@ fn the_original_conversation_moves_with_its_attachments_and_running_turn() {
     let turn = |entries: Vec<Entry>| Turn { context: String::new(), attachments: vec![file.clone()], prompt: "Read it".into(),
         model: "test".into(), entries, status: Status::Interrupted };
     let mut history = History::default();
-    history.turns.push(turn(vec![Entry::Assistant { text: "First".into(), calls: vec![] }]));
+    history.turns.push(turn(vec![Entry::Assistant { continuation: None, text: "First".into(), calls: vec![] }]));
     let mut saved = serde_json::to_value(&history).unwrap();
     saved["revision"] = json!(3);
     atomic_json(&temporary.path().join("conversation.json"), &saved).unwrap();
-    let running = turn(vec![Entry::Assistant { text: "First, then the rest".into(), calls: vec![] }]);
+    let running = turn(vec![Entry::Assistant { continuation: None, text: "First, then the rest".into(), calls: vec![] }]);
     atomic_json(&temporary.path().join("conversation.running.json"), &json!({"revision":3,"index":0,"turn":running})).unwrap();
     let library = Library::open(temporary.path()).unwrap();
     let chat = library.sessions(None).unwrap().pop().unwrap();
