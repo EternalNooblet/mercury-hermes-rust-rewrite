@@ -31,6 +31,9 @@ fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile 
 
 /// A profile's chat database inside its archive.
 const EXPORTED_DATABASE: &str = "mercury-export.db";
+/// `_APPLICATION_ID` and `_SCHEMA_VERSION` of the projection in python-host's compat.py.
+const PROJECTION_APPLICATION_ID: i64 = 0x4852_5048;
+const PROJECTION_VERSION: i64 = 1;
 
 impl Library {
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
@@ -80,7 +83,11 @@ impl Library {
         let (a, b) = (self.profile_path(from)?, self.profile_path(to)?);
         ensure!(a.is_dir(), "No such profile");
         ensure!(!b.exists(), "A profile with that name already exists");
-        fs::rename(a, b)?;
+        let previous = rebind_projection(&a, &b)?;
+        if let Err(error) = fs::rename(&a, &b) {
+            if let Some(previous) = previous { let _ = set_projection_owner(&a, &previous); }
+            return Err(error.into());
+        }
         Ok(())
     }
     pub fn profile_path_for_deletion(&self, name: &str) -> Result<PathBuf> {
@@ -135,7 +142,18 @@ impl Library {
             // then takes the chosen name.
             let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
             let archive = tempfile::NamedTempFile::new_in(parent).context("Could not write the profile archive")?.into_temp_path();
-            let status = Command::new("tar").arg("--exclude=mercury.db*").arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).arg(name).status();
+            // The live database and its companions sit at the profile's top level only: they are
+            // left out by naming everything else, so a user's file with a similar name anywhere in
+            // the profile is still exported. tar's exclusion patterns match at every depth.
+            let mut members = Vec::new();
+            for entry in fs::read_dir(&profile)? {
+                let entry = entry?.file_name();
+                if !entry.to_string_lossy().starts_with(hermes_engine::db::FILE) {
+                    members.push(Path::new(name).join(entry));
+                }
+            }
+            if members.is_empty() { members.push(PathBuf::from(name)); }
+            let status = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
             let _ = fs::remove_file(&copy);
             ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
             Ok(archive)
@@ -160,8 +178,12 @@ impl Library {
         ensure!(verbose.status.success(), "That file is not a profile archive");
         // A hard link inside the profile (a package cache, say) is safe once unpacked as a copy of
         // its own; one naming anything outside the profile folder is refused.
+        // Only a hard-link entry (its mode starts with `h`) names a target. Its own name may also
+        // contain " link to ", so every reading of the line must keep the target inside.
         let inside = |target: &str| target.trim_start_matches("./").strip_prefix(&format!("{name}/")).is_some_and(|rest| !rest.split('/').any(|part| part == ".."));
-        ensure!(String::from_utf8_lossy(&verbose.stdout).lines().filter_map(|l| l.split_once(" link to ")).all(|(_, target)| inside(target.trim())),
+        let listing = String::from_utf8_lossy(&verbose.stdout);
+        ensure!(listing.lines().filter(|line| line.starts_with('h'))
+            .all(|line| line.match_indices(" link to ").all(|(at, separator)| inside(line[at + separator.len()..].trim()))),
             "The archive holds a hard link to a file outside its profile");
         ensure!(!self.profiles_dir().join(name).exists(), "A profile named {name} already exists");
         ensure!(!self.bots()?.iter().any(|bot| bot.name == *name), "A bot with that name already exists");
@@ -193,9 +215,42 @@ impl Library {
             }
         }
         let profile = self.profiles_dir().join(name);
+        rebind_projection(&unpacked, &profile)?;
         fs::rename(&unpacked, &profile).context("Could not add the imported profile")?;
         Ok(name.to_string())
     }
+}
+
+/// The Python memory host's session projection (`state.db`) records the profile folder it belongs
+/// to and refuses to open anywhere else. When a profile moves from `from` to `to`, a projection
+/// this app made is pointed at the new folder; any other file there is left for the host to refuse.
+/// Returns the folder it named before.
+fn rebind_projection(from: &Path, to: &Path) -> Result<Option<String>> {
+    let path = from.join("state.db");
+    if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) { return Ok(None) }
+    let db = rusqlite::Connection::open(&path).context("Could not read the memory session projection")?;
+    let owned = db.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))? == PROJECTION_APPLICATION_ID
+        && db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == PROJECTION_VERSION;
+    let owners: Vec<String> = if owned {
+        db.prepare("SELECT home FROM projection_owner")
+            .and_then(|mut rows| rows.query_map([], |row| row.get(0))?.collect())
+            .unwrap_or_default()
+    } else { Vec::new() };
+    let [previous] = owners.as_slice() else { return Ok(None) };
+    let previous = previous.clone();
+    drop(db);
+    // The host compares against the profile's canonical folder; `to` exists once moved, so its
+    // parent is resolved instead.
+    let parent = to.parent().context("Invalid profile folder")?;
+    let home = fs::canonicalize(parent)?.join(to.file_name().context("Invalid profile folder")?);
+    set_projection_owner(from, &home.to_string_lossy())?;
+    Ok(Some(previous))
+}
+
+fn set_projection_owner(profile: &Path, home: &str) -> Result<()> {
+    let db = rusqlite::Connection::open(profile.join("state.db")).context("Could not update the memory session projection")?;
+    db.execute("UPDATE projection_owner SET home = ?1", [home]).context("Could not update the memory session projection")?;
+    Ok(())
 }
 
 /// Give every hard-linked file in the tree a copy of its own, so writing one name never changes
@@ -411,5 +466,55 @@ mod tests {
         let names: Vec<_> = library.profiles().unwrap().into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["default", "hard-linked", "symlinked"]);
         assert_eq!(fs::read_dir(library.root().join("profiles")).unwrap().count(), 2, "no staging left behind");
+    }
+
+    #[test]
+    fn an_export_keeps_every_user_file_and_restores_a_wal_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        let named = source.create_profile("work").unwrap();
+        let profile = Library::open(&named.path).unwrap();
+        let chat = profile.create_session(None, Some("chat")).unwrap();
+        let workspace = chat.directory.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("mercury.db.notes"), "important").unwrap();
+        fs::write(named.path.join("a link to notes.txt"), "notes").unwrap();
+        let archive = dir.path().join("work.tar.gz");
+        source.export_profile("work", &archive).unwrap();
+        let target = Library::open(dir.path().join("target")).unwrap();
+        target.import_profile(&archive).unwrap();
+        let home = target.profile_path("work").unwrap();
+        let restored = Library::open(&home).unwrap().session(&chat.id).unwrap().directory.join("workspace");
+        assert_eq!(fs::read_to_string(restored.join("mercury.db.notes")).unwrap(), "important", "a nested file with the database's name");
+        assert_eq!(fs::read_to_string(home.join("a link to notes.txt")).unwrap(), "notes", "a regular file whose name says link to");
+        let journal = hermes_engine::db::open(&home).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(journal, "wal");
+    }
+
+    #[test]
+    fn a_moved_profile_keeps_its_python_memory_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let named = library.create_profile("work").unwrap();
+        let projection = |home: &Path| rusqlite::Connection::open(home.join("state.db")).unwrap();
+        let db = projection(&named.path);
+        db.execute_batch(&format!("PRAGMA application_id={PROJECTION_APPLICATION_ID}; PRAGMA user_version={PROJECTION_VERSION}; CREATE TABLE projection_owner (home TEXT NOT NULL);")).unwrap();
+        db.execute("INSERT INTO projection_owner VALUES (?1)", [fs::canonicalize(&named.path).unwrap().to_string_lossy()]).unwrap();
+        drop(db);
+        let owner = |home: &Path| projection(home).query_row("SELECT home FROM projection_owner", [], |row| row.get::<_, String>(0)).unwrap();
+        library.rename_profile("work", "office").unwrap();
+        let moved = library.profile_path("office").unwrap();
+        assert_eq!(owner(&moved), fs::canonicalize(&moved).unwrap().to_string_lossy());
+        let archive = dir.path().join("office.tar.gz");
+        library.export_profile("office", &archive).unwrap();
+        let target = Library::open(dir.path().join("elsewhere")).unwrap();
+        target.import_profile(&archive).unwrap();
+        let imported = target.profile_path("office").unwrap();
+        assert_eq!(owner(&imported), fs::canonicalize(&imported).unwrap().to_string_lossy());
+        // A file the app did not make is left for the memory host to refuse.
+        let foreign = target.create_profile("foreign").unwrap();
+        projection(&foreign.path).execute_batch("CREATE TABLE projection_owner (home TEXT NOT NULL); INSERT INTO projection_owner VALUES ('/elsewhere');").unwrap();
+        target.rename_profile("foreign", "kept").unwrap();
+        assert_eq!(owner(&target.profile_path("kept").unwrap()), "/elsewhere");
     }
 }

@@ -494,6 +494,30 @@ mod listing_tests {
     }
 
     #[tokio::test]
+    async fn a_restored_chat_shows_when_each_message_was_sent_and_a_damaged_one_blocks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = hermes_library::Library::open(dir.path()).unwrap();
+        let restored = library.create_session(None, Some("Restored")).unwrap();
+        let mut history = serde_json::to_value(History::default()).unwrap();
+        history["turns"] = json!([turn("earlier"), turn("later")]);
+        history["authority"] = json!({"version":1,"generation":0,"receipts":[],"restored_times":{"0":1_600_000_000_000_000_000_i64,"1":1_700_000_000_000_000_000_i64}});
+        hermes_engine::restore_conversation(&restored.directory, history).unwrap();
+        // A chat whose gateway state cannot be read must not stop the gateway from starting.
+        let damaged = library.create_session(None, Some("Damaged")).unwrap();
+        let mut broken = serde_json::to_value(History::default()).unwrap();
+        broken["authority"] = json!({"version":1,"generation":0,"receipts":"unreadable"});
+        hermes_engine::restore_conversation(&damaged.directory, broken).unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+        })).await.unwrap();
+        let url = format!("{}/api/sessions/{}/messages", gateway.http_url(), restored.id);
+        let rows = reqwest::Client::new().get(url).bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
+        let times: Vec<_> = rows["messages"].as_array().unwrap().iter().map(|row| row["timestamp"].as_f64().unwrap()).collect();
+        assert_eq!(times, [1_600_000_000.0, 1_600_000_000.0, 1_700_000_000.0, 1_700_000_000.0], "{rows}");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn listings_filter_and_page_without_reading_every_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let library = hermes_library::Library::open(dir.path()).unwrap();

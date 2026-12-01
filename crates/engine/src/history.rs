@@ -94,6 +94,11 @@ pub fn read_history(dir: &Path) -> Result<History> {
     Ok(read_record(dir)?.unwrap_or_default().history)
 }
 
+/// The original one-conversation build's transcript in `dir`, with its running turn's checkpoint.
+pub fn read_original_conversation(dir: &Path) -> Result<Option<History>> {
+    Ok(read_legacy(dir)?.map(|record| record.history))
+}
+
 /// The saved conversation and the gateway state stored with it.
 pub fn read_conversation(dir: &Path) -> Result<(History, Option<Value>)> {
     Ok(saved_conversation(dir)?.unwrap_or_default())

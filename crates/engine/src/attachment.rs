@@ -119,9 +119,14 @@ impl Attachment {
         let mut file = NamedTempFile::new_in(&dir)?;
         file.write_all(data)?;
         file.as_file().sync_all()?;
-        match file.persist_noclobber(dir.join(&key)) {
+        let path = dir.join(&key);
+        match file.persist_noclobber(&path) {
             Ok(_) => {}
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // The same content is already saved, unless that copy has changed on disk: then the
+            // fresh copy replaces it, so attaching the original file again repairs it.
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !intact(&path, &key) { e.file.persist(&path).map_err(|e| e.error)?; }
+            }
             Err(e) => return Err(e.error.into()),
         }
         Ok(Self {
@@ -203,6 +208,15 @@ impl Attachment {
     }
 }
 
+/// Whether a saved snapshot is a regular file holding exactly the content its name is the hash of.
+fn intact(path: &Path, key: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    let mut data = Vec::new();
+    meta.file_type().is_file() && meta.len() <= MAX_IMAGE
+        && fs::File::open(path).and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut data)).is_ok()
+        && hash(&data) == key
+}
+
 pub(crate) fn anthropic_user_content(content: &Value) -> Result<Vec<Value>> {
     if let Some(text) = content.as_str() {
         return Ok(vec![json!({"type":"text","text":text})]);
@@ -251,5 +265,14 @@ mod tests {
         );
         let blocks = anthropic_user_content(&value).unwrap();
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn attaching_the_original_again_repairs_a_changed_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let attach = || Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"notes").unwrap();
+        let path = attach().snapshot_path(dir.path()).unwrap();
+        fs::write(&path, b"other").unwrap();
+        assert_eq!(attach().data(dir.path()).unwrap(), b"notes", "the fresh copy replaced the changed one");
     }
 }

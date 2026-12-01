@@ -2510,8 +2510,10 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
             message["turn_id"] = json!(turn_id);
             message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
             message["model"] = json!(turn.model);
-            if let Some(receipt) = receipt.filter(|receipt| receipt.admitted_ns > 0) {
-                message["timestamp"] = json!(receipt.admitted_ns as f64 / 1_000_000_000.0);
+            let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0)
+                .or_else(|| authority.and_then(|authority| authority.restored_times.get(&turn_index).copied()));
+            if let Some(ns) = sent {
+                message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
             }
             message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         }
