@@ -54,7 +54,7 @@ struct Registration {
 }
 
 #[derive(Clone)]
-pub struct PythonPlugin(Arc<Activation>);
+pub struct PythonPlugin(Arc<Activation>, Option<Config>);
 
 impl PythonPlugin {
     pub fn id(&self) -> &str {
@@ -65,11 +65,22 @@ impl PythonPlugin {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    pub fn for_chat(&self, chat: Config) -> Self { Self(self.0.clone(), Some(chat)) }
+
+    /// Associate nested inference with the session that issued a callback.
+    pub async fn request_for_chat(&self, chat: Config, method: &str, params: Value) -> Result<Value> {
+        self.for_chat(chat).request(method, params).await
+    }
+
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         ensure!(self.0.active.load(Ordering::Acquire), "Plugin activation has ended");
         let result = self.0.running.get().context("Plugin activation is still starting")?;
         let running = result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
-        running.worker.request(method, params).await
+        let request = running.worker.request(method, params);
+        match &self.1 {
+            Some(chat) => crate::plugin_worker::CHAT_ROUTE.scope(chat.clone(), request).await,
+            None => request.await,
+        }
     }
 }
 
@@ -279,7 +290,7 @@ impl PluginRuntime {
                         status.commands = registration.commands;
                         status.provider = registration.provider;
                         status.unsupported = registration.unsupported;
-                        status.handle = Some(PythonPlugin(slot));
+                        status.handle = Some(PythonPlugin(slot, None));
                     }
                     Err(error) => status.issue = Some(error.to_string()),
                 }
@@ -541,7 +552,7 @@ mod tests {
             ..Arc::try_unwrap(activation("example")).ok().unwrap()
         });
         runtime.activations.lock().await.active.insert(slot.id.clone(), slot.clone());
-        let stale = PythonPlugin(slot.clone());
+        let stale = PythonPlugin(slot.clone(), None);
 
         let opening = {
             let slot = slot.clone();
@@ -595,7 +606,7 @@ mod tests {
         let runtime = PluginRuntime::for_profile(home.path().into(), "test".into(), None);
         let slot = activation("example");
         runtime.activations.lock().await.active.insert(slot.id.clone(), slot.clone());
-        let stale = PythonPlugin(slot.clone());
+        let stale = PythonPlugin(slot.clone(), None);
 
         runtime.close().await.unwrap();
 

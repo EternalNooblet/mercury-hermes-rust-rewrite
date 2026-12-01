@@ -378,10 +378,12 @@ fn imported_lineage_retains_original_timestamp_and_cwd_then_adds_native_continua
     .unwrap();
     let native = history(vec![
         Entry::Assistant {
+            continuation: None,
             text: "./report.pdf".into(),
             calls: vec![],
         },
         Entry::Assistant {
+            continuation: None,
             text: "./new.md".into(),
             calls: vec![],
         },
@@ -453,6 +455,7 @@ fn corrupt_session_is_discarded_and_other_sessions_continue_indexing() {
     let good = library.create_session(None, Some("good")).unwrap();
     let bad = library.create_session(None, Some("bad")).unwrap();
     let native = history(vec![Entry::Assistant {
+        continuation: None,
         text: "https://example.com/result".into(),
         calls: vec![],
     }]);

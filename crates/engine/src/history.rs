@@ -15,11 +15,25 @@ pub struct ToolCall {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderContinuation {
+    pub(crate) route: String,
+    pub(crate) reasoning_content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Entry {
     User { text: String },
-    Assistant { text: String, calls: Vec<ToolCall> },
-    Tool { id: String, name: String, approved: bool, result: String },
+    Assistant {
+        text: String, calls: Vec<ToolCall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation: Option<ProviderContinuation>,
+    },
+    Tool {
+        id: String, name: String, approved: bool, result: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<crate::ToolContent>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +81,12 @@ impl Default for History {
 }
 
 impl History {
+    pub fn clear_provider_continuations(&mut self) {
+        for entry in self.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
+            if let Entry::Assistant { continuation, .. } = entry { *continuation = None; }
+        }
+    }
+
     /// The summary, unless the chat was rewound to before the turns it covers.
     pub fn active_summary(&self) -> Option<&Summary> {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
@@ -413,7 +433,7 @@ mod storage_tests {
 
     fn running(text: &str) -> Turn {
         Turn { attachments: vec![], prompt: "p".into(), context: String::new(), model: "m".into(),
-            entries: vec![Entry::Assistant { text: text.into(), calls: vec![] }], status: Status::Running }
+            entries: vec![Entry::Assistant { continuation: None, text: text.into(), calls: vec![] }], status: Status::Running }
     }
 
     /// A chat as an earlier version saved it.

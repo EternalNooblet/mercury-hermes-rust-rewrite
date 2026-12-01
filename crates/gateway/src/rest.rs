@@ -526,7 +526,7 @@ mod listing_tests {
     fn turn(prompt: &str) -> hermes_engine::Turn {
         hermes_engine::Turn {
             prompt: prompt.into(), context: String::new(), attachments: vec![], model: "fixture".into(),
-            entries: vec![Entry::Assistant { text: format!("re: {prompt}"), calls: vec![] }],
+            entries: vec![Entry::Assistant { continuation: None, text: format!("re: {prompt}"), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         }
     }

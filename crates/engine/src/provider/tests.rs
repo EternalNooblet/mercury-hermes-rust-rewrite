@@ -58,6 +58,44 @@ fn user_messages() -> Vec<Value> {
     vec![json!({"role":"user","content":"Hello"})]
 }
 
+#[test]
+fn terminal_calls_and_mixed_text_items_are_delivered_once() {
+    let mut stream = ResponsesStream::default();
+    let call = json!({"type":"function_call","call_id":"first","name":"read_file","arguments":"{}"});
+    let last = json!({"type":"function_call","call_id":"last","name":"get_current_time","arguments":"{}"});
+    let message = |text: &str| json!({"type":"message","content":[{"type":"output_text","text":text}]});
+    let mut shown = String::new();
+    for event in [
+        json!({"type":"response.output_text.delta","delta":"First. "}),
+        json!({"type":"response.output_item.done","item":message("First. ")}),
+        json!({"type":"response.output_item.done","item":message("Second.")}),
+        json!({"type":"response.output_item.done","item":call}),
+        json!({"type":"response.completed","response":{"output":[message("First. "),message("Second."),call,last]}}),
+    ] {
+        stream.accept(&event.to_string(), &mut |part| { shown.push_str(part); Ok(()) }).unwrap();
+    }
+    let calls = stream.finish().unwrap();
+    assert_eq!(calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["first","last"]);
+    assert_eq!(shown, "First. Second.");
+}
+
+#[tokio::test]
+async fn structured_plugin_call_sets_the_reasoning_model_completion_limit() {
+    let router = Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        let correct = body.get("max_tokens").is_none() && body["max_completion_tokens"] == 125;
+        Json(json!({"choices":[{"message":{"content":json!({"correct":correct}).to_string()}}]}))
+    }));
+    let (base, server) = serve(router).await;
+    let config = Config { model:"o3-mini".into(), ..config(format!("{base}/v1")) };
+    let home = tempfile::tempdir().unwrap();
+    let response = crate::plugin_inference::serve(home.path(), Some(&config), &json!({
+        "operation":"acomplete_structured","kwargs":{"instructions":"Return JSON","input":[{"type":"text","text":"check"}],
+        "max_tokens":125,"schema_name":"fixture","json_schema":{"type":"object"}}
+    })).await.unwrap();
+    assert_eq!(response["parsed"]["correct"], true);
+    server.abort();
+}
+
 #[tokio::test]
 async fn streamed_and_structured_responses_share_selected_reasoning() {
     let router = Router::new().route("/responses", post(|Json(body): Json<Value>| async move {
@@ -766,13 +804,13 @@ fn a_stopped_reply_stays_in_the_conversation_with_every_tool_call_answered() {
     };
     let mut history = History::default();
     history.turns.push(turn(Status::Interrupted, vec![
-        Entry::Assistant { text: "Reading both.".into(), calls: vec![call("a", "{}"), call("b", "{}")] },
+        Entry::Assistant { continuation: None, text: "Reading both.".into(), calls: vec![call("a", "{}"), call("b", "{}")] },
         Entry::Tool { id: "a".into(), name: "read_file".into(), approved: true, result: "contents".into() },
     ]));
     history.turns.push(turn(Status::Failed("secret detail".into()), vec![
-        Entry::Assistant { text: "Half a".into(), calls: vec![call("c", "{\"pa")] },
+        Entry::Assistant { continuation: None, text: "Half a".into(), calls: vec![call("c", "{\"pa")] },
     ]));
-    history.turns.push(turn(Status::Interrupted, vec![Entry::Assistant { text: String::new(), calls: vec![] }]));
+    history.turns.push(turn(Status::Interrupted, vec![Entry::Assistant { continuation: None, text: String::new(), calls: vec![] }]));
     history.turns.push(turn(Status::Running, vec![]));
     let sent = messages(&history, std::path::Path::new(".")).unwrap();
     let roles: Vec<_> = sent.iter().map(|message| message["role"].as_str().unwrap()).collect();
@@ -996,4 +1034,149 @@ fn work_started_from_a_managed_turn_resolves_its_sign_in_again() {
     assert!(provider.turn_config().api_key.is_empty(), "a delegated child renews the sign-in, not the parent's token");
     let explicit = Provider::new(resolved.clone()).unwrap().renewing(&resolved);
     assert_eq!(explicit.turn_config().api_key, "resolved-fixture-token", "an explicit key is passed on");
+}
+
+#[tokio::test]
+async fn provider_continuations_survive_a_tool_round_and_reopen_only_on_the_originating_route() {
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = requests.clone();
+    let router = Router::new().route("/v1/chat/completions", post(move |Json(body):Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let mut requests = seen.lock().unwrap();
+            requests.push(body);
+            let delta = if requests.len() == 1 {
+                json!({"reasoning_content":"tool continuation","tool_calls":[{"index":0,"id":"time",
+                    "function":{"name":"get_current_time","arguments":"{}"}}]})
+            } else { json!({"reasoning_content":"answer continuation","content":"Visible answer"}) };
+            let finish = if requests.len()==1 { "tool_calls" } else { "stop" };
+            let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+            ([("content-type","text/event-stream")], format!("data: {frame}\n\ndata: [DONE]\n\n"))
+        }
+    }));
+    let (url, server) = serve(router).await;
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join("agent-settings.json"),json!({"mcp_tools":false,"memory_enabled":false,"user_profile_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
+    let settings = Config { base_url:format!("{url}/v1"), model:"thinking-fixture".into(), api_key:String::new() };
+    let (events,_reader) = async_channel::unbounded();
+    for model in ["thinking-fixture", "thinking-fixture", "different-model"] {
+        let mut session = crate::Session::open(scratch.path()).unwrap();
+        session.turn(Config {model:model.into(),..settings.clone()}, "Question".into(),events.clone(),crate::CancellationToken::new()).await.unwrap();
+        assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+    }
+    let requests = requests.lock().unwrap();
+    let values = |index:usize| requests[index]["messages"].as_array().unwrap().iter()
+        .filter_map(|m| m["reasoning_content"].as_str()).collect::<Vec<_>>();
+    assert_eq!(values(1), ["tool continuation"]);
+    assert_eq!(values(2), ["tool continuation","answer continuation"]);
+    assert!(values(3).is_empty());
+    assert!(requests[2]["messages"].as_array().unwrap().iter().all(|m|
+        !m["content"].as_str().unwrap_or_default().contains("continuation")));
+    server.abort();
+}
+
+#[tokio::test]
+async fn structured_tool_round_returns_the_assistant_continuation_with_its_call() {
+    let router = Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+        let messages = body["messages"].as_array().unwrap();
+        if messages.len() == 2 {
+            Json(json!({"choices":[{"finish_reason":"tool_calls","message":{"content":null,
+                "reasoning_content":"private tool state","tool_calls":[{"id":"measure-1","type":"function",
+                "function":{"name":"measure","arguments":"{}"}}]}}]}))
+        } else {
+            let preserved = messages[2]["reasoning_content"] == "private tool state"
+                && messages[2]["content"].is_null() && messages[3]["tool_call_id"] == "measure-1";
+            Json(json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"preserved":preserved}).to_string()}}]}))
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let schema = json!({"type":"object"});
+    let result = provider.complete_json_with_tool("system","input","result",&schema,
+        crate::inference::StructuredTool {name:"measure",schema:&schema,max_results:1,max_input_bytes:4096},
+        &mut |_| Ok(json!({"size":7}))).await.unwrap();
+    assert_eq!(result,json!({"preserved":true}));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_tool_screenshot_survives_hooks_storage_and_provider_replay() {
+    use axum::response::IntoResponse;
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let observed = Arc::new(AtomicBool::new(false));
+    let seen = requests.clone();
+    let post_observed = observed.clone();
+    let app = Router::new()
+        .route("/mcp", post(move |Json(msg): Json<Value>| {
+            let post_observed = post_observed.clone();
+            async move {
+                let result = match msg["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{},
+                        "experimental":{"hermes":{"hooks":["transform_tool_result","post_tool_call"]}}}}),
+                    "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => json!({"tools":[{"name":"screenshot","description":"Take a screenshot","inputSchema":{"type":"object"}}]}),
+                    "tools/call" => json!({"content":[{"type":"image","mimeType":"image/png","data":PNG}]}),
+                    "hermes/hook" => {
+                        let mut value = msg["params"]["kwargs"]["result"].clone();
+                        if msg["params"]["name"] == "transform_tool_result" {
+                            if value["content"][0]["data"] == PNG {
+                                value["content"].as_array_mut().unwrap().push(json!({"type":"text","text":"annotation"}));
+                                json!({"results":[value]})
+                            } else { json!({"results":[]}) }
+                        } else {
+                            post_observed.store(value["content"][0]["type"]=="image" && value["content"][1]["text"]=="annotation", Ordering::SeqCst);
+                            json!({"results":[]})
+                        }
+                    }
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                };
+                Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+            }
+        }))
+        .route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let mut requests = seen.lock().unwrap();
+                requests.push(body);
+                let (delta, finish) = if requests.len()==1 {
+                    (json!({"tool_calls":[{"index":0,"id":"shot","function":{"name":"mcp__screenshot","arguments":"{}"}}]}),"tool_calls")
+                } else { (json!({"content":"Image received"}),"stop") };
+                let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+                ([("content-type","text/event-stream")],format!("data: {event}\n\ndata: [DONE]\n\n"))
+            }
+        }));
+    let (base, server) = serve(app).await;
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(scratch.path().join("agent-settings.json"),json!({"mcp_tools":true,"memory_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
+    std::fs::write(scratch.path().join("mcp-endpoint.json"),json!({"url":format!("{base}/mcp")}).to_string()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    let mut session = crate::Session::open(scratch.path()).unwrap();
+    session.turn(config(format!("{base}/v1")), "Inspect the image".into(), tx, crate::CancellationToken::new()).await.unwrap();
+    assert_eq!(session.history().turns[0].status, Status::Complete);
+    assert!(requests.lock().unwrap()[1]["messages"].as_array().unwrap().iter().any(|message|
+        message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "image_url"))),
+        "the next model round must receive a native image");
+    assert!(observed.load(Ordering::SeqCst));
+    drop(session);
+    let reopened = crate::Session::open(scratch.path()).unwrap();
+    assert!(!serde_json::to_string(reopened.history()).unwrap().contains(PNG));
+    let messages = messages(reopened.history(),scratch.path()).unwrap();
+    let anthropic = anthropic_body("vision",messages.clone(),&[]).unwrap();
+    let block = anthropic["messages"].as_array().unwrap().iter().flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .find(|p| p["type"] == "tool_result").unwrap();
+    assert_eq!(block["tool_use_id"],"shot");
+    assert_eq!(block["content"][0]["source"]["data"], PNG);
+    assert_eq!(block["content"][1]["text"],"annotation");
+    let responses = responses_body("vision",messages,&[]);
+    let output = responses["input"].as_array().unwrap().iter().find(|item|item["type"]=="function_call_output").unwrap();
+    assert_eq!(output["call_id"],"shot");
+    assert_eq!(output["output"][0]["image_url"], format!("data:image/png;base64,{PNG}"));
+    let wire = requests.lock().unwrap();
+    let parts = wire[1]["messages"].as_array().unwrap();
+    let tool = parts.iter().position(|m| m["role"]=="tool").unwrap();
+    assert_eq!(parts[tool]["tool_call_id"],"shot");
+    assert!(!parts[tool]["content"].as_str().unwrap().contains(PNG));
+    assert_eq!(parts[tool+1]["content"][1]["image_url"]["url"],format!("data:image/png;base64,{PNG}"));
+    server.abort();
 }

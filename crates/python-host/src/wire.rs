@@ -187,7 +187,7 @@ impl Wire {
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
             .unwrap_or(30.0).clamp(1.0, 300.0);
         let request = json!({"jsonrpc": "2.0", "id": id, "method": "hermes/service",
-            "params": {"operation": operation, "args": params["args"], "kwargs": params["kwargs"]}});
+            "params": {"operation": operation, "args": params["args"], "kwargs": params["kwargs"], "parent":params["parent"]}});
         let result = self.write(&request).map_err(|error| error.to_string()).and_then(|()| {
             receiver.recv_timeout(Duration::from_secs_f64(timeout + 1.0))
                 .map_err(|error| format!("Gateway service reply unavailable: {error}"))?

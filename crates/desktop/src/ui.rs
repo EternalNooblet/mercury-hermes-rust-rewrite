@@ -59,6 +59,7 @@ mod agent_pty_tests {
             context: String::new(),
             model: String::new(),
             entries: vec![hermes_engine::Entry::Assistant {
+                continuation: None,
                 text: String::new(),
                 calls: vec![hermes_engine::ToolCall {
                     id: "call-1".into(),
@@ -652,7 +653,7 @@ impl Hermes {
                             .padding([9, 12]).width(Fill)
                             .style(move |_| panel(p.card, 4.0, Some(Color { a: 0.5, ..p.border }))));
                     }
-                    Entry::Assistant { text: body, calls } => {
+                    Entry::Assistant { text: body, calls, .. } => {
                         let mut assistant = column![].spacing(12);
                         if body.is_empty() && calls.is_empty() {
                             assistant = assistant.push(text(if turn.status == Status::Running { "Thinking…" } else { "No text response." }).size(12).color(p.muted));
@@ -677,7 +678,7 @@ impl Hermes {
                         }
                         messages = messages.push(container(assistant).padding([0, 12]));
                     }
-                    Entry::Tool { id, name, approved, result } => {
+                    Entry::Tool { id, name, approved, result, .. } => {
                         let failed = serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some());
                         let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),

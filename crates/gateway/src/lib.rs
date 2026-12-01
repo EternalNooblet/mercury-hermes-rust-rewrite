@@ -1005,6 +1005,7 @@ impl Shared {
             result["latest_receipt"] = json!(view.authority.receipts.iter().rev().find(|r| r.status == "terminal").map(|r| r.value(&self.profile_id, &id, self.authority_epoch, true)));
             if !omit {
                 let mut history = view.history.clone();
+                history.clear_provider_continuations();
                 for turn in &mut history.turns { turn.context.clear(); }
                 result["native_history"] = json!(history);
             }
@@ -2339,7 +2340,7 @@ impl Shared {
                     for (index, entry) in turn.entries.iter().enumerate() {
                         match entry {
                             Entry::User { .. } => {}
-                            Entry::Assistant { text, calls } => {
+                            Entry::Assistant { text, calls, .. } => {
                                 if !calls.is_empty()
                                     && !text.is_empty()
                                     && stream.sealed.insert(index)
@@ -2525,12 +2526,12 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
         for entry in &turn.entries {
             match entry {
                 Entry::User { text } => messages.push(json!({"role":"user","text":text,"content":text,"row_id":messages.len()+1})),
-                Entry::Assistant{text,calls}=>{
+                Entry::Assistant{text,calls, .. }=>{
                     let mut message=json!({"role":"assistant","text":text,"content":text,"row_id":messages.len()+1});
                     if !calls.is_empty() {message["tool_calls"]=json!(calls.iter().map(|call|json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());}
                     messages.push(message);
                 }
-                Entry::Tool{id,name,result,approved}=>messages.push(json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved,"row_id":messages.len()+1})),
+                Entry::Tool{id,name,result,approved, .. }=>messages.push(json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved,"row_id":messages.len()+1})),
             }
         }
         for (ordinal, message) in messages[first..].iter_mut().enumerate() {

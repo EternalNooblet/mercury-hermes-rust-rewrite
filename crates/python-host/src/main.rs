@@ -284,7 +284,7 @@ def run(source, rest, expose):
 fn dispatch(host: &Py<PyAny>, method: &str, request: &Value) -> Result<Value, String> {
     let params = request.get("params").map(Value::to_string).unwrap_or_else(|| "{}".into());
     Python::attach(|py| {
-        let encoded: String = host.call_method1(py, "dispatch_json", (method, params))?.extract(py)?;
+        let encoded: String = host.call_method1(py, "dispatch_json", (method, params, request["id"].as_u64()))?.extract(py)?;
         serde_json::from_str::<Value>(&encoded).map_err(|error| PyValueError::new_err(error.to_string()))
     }).map_err(|error: PyErr| error.to_string())
 }
@@ -299,7 +299,7 @@ fn call_tool(host: &Py<PyAny>, request: &Value, tool: &wire::ToolCall) -> Result
         })) {
             running.call_method0(py, "cancel")?;
         }
-        let encoded: String = host.call_method1(py, "call_tool_json", (params, running))?.extract(py)?;
+        let encoded: String = host.call_method1(py, "call_tool_json", (params, running, request["id"].as_u64()))?.extract(py)?;
         serde_json::from_str::<Value>(&encoded).map_err(|error| PyValueError::new_err(error.to_string()))
     }).map_err(|error: PyErr| error.to_string())
 }

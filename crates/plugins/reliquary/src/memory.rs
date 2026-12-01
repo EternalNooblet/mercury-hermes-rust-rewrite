@@ -1307,7 +1307,7 @@ mod tests {
             let library = hermes_library::Library::open(tmp.path().join("library")).unwrap();
             let chat = library.create_session(None, Some("Private")).unwrap();
             let binding = mem.binding_for_new_session(&chat).unwrap().unwrap();
-            let turn = Turn { prompt: "a private message".into(), entries: vec![Entry::Assistant { text: "noted".into(), calls: vec![] }],
+            let turn = Turn { prompt: "a private message".into(), entries: vec![Entry::Assistant { continuation: None, text: "noted".into(), calls: vec![] }],
                 status: Status::Complete, model: "mock".into(), attachments: vec![], context: String::new() };
             let capture = PendingMemoryCapture::new(&binding, &chat.id, "admission", 1, 0, 10, 11, &turn).unwrap();
             let receipt = mem.stage(&capture, &turn, None).unwrap();
@@ -1381,6 +1381,7 @@ mod tests {
         let turn = Turn {
             prompt: "remember this project".into(),
             entries: vec![Entry::Assistant {
+                continuation: None,
                 text: "confirmed".into(),
                 calls: vec![],
             }],

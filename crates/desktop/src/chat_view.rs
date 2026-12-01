@@ -734,6 +734,7 @@ impl Hermes {
                             if !matches!(turn.entries.last(), Some(Entry::Assistant {calls,..}) if calls.is_empty())
                             {
                                 turn.entries.push(Entry::Assistant {
+                                    continuation: None,
                                     text: String::new(),
                                     calls: vec![],
                                 });

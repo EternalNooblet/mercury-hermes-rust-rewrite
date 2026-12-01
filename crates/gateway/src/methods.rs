@@ -128,7 +128,8 @@ impl Shared {
             "session.compress" => self.compress_session(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
                 let session = self.resolve(params).await?;
-                let model = lock(&session.config).model.clone();
+                let config = lock(&session.config).clone();
+                let model = &config.model;
                 let history = lock(&session.view).history.clone();
                 let summarized = history.active_summary().map_or(0, |summary| summary.through);
                 let summary = history.active_summary().map_or(0, |summary| tokens(summary.text.len()));
@@ -144,7 +145,7 @@ impl Shared {
                 }
                 let definitions = tokens(serde_json::to_string(&tools::tool_specs()).unwrap_or_default().len());
                 let used = messages + results + summary + definitions;
-                let window = hermes_engine::context_window(&model);
+                let window = hermes_engine::endpoint_window(&config);
                 let percent = used * 100 / window.max(1);
                 if method == "session.usage" {
                     // Each model response is saved as an assistant entry; a summary counts its compressions.
@@ -374,7 +375,7 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
-        let changed = hermes_engine::compress_history(&mut history, config, self.library.root()).await.map_err(RpcError::internal)?;
+        let changed = hermes_engine::compress_history_in(&mut history, config, self.library.root(), &session.dir).await.map_err(RpcError::internal)?;
         if changed {
             let mut view = lock(&session.view);
             if view.running || view.history.turns != history.turns {

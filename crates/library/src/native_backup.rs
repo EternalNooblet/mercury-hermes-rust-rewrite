@@ -535,24 +535,34 @@ fn validate(archive: &Archive) -> Result<NativeBackupSummary> {
         };
         let referenced = history.turns.iter().map(|turn| turn.attachments.as_slice())
             .chain([draft.as_slice(), waiting.as_slice()]);
-        for attachments in referenced {
-            hermes_engine::Attachment::validate_set(attachments)?;
-            for attachment in attachments {
-                let value = serde_json::to_value(attachment)?;
-                let key = value
-                    .get("digest")
-                    .and_then(serde_json::Value::as_str)
-                    .context("Invalid backup attachment reference")?;
-                let blob = files
-                    .get(format!("attachments/{key}").as_str())
-                    .context("Backup is missing an attachment snapshot")?;
-                ensure!(
-                    sha256(blob) == key
-                        && value.get("bytes").and_then(serde_json::Value::as_u64)
-                            == Some(blob.len() as u64),
-                    "Backup attachment snapshot has changed"
-                );
-            }
+        let tool_media = history.turns.iter().flat_map(|turn| &turn.entries).filter_map(|entry| match entry {
+            hermes_engine::Entry::Tool { content: Some(content), .. } => Some(content),
+            _ => None,
+        });
+        let mut attachments = Vec::new();
+        for set in referenced {
+            hermes_engine::Attachment::validate_set(set)?;
+            attachments.extend(set);
+        }
+        for content in tool_media {
+            hermes_engine::Attachment::validate_group(content.attachments())?;
+            attachments.extend(content.attachments());
+        }
+        for attachment in attachments {
+            let value = serde_json::to_value(attachment)?;
+            let key = value
+                .get("digest")
+                .and_then(serde_json::Value::as_str)
+                .context("Invalid backup attachment reference")?;
+            let blob = files
+                .get(format!("attachments/{key}").as_str())
+                .context("Backup is missing an attachment snapshot")?;
+            ensure!(
+                sha256(blob) == key
+                    && value.get("bytes").and_then(serde_json::Value::as_u64)
+                        == Some(blob.len() as u64),
+                "Backup attachment snapshot has changed"
+            );
         }
     }
     let mut pinned = HashSet::new();

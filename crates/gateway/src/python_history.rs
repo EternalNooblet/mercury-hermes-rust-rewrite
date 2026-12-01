@@ -153,7 +153,7 @@ pub(super) fn project_session(
     });
     let expected_rows = history.turns.len() + history.turns.iter().map(|turn| {
         turn.entries.iter().filter(|entry| {
-            !matches!(entry, Entry::Assistant { text, calls } if text.trim().is_empty() && calls.is_empty())
+            !matches!(entry, Entry::Assistant { text, calls, .. } if text.trim().is_empty() && calls.is_empty())
         }).count()
     }).sum::<usize>();
     let complete = original && !summary.archived && messages.len() == expected_rows;

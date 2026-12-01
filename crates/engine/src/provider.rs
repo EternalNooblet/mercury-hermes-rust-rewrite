@@ -1,5 +1,5 @@
 use crate::{Entry, History, Status, ToolCall};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue};
@@ -30,7 +30,7 @@ pub struct Config {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Protocol {
+pub(crate) enum Protocol {
     OpenAi,
     Anthropic,
     /// OpenAI Responses API (ChatGPT / Codex subscription at chatgpt.com/backend-api/codex).
@@ -163,7 +163,12 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn messages(history: &History, directory: &std::path::Path) -> Result<Vec<Value>> {
+    conversation_messages(history, directory, None)
+}
+
+pub(crate) fn conversation_messages(history: &History, directory: &std::path::Path, route: Option<&str>) -> Result<Vec<Value>> {
     let mut messages = vec![
         json!({"role":"system","content":"You are Hermes, a helpful desktop agent. Use available tools when needed to answer accurately or complete the user's request. Report actual tool results. Respect a tool denial and do not request the denied action again in the same turn. Do not claim to have read or changed files without a successful tool result."}),
     ];
@@ -189,7 +194,7 @@ pub(crate) fn messages(history: &History, directory: &std::path::Path) -> Result
                     answer_unfinished(&mut messages, &mut unanswered);
                     messages.push(json!({"role":"user","content":text}));
                 }
-                Entry::Assistant { text, calls } => {
+                Entry::Assistant { text, calls, continuation } => {
                     if stopped.is_some() {
                         answer_unfinished(&mut messages, &mut unanswered);
                         // A reply cut off while streaming can hold arguments that are not JSON yet.
@@ -201,17 +206,27 @@ pub(crate) fn messages(history: &History, directory: &std::path::Path) -> Result
                         unanswered.extend(calls.iter().map(|call| call.id.as_str()));
                     }
                     let mut value = json!({"role":"assistant","content":text});
+                    if let Some(saved) = continuation && route == Some(saved.route.as_str()) {
+                        value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
+                    }
                     if !calls.is_empty() {
                         value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
                     }
                     messages.push(value);
                 }
-                Entry::Tool { id, result, .. } => {
+                Entry::Tool { id, name, result, content, .. } => {
                     if stopped.is_some() {
                         let Some(position) = unanswered.iter().position(|call| call == id) else { continue };
                         unanswered.remove(position);
                     }
-                    messages.push(json!({"role":"tool","tool_call_id":id,"content":result}))
+                    let mut message = json!({"role":"tool","tool_call_id":id,"content":result});
+                    if let Some(content) = content {
+                        message["tool_media"] = content.parts(directory)?;
+                    } else if name.contains("__") && let Some(parts) = crate::tool_media::legacy_parts(result,directory) {
+                        message["content"] = json!("See the attached tool result.");
+                        message["tool_media"] = parts;
+                    }
+                    messages.push(message);
                 }
             }
         }
@@ -303,13 +318,16 @@ fn anthropic_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Result<
                 ("assistant", content)
             }
             "tool" => {
-                let is_error = serde_json::from_str::<Value>(text)
+                let is_error = message["tool_media"]["is_error"] == true || serde_json::from_str::<Value>(text)
                     .ok()
                     .is_some_and(|result| result.get("error").is_some());
+                let content = if message["tool_media"].is_object() {
+                    json!(crate::tool_media::provider_parts(&message["tool_media"], Protocol::Anthropic))
+                } else { json!(text) };
                 (
                     "user",
                     vec![
-                        json!({"type":"tool_result","tool_use_id":message["tool_call_id"],"content":text,"is_error":is_error}),
+                        json!({"type":"tool_result","tool_use_id":message["tool_call_id"],"content":content,"is_error":is_error}),
                     ],
                 )
             }
@@ -361,6 +379,7 @@ struct Choice {
 }
 #[derive(Default, Deserialize)]
 struct Delta {
+    reasoning_content: Option<String>,
     content: Option<String>,
     refusal: Option<String>,
     tool_calls: Option<Vec<CallDelta>>,
@@ -379,6 +398,7 @@ struct FunctionDelta {
 
 #[derive(Default)]
 struct OpenAiStream {
+    reasoning_content: Option<String>,
     calls: BTreeMap<usize, ToolCall>,
     finish: Option<String>,
     content_bytes: usize,
@@ -398,12 +418,18 @@ impl OpenAiStream {
             if let Some(finish) = self.finish.as_ref() {
                 // Routers can send a usage/metadata frame with choice 0 after
                 // the final delta, before [DONE]. It must not change the reply.
-                let empty = choice.delta.content.as_deref().unwrap_or_default().is_empty()
+                let empty = choice.delta.reasoning_content.as_deref().unwrap_or_default().is_empty()
+                    && choice.delta.content.as_deref().unwrap_or_default().is_empty()
                     && choice.delta.refusal.as_deref().unwrap_or_default().is_empty()
                     && choice.delta.tool_calls.as_ref().is_none_or(Vec::is_empty);
                 ensure!(empty && choice.finish_reason.as_ref().is_none_or(|next| next == finish),
                     "Provider sent conflicting response data after its finish reason");
                 continue;
+            }
+            if let Some(part) = choice.delta.reasoning_content {
+                let saved = self.reasoning_content.get_or_insert_with(String::new);
+                ensure!(saved.len() + part.len() <= MAX_REPLY_BYTES, "Provider continuation exceeded the maximum size");
+                saved.push_str(&part);
             }
             for text in [choice.delta.content, choice.delta.refusal]
                 .into_iter()
@@ -775,10 +801,14 @@ impl Provider {
         crate::accounts::resolve(config).await
     }
 
-    pub fn new_with_options(config:Config,options:crate::models::GenerationOptions)->Result<Self> {
+    pub fn new_with_options(config:Config,mut options:crate::models::GenerationOptions)->Result<Self> {
         options.validate()?;
         config.validate()?;
         let (protocol, endpoint) = config.endpoint()?;
+        let model = config.model.strip_prefix("openai/").unwrap_or(&config.model);
+        if protocol == Protocol::OpenAi && matches!(model.split('-').next(), Some("o1" | "o3" | "o4")) {
+            options.max_completion_tokens = true;
+        }
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             // Silence, not length: a long reply may stream for many minutes.
@@ -830,6 +860,13 @@ impl Provider {
 
     fn key(&self) -> String {
         self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| self.config.api_key.clone())
+    }
+
+    pub(crate) fn continuation_route(&self) -> Option<String> {
+        if self.protocol != Protocol::OpenAi { return None; }
+        // Endpoint URLs may contain private routing parameters. Store only their fingerprint.
+        let scope = format!("{}\0{}",self.endpoint,self.config.model.trim());
+        Some(ring::digest::digest(&ring::digest::SHA256,scope.as_bytes()).as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
     pub(crate) fn config(&self) -> &Config { &self.config }
@@ -890,7 +927,7 @@ impl Provider {
         let mut body = match self.protocol {
             Protocol::OpenAi => {
                 let mut body =
-                    json!({"model":self.config.model.trim(),"messages":messages,"stream":true});
+                    json!({"model":self.config.model.trim(),"messages":crate::tool_media::chat_messages(messages),"stream":true});
                 if !tools.is_empty() {
                     body["tools"] = json!(tools);
                 }
@@ -1059,12 +1096,14 @@ impl Provider {
         }
         let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
         let response_items = std::mem::take(&mut responses.items);
+        let continuation = openai.reasoning_content.take().zip(self.continuation_route())
+            .map(|(reasoning_content,route)| crate::history::ProviderContinuation { route, reasoning_content });
         let calls = match self.protocol {
             Protocol::OpenAi => openai.finish(),
             Protocol::Anthropic => anthropic.finish(),
             Protocol::Responses => responses.finish(),
         }?;
-        Ok(ProviderOutput { calls, reasoning_summary, response_items })
+        Ok(ProviderOutput { calls, reasoning_summary, response_items, continuation })
     }
 }
 
@@ -1110,7 +1149,12 @@ fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
                     input.push(json!({"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
                 }
             }
-            "tool" => input.push(json!({"type":"function_call_output","call_id":message["tool_call_id"],"output":message["content"]})),
+            "tool" => {
+                let output = if message["tool_media"].is_object() {
+                    json!(crate::tool_media::provider_parts(&message["tool_media"], Protocol::Responses))
+                } else { message["content"].clone() };
+                input.push(json!({"type":"function_call_output","call_id":message["tool_call_id"],"output":output}));
+            }
             _ => {}
         }
     }
@@ -1121,14 +1165,16 @@ fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
 }
 
 #[derive(Default)]
-struct ResponsesStream { calls: Vec<ToolCall>, content_bytes: usize, done: bool, reasoning_summary: String, keep_items: bool, items: Vec<Value>, item_text: String, item_text_overflow: bool }
-
-fn message_text(item: &Value) -> impl Iterator<Item = &str> {
-    item["content"].as_array().into_iter().flatten().filter_map(|part| match part["type"].as_str() {
-        Some("output_text") => part["text"].as_str(),
-        Some("refusal") => part["refusal"].as_str(),
-        _ => None,
-    })
+struct ResponsesStream {
+    calls: Vec<ToolCall>,
+    content_bytes: usize,
+    done: bool,
+    reasoning_summary: String,
+    keep_items: bool,
+    items: Vec<Value>,
+    // Track each output item independently when one arrives as deltas and another as a whole item.
+    shown: BTreeMap<(u64, usize), usize>,
+    next_item: u64,
 }
 
 fn completed_output(event: &Value) -> Option<&Vec<Value>> {
@@ -1136,11 +1182,37 @@ fn completed_output(event: &Value) -> Option<&Vec<Value>> {
 }
 
 pub(crate) struct ProviderOutput {
+    pub continuation: Option<crate::history::ProviderContinuation>,
     pub calls: Vec<ToolCall>,
     pub reasoning_summary: String,
     response_items: Vec<Value>,
 }
 impl ResponsesStream {
+    fn record_call(&mut self, item: &Value) -> Result<()> {
+        ensure!(self.calls.len() < MAX_TOOL_CALLS, "Too many tool calls in one response");
+        self.calls.push(ToolCall { id: item["call_id"].as_str().unwrap_or_default().to_owned(),
+            name: item["name"].as_str().unwrap_or_default().to_owned(), arguments: item["arguments"].as_str().unwrap_or("{}").to_owned() });
+        Ok(())
+    }
+
+    fn complete_message(&mut self, index: u64, item: &Value, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+        for (part, block) in item["content"].as_array().into_iter().flatten().enumerate() {
+            let text = match block["type"].as_str() {
+                Some("output_text") => block["text"].as_str(),
+                Some("refusal") => block["refusal"].as_str(),
+                _ => None,
+            }.unwrap_or_default();
+            if text.is_empty() { continue; }
+            let shown = self.shown.entry((index, part)).or_default();
+            if *shown < text.len() {
+                let remaining = text.get(*shown..).context("Inconsistent provider text boundary")?;
+                emit_text(&mut self.content_bytes, remaining, emit)?;
+                *shown = text.len();
+            }
+        }
+        Ok(())
+    }
+
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
         if self.keep_items {
@@ -1158,39 +1230,38 @@ impl ResponsesStream {
                 _ => {}
             }
         }
+        let index = event["output_index"].as_u64().unwrap_or(self.next_item);
+        if event["type"] == "response.output_item.done" { self.next_item = index.saturating_add(1); }
         match event["type"].as_str().unwrap_or_default() {
             // A refusal is the provider's answer: shown, not reported as an empty response.
-            "response.output_text.delta" | "response.refusal.delta" => if let Some(delta) = event["delta"].as_str() { emit_text(&mut self.content_bytes, delta, emit)?; },
+            "response.output_text.delta" | "response.refusal.delta" => if let Some(delta) = event["delta"].as_str().filter(|delta| !delta.is_empty()) {
+                let part = event["content_index"].as_u64().unwrap_or(0) as usize;
+                emit_text(&mut self.content_bytes, delta, emit)?;
+                *self.shown.entry((index, part)).or_default() += delta.len();
+            },
             "response.reasoning_summary_text.delta" => if let Some(delta) = event["delta"].as_str() {
                 let available = (8 * 1024usize).saturating_sub(self.reasoning_summary.len());
                 self.reasoning_summary.push_str(&delta[..delta.floor_char_boundary(available.min(delta.len()))]);
             },
             "response.output_item.done" if event["item"]["type"] == "function_call" => {
-                ensure!(self.calls.len() < MAX_TOOL_CALLS, "Too many tool calls in one response");
-                let item = &event["item"];
-                self.calls.push(ToolCall { id: item["call_id"].as_str().unwrap_or_default().to_owned(),
-                    name: item["name"].as_str().unwrap_or_default().to_owned(), arguments: item["arguments"].as_str().unwrap_or("{}").to_owned() });
+                self.record_call(&event["item"])?;
             }
-            "response.output_item.done" if event["item"]["type"] == "message" && self.content_bytes == 0 => {
-                for part in message_text(&event["item"]) {
-                    if part.len() > MAX_REPLY_BYTES.saturating_sub(self.item_text.len()) {
-                        self.item_text_overflow = true;
-                        break;
-                    }
-                    if !self.item_text_overflow { self.item_text.push_str(part); }
-                }
+            "response.output_item.done" if event["item"]["type"] == "message" => {
+                self.complete_message(index, &event["item"], emit)?;
             }
             "response.completed" | "response.done" => {
-                // A completed response can carry the answer without streaming text deltas.
-                if self.content_bytes == 0 {
-                    if let Some(items) = completed_output(&event) {
-                        for part in items.iter().filter(|item| item["type"] == "message").flat_map(message_text) {
-                            emit_text(&mut self.content_bytes, part, emit)?;
+                if let Some(items) = completed_output(&event) {
+                    let mut final_ids = HashSet::new();
+                    for (index, item) in items.iter().enumerate() {
+                        match item["type"].as_str() {
+                            Some("message") => self.complete_message(index as u64, item, emit)?,
+                            Some("function_call") => {
+                                let id = item["call_id"].as_str().unwrap_or_default();
+                                ensure!(final_ids.insert(id), "Duplicate tool-call ID in final output");
+                                if !self.calls.iter().any(|call| call.id == id) { self.record_call(item)?; }
+                            }
+                            _ => {}
                         }
-                    }
-                    if self.content_bytes == 0 {
-                        ensure!(!self.item_text_overflow, "Reply exceeded the maximum size");
-                        emit_text(&mut self.content_bytes, &self.item_text, emit)?;
                     }
                 }
                 self.done = true;

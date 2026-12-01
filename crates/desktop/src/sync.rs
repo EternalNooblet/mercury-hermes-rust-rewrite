@@ -41,7 +41,7 @@ mod tests {
         let made = other.create_session(None, None).unwrap();
         other.rename_session(&made.id, "Made elsewhere").unwrap();
         hermes_engine::Session::open(&made.directory).unwrap().record_turn(hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "Hi".into(),
-            model: "m".into(), entries: vec![hermes_engine::Entry::Assistant { text: "Hello".into(), calls: vec![] }], status: hermes_engine::Status::Complete }).unwrap();
+            model: "m".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "Hello".into(), calls: vec![] }], status: hermes_engine::Status::Complete }).unwrap();
         other.touch_session(&made.id).unwrap();
         assert!(!app.sessions.iter().any(|s| s.id == made.id));
         super::tick(&mut app);
