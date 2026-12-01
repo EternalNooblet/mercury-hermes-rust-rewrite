@@ -61,8 +61,6 @@ pub(super) enum Action {
     #[cfg(feature = "reliquary")]
     SaveSwitchboard,
     #[cfg(feature = "reliquary")]
-    SetPerceptionEndpoint(String),
-    #[cfg(feature = "reliquary")]
     SetPhyPerceptionEnabled(bool),
     #[cfg(feature = "reliquary")]
     SetEgoEnabled(bool),
@@ -314,10 +312,12 @@ fn update_other(app:&mut Hermes,action:Action)->Task<Message>{
                 )?;
                 Ok((saved, embedding_applied))
             })();
-            let shared_decision = switchboard_route(state, ModelSlot::GeneralDecision).is_some()
-                || state.switchboard_edits.iter().any(|(slot, _)| *slot == ModelSlot::GeneralDecision);
-            let reload = result.is_ok() && (state.saved.memory_perception_endpoint.is_some()
-                || state.saved.memory_ego_enabled || shared_decision);
+            let decision_edited = state.switchboard_edits.iter()
+                .any(|(slot, _)| *slot == ModelSlot::GeneralDecision);
+            let reload = result.as_ref().is_ok_and(|(saved, _)| {
+                state.saved.memory_ego_enabled || decision_edited
+                    || saved.model(ModelSlot::GeneralDecision).is_some()
+            });
             state.feedback = Some(match result {
                 Ok((saved, embedding_applied)) => {
                     state.switchboard_edits.clear();
@@ -331,22 +331,6 @@ fn update_other(app:&mut Hermes,action:Action)->Task<Message>{
             });
             if reload {
                 return app.sync_workspace_memory(lib.root().to_owned());
-            }
-        }
-        #[cfg(feature = "reliquary")]
-        Action::SetPerceptionEndpoint(id) => {
-            let endpoint = (!id.is_empty()).then_some(id);
-            let changes = serde_json::Map::from_iter([(
-                "memory_perception_endpoint".to_owned(),
-                serde_json::json!(endpoint),
-            )]);
-            match ProfileSettings::update(lib.root(), &changes) {
-                Ok(saved) => {
-                    state.saved = saved;
-                    state.feedback = Some(Ok("Perception decision endpoint saved.".into()));
-                    return app.sync_workspace_memory(lib.root().to_owned());
-                }
-                Err(error) => state.feedback = Some(Err(format!("{error:#}"))),
             }
         }
         #[cfg(feature = "reliquary")]
@@ -496,6 +480,7 @@ fn switchboard_route_row(app: &Hermes, slot: ModelSlot) -> Element<'_, Message> 
     let endpoint = current.map(|route| route.endpoint.as_str()).unwrap_or("");
     let no_route_label = match slot {
         ModelSlot::Embedding => "No embedding route",
+        ModelSlot::GeneralDecision => "No decision route",
         ModelSlot::General | ModelSlot::EntityExtraction | ModelSlot::EntityResolution => "No route configured",
         _ => "Use fallback",
     };
@@ -556,6 +541,7 @@ fn switchboard_route_row(app: &Hermes, slot: ModelSlot) -> Element<'_, Message> 
     }
     let description = match slot {
         ModelSlot::General => "Default completion route for Reliquary. Initially uses the Hermes chat model.",
+        ModelSlot::GeneralDecision => "Shared decision route. Perception requires this route for verification and review.",
         ModelSlot::EntityResolution => "Required for completed-turn processing. Initially uses the Hermes chat model.",
         ModelSlot::EntityExtraction => "Optional route for entity extraction.",
         ModelSlot::Embedding if app.models.endpoints.is_empty() => "Add a saved OpenAI-compatible endpoint under Models.",
@@ -597,41 +583,9 @@ fn switchboard_rows(app: &Hermes) -> Vec<Element<'_, Message>> {
         controls.into(),
         app.dark,
     ));
-    let mut endpoints = vec![SwitchboardEndpointChoice {
-        value: String::new(),
-        label: if switchboard_route(state, ModelSlot::GeneralDecision).is_some() {
-            "Use General decision".into()
-        } else {
-            "Off".into()
-        },
-    }];
-    endpoints.extend(
-        app.models.endpoints.iter()
-            .map(|endpoint| SwitchboardEndpointChoice {
-                value: endpoint.id.clone(),
-                label: endpoint.name.clone(),
-            }),
-    );
-    let endpoint = state.saved.memory_perception_endpoint.as_deref().unwrap_or_default();
-    if !endpoint.is_empty() && !endpoints.iter().any(|choice| choice.value == endpoint) {
-        endpoints.push(SwitchboardEndpointChoice {
-            value: endpoint.into(),
-            label: "Unavailable route".into(),
-        });
-    }
-    let selected = endpoints.iter().find(|choice| choice.value == endpoint).cloned();
-    let picker = pick_list(endpoints, selected, |choice| {
-        Message::ProfileSetting(Action::SetPerceptionEndpoint(choice.value))
-    }).text_size(11).width(165);
-    rows.push(super::settings::card_row(
-        "Perception decision",
-        "Choose a saved native decisions endpoint to override General decision for Perception.",
-        picker.into(),
-        app.dark,
-    ));
     rows.push(super::settings::card_row(
         "Private PHY Perception",
-        "Create and review Observations in this profile's active private PHY. Requires a Perception decision endpoint.",
+        "Create and review Observations in this profile's active private PHY. Requires General decision in Switchboard.",
         super::settings::switch(
             state.saved.memory_phy_perception_enabled,
             |enabled| Message::ProfileSetting(Action::SetPhyPerceptionEnabled(enabled)),

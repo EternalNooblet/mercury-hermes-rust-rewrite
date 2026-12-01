@@ -1,4 +1,5 @@
 //! Capture, processing and retrieval against a mounted Reliquary profile.
+use super::switchboard::{ModelSlot, perception_decision_configured, switchboard_config};
 use crate::storage::{Enrollment, Topology};
 use anyhow::{Context, Result, ensure};
 use hermes_engine::{
@@ -107,8 +108,8 @@ impl EmbeddedMemory {
         let gateway = Gateway::new();
         let settings = ProfileSettings::load(&home)?;
         let ego = settings.memory_ego_enabled;
-        let phy_perception = settings.memory_phy_perception_enabled
-            && super::switchboard::perception_decision_configured(&home, &settings)?;
+        let phy_perception =
+            settings.memory_phy_perception_enabled && perception_decision_configured(&home)?;
         let owner_path = |id: OwnerId, kind: OwnerKind| -> Result<PathBuf> {
             let owner = topology
                 .owners
@@ -340,7 +341,10 @@ impl EmbeddedMemory {
         instance: &Instance,
         config: &Config,
     ) -> Result<Option<reliquary_memory::ConfiguredRuntime>> {
-        let Some((runtime, identity)) = super::hosted::from_profile(&self.home, config)? else {
+        let switchboard = switchboard_config(&self.home)?;
+        let Some((runtime, identity)) =
+            super::hosted::from_switchboard(&self.home, config, &switchboard)?
+        else {
             return Ok(None);
         };
         self.check_embedding_identity(owner, instance, &identity)?;
@@ -598,7 +602,8 @@ impl MemoryStore for EmbeddedMemory {
         self.gateway.set_perception_runtime(None)?;
         let settings = ProfileSettings::load(&self.home)?;
         let phy_perception = settings.memory_phy_perception_enabled;
-        let perception = super::switchboard::perception_decision_configured(&self.home, &settings)?;
+        let switchboard = switchboard_config(&self.home)?;
+        let perception = switchboard.model(ModelSlot::GeneralDecision).is_some();
         let ego_authority = self
             .ego_authority
             .as_ref()
@@ -606,17 +611,14 @@ impl MemoryStore for EmbeddedMemory {
         if !perception && ego_authority.is_none() {
             return Ok(());
         }
-        let Some((runtime, identity)) = super::hosted::from_profile(&self.home, config)? else {
+        let Some((runtime, identity)) =
+            super::hosted::from_switchboard(&self.home, config, &switchboard)?
+        else {
             ensure!(
                 !perception,
                 "Configure the Reliquary embedding route before enabling Perception"
             );
             return Ok(());
-        };
-        let runtime = if let Some(endpoint) = &settings.memory_perception_endpoint {
-            super::hosted::with_native_perception(&self.home, endpoint, runtime)?
-        } else {
-            runtime
         };
         for (&owner, instance) in &self.instances {
             if !self.persistent_agent || owner == self.general {
@@ -653,8 +655,8 @@ impl MemoryStore for EmbeddedMemory {
     fn needs_profile_remount(&self) -> Result<bool> {
         let settings = ProfileSettings::load(&self.home)?;
         let ego = settings.memory_ego_enabled;
-        let phy_perception = settings.memory_phy_perception_enabled
-            && super::switchboard::perception_decision_configured(&self.home, &settings)?;
+        let phy_perception =
+            settings.memory_phy_perception_enabled && perception_decision_configured(&self.home)?;
         Ok(!self.active_phy_unchanged()?
             || settings.memory_persistent_agent && !self.persistent_agent
             || settings.memory_shared_phylactery != self.shared_phy_setting
@@ -1362,8 +1364,6 @@ mod tests {
         )
         .unwrap();
         assert!(legacy(tmp.path(), "other").is_err());
-        let legacy_routes = json!({"memory_perception_endpoint":"existing-rel-route"});
-        ProfileSettings::update(tmp.path(), legacy_routes.as_object().unwrap()).unwrap();
         let mem = legacy(tmp.path(), "default").unwrap().unwrap();
         assert!(mem.phy_perception_authority.is_none());
         let library = hermes_library::Library::open(tmp.path().join("library")).unwrap();
