@@ -1507,6 +1507,116 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_restarts_once_from_a_new_cut_and_rechecks_the_session() {
+        use axum::{Json, Router, routing::post};
+        use hermes_engine::credentials::EndpointStore;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+        #[derive(Default)]
+        struct Gate { entered: Notify, release: Notify, hold: AtomicBool, queries: AtomicUsize }
+        struct Source { session: String, binding: CaptureBinding, valid: AtomicBool }
+        impl MemorySources for Source {
+            fn check_session(&self, session: &str, binding: &CaptureBinding) -> Result<()> {
+                ensure!(self.valid.load(Ordering::Acquire) && session == self.session && binding == &self.binding,"Fixture session changed");
+                Ok(())
+            }
+            fn copied_source_change_pending(&self, _: &str) -> Result<bool> { Ok(false) }
+        }
+        let gate = Arc::new(Gate::default());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let embeddings = gate.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener,Router::new()
+                .route("/v1/embeddings",post(move |Json(request):Json<serde_json::Value>| {
+                    let gate=embeddings.clone();
+                    async move {
+                        let inputs=request["input"].as_array().unwrap();
+                        if inputs.iter().any(|input| input.as_str()==Some("needle")) {
+                            gate.queries.fetch_add(1,Ordering::Relaxed);
+                            if gate.hold.swap(false,Ordering::AcqRel) {
+                                gate.entered.notify_one();
+                                gate.release.notified().await;
+                            }
+                        }
+                        let data=inputs.iter().enumerate().map(|(index,_)| json!({"index":index,"embedding":[1.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]})).collect::<Vec<_>>();
+                        Json(json!({"model":request["model"],"data":data}))
+                    }
+                }))
+                .route("/v1/chat/completions",post(|| async {
+                    Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":
+                        json!({"version":1,"approved":[]}).to_string()},"finish_reason":"stop"}]}))
+                }))).await.unwrap();
+        });
+        let (temp,memory,binding,session,config,manager,owner)=tokio::task::spawn_blocking(move || {
+            let temp=tempfile::tempdir().unwrap();
+            let library=hermes_library::Library::open(temp.path().join("profile")).unwrap();
+            let config=Config {base_url:format!("http://{address}/v1"),model:"fixture".into(),api_key:String::new()};
+            let endpoint=EndpointStore::open(&library.root().join("providers")).unwrap().save(Some("embedding"),"Fixture",&config).unwrap();
+            ProfileSettings::update(library.root(),json!({"memory_context_enabled":false,
+                "memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}}).as_object().unwrap()).unwrap();
+            let memory=Arc::new(crate::storage::open(&library,"default",true).unwrap().unwrap());
+            let chat=library.create_session(None,None).unwrap();
+            let binding=memory.binding_for_new_session(&chat).unwrap().unwrap();
+            let (owner,instance)=memory.route(&binding).unwrap();
+            let token="query-cut-fixture-management-token";
+            let (auth,_)=TrustedHostAdmission::new([HostCredentialBinding::new(&binding.principal_id,token,
+                [OwnerGrant::ManageRel(owner),OwnerGrant::OperateRel(owner)])]).install(&memory.gateway).unwrap();
+            let manager=auth.authenticate(token).unwrap();
+            manager.workspace_management(owner).unwrap().create_memory("Seed".into(),"Stored content".into(),"fact".into(),"project".into(),1).unwrap();
+            let runtime=memory.runtime(owner,instance,&config).unwrap().unwrap();
+            manager.build_vectors(owner,&runtime,16).unwrap();
+            (temp,memory,binding,chat.id,config,manager,owner)
+        }).await.unwrap();
+        let sources=Arc::new(Source {session:session.clone(),binding:binding.clone(),valid:AtomicBool::new(true)});
+        for (case,writes,revoked) in [("fresh",1,false),("bounded",2,false),("revoked",1,true)] {
+            let query=memory.clone().query(sources.clone(),binding.clone(),MemoryTurn {session_id:session.clone(),
+                admission_id:format!("cut-fixture-{case}"),admitted_ns:1,calendar_zone:"UTC".into()});
+            gate.queries.store(0,Ordering::Relaxed);
+            gate.hold.store(true,Ordering::Release);
+            let config=config.clone();
+            let operation=tokio::task::spawn_blocking(move || query.invoke(hermes_engine::native_memory::MemoryRequest::Query {query:"needle".into()},&config));
+            for write in 0..writes {
+                tokio::time::timeout(std::time::Duration::from_secs(10),gate.entered.notified()).await.expect("Query never reached its held embedding");
+                let manager=manager.clone();
+                tokio::task::spawn_blocking(move || {
+                    let before=manager.semantic_graph_inspection_cut(owner,OwnerKind::Rel).unwrap();
+                    manager.workspace_management(owner).unwrap().create_memory(format!("Concurrent {case} write {write}"),
+                        "Another stored item".into(),"fact".into(),"project".into(),2+write).unwrap();
+                    let after=manager.semantic_graph_inspection_cut(owner,OwnerKind::Rel).unwrap();
+                    assert_ne!(before,after,"Write must advance the captured cut");
+                }).await.unwrap();
+                if revoked { sources.valid.store(false,Ordering::Release); }
+                gate.hold.store(write+1<writes,Ordering::Release);
+                gate.release.notify_one();
+            }
+            let result=operation.await.unwrap();
+            match case {
+                "fresh" => {
+                    let hermes_engine::native_memory::MemorySelection::Result {count,content,check_disclosure}=result.unwrap() else {
+                        panic!("Fresh query must return a valid selection");
+                    };
+                    assert_eq!(count,0);
+                    assert!(content["search_id"].is_string() && content["result_id"].is_string());
+                    check_disclosure().unwrap();
+                    assert_eq!(gate.queries.load(Ordering::Relaxed),2);
+                }
+                "bounded" => {
+                    let error=result.err().expect("A second changed cut must stop the retry");
+                    assert_eq!(error.downcast_ref::<reliquary_memory::ProductError>().unwrap().kind(),ProductErrorKind::Stale);
+                    assert_eq!(gate.queries.load(Ordering::Relaxed),2);
+                }
+                _ => {
+                    assert!(result.err().expect("A revoked session must remain unavailable").to_string().contains("Fixture session changed"));
+                    assert_eq!(gate.queries.load(Ordering::Relaxed),1);
+                }
+            }
+        }
+        drop((manager,memory,temp));
+        server.abort();
+    }
+
     /// Deleting a chat must not hand its text to a model on the way out.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_an_unextracted_chat_contacts_no_provider() {
