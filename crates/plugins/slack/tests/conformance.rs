@@ -1603,3 +1603,15 @@ async fn uninstall_revokes_the_old_credential_and_preserves_the_verified_workspa
     assert_eq!(inputs[0]["session"], inputs[1]["session"]);
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_channel_member_on_page_six_receives_their_reply() {
+    let (_root, model, fixture, gateway) = setup().await;
+    fixture.service.lock().unwrap().membership_pages = 6;
+    let mut peer = receiver(&fixture, &gateway, fixture.settings(FIRST, true)).await;
+    peer.ack(event(FIRST, "page-six", "EvPageSix", "CPUBLIC", 43, "<@UBOT1> check membership")).await;
+    until(|| !fixture.calls("chat.postMessage").is_empty()).await;
+    assert!(fixture.calls("conversations.members").iter().any(|call| call.body["cursor"] == "6"));
+    assert_eq!(model.requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}

@@ -72,6 +72,7 @@ pub struct Service {
     pub wrong_install: Option<String>,
     pub failures: BTreeMap<(String, String), VecDeque<StatusCode>>,
     pub denied_channel: Option<String>,
+    pub membership_pages: usize,
     pub pause_read: Option<Arc<Semaphore>>,
     pub sent: BTreeMap<(String, String), Value>,
     pub files: BTreeMap<String, Vec<u8>>,
@@ -380,7 +381,12 @@ async fn api(
                 "is_member":allowed,"is_archived":!allowed,"user":ACTOR}})
         }
         "conversations.members" => {
-            json!({"ok":true,"members":[ACTOR,"UPEER"],"response_metadata":{"next_cursor":""}})
+            let page = body["cursor"].as_str().and_then(|cursor| cursor.parse::<usize>().ok()).unwrap_or(1);
+            if page < state.membership_pages {
+                json!({"ok":true,"members":[],"response_metadata":{"next_cursor":(page + 1).to_string()}})
+            } else {
+                json!({"ok":true,"members":[ACTOR,"UPEER"],"response_metadata":{"next_cursor":""}})
+            }
         }
         "conversations.replies" => json!({"ok":true,"messages":state.history}),
         "reactions.get" => json!({

@@ -434,6 +434,9 @@ impl Telegram {
             return refuse(ingress, incoming.event, Disposition::Forbidden, advance).await;
         }
 
+        if incoming.edited && !incoming.files.is_empty() {
+            return refuse(ingress, incoming.event, Disposition::Unsupported, advance).await;
+        }
         incoming.event.sender.roles = observe_actor(
             &self.0,
             ingress,

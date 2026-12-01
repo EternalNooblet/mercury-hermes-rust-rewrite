@@ -430,6 +430,20 @@ impl Store {
         })
     }
 
+    pub fn finish_without_reply(&self, route: &Route, event: &str, reply: &str) -> Result<()> {
+        let progress = key("progress", &reply)?;
+        self.write(|tx| {
+            set_input(tx, route, event, "done", Some("no_final_reply"))?;
+            tx.execute("UPDATE messaging_deliveries SET stage='discarded',reason='progress_ended'
+                WHERE id=?1 AND route=?2 AND stage='pending'", params![progress, route.id])?;
+            if tx.execute("UPDATE messaging_parts SET stage='discarded',reason='progress_ended'
+                WHERE delivery=?1 AND stage='pending'", [&progress])? > 0 {
+                finish_delivery(tx, &progress)?;
+            }
+            effect_store::retire_ended_progress(tx, &route.connection, &progress, 0)
+        })
+    }
+
     pub fn publish_progress(
         &self,
         route: &Route,
@@ -615,6 +629,12 @@ impl Store {
 
     pub(super) fn ready_deliveries(&self, connection: &str, now: i64) -> Result<Vec<PendingDelivery>> {
         let db = crate::lock(&self.0);
+        db.execute(
+            "UPDATE messaging_deliveries SET stage='discarded',reason='fetch_expired'
+             WHERE connection=?1 AND stage='pending' AND id IN (
+                SELECT delivery FROM messaging_fetch_actions WHERE connection=?1 AND released=0 AND expires<=?2)",
+            params![connection, now],
+        )?;
         let mut query = db.prepare(
             "SELECT d.intent,d.route,d.sender,d.stage FROM messaging_deliveries d
              WHERE d.connection = ?1 AND d.stage IN ('pending','planned') AND (

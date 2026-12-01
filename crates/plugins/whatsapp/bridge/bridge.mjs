@@ -187,9 +187,16 @@ async function handoff(items) {
 }
 
 async function enqueue(item) {
-  if (!burstMs || item.quote || item.choice || item.text?.startsWith('/')) return handoff([item])
+  if (!burstMs) return handoff([item])
   const key = `${item.chat}:${item.actor}`
   let current = burst.get(key)
+  if (item.quote || item.choice || item.text?.startsWith('/')) {
+    if (current) {
+      burst.delete(key)
+      await handoff(current)
+    }
+    return handoff([item])
+  }
   if (!current) {
     if (burst.size >= 32) return handoff([item])
     current = []
