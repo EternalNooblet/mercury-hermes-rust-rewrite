@@ -84,16 +84,29 @@ impl GeneralEndpoint for Completion {
     }
 }
 
-struct GeneralDecisionCompletion {
+pub(super) struct GeneralDecisionCompletion {
     home: PathBuf,
     route: HostedModelRoute,
-    endpoint: Arc<dyn GeneralEndpoint>,
+    endpoint: Arc<Completion>,
 }
 
 impl GeneralDecisionCompletion {
+    pub(super) fn is_current(&self) -> bool {
+        general_decision_route(&self.home).is_ok_and(|saved| saved.as_ref() == Some(&self.route))
+            && self
+                .route
+                .endpoint
+                .strip_prefix("endpoint:")
+                .is_none_or(|id| {
+                    self.endpoint
+                        .inference
+                        .matches_saved_endpoint(&self.home, id, self.route.model.as_deref())
+                        .unwrap_or(false)
+                })
+    }
+
     fn check_route(&self) -> Result<(), GeneralEndpointError> {
-        if general_decision_route(&self.home).is_ok_and(|saved| saved.as_ref() == Some(&self.route))
-        {
+        if self.is_current() {
             return Ok(());
         }
         Err(GeneralEndpointError::Failure(
@@ -185,11 +198,17 @@ impl EmbeddingEndpoint for Embedding {
     }
 }
 
+pub(super) struct HostedRuntime {
+    pub(super) runtime: ConfiguredRuntime,
+    pub(super) embedding: EmbeddingIdentity,
+    pub(super) decision: Option<Arc<GeneralDecisionCompletion>>,
+}
+
 pub(super) fn from_switchboard(
     home: &Path,
     chat: &Config,
     config: &HostedSwitchboardConfig,
-) -> Result<Option<(ConfiguredRuntime, EmbeddingIdentity)>> {
+) -> Result<Option<HostedRuntime>> {
     let Some(route) = config.model(ModelSlot::Embedding) else {
         return Ok(None);
     };
@@ -222,7 +241,7 @@ pub(super) fn from_switchboard(
         executor: executor.clone(),
         normalization: settings.normalization,
     });
-    let mut completions = BTreeMap::<_, (String, Arc<dyn GeneralEndpoint>)>::new();
+    let mut completions = BTreeMap::new();
     for slot in ModelSlot::ALL {
         if slot == ModelSlot::Embedding {
             continue;
@@ -248,31 +267,31 @@ pub(super) fn from_switchboard(
                         slot.object_key()
                     )
                 })?;
-            let provider = inference.route().provider.clone();
-            binding.insert((
-                provider,
-                Arc::new(Completion {
-                    inference,
-                    executor: executor.clone(),
-                }),
-            ));
+            binding.insert(Arc::new(Completion {
+                inference,
+                executor: executor.clone(),
+            }));
         }
     }
+    let mut decision = None;
     let runtime = ConfiguredRuntime::hosted_switchboard(
         config,
         |slot, route| {
-            let (provider, endpoint) = completions
+            let endpoint = completions
                 .get(&(&route.endpoint, &route.model, &route.reasoning_effort))
                 .cloned()
                 .ok_or(ConfiguredRuntimeError::Setup {
                     route: slot.object_key(),
                 })?;
+            let provider = endpoint.inference.route().provider.clone();
             let endpoint: Arc<dyn GeneralEndpoint> = if slot == ModelSlot::GeneralDecision {
-                Arc::new(GeneralDecisionCompletion {
+                let bound = Arc::new(GeneralDecisionCompletion {
                     home: home.to_owned(),
                     route: route.clone(),
                     endpoint,
-                })
+                });
+                decision = Some(bound.clone());
+                bound
             } else {
                 endpoint
             };
@@ -280,5 +299,9 @@ pub(super) fn from_switchboard(
         },
         |_, _| Ok((metadata.provider.clone(), embedding.clone())),
     )?;
-    Ok(Some((runtime, metadata)))
+    Ok(Some(HostedRuntime {
+        runtime,
+        embedding: metadata,
+        decision,
+    }))
 }

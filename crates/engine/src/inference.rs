@@ -178,6 +178,20 @@ impl CompletionInference {
         &self.0.identity
     }
 
+    /// Check whether the saved endpoint still resolves to this completion's configuration.
+    pub fn matches_saved_endpoint(
+        &self,
+        home: &Path,
+        id: &str,
+        model: Option<&str>,
+    ) -> Result<bool> {
+        let current = InferenceTarget::Endpoint(id.to_owned()).config(home, None, model)?;
+        let bound = self.0.provider.config();
+        Ok(current.base_url == bound.base_url
+            && current.model == bound.model
+            && current.api_key == bound.api_key)
+    }
+
     pub async fn complete_json(
         &self,
         system: &str,

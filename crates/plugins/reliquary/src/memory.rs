@@ -1,5 +1,6 @@
 //! Capture, processing and retrieval against a mounted Reliquary profile.
-use super::switchboard::{HostedModelRoute, ModelSlot, general_decision_route, switchboard_config};
+use super::hosted::{GeneralDecisionCompletion, HostedRuntime};
+use super::switchboard::{ModelSlot, general_decision_route, switchboard_config};
 use crate::storage::{Enrollment, Topology};
 use anyhow::{Context, Result, ensure};
 use hermes_engine::{
@@ -41,7 +42,7 @@ struct HistoricalCaptureOwner {
 
 #[derive(Default)]
 struct ManagedPerception {
-    decision: Option<HostedModelRoute>,
+    decision: Option<Arc<GeneralDecisionCompletion>>,
     phy_worker: Option<PhyPerceptionWorker>,
 }
 
@@ -461,13 +462,13 @@ impl EmbeddedMemory {
         config: &Config,
     ) -> Result<Option<reliquary_memory::ConfiguredRuntime>> {
         let switchboard = switchboard_config(&self.home)?;
-        let Some((runtime, identity)) =
+        let Some(hosted) =
             super::hosted::from_switchboard(&self.home, config, &switchboard)?
         else {
             return Ok(None);
         };
-        self.check_embedding_identity(owner, instance, &identity)?;
-        Ok(Some(runtime))
+        self.check_embedding_identity(owner, instance, &hosted.embedding)?;
+        Ok(Some(hosted.runtime))
     }
 
     fn check_embedding_identity(
@@ -733,8 +734,11 @@ impl MemoryStore for EmbeddedMemory {
         if decision.is_none() && ego_authority.is_none() {
             return Ok(());
         }
-        let Some((runtime, identity)) =
-            super::hosted::from_switchboard(&self.home, config, &switchboard)?
+        let Some(HostedRuntime {
+            runtime,
+            embedding,
+            decision: bound_decision,
+        }) = super::hosted::from_switchboard(&self.home, config, &switchboard)?
         else {
             ensure!(
                 decision.is_none(),
@@ -744,12 +748,12 @@ impl MemoryStore for EmbeddedMemory {
         };
         for (&owner, instance) in &self.instances {
             if !self.persistent_agent || owner == self.general {
-                self.check_embedding_identity(owner, instance, &identity)?;
+                self.check_embedding_identity(owner, instance, &embedding)?;
             }
         }
-        if let Some(decision) = decision {
+        if let Some(decision) = bound_decision {
             self.gateway.set_perception_runtime(Some(&runtime))?;
-            perception.decision = Some(decision.clone());
+            perception.decision = Some(decision);
         }
         if let Some(authority) = ego_authority {
             let owners = self
@@ -767,7 +771,7 @@ impl MemoryStore for EmbeddedMemory {
             }
         }
         if phy_perception
-            && decision.is_some()
+            && perception.decision.is_some()
             && let Some(authority) = &self.phy_perception_authority
         {
             perception.phy_worker = Some(authority.start_phy_perception(self.phy)?);
@@ -776,12 +780,16 @@ impl MemoryStore for EmbeddedMemory {
     }
 
     fn refresh_profile_runtime(&self, config: &Config) -> Result<()> {
-        let saved = general_decision_route(&self.home).ok().flatten();
-        let changed = self
+        let decision = self
             .perception
             .lock()
             .expect("Perception runtime lock")
-            .decision != saved;
+            .decision
+            .clone();
+        let changed = match decision {
+            Some(decision) => !decision.is_current(),
+            None => general_decision_route(&self.home).is_ok_and(|saved| saved.is_some()),
+        };
         if changed {
             self.configure_profile_runtime(config)?;
         }

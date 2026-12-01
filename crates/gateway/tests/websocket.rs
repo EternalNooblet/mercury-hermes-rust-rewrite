@@ -174,6 +174,7 @@ struct Provider {
 struct ObservationReview {
     verifications: AtomicUsize,
     original_decision_calls: AtomicUsize,
+    updated_decision_verified: Notify,
     challenged: AtomicBool,
     held: AtomicBool,
     started: Notify,
@@ -241,17 +242,24 @@ async fn model(
 ) -> Response {
     if let Some(schema) = request["response_format"].get("json_schema") {
         assert_hermes_inference(&headers);
+        let updated_decision = schema["name"] == "decision_answers"
+            && request["model"] == "fixture-updated-decision";
         let route = match schema["name"].as_str().unwrap() {
             "insomnia_authority_disposition_ledger" | "insomnia_memory_wording" => "insomnia",
             "insomnia_memory_ownership" => "metadata",
             "decision_response" => "recall",
-            "decision_answers" if request["model"] == "fixture-replacement-decision" => {
+            "decision_answers" if request["model"] == "fixture-replacement-decision" || updated_decision => {
                 "replacement-decision"
             }
             "decision_answers" => "decision",
             _ => "general",
         };
-        assert_memory_route(&headers, &request, route);
+        if updated_decision {
+            assert!(headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+                == Some("Bearer fixture-replacement-decision-key"));
+        } else {
+            assert_memory_route(&headers, &request, route);
+        }
         memory_requests.fetch_add(1, Ordering::Relaxed);
         if schema["name"] == "decision_answers" {
             if route == "decision" {
@@ -259,6 +267,9 @@ async fn model(
             }
             let payload = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
             let value = perception_decision_fixture(&payload, &review).await;
+            if updated_decision && payload["questions"].get("verify").is_some() {
+                review.updated_decision_verified.notify_one();
+            }
             return Json(json!({"choices":[{"message":{"content":value.to_string()}}]})).into_response();
         }
         return Json(structured_memory_fixture(&request, schema)).into_response();
@@ -1245,7 +1256,13 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     memory_capture_receipt(&challenge_record, 0).await;
     assert_eq!(review.original_decision_calls.load(Ordering::Relaxed), original_calls);
 
-    save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, replacement_decision)]).unwrap();
+    let vault = EndpointStore::open(&library.root().join("providers")).unwrap();
+    let mut replacement = vault.config("replacement-decision").unwrap();
+    replacement.model = "fixture-replacement-decision".into();
+    vault.save(Some("replacement-decision"), "replacement-decision", &replacement).unwrap();
+    let mut replacement_decision = replacement_decision.unwrap();
+    replacement_decision.model = None;
+    save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, Some(replacement_decision))]).unwrap();
     timeout(Duration::from_secs(40), review.started.notified())
         .await.expect("material challenge never reached Verify for the pending claim");
     assert_eq!(review.original_decision_calls.load(Ordering::Relaxed), original_calls);
@@ -1260,7 +1277,13 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert_ne!(withheld["search_id"], paraphrase["search_id"]);
     assert_eq!(withheld.get("observations"), None, "{withheld}");
     assert!(withheld["memories"].as_array().unwrap().contains(control), "{withheld}");
+
+    // The Switchboard slot stays unchanged while the endpoint it inherits is edited.
+    replacement.model = "fixture-updated-decision".into();
+    vault.save(Some("replacement-decision"), "replacement-decision", &replacement).unwrap();
     review.finish.notify_one();
+    timeout(Duration::from_secs(30), review.updated_decision_verified.notified())
+        .await.expect("Perception did not verify through the edited endpoint's default model");
 
     let restored = wait_for_observation(&mut next, pending_id, REQUEST_OBSERVATION).await;
     assert_eq!(restored["observations"], lexical["observations"]);
