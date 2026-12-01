@@ -153,13 +153,17 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let _ = std::fs::create_dir_all(dir(&root));
             let _ = match &slug { Some(s) if safe(s) => std::fs::write(dir(&root).join("active"), s), _ => std::fs::remove_file(dir(&root).join("active")) };
             state.load_active(&root);
-            let _ = update(app, Action::Open);
-            if app.overlays.pet.is_none() { return app.update(Message::Overlay(super::overlays::Action::TogglePet)); }
+            let gallery = update(app, Action::Open);
+            if app.overlays.pet.is_none() {
+                return Task::batch([gallery, app.update(Message::Overlay(super::overlays::Action::TogglePet))]);
+            }
+            return gallery;
         }
         Action::GenConcept(v) => state.hatchery.concept = v,
         Action::GenStyle(v) => state.hatchery.style = v,
         Action::GenName(v) => state.hatchery.name = v.chars().take(40).collect(),
         Action::GenReset => { state.hatchery = Gen { style: state.hatchery.style.clone(), ..Gen::default() }; }
+        Action::GenDraft if state.hatchery.busy.is_some() => return Task::none(),
         Action::GenDraft => {
             if state.hatchery.concept.trim().is_empty() { state.error = Some("Describe your pet first.".into()); return Task::none(); }
             state.hatchery.run += 1; state.hatchery.busy = Some("Drawing four looks… (about a minute)".into()); state.hatchery.drafts.clear(); state.hatchery.pick = None; state.error = None; state.notice = None;
@@ -252,7 +256,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let hatch = &state.hatchery;
     let busy = hatch.busy.is_some();
     let mut make = column![text("GENERATE A PET").size(10).font(ui::medium()).color(p.muted),
-        row![text_input("Describe your pet — e.g. a sleepy fox astronaut with a red scarf", &hatch.concept).on_input(|v| Message::Pet(Action::GenConcept(v))).on_submit(Message::Pet(Action::GenDraft)).size(13).padding([7, 10]).width(Fill),
+        row![text_input("Describe your pet — e.g. a sleepy fox astronaut with a red scarf", &hatch.concept).on_input(|v| Message::Pet(Action::GenConcept(v))).on_submit_maybe((!busy).then_some(Message::Pet(Action::GenDraft))).size(13).padding([7, 10]).width(Fill),
             iced::widget::pick_list(hermes_engine::petgen::STYLES.map(str::to_owned).to_vec(), Some(if hatch.style.is_empty() { "auto".to_owned() } else { hatch.style.clone() }), |v| Message::Pet(Action::GenStyle(v))).text_size(12).padding([6, 8]),
             button(text("Draw looks").size(12)).padding([7, 12]).on_press_maybe((!busy).then_some(Message::Pet(Action::GenDraft)))].spacing(8).align_y(Alignment::Center),
     ].spacing(8);
@@ -313,5 +317,25 @@ mod tests {
         let (_, img, rows) = state.sheet.as_ref().unwrap();
         eprintln!("{}: {}x{} rows={}", entry.slug, img.width(), img.height(), rows.len());
         for mood in ["idle", "run", "waiting", "failed", "wave"] { assert!(!state.frames_for(mood).is_empty(), "{mood}"); }
+    }
+}
+
+#[cfg(test)]
+mod gallery_tests {
+    use super::*;
+    #[test]
+    fn opening_the_gallery_schedules_its_load_and_enter_keeps_the_current_generation() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let fetch = app.update(Message::Navigate(crate::Screen::Pets));
+            assert!(app.pets.loading && fetch.units() > 0);
+            app.pets.hatchery.concept = "a fox".into();
+            app.pets.hatchery.busy = Some("Hatching".into());
+            let run = app.pets.hatchery.run;
+            let duplicate = update(&mut app, Action::GenDraft);
+            assert_eq!(duplicate.units(), 0);
+            assert_eq!(app.pets.hatchery.run, run);
+            assert_eq!(app.pets.hatchery.busy.as_deref(), Some("Hatching"));
+        });
     }
 }

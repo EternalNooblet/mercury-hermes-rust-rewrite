@@ -29,7 +29,7 @@ impl State {
         let summaries=library.list_sessions(&SessionQuery{archive:ArchiveFilter::All,..Default::default()}).unwrap_or_default();
         let summaries:HashMap<_,_>=summaries.into_iter().map(|summary|(summary.id.clone(),summary)).collect();
         let mut state=Self::default();let mut seen=HashSet::new();
-        for id in saved.order.into_iter().take(128) {
+        for id in saved.order {
             if !seen.insert(id.clone()){continue}
             if let Some(summary)=summaries.get(&id) && !summary.archived {
                 state.entries.push(Tab {id,title:summary.title.clone(),draft:empty_native(summary)});
@@ -93,4 +93,23 @@ pub(super) fn pristine(summary:&SessionSummary)->bool {
 pub(super) fn tab_width(tab:&Tab)->f32 {
     let chars = if tab.draft { "NEW SESSION".len() } else { tab.title.chars().count().min(19) };
     (chars as f32 * 7.6 + 64.).clamp(112., 210.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restore_keeps_the_active_tab_after_128_saved_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let active = library.create_session(None, Some("Last")).unwrap();
+        let mut order: Vec<_> = (0..128).map(|i| format!("closed-{i}")).collect();
+        order.push(active.id.clone());
+        fs::write(root.path().join("desktop-tabs.json"), serde_json::to_vec(&Saved {
+            order, active:Some(active.id.clone()), closed:vec![],
+        }).unwrap()).unwrap();
+        let restored = State::load(&library);
+        assert_eq!(restored.active.as_deref(), Some(active.id.as_str()));
+        assert_eq!(restored.entries[0].id, active.id);
+    }
 }

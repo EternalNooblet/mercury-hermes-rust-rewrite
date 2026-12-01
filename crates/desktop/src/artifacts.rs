@@ -157,6 +157,9 @@ impl Artifacts {
                         let first_html = std::env::var_os("HERMES_RUST_OPEN_ARTIFACT").and_then(|_| index.artifacts.iter()
                             .find(|a| a.value.to_ascii_lowercase().ends_with(".html")).map(|a| a.id.clone()));
                         self.index = Some(index);
+                        if let Some(id) = self.preview_id.clone() {
+                            return self.update(Message::Open(id), library, live);
+                        }
                         #[cfg(feature = "ui-test")]
                         if let Some(id) = first_html { return self.update(Message::Open(id), library, live); }
                     }
@@ -265,6 +268,8 @@ impl Artifacts {
     pub(super) fn trace(&self) -> String {
         format!("id={:?} kind={}", self.preview_id, match self.preview.as_deref() { Some(Preview::Html { .. }) => "html", Some(Preview::Text { .. }) => "text", Some(Preview::Image { .. }) => "image", Some(Preview::Binary { .. }) => "binary", None => "none" })
     }
+    pub(super) fn preview_generation(&self) -> u64 { self.preview_generation }
+
     /// The HTML file the preview pane is showing, if any.
     pub(super) fn html_preview(&self) -> Option<std::path::PathBuf> {
         match self.preview.as_deref() { Some(Preview::Html { path, .. }) if self.preview_id.is_some() => Some(path.clone()), _ => None }

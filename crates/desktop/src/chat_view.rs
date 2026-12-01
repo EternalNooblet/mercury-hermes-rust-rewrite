@@ -224,6 +224,10 @@ impl Hermes {
             .or_else(|| self.library.as_ref()?.session(id).ok())
     }
     pub fn open_gateway_chat(&mut self, summary: SessionSummary) {
+        if self.draft_files.pending > 0 && self.current.as_ref().is_some_and(|current| current.id != summary.id) {
+            self.note("Wait for the attachment to finish before opening another chat.");
+            return;
+        }
         let conn = match self.chat_connection() {
             Ok(c) => c,
             Err(e) => {
