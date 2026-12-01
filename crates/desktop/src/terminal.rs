@@ -607,6 +607,7 @@ impl TerminalPane {
                         .style(button::text),
                 );
             }
+            let application_cursor = tab.parser.screen().application_cursor();
             let editor = text_editor(&tab.editor)
                 .id(EDITOR_ID)
                 .on_action(Action::Display)
@@ -618,7 +619,7 @@ impl TerminalPane {
                     {
                         None
                     } else {
-                        terminal_key(press)
+                        terminal_key(press, application_cursor)
                     }
                 })
                 .font(crate::appearance::terminal_font())
@@ -646,7 +647,7 @@ impl TerminalPane {
     }
 }
 
-fn terminal_key(key: text_editor::KeyPress) -> Option<text_editor::Binding<Action>> {
+fn terminal_key(key: text_editor::KeyPress, application_cursor: bool) -> Option<text_editor::Binding<Action>> {
     use text_editor::Binding;
     if matches!(key.status, text_editor::Status::Focused { .. }) && key.key == Key::Named(Named::Insert) {
         if key.modifiers == iced::keyboard::Modifiers::SHIFT {
@@ -656,7 +657,7 @@ fn terminal_key(key: text_editor::KeyPress) -> Option<text_editor::Binding<Actio
             return Some(Binding::Copy);
         }
     }
-    if key.modifiers.logo() || (key.modifiers.control() && key.modifiers.shift()) {
+    if key.modifiers.logo() || (key.modifiers.control() && key.modifiers.shift() && matches!(key.key, Key::Character(_))) {
         return match key.key.as_ref() {
             Key::Character("c") => Some(Binding::Copy),
             Key::Character("v") => Some(Binding::Custom(Action::Paste)),
@@ -678,30 +679,48 @@ fn terminal_key(key: text_editor::KeyPress) -> Option<text_editor::Binding<Actio
         Key::Named(Named::Backspace) => vec![127],
         Key::Named(Named::Tab) => b"\t".to_vec(),
         Key::Named(Named::Escape) => vec![27],
-        Key::Named(Named::ArrowUp) => b"\x1b[A".to_vec(),
-        Key::Named(Named::ArrowDown) => b"\x1b[B".to_vec(),
-        Key::Named(Named::ArrowRight) => b"\x1b[C".to_vec(),
-        Key::Named(Named::ArrowLeft) => b"\x1b[D".to_vec(),
-        Key::Named(Named::Home) => b"\x1b[H".to_vec(),
-        Key::Named(Named::End) => b"\x1b[F".to_vec(),
-        Key::Named(Named::Delete) => b"\x1b[3~".to_vec(),
-        Key::Named(Named::PageUp) => b"\x1b[5~".to_vec(),
-        Key::Named(Named::PageDown) => b"\x1b[6~".to_vec(),
-        Key::Named(Named::F1) => b"\x1bOP".to_vec(),
-        Key::Named(Named::F2) => b"\x1bOQ".to_vec(),
-        Key::Named(Named::F3) => b"\x1bOR".to_vec(),
-        Key::Named(Named::F4) => b"\x1bOS".to_vec(),
-        Key::Named(Named::F5) => b"\x1b[15~".to_vec(),
-        Key::Named(Named::F6) => b"\x1b[17~".to_vec(),
-        Key::Named(Named::F7) => b"\x1b[18~".to_vec(),
-        Key::Named(Named::F8) => b"\x1b[19~".to_vec(),
-        Key::Named(Named::F9) => b"\x1b[20~".to_vec(),
-        Key::Named(Named::F10) => b"\x1b[21~".to_vec(),
-        Key::Named(Named::F11) => b"\x1b[23~".to_vec(),
-        Key::Named(Named::F12) => b"\x1b[24~".to_vec(),
+        Key::Named(named) => navigation_key(named, key.modifiers, application_cursor)
+            .or_else(|| key.text.as_ref().map(|text| text.as_bytes().to_vec()))?,
         _ => key.text?.as_bytes().to_vec(),
     };
     Some(Binding::Custom(Action::Input(bytes)))
+}
+
+fn navigation_key(key: Named, modifiers: iced::keyboard::Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
+    let (number, end, ss3) = match key {
+        Named::ArrowUp => ("", 'A', application_cursor),
+        Named::ArrowDown => ("", 'B', application_cursor),
+        Named::ArrowRight => ("", 'C', application_cursor),
+        Named::ArrowLeft => ("", 'D', application_cursor),
+        Named::Home => ("", 'H', application_cursor),
+        Named::End => ("", 'F', application_cursor),
+        Named::Delete => ("3", '~', false),
+        Named::PageUp => ("5", '~', false),
+        Named::PageDown => ("6", '~', false),
+        Named::F1 => ("", 'P', true),
+        Named::F2 => ("", 'Q', true),
+        Named::F3 => ("", 'R', true),
+        Named::F4 => ("", 'S', true),
+        Named::F5 => ("15", '~', false),
+        Named::F6 => ("17", '~', false),
+        Named::F7 => ("18", '~', false),
+        Named::F8 => ("19", '~', false),
+        Named::F9 => ("20", '~', false),
+        Named::F10 => ("21", '~', false),
+        Named::F11 => ("23", '~', false),
+        Named::F12 => ("24", '~', false),
+        _ => return None,
+    };
+    let modifier = 1 + u8::from(modifiers.shift()) + 2 * u8::from(modifiers.alt()) + 4 * u8::from(modifiers.control());
+    let sequence = if modifier > 1 {
+        let number = if number.is_empty() { "1" } else { number };
+        format!("\x1b[{number};{modifier}{end}")
+    } else if ss3 {
+        format!("\x1bO{end}")
+    } else {
+        format!("\x1b[{number}{end}")
+    };
+    Some(sequence.into_bytes())
 }
 
 #[cfg(test)]
@@ -724,13 +743,23 @@ mod tests {
 
     #[test]
     fn paging_and_function_keys_reach_the_terminal_program() {
-        for (key, bytes) in [(Named::PageUp, "\x1b[5~"), (Named::PageDown, "\x1b[6~"),
-            (Named::F1, "\x1bOP"), (Named::F5, "\x1b[15~"), (Named::F12, "\x1b[24~")] {
+        use iced::keyboard::Modifiers;
+        let plain = Modifiers::empty();
+        for (key, modifiers, application, bytes) in [
+            (Named::PageDown, Modifiers::CTRL, false, "\x1b[6;5~"),
+            (Named::F1, Modifiers::CTRL | Modifiers::SHIFT, true, "\x1b[1;6P"),
+            (Named::F12, Modifiers::ALT, false, "\x1b[24;3~"),
+            (Named::ArrowUp, plain, true, "\x1bOA"),
+            (Named::ArrowUp, plain, false, "\x1b[A"),
+            (Named::PageUp, plain, false, "\x1b[5~"), (Named::PageDown, plain, true, "\x1b[6~"),
+            (Named::F1, plain, false, "\x1bOP"), (Named::F5, plain, false, "\x1b[15~"),
+            (Named::F12, plain, false, "\x1b[24~"),
+        ] {
             let key = Key::Named(key);
             let event = text_editor::KeyPress { key:key.clone(), modified_key:key, text:None,
                 physical_key:iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::PageDown),
-                modifiers:iced::keyboard::Modifiers::empty(), status:text_editor::Status::Focused{is_hovered:false} };
-            assert!(matches!(terminal_key(event), Some(text_editor::Binding::Custom(Action::Input(sent))) if sent == bytes.as_bytes()));
+                modifiers, status:text_editor::Status::Focused{is_hovered:false} };
+            assert!(matches!(terminal_key(event, application), Some(text_editor::Binding::Custom(Action::Input(sent))) if sent == bytes.as_bytes()));
         }
     }
 
