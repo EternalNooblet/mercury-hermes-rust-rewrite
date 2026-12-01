@@ -805,7 +805,7 @@ fn a_stopped_reply_stays_in_the_conversation_with_every_tool_call_answered() {
     let mut history = History::default();
     history.turns.push(turn(Status::Interrupted, vec![
         Entry::Assistant { continuation: None, text: "Reading both.".into(), calls: vec![call("a", "{}"), call("b", "{}")] },
-        Entry::Tool { id: "a".into(), name: "read_file".into(), approved: true, result: "contents".into() },
+        Entry::Tool { content: None, id: "a".into(), name: "read_file".into(), approved: true, result: "contents".into() },
     ]));
     history.turns.push(turn(Status::Failed("secret detail".into()), vec![
         Entry::Assistant { continuation: None, text: "Half a".into(), calls: vec![call("c", "{\"pa")] },

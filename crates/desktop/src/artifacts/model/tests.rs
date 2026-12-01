@@ -426,6 +426,7 @@ fn native_written_files_use_owner_workspace_and_global_index_ignores_selected_pr
             .create_session(Some(&project.id), Some(name))
             .unwrap();
         let native = history(vec![Entry::Tool {
+            content: None,
             id: "write".into(),
             name: "write_file".into(),
             approved: true,
