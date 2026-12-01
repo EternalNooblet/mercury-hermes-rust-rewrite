@@ -1442,7 +1442,7 @@ mod tests {
             let topology = Topology::read(&memory.directory).unwrap();
             let original_path = topology.owner_path(&memory.directory,&topology.owners[&owner]).unwrap();
             let scope = HermesCopyScope::new(binding.profile_id.clone(),chat.id.clone()).unwrap();
-            let turn = Turn {prompt:"Temporary note".into(),entries:vec![Entry::Assistant {text:"Noted".into(),calls:vec![]}],
+            let turn = Turn {prompt:"Temporary note".into(),entries:vec![Entry::Assistant {continuation:None,text:"Noted".into(),calls:vec![]}],
                 status:Status::Complete,model:"fixture".into(),attachments:vec![],context:String::new()};
             let capture = PendingMemoryCapture::new(&binding,&chat.id,"admission",1,0,10,11,&turn).unwrap();
             let message = capture.verified_rows(&turn).unwrap()[0].message_uid.clone();
