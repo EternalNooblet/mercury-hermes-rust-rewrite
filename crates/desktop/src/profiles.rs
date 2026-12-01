@@ -25,7 +25,8 @@ pub(super) fn current_name() -> String {
 }
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
-    let Some(library) = app.library.clone() else { return Task::none() };
+    // A named profile's window manages its siblings from the shared registry, not its own folder.
+    let Some(library) = app.library.as_ref().and_then(|library| library.registry().ok()) else { return Task::none() };
     let state = &mut app.profiles;
     let select = |state: &mut State, name: String| {
         let soul = library.profile_soul(&name).unwrap_or_default();

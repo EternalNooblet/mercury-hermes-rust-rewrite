@@ -420,3 +420,34 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
         .until(|app| app.chat.ready && app.history == expected)
         .await;
 }
+
+/// Desktop startup selects its profile from the process environment.
+pub(super) fn isolated_ui_test(run: impl FnOnce()) {
+    const CHILD: &str = "MERCURY_ISOLATED_UI_TEST";
+    let current = std::thread::current();
+    let name = current.name().unwrap();
+    if std::env::var(CHILD).as_deref() == Ok(name) { run(); return; }
+    let scratch = tempfile::tempdir().unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"]).env(CHILD, name)
+        .env("HERMES_RUST_DATA_DIR", scratch.path().join("native"))
+        .env("HERMES_HOME", scratch.path().join("stock")).env("TZ","America/New_York")
+        .output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let library = app.library.as_ref().unwrap();
+        let a = library.create_session(None, Some("A")).unwrap();
+        let b = library.create_session(None, Some("B")).unwrap();
+        app.current = Some(a.clone());
+        app.sessions = vec![a.clone(), b.clone()];
+        app.draft_files.pending = 1;
+        let _task = app.update(Message::SelectChat(b.id));
+        assert_eq!(app.current.as_ref().unwrap().id, a.id);
+        assert_eq!(app.draft_files.pending, 1);
+    });
+}

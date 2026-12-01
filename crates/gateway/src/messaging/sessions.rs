@@ -154,19 +154,35 @@ async fn advance_message(
     let background = work.route.is_background();
     let unadmitted = matches!(work.stage.as_str(), "pending" | "admitting");
     let allowed = scope.checked(true, |state| authorized(scope, state, &work))?;
-    let quote_revoked = !allowed
-        && !scope.checked(true, |state| scope.recheck_quote(state, &work.event, &work.route))?;
     let session = session_for(owner, scope, &work.route, allowed && unadmitted).await?;
     let native_id = submission(&work.route, &work.event.id)?;
-    if quote_revoked {
-        let settled = match &session {
-            Some(session) => db(owner.retire_channel_submission(session, &native_id))?,
-            None => work.route.session.is_none() && unadmitted,
-        };
-        if settled {
-            db(scope.store.refuse_quoted_input(&work.route, &work.event.id))?;
-        }
-        return Ok(());
+    if !allowed {
+        let withdrawn = scope.checked(true, |state| {
+            if authorized(scope, state, &work)? { return Ok(false); }
+            let quote_revoked = !scope.recheck_quote(state, &work.event, &work.route)?;
+            // A shared conversation can release another participant's place only after a
+            // policy refusal. Missing or expired transport evidence can be refreshed.
+            let room = &work.event.room;
+            let participant_removed = !background && !wake && room.kind == super::RoomKind::Group
+                && state.policy.room_policy(room).is_some_and(|policy| !policy.per_participant)
+                && scope.effective_sender(&state.policy, room, &work.event.sender)?.is_some()
+                && !scope.authorize_sender(&state.policy, room, &work.event.sender)?;
+            if !quote_revoked && !participant_removed { return Ok(false); }
+            let settled = match &session {
+                Some(session) => {
+                    let receipt = owner.submission_receipt(session, &native_id);
+                    let unstarted = receipt.as_ref().map_or(unadmitted, |r| r["status"] == "queued");
+                    (quote_revoked || unstarted) && db(owner.retire_channel_submission(session, &native_id))?
+                }
+                None => work.route.session.is_none() && unadmitted,
+            };
+            if settled {
+                let reason = if quote_revoked { "quote_authorization_changed" } else { "source_authorization_changed" };
+                db(scope.store.refuse_withdrawn_input(&work.route, &work.event.id, reason))?;
+            }
+            Ok(settled || quote_revoked)
+        })?;
+        if withdrawn { return Ok(()); }
     }
     let Some(session) = session else {
         return Ok(());
@@ -421,7 +437,8 @@ async fn advance_message(
                     });
                 }
             }
-            db(scope.store.mark(&work.route, &work.event.id, "done", None))?;
+            let reply = db(store::key("reply", &native_id))?;
+            db(scope.store.finish_without_reply(&work.route, &work.event.id, &reply))?;
         }
         _ => {}
     }

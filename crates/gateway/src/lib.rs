@@ -77,7 +77,7 @@ const MAX_SESSIONS: usize = 64;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_REPLAY_EVENTS: usize = 512;
 const MAX_REPLAY_BYTES: usize = 524_288;
-const MAX_PROMPT_BYTES: usize = 262_144;
+const MAX_PROMPT_BYTES: usize = hermes_engine::MAX_PROMPT_BYTES;
 
 /// Methods implemented by this crate. Other methods return JSON-RPC -32601.
 pub const METHODS: &[&str] = &[
@@ -375,14 +375,24 @@ impl Gateway {
             scheduler_notify: tokio::sync::Notify::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
         });
-        shared.recover_queued().await?;
-        shared.start_python_memory().await;
-        webhooks::recover(&shared).await?;
-        shared.telegram.restore(Some(Arc::downgrade(&shared)));
-        for config in config.adapters {
-            shared.messaging.restore(&shared, config).await?;
+        let restored: Result<()> = async {
+            shared.recover_queued().await?;
+            shared.start_python_memory().await;
+            webhooks::recover(&shared).await?;
+            shared.telegram.restore(Some(Arc::downgrade(&shared)));
+            for adapter in config.adapters {
+                shared.messaging.restore(&shared, adapter).await?;
+            }
+            shared.messaging.restore_stock(&shared).await
+        }.await;
+        if let Err(error) = restored {
+            // Restoration can already have started workers which own the profile lock.
+            shared.shutdown.cancel();
+            shared.stop_services().await;
+            drop(shared);
+            profile_released.cancelled().await;
+            return Err(error);
         }
-        shared.messaging.restore_stock(&shared).await?;
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
@@ -425,11 +435,7 @@ impl Gateway {
             .with_graceful_shutdown(stop.cancelled_owned())
             .await
             .context("Gateway listener failed");
-            on_stop.telegram.shutdown().await;
-            on_stop.messaging.shutdown().await;
-            on_stop.stop_turns().await;
-            on_stop.gateway_tasks.close();
-            on_stop.gateway_tasks.wait().await;
+            on_stop.stop_services().await;
             result
         });
         Ok(RunningGateway {
@@ -716,6 +722,14 @@ impl Shared {
         self.bot_lifecycle_lock(name).await.write_owned().await
     }
 
+    async fn stop_services(&self) {
+        self.telegram.shutdown().await;
+        self.messaging.shutdown().await;
+        self.stop_turns().await;
+        self.gateway_tasks.close();
+        self.gateway_tasks.wait().await;
+    }
+
     async fn stop_turns(&self) {
         for session in self.sessions.lock().await.values() {
             if let Some(cancel) = &lock(&session.view).cancel {
@@ -950,8 +964,12 @@ impl Shared {
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
+        self.session_info(&summary, &settings, &config, &view)
+    }
+
+    fn session_info(&self, summary: &SessionSummary, settings: &Settings, config: &Config, view: &View) -> Value {
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
-            "model":config.model,"provider":provider_label(&config),"profile_id":self.profile_id,"profile_name":self.profile_name,
+            "model":config.model,"provider":provider_label(config),"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
@@ -963,9 +981,12 @@ impl Shared {
     }
 
     fn snapshot(&self, session: &LiveSession, peer: &Peer, omit: bool) -> Value {
-        let info = self.info(session);
-        let id = lock(&session.summary).id.clone();
+        let summary = lock(&session.summary);
+        let settings = lock(&session.settings);
+        let config = lock(&session.config);
         let view = lock(&session.view);
+        let info = self.session_info(&summary, &settings, &config, &view);
+        let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
         let prompts: Vec<_> = view.approvals.values().map(|p| p.payload.clone()).collect();
         let pending = live_tool_approvals(&view.approvals).next().map(|(_, approval)| &approval.payload);
@@ -984,6 +1005,7 @@ impl Shared {
             result["latest_receipt"] = json!(view.authority.receipts.iter().rev().find(|r| r.status == "terminal").map(|r| r.value(&self.profile_id, &id, self.authority_epoch, true)));
             if !omit {
                 let mut history = view.history.clone();
+                history.clear_provider_continuations();
                 for turn in &mut history.turns { turn.context.clear(); }
                 result["native_history"] = json!(history);
             }
@@ -2304,7 +2326,13 @@ impl Shared {
                 stream.offset = 0;
             }
             Event::Text(text) => {
-                self.emit(session,"message.delta",json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
+                let id = lock(&session.summary).id.clone();
+                let mut view = lock(&session.view);
+                // A resume at this sequence must include the text that the peer will skip on replay.
+                if let Some(Entry::Assistant { text: partial, .. }) = view.history.turns.last_mut().and_then(|turn| turn.entries.last_mut()) {
+                    partial.push_str(&text);
+                }
+                self.emit_locked(session, &id, &mut view, "message.delta", json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
                 stream.offset += text.encode_utf16().count();
             }
             Event::Snapshot(history) => {
@@ -2312,7 +2340,7 @@ impl Shared {
                     for (index, entry) in turn.entries.iter().enumerate() {
                         match entry {
                             Entry::User { .. } => {}
-                            Entry::Assistant { text, calls } => {
+                            Entry::Assistant { text, calls, .. } => {
                                 if !calls.is_empty()
                                     && !text.is_empty()
                                     && stream.sealed.insert(index)
@@ -2498,22 +2526,26 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
         for entry in &turn.entries {
             match entry {
                 Entry::User { text } => messages.push(json!({"role":"user","text":text,"content":text,"row_id":messages.len()+1})),
-                Entry::Assistant{text,calls}=>{
+                Entry::Assistant{text,calls, .. }=>{
                     let mut message=json!({"role":"assistant","text":text,"content":text,"row_id":messages.len()+1});
                     if !calls.is_empty() {message["tool_calls"]=json!(calls.iter().map(|call|json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());}
                     messages.push(message);
                 }
-                Entry::Tool{id,name,result,approved}=>messages.push(json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved,"row_id":messages.len()+1})),
+                Entry::Tool{id,name,result,approved, .. }=>messages.push(json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved,"row_id":messages.len()+1})),
             }
         }
         for (ordinal, message) in messages[first..].iter_mut().enumerate() {
             message["turn_id"] = json!(turn_id);
             message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
             message["model"] = json!(turn.model);
-            if let Some(receipt) = receipt.filter(|receipt| receipt.admitted_ns > 0) {
-                message["timestamp"] = json!(receipt.admitted_ns as f64 / 1_000_000_000.0);
+            let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0)
+                .or_else(|| authority.and_then(|authority| authority.restored_times.get(&turn_index).copied()));
+            if let Some(ns) = sent {
+                message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
             }
             message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
+            // A summary stands in for this turn in model requests.
+            message["compacted"] = json!(u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through)));
         }
     }
     messages

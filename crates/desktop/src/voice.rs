@@ -31,8 +31,8 @@ pub(super) enum Action {
     Save,
     /// Voice conversation mode: listen, send, read the reply aloud, listen again.
     Conversation(bool),
-    /// End of an utterance after a pause (epoch, transcript length when scheduled).
-    Silence(u64, usize),
+    /// End of an utterance after a pause (epoch, transcript revision when scheduled).
+    Silence(u64, u64),
     /// Turn the wake word on or off (saved).
     Wake(bool),
     /// Start (or restart) listening for the wake word when idle.
@@ -113,6 +113,7 @@ pub(super) struct State {
     /// Why the dedicated model cannot run here; the phrase-in-speech fallback is used instead.
     wake_model_failed: Option<String>,
     epoch: u64,
+    transcript_revision: u64,
     speech_epoch: u64,
     sender: async_channel::Sender<(u64, Signal)>,
     receiver: async_channel::Receiver<(u64, Signal)>,
@@ -144,6 +145,7 @@ impl Default for State {
             wake_model_starting: false,
             wake_model_failed: None,
             epoch: 0,
+            transcript_revision: 0,
             speech_epoch: 0,
             sender,
             receiver,
@@ -421,15 +423,15 @@ impl Hermes {
                     self.voice.error=Some("Microphone permission was denied. You can allow Hermes in System Settings → Privacy & Security → Microphone.".into());
                 }
                 Signal::Transcript(text, final_result) => {
+                    self.voice.transcript_revision = self.voice.transcript_revision.wrapping_add(1);
                     self.voice.transcript = text;
                     if final_result {
-                        self.finish_dictation();
-                        return self.conversation_send();
+                        return self.finish_voice_turn();
                     }
                     // In a voice conversation a 1.5s pause ends the utterance.
                     if self.voice.conversation && self.voice.recording {
-                        let (epoch, len) = (self.voice.epoch, self.voice.transcript.len());
-                        return Task::perform(async { tokio::time::sleep(Duration::from_millis(1500)).await; }, move |_| Message::Voice(Action::Silence(epoch, len)));
+                        let (epoch, revision) = (self.voice.epoch, self.voice.transcript_revision);
+                        return Task::perform(async { tokio::time::sleep(Duration::from_millis(1500)).await; }, move |_| Message::Voice(Action::Silence(epoch, revision)));
                     }
                 }
                 Signal::Failure(error) => {
@@ -456,10 +458,9 @@ impl Hermes {
                 );
             }
             Action::FinishTimeout(epoch) if epoch == self.voice.epoch && self.voice.finishing => {
-                self.finish_dictation();
-                return self.conversation_send();
+                return self.finish_voice_turn();
             }
-            Action::Silence(epoch, len) if epoch == self.voice.epoch && self.voice.recording && self.voice.transcript.len() == len && len > 0 => {
+            Action::Silence(epoch, revision) if epoch == self.voice.epoch && self.voice.recording && self.voice.transcript_revision == revision && !self.voice.transcript.trim().is_empty() => {
                 return self.voice_update(Action::StopRecord);
             }
             Action::Conversation(on) => {
@@ -600,8 +601,10 @@ impl Hermes {
         Task::none()
     }
     /// In a voice conversation, send what was just dictated.
-    fn conversation_send(&mut self) -> Task<Message> {
-        if self.voice.conversation && !self.running && !self.composer.text().trim().is_empty() { return self.update(Message::Send); }
+    fn finish_voice_turn(&mut self) -> Task<Message> {
+        let spoken = !self.voice.transcript.trim().is_empty();
+        self.finish_dictation();
+        if spoken && self.voice.conversation && !self.running { return self.update(Message::Send); }
         Task::none()
     }
     fn finish_dictation(&mut self) {
@@ -966,5 +969,37 @@ mod wake_tests {
         assert!(super::wake_phrase("ok so hey hermes"));
         assert!(!super::wake_phrase("Hermes is a Greek god"));
         assert!(!super::wake_phrase("hey there"));
+    }
+}
+
+#[cfg(test)]
+mod conversation_tests {
+    use super::*;
+    #[test]
+    fn empty_speech_preserves_a_typed_draft_and_revised_speech_resets_the_timer() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.composer = iced::widget::text_editor::Content::with_text("keep my draft");
+            app.voice.conversation = true;
+            app.voice.recording = true;
+            app.banner = None;
+            let epoch = app.voice.epoch;
+            let _task = app.voice_update(Action::Signal(epoch, Signal::Transcript(String::new(), true)));
+            assert!(app.banner.is_none(), "an empty utterance attempted to submit the existing draft");
+            assert_eq!(app.composer.text(), "keep my draft");
+            let epoch = app.voice.epoch;
+            app.voice.recording = true;
+            let timer = app.voice_update(Action::Signal(epoch, Signal::Transcript("hello".into(), false)));
+            let _latest = app.voice_update(Action::Signal(epoch, Signal::Transcript("world".into(), false)));
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            runtime.block_on(async {
+                use iced::futures::StreamExt;
+                let mut stream = iced_runtime::task::into_stream(timer).unwrap();
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _task = app.update(message); }
+                }
+            });
+            assert!(app.voice.recording, "the older partial transcript stopped recording");
+        });
     }
 }

@@ -772,3 +772,39 @@ async fn check_native_ego_request(persistent_agent: bool) {
     assert!(ego.identity().is_err());
     assert!(ego.pin(PinRequest::ListPins { scope: PinScope::Phy }).is_err());
 }
+
+// The archive side (the export leaves out the locator) is tested in hermes-library. Here the
+// restore is copied by hand: this binary holds container file locks, and a child process forked
+// by tar would keep a just-released lock alive long enough to fail another test's reopen.
+#[test]
+fn restoring_an_export_at_the_same_path_enrolls_independent_memory_owners() {
+    fn copy_without_locator(from: &Path, to: &Path, locator: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let (source, target) = (entry.path(), to.join(entry.file_name()));
+            if entry.file_type().unwrap().is_dir() {
+                copy_without_locator(&source, &target, locator);
+            } else if source != locator {
+                fs::copy(&source, &target).unwrap();
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Library::open(temp.path().join("catalog")).unwrap();
+    let home = catalog.create_profile("work").unwrap().path;
+    let profile = Library::open(&home).unwrap();
+    let original = open(&profile, "work", true).unwrap().unwrap();
+    let original_rels = original.instances.keys().copied().collect::<Vec<_>>();
+    let original_phy = original.phy;
+    drop((original, profile));
+    let saved = temp.path().join("saved");
+    copy_without_locator(&home, &saved, &location_path(&home));
+    catalog.delete_profile_with_cleanup("work", |home| purge_profile_data(home, "work")).unwrap();
+    fs::rename(&saved, &home).unwrap();
+    let profile = Library::open(&home).unwrap();
+    let restored = open(&profile, "work", true).unwrap().unwrap();
+    assert!(!original_rels.is_empty() && !restored.instances.is_empty());
+    assert!(original_rels.iter().all(|owner| !restored.instances.contains_key(owner)));
+    assert_ne!(original_phy, restored.phy);
+}

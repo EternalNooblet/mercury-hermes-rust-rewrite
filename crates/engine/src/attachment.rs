@@ -57,6 +57,15 @@ fn media_type(data: &[u8]) -> Result<&'static str> {
     );
     Ok("text/plain")
 }
+fn tool_type(data: &[u8]) -> Result<&'static str> {
+    if data.starts_with(b"%PDF-") { return Ok("application/pdf"); }
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") { return Ok("audio/wav"); }
+    if data.starts_with(b"ID3") || (data.first() == Some(&0xff) && data.get(1).is_some_and(|b| b & 0xe0 == 0xe0 && b & 6 != 0)) {
+        return Ok("audio/mpeg");
+    }
+    media_type(data)
+}
+
 fn blob_dir(session: &Path) -> Result<PathBuf> {
     let path = session.join("attachments");
     if let Err(error) = fs::create_dir(&path) {
@@ -72,6 +81,8 @@ fn blob_dir(session: &Path) -> Result<PathBuf> {
 }
 
 impl Attachment {
+    pub(crate) fn byte_len(&self) -> usize { self.bytes }
+
     pub fn capture(session: &Path, selected: &Path) -> Result<Self> {
         ensure!(fs::metadata(selected)?.is_file(), "Select a regular file");
         let file = fs::File::open(selected).context("Could not read the selected file")?;
@@ -114,14 +125,34 @@ impl Attachment {
 
     pub fn capture_bytes(session: &Path, name: String, data: &[u8]) -> Result<Self> {
         let media_type = Self::validate_bytes(&name, data)?.to_owned();
+        Self::store(session, name, media_type, data)
+    }
+
+    pub(crate) fn capture_tool_media(session: &Path, mime: &str, data: &[u8]) -> Result<Self> {
+        ensure!(data.len() <= MAX_IMAGE as usize && !data.is_empty(), "Invalid tool attachment size");
+        ensure!(tool_type(data)? == mime, "Tool attachment does not match its media type");
+        let extension = match mime {
+            "application/pdf" => "pdf", "audio/mpeg" => "mp3", "audio/wav" => "wav",
+            "image/png" => "png", "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp",
+            _ => bail!("Unsupported tool media type"),
+        };
+        Self::store(session, format!("tool-result.{extension}"), mime.into(), data)
+    }
+
+    fn store(session: &Path, name: String, media_type: String, data: &[u8]) -> Result<Self> {
         let key = hash(data);
         let dir = blob_dir(session)?;
         let mut file = NamedTempFile::new_in(&dir)?;
         file.write_all(data)?;
         file.as_file().sync_all()?;
-        match file.persist_noclobber(dir.join(&key)) {
+        let path = dir.join(&key);
+        match file.persist_noclobber(&path) {
             Ok(_) => {}
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // The same content is already saved, unless that copy has changed on disk: then the
+            // fresh copy replaces it, so attaching the original file again repairs it.
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !intact(&path, &key) { e.file.persist(&path).map_err(|e| e.error)?; }
+            }
             Err(e) => return Err(e.error.into()),
         }
         Ok(Self {
@@ -133,6 +164,14 @@ impl Attachment {
     }
 
     pub fn data(&self, session: &Path) -> Result<Vec<u8>> {
+        self.read_verified(session, media_type)
+    }
+
+    pub(crate) fn tool_data(&self, session: &Path) -> Result<Vec<u8>> {
+        self.read_verified(session, tool_type)
+    }
+
+    fn read_verified(&self, session: &Path, identify: fn(&[u8]) -> Result<&'static str>) -> Result<Vec<u8>> {
         ensure!(
             self.digest.len() == 64 && self.digest.bytes().all(|b| b.is_ascii_hexdigit()),
             "Invalid attachment reference"
@@ -150,7 +189,7 @@ impl Attachment {
             .take(MAX_IMAGE + 1)
             .read_to_end(&mut data)?;
         ensure!(
-            hash(&data) == self.digest && media_type(&data)? == self.media_type,
+            hash(&data) == self.digest && identify(&data)? == self.media_type,
             "The saved attachment has changed"
         );
         Ok(data)
@@ -165,18 +204,16 @@ impl Attachment {
         self.data(session).map(|_| ())
     }
     pub fn validate_set(files: &[Self]) -> Result<()> {
-        ensure!(
-            files.len() <= MAX_ATTACHMENTS,
-            "Attach up to eight files per message"
-        );
-        let total = files
-            .iter()
-            .try_fold(0usize, |sum, f| sum.checked_add(f.bytes))
-            .context("Invalid attachment sizes")?;
-        ensure!(
-            total <= MAX_TOTAL,
-            "Combined attachments must be 8 MiB or smaller"
-        );
+        Self::validate_group(files.iter())
+    }
+
+    pub fn validate_group<'a>(files: impl Iterator<Item = &'a Self>) -> Result<()> {
+        let mut total = 0usize;
+        for (index, file) in files.enumerate() {
+            ensure!(index < MAX_ATTACHMENTS, "Attach up to eight files per message");
+            total = total.checked_add(file.bytes).context("Invalid attachment sizes")?;
+            ensure!(total <= MAX_TOTAL, "Combined attachments must be 8 MiB or smaller");
+        }
         Ok(())
     }
     pub(crate) fn user_content(session: &Path, prompt: &str, files: &[Self]) -> Result<Value> {
@@ -201,6 +238,15 @@ impl Attachment {
         }
         Ok(Value::Array(content))
     }
+}
+
+/// Whether a saved snapshot is a regular file holding exactly the content its name is the hash of.
+fn intact(path: &Path, key: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    let mut data = Vec::new();
+    meta.file_type().is_file() && meta.len() <= MAX_IMAGE
+        && fs::File::open(path).and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut data)).is_ok()
+        && hash(&data) == key
 }
 
 pub(crate) fn anthropic_user_content(content: &Value) -> Result<Vec<Value>> {
@@ -251,5 +297,14 @@ mod tests {
         );
         let blocks = anthropic_user_content(&value).unwrap();
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn attaching_the_original_again_repairs_a_changed_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let attach = || Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"notes").unwrap();
+        let path = attach().snapshot_path(dir.path()).unwrap();
+        fs::write(&path, b"other").unwrap();
+        assert_eq!(attach().data(dir.path()).unwrap(), b"notes", "the fresh copy replaced the changed one");
     }
 }

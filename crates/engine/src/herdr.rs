@@ -45,6 +45,8 @@ pub struct Terminal {
     pub shell: String,
     pub conversation_id: Option<String>,
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release_turn: Option<usize>,
     name: String,
     #[serde(default)]
     closed: bool,
@@ -215,6 +217,7 @@ impl Core {
             name: String::new(),
             conversation_id: None,
             tool_call_id: None,
+            release_turn: None,
             closed: true,
             argv_digest: None,
         };
@@ -243,7 +246,7 @@ impl Core {
             Some(key) => self.shell_launch_id(key),
             None => random_id()?,
         };
-        self.launch(id, cwd, &[shell], None, None, cols, rows).await
+        self.launch(id, cwd, &[shell], None, None, None, cols, rows).await
     }
     pub async fn launch_agent_pty(
         &self,
@@ -252,12 +255,23 @@ impl Core {
         cwd: &Path,
         argv: &[String],
     ) -> Result<String> {
+        self.launch_agent_pty_for_turn(conversation_id, tool_call_id, cwd, argv, None).await
+    }
+
+    pub(crate) fn agent_launch_id(&self, conversation: &str, call: &str) -> Result<String> {
+        let key = serde_json::to_vec(&(&self.session, conversation, call))?;
+        Ok(URL_SAFE_NO_PAD.encode(hash(&key)))
+    }
+
+    pub(crate) async fn launch_agent_pty_for_turn(
+        &self, conversation_id: &str, tool_call_id: &str, cwd: &Path, argv: &[String],
+        release_turn: Option<usize>,
+    ) -> Result<String> {
         ensure!(
             !conversation_id.is_empty() && !tool_call_id.is_empty(),
             "Missing PTY launch owner"
         );
-        let key = serde_json::to_vec(&(&self.session, conversation_id, tool_call_id))?;
-        let id = URL_SAFE_NO_PAD.encode(hash(&key));
+        let id = self.agent_launch_id(conversation_id, tool_call_id)?;
         Ok(self
             .launch(
                 id,
@@ -265,6 +279,7 @@ impl Core {
                 argv,
                 Some(conversation_id),
                 Some(tool_call_id),
+                release_turn,
                 80,
                 24,
             )
@@ -279,6 +294,7 @@ impl Core {
         argv: &[String],
         conversation: Option<&str>,
         call: Option<&str>,
+        release_turn: Option<usize>,
         cols: u16,
         rows: u16,
     ) -> Result<Terminal> {
@@ -315,6 +331,7 @@ impl Core {
             argv_digest: Some(hex(&hash(&serde_json::to_vec(argv)?))),
             conversation_id: conversation.map(str::to_owned),
             tool_call_id: call.map(str::to_owned),
+            release_turn,
         };
         // Verify the runtime before reserving a durable external effect.
         let mut rpc = wire::Connection::open(self, false).await?;
@@ -401,4 +418,74 @@ pub fn valid_id(s: &str) -> bool {
     s.len() == 43
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::processes::{Registry, Request};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    #[tokio::test]
+    async fn a_failed_or_cancelled_agent_attachment_stops_its_new_terminal() -> Result<()> {
+        for cancelled in [false, true] {
+            let profile = tempfile::tempdir()?;
+            let mut core = Core::new(profile.path())?;
+            let home = profile.path().join("terminal-host");
+            let binary = home.join("fixture-core");
+            fs::write(&binary, r#"#!/bin/sh
+while IFS= read -r query; do
+    case "$query" in
+        *'"method":"hello"'*)
+            printf '%s\n' '{"id":1,"result":{"generation":1,"version":"0.1.22"}}' ;;
+        *'"method":"terminal.list"'*)
+            printf '%s\n' '{"id":1,"result":{"terminals":[]}}' ;;
+        *'"method":"terminal.run"'*)
+            printf started > launched
+            printf '%s\n' '{"id":1,"result":{}}' ;;
+        *'"method":"terminal.get"'*)
+            if mkdir attaching 2>/dev/null; then
+                if [ -f cancel ]; then IFS= read -r never; fi
+                exit 0
+            fi
+            printf '%s\n' '{"id":1,"result":{"state":"live","pid":42}}' ;;
+        *'"method":"terminal.kill"'*)
+            printf stopped > killed
+            printf '%s\n' '{"id":1,"result":{}}' ;;
+        *) exit 1 ;;
+    esac
+done
+"#)?;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+            core.binary = binary;
+            if cancelled { fs::write(home.join("cancel"), "")?; }
+            let id = core.agent_launch_id("chat", "7:call")?;
+            let mut registry = Registry::new(profile.path(), profile.path())
+                .with_terminals(Some((core.clone(), "chat".into())));
+            let request = Request::parse("terminal", json!({"command":"sleep 30","pty":true,"background":true}))?;
+            let task = tokio::spawn(async move { registry.invoke(request, 7, "call").await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !home.join("attaching").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            assert!(home.join("launched").exists());
+            if cancelled {
+                assert_eq!(core.lookup(&id)?.context("Missing pending launch")?.release_turn, Some(7));
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(task.await?.is_err());
+            }
+            let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+                while !home.join("killed").exists() || core.lookup(&id)?.is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await;
+            assert!(stopped.is_ok(), "The new terminal survived failed or cancelled attachment");
+            stopped??;
+        }
+        Ok(())
+    }
 }

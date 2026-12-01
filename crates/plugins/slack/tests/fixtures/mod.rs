@@ -15,7 +15,7 @@ use hermes_gateway_core::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -71,7 +71,9 @@ pub struct Service {
     pub alternate_app: Option<String>,
     pub wrong_install: Option<String>,
     pub failures: BTreeMap<(String, String), VecDeque<StatusCode>>,
+    pub rate_limited: BTreeSet<(String, String)>,
     pub denied_channel: Option<String>,
+    pub membership_pages: usize,
     pub pause_read: Option<Arc<Semaphore>>,
     pub sent: BTreeMap<(String, String), Value>,
     pub files: BTreeMap<String, Vec<u8>>,
@@ -334,11 +336,13 @@ async fn api(
             method: method.clone(),
             body: body.clone(),
         });
-        if let Some(code) = state
-            .failures
-            .get_mut(&(team.into(), method.clone()))
-            .and_then(VecDeque::pop_front)
-        {
+        let key = (team.into(), method.clone());
+        let failure = if state.rate_limited.contains(&key) {
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        } else {
+            state.failures.get_mut(&key).and_then(VecDeque::pop_front)
+        };
+        if let Some(code) = failure {
             return (
                 code,
                 [(header::RETRY_AFTER, "1")],
@@ -380,7 +384,12 @@ async fn api(
                 "is_member":allowed,"is_archived":!allowed,"user":ACTOR}})
         }
         "conversations.members" => {
-            json!({"ok":true,"members":[ACTOR,"UPEER"],"response_metadata":{"next_cursor":""}})
+            let page = body["cursor"].as_str().and_then(|cursor| cursor.parse::<usize>().ok()).unwrap_or(1);
+            if page < state.membership_pages {
+                json!({"ok":true,"members":[],"response_metadata":{"next_cursor":(page + 1).to_string()}})
+            } else {
+                json!({"ok":true,"members":[ACTOR,"UPEER"],"response_metadata":{"next_cursor":""}})
+            }
         }
         "conversations.replies" => json!({"ok":true,"messages":state.history}),
         "reactions.get" => json!({

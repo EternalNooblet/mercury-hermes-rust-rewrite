@@ -52,12 +52,12 @@ pub(crate) fn plan(
             let mut chunks = split(&format_text(&message.text));
             if voice
                 && let Some(ingress) = ingress
-                && let Some(text) = chunks.first()
+                && !chunks.is_empty()
                 && voice_for(ingress, intent).map_err(|_| PreparationFailure::Rejected)?
             {
                 plan.push(part(
                     intent,
-                    DeliveryBody::Reply(Message::text(text)),
+                    DeliveryBody::Reply(Message::text(&message.text)),
                     EffectOperation::Message,
                 ));
                 plan[0].effect.operation_key = Some(
@@ -232,6 +232,13 @@ pub(crate) struct OptionChoice {
     response: Response,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SavedPrompt {
+    Typed { clarification: bool, choices: Vec<OptionChoice> },
+    Legacy(Vec<OptionChoice>),
+}
+
 pub(crate) struct PromptPlan {
     pub text: String,
     pub choices: Vec<OptionChoice>,
@@ -244,7 +251,11 @@ impl PromptPlan {
         for (index, choice) in self.choices.iter().enumerate() {
             message.push_str(&format!("\n{}. {}", index + 1, choice.label));
         }
-        message.push_str("\nReply to this message with the number of your choice.");
+        if self.clarification {
+            message.push_str("\nReply to this message with your answer.");
+        } else {
+            message.push_str("\nReply to this message with the number of your choice.");
+        }
         message
     }
 }
@@ -310,7 +321,7 @@ pub(crate) fn prompt(
             "INSERT OR IGNORE INTO messaging_whatsapp_prompts(connection,delivery,action,actor,room,expires,options)
                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![connection,attempt.delivery_id,action,actor,serde_json::to_string(&attempt.payload.room)?,
-                expires,serde_json::to_string(&choices)?],
+                expires,serde_json::to_string(&serde_json::json!({"clarification":clarification,"choices":choices}))?],
         )?;
         Ok(Ok(()))
     }))?)?;
@@ -341,7 +352,7 @@ pub(crate) fn answer(ingress: &Ingress, source: &Source) -> Result<Option<Contro
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
-                            storage::decode::<Vec<OptionChoice>>(r, 1)?,
+                            storage::decode::<SavedPrompt>(r, 1)?,
                         ))
                     },
                 )
@@ -350,6 +361,13 @@ pub(crate) fn answer(ingress: &Ingress, source: &Source) -> Result<Option<Contro
     })?;
     let Some((action_id, options)) = saved else {
         return Ok(None);
+    };
+    let (clarification, options) = match options {
+        SavedPrompt::Typed { clarification, choices } => (clarification, choices),
+        SavedPrompt::Legacy(choices) => (
+            choices.first().is_none_or(|option| matches!(option.response, Response::Clarify(_))),
+            choices,
+        ),
     };
     let response = if let Some(choice) = &source.choice {
         options
@@ -366,11 +384,9 @@ pub(crate) fn answer(ingress: &Ingress, source: &Source) -> Result<Option<Contro
             .parse::<usize>()
             .ok()
             .and_then(|index| index.checked_sub(1));
-        if let Some(index) = index {
-            options.get(index).map(|option| option.response.clone())
-        } else if options
-            .first()
-            .is_some_and(|option| matches!(option.response, Response::Clarify(_)))
+        if let Some(option) = index.and_then(|index| options.get(index)) {
+            Some(option.response.clone())
+        } else if clarification
             && !text.is_empty()
             && text.len() <= 500
         {

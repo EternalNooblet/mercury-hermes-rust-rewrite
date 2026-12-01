@@ -28,10 +28,23 @@ fn dow(value: &str) -> Option<String> {
     }
 }
 
+fn fill_blanks(template: &str, answers: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        match answers.iter().find(|(blank, _)| rest.starts_with(blank.as_str())) {
+            Some((blank, value)) => { out.push_str(value); rest = &rest[blank.len()..]; }
+            None => { let next = rest.chars().next().map_or(1, char::len_utf8); out.push_str(&rest[..next]); rest = &rest[next..]; }
+        }
+    }
+    out
+}
+
 /// (name, cron schedule, prompt) for `t` filled with `values`, or why it can't be.
 pub(super) fn fill(t: &Template, values: &BTreeMap<String, String>) -> Result<(String, String, String), String> {
     let mut schedule = t.schedule.clone();
     let mut prompt = t.prompt.clone();
+    let mut answers = Vec::new();
     for slot in &t.slots {
         let value = values.get(&slot.name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).unwrap_or_else(|| slot.default.clone());
         match slot.kind.as_str() {
@@ -50,8 +63,10 @@ pub(super) fn fill(t: &Template, values: &BTreeMap<String, String>) -> Result<(S
                 schedule = schedule.replace(&format!("{{{}}}", slot.name), &value);
             }
         }
-        prompt = prompt.replace(&format!("{{{}}}", slot.name), &value);
+        answers.push((format!("{{{}}}", slot.name), value));
     }
+    // One pass over the template, so text a person typed is never read as another slot's blank.
+    prompt = fill_blanks(&prompt, &answers);
     if schedule.contains('{') { return Err("This template has a blank that isn't filled".into()); }
     if !t.skills.is_empty() { prompt.push_str(&format!("\n\nUse these skills if available: {}.", t.skills.join(", "))); }
     Ok((t.title.clone(), schedule, prompt))
@@ -78,6 +93,12 @@ pub(super) fn classify(job: &hermes_engine::cron::Job, running: bool, now: chron
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_typed_value_is_never_read_as_another_slot() {
+        assert_eq!(super::fill_blanks("Track {topic} at {time}", &[("{topic}".into(), "rates {time}".into()), ("{time}".into(), "08:00".into())]),
+            "Track rates {time} at 08:00");
+    }
+
     use super::*;
     #[test]
     fn every_template_fills_with_its_defaults_into_a_valid_schedule() {

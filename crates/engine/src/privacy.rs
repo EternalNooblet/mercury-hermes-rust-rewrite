@@ -689,6 +689,11 @@ pub(crate) fn redact_messages(messages:&mut [Value]){
             Value::Array(parts)=>for p in parts {if let Some(Value::String(s))=p.get_mut("text"){redact(s)}},
             _=>{}
         }
+        if let Some(parts) = message.pointer_mut("/tool_media/parts").and_then(Value::as_array_mut) {
+            for part in parts {
+                if let Some(Value::String(text)) = part.get_mut("text") { redact(text); }
+            }
+        }
         if let Some(calls)=message.get_mut("tool_calls").and_then(Value::as_array_mut){
             for call in calls {
                 if let Some(Value::String(args))=call["function"].get_mut("arguments") && let Ok(mut data)=serde_json::from_str::<Value>(args){

@@ -43,6 +43,7 @@ pub enum Action {
     Prompt(text_editor::Action),
     Schedule(String),
     Timezone(String),
+    Delivery(String),
     Model(String),
     Frequency(Frequency),
     CatchUp(CatchUp),
@@ -467,6 +468,11 @@ impl Scheduled {
                     editor.draft.timezone = value;
                 }
             }
+            Action::Delivery(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.deliver = value;
+                }
+            }
             Action::Model(value) => {
                 if let Some(editor) = &mut self.editor {
                     editor.model = value;
@@ -867,7 +873,7 @@ impl Scheduled {
             meta("Frequency", job.schedule.display()),
             meta("Last", job.last_run_at.as_deref().unwrap_or("—")),
             meta(next_label, job.next_run_at.as_deref().unwrap_or("—")),
-            meta("Deliver to", "This desktop"),
+            meta("Deliver to", delivery_label(&job.deliver)),
             meta("Timezone", job.timezone()),
             meta(
                 "Model",
@@ -931,6 +937,13 @@ impl Scheduled {
             Some(true) => CatchUp::Run,
             Some(false) => CatchUp::Skip,
         };
+        let local = delivery_label("local");
+        let mut destinations = vec![local];
+        if let Some(job) = self.jobs.iter().find(|job| editor.id.as_ref() == Some(&job.id))
+            && job.deliver.starts_with("channel:")
+        {
+            destinations.push(job.deliver.as_str());
+        }
         let mut fields=column![text(label).size(15).font(semibold()),text(if editor.id.is_some(){"Update the schedule, prompt, or delivery target. Changes apply on next run."}else{"Schedule a prompt to run automatically. Use cron syntax or a natural phrase like every 15 minutes."}).size(12).style(muted),
             text("Name").size(12),text_input("Morning briefing",&editor.draft.name).on_input(Action::Name).size(12).padding(8),
             text("Prompt").size(12),text_editor(&editor.prompt).on_action(Action::Prompt).height(120).padding(8),
@@ -960,7 +973,13 @@ impl Scheduled {
                     .padding(8),
             )
             .push(text("Deliver to").size(12))
-            .push(checkbox(true).label("This desktop"))
+            .push(
+                pick_list(destinations, Some(delivery_label(&editor.draft.deliver)), move |target| {
+                    Action::Delivery(if target == local { "local" } else { target }.to_owned())
+                })
+                .text_size(12)
+                .padding(8),
+            )
             .push(text("Model").size(12))
             .push(
                 text_input("Default (global model)", &editor.model)
@@ -1099,6 +1118,10 @@ fn meta<'a>(label: &'a str, value: &'a str) -> Element<'a, Action> {
     .into()
 }
 
+fn delivery_label(deliver: &str) -> &str {
+    match deliver { "" | "local" => "This desktop", route => route }
+}
+
 #[cfg(test)]
 mod trigger_tests {
     use super::*;
@@ -1116,6 +1139,29 @@ mod trigger_tests {
         while let Some(action) = actions.next().await {
             if let iced_runtime::Action::Output(action) = action { let _ = scheduled.update(action, config()); }
         }
+    }
+
+    #[tokio::test]
+    async fn choosing_local_delivery_changes_where_the_saved_job_sends_results() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let channel = format!("channel:route-{}", "a".repeat(64));
+        let job = store.create(Draft {
+            prompt: "Summarize".into(), deliver: channel.clone(), ..Draft::default()
+        }, Utc::now()).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        scheduled.jobs = vec![job.clone()];
+        let _ = scheduled.update(Action::Edit(job.id), config());
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft.deliver, channel);
+        let _ = scheduled.update(Action::Delivery("local".into()), config());
+        let save = scheduled.update(Action::Save, config());
+        let mut actions = iced_runtime::task::into_stream(save).unwrap();
+        assert!(matches!(
+            actions.next().await,
+            Some(iced_runtime::Action::Output(Action::Saved(_, Ok(job)))) if job.deliver == "local"
+        ));
+        assert_eq!(store.jobs().unwrap()[0].deliver, "local");
     }
 
     #[tokio::test]
@@ -1183,5 +1229,15 @@ mod trigger_tests {
         assert_ne!(scheduled.trigger_identity("job").unwrap(), request);
         assert!(scheduled.shown_run.is_none());
         assert!(TriggerResult::from_reply(&json!({"session_id":null,"status":"completed"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn delivery_labels_identify_the_route_saved_with_the_job() {
+        assert_eq!(delivery_label("local"), "This desktop");
+        assert_eq!(delivery_label("channel:work"), "channel:work");
     }
 }

@@ -139,9 +139,10 @@ async fn model(State(state): State<ModelState>, Json(request): Json<Value>) -> H
             }
         });
         Body::from_stream(initial.chain(rest))
-    } else if matches!(text, "approval" | "clarify" | "write artifact") {
+    } else if matches!(text, "approval" | "clarify" | "ask an open question" | "write artifact") {
         let (name, args) = match text {
             "approval" => ("get_current_time", json!({})),
+            "ask an open question" => ("clarify", json!({"question":"Which city?"})),
             "write artifact" => (
                 "write_file",
                 json!({"path":"result.txt","content":"scoped artifact"}),

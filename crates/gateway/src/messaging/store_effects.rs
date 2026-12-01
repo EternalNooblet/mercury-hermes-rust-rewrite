@@ -373,6 +373,20 @@ fn enqueue_retirement(
     Ok(true)
 }
 
+pub(super) fn retire_ended_progress(
+    tx: &Transaction<'_>, connection: &str, delivery: &str, part: u32,
+) -> Result<()> {
+    let ended: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messaging_effect_sources s JOIN messaging_ingress i
+         ON i.event=s.event AND i.connection=?1 WHERE s.delivery=?2 AND i.reason='no_final_reply')",
+        params![connection, delivery], |row| row.get(0),
+    )?;
+    if ended {
+        enqueue_retirement(tx, connection, &MarkerRef { delivery: delivery.to_owned(), part })?;
+    }
+    Ok(())
+}
+
 pub(super) fn retire_decided_prompt(
     tx: &Transaction<'_>,
     connection: &str,
@@ -1745,6 +1759,9 @@ pub(super) fn record(
     }
     apply_pending(tx, connection, &dest, id, ordinal, now)?;
     super::finish_delivery(tx, id)?;
+    if stage.stage == "sent" && matches!(intent.body, DeliveryBody::Progress { .. }) {
+        retire_ended_progress(tx, connection, id, ordinal)?;
+    }
     if prompt_cleanup && stage.stage == "sent" && matches!(intent.body, DeliveryBody::Prompt { .. }) {
         retire_decided_prompt(tx, connection, id)?;
     }

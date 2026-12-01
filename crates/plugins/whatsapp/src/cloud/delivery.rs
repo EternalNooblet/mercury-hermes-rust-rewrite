@@ -272,8 +272,12 @@ pub(super) async fn send(
             let Ok(prompt) = outbound::prompt(ingress, attempt, action_id, prompt) else {
                 return DeliveryResult::Rejected;
             };
-            fallback = Some(text_message(&prompt.text_fallback()));
-            (interactive(&prompt), prompt.text)
+            if prompt.choices.is_empty() {
+                (text_message(&prompt.text_fallback()), prompt.text)
+            } else {
+                fallback = Some(text_message(&prompt.text_fallback()));
+                (interactive(&prompt), prompt.text)
+            }
         }
         _ => return DeliveryResult::Rejected,
     };

@@ -868,7 +868,8 @@ pub(crate) async fn conversation(
     }
     let Some(actor) = actor else { return Ok(()) };
     let mut cursor = String::new();
-    for _ in 0..5 {
+    let mut seen = std::collections::HashSet::new();
+    loop {
         let mut query = json!({"channel":room.chat,"team_id":connection.id.team,"limit":200});
         if !cursor.is_empty() {
             query["cursor"] = json!(cursor);
@@ -887,10 +888,13 @@ pub(crate) async fn conversation(
         let Some(next) = page
             .pointer("/response_metadata/next_cursor")
             .and_then(Value::as_str)
-            .filter(|next| !next.is_empty() && next.len() <= 1024 && *next != cursor)
+            .filter(|next| !next.is_empty())
         else {
             break;
         };
+        if next.len() > 1024 || !seen.insert(next.to_owned()) {
+            return Err(GatewayError::TemporarilyUnavailable);
+        }
         cursor = next.to_owned();
     }
     Err(GatewayError::Forbidden)

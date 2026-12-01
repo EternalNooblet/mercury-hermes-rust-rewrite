@@ -80,6 +80,14 @@ impl Wire {
             line.clear();
             match (&mut input).take((MAX_MESSAGE + 1) as u64).read_until(b'\n', &mut line) {
                 Ok(1..=MAX_MESSAGE) => {}
+                // An oversized message is dropped, not the connection: skip to its end and go on.
+                Ok(_) if line.last() != Some(&b'\n') => {
+                    let mut rest = Vec::new();
+                    match input.read_until(b'\n', &mut rest) {
+                        Ok(n) if n > 0 && rest.last() == Some(&b'\n') => continue,
+                        _ => break,
+                    }
+                }
                 _ => break,
             }
             let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
@@ -179,7 +187,7 @@ impl Wire {
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
             .unwrap_or(30.0).clamp(1.0, 300.0);
         let request = json!({"jsonrpc": "2.0", "id": id, "method": "hermes/service",
-            "params": {"operation": operation, "args": params["args"], "kwargs": params["kwargs"]}});
+            "params": {"operation": operation, "args": params["args"], "kwargs": params["kwargs"], "parent":params["parent"]}});
         let result = self.write(&request).map_err(|error| error.to_string()).and_then(|()| {
             receiver.recv_timeout(Duration::from_secs_f64(timeout + 1.0))
                 .map_err(|error| format!("Gateway service reply unavailable: {error}"))?

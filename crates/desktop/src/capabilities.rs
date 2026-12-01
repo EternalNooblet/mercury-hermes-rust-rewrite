@@ -52,7 +52,7 @@ pub(super) struct State {
     sources: Vec<Facet>, categories: Vec<Facet>, plugin_category: Option<String>,
     plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>, plugin_form: std::collections::BTreeMap<String, String>, gateway_plugins: Vec<Value>,
-    local: Vec<Value>, url: String, token: String, has_token: bool, environment: bool, tools: Vec<String>, busy: bool, revision: u64,
+    local: Vec<Value>, url: String, saved_url: String, token: String, has_token: bool, environment: bool, tools: Vec<String>, busy: bool, revision: u64,
 }
 
 // ---------------------------------------------------------------- plugins snapshot
@@ -97,7 +97,7 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     if let Some(root) = &root {
         match skill_catalog::status(root) { Ok(status) => state.status = status, Err(e) => state.error = Some(format!("Could not read installed skills: {e:#}")) }
         match connector::summary(root) {
-            Ok(info) => { state.has_token = info.has_token; state.environment = info.environment; state.url = info.url; }
+            Ok(info) => { state.has_token = info.has_token; state.environment = info.environment; state.saved_url.clone_from(&info.url); state.url = info.url; }
             Err(e) => state.error = Some(e.to_string()),
         }
     }
@@ -282,18 +282,19 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             if let Ok(value) = result { state.local = value["skills"].as_array().cloned().unwrap_or_default(); }
         }
         Action::Url(s) => { state.url = s; state.tools.clear(); state.revision = state.revision.wrapping_add(1); state.busy = false; }
-        Action::Token(s) => { state.token = s; state.revision = state.revision.wrapping_add(1); state.busy = false; }
+        Action::Token(s) => { state.tools.clear(); state.token = s; state.revision = state.revision.wrapping_add(1); state.busy = false; }
         Action::Save(clear) => {
             let Some(root) = root else { return Task::none() };
             let url = if clear { "" } else { &state.url };
             match connector::save(&root, url, &state.token, clear) {
-                Ok(info) => { state.url = info.url; state.token.clear(); state.environment = info.environment; state.has_token = info.has_token; state.tools.clear(); state.error = None;
+                Ok(info) => { state.saved_url.clone_from(&info.url); state.url = info.url; state.token.clear(); state.environment = info.environment; state.has_token = info.has_token; state.tools.clear(); state.error = None;
                     state.notice = Some(if clear { "Disconnected the MCP server.".into() } else { "MCP server settings saved.".into() }); }
                 Err(e) => state.error = Some(e.to_string()),
             }
             state.revision = state.revision.wrapping_add(1); state.busy = false;
         }
         Action::DiscoverTools => {
+            if !can_discover(state) { return Task::none(); }
             let Some(root) = root else { return Task::none() };
             state.revision = state.revision.wrapping_add(1); let rev = state.revision; state.busy = true; state.error = None;
             return Task::perform(async move { connector::discover(&root).await.map_err(|e| e.to_string()) }, move |r| Message::Capability(Action::ToolsReady(rev, r)));
@@ -315,7 +316,7 @@ fn source_label(source: &str) -> &str { match source { "built-in" => "Built-in",
 
 /// Discover view = no search, no facet. Anything else is a flat filtered grid.
 fn narrowed(state: &State) -> bool {
-    !state.search.trim().is_empty() || state.source.is_some() || state.category.is_some() || state.installed_only || state.sort == Sort::Installed
+    !state.search.trim().is_empty() || state.source.is_some() || state.category.is_some() || state.installed_only || state.sort != Sort::Featured
 }
 fn filtered(state: &State) -> Vec<&'static Entry> {
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
@@ -702,6 +703,10 @@ fn plugins(app: &Hermes) -> Element<'_, Message> {
     col.into()
 }
 
+fn can_discover(state: &State) -> bool {
+    !state.busy && !state.url.is_empty() && state.url == state.saved_url && state.token.is_empty()
+}
+
 fn connectors(app: &Hermes) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let configured = app.library.is_some() && !state.url.is_empty();
@@ -718,7 +723,7 @@ fn connectors(app: &Hermes) -> Element<'_, Message> {
                 text("Offer this server’s tools only when External (MCP) is selected in Memory & Context.").size(12).color(p.muted)
             ].spacing(2)].spacing(8).align_y(Alignment::Center),
         row![button(text("Save").size(12)).padding([5, 12]).on_press(pressed(Action::Save(false))),
-            button(text("Discover tools").size(12)).padding([5, 12]).on_press_maybe((configured && !state.busy).then_some(pressed(Action::DiscoverTools))),
+            button(text("Discover tools").size(12)).padding([5, 12]).on_press_maybe((configured && can_discover(state)).then_some(pressed(Action::DiscoverTools))),
             Space::new().width(Fill),
             button(text("Disconnect").size(12)).padding([5, 12]).style(ui::quiet_button).on_press_maybe(configured.then_some(pressed(Action::Save(true))))].spacing(8),
     ].spacing(12);
@@ -761,4 +766,26 @@ fn toolsets(app: &Hermes) -> Element<'_, Message> {
         ].align_y(Alignment::Center)).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
     }
     col.into()
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+    #[test]
+    fn name_sort_opens_the_full_skill_catalog() {
+        let state = State { sort:Sort::Name, ..Default::default() };
+        assert!(narrowed(&state));
+        assert_eq!(filtered(&state).len(), skill_catalog::entries().len());
+    }
+
+    #[test]
+    fn discovery_requires_the_visible_connector_to_match_saved_settings() {
+        let mut state = State { url:"https://example.test/new".into(), saved_url:"https://example.test/old".into(), ..Default::default() };
+        assert!(!can_discover(&state));
+        state.url.clone_from(&state.saved_url);
+        state.token = "replacement".into();
+        assert!(!can_discover(&state));
+        state.token.clear();
+        assert!(can_discover(&state));
+    }
 }

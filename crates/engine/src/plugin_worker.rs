@@ -4,8 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::Instant,
@@ -21,6 +20,8 @@ const ABANDONED_CHECK: Duration = Duration::from_millis(250);
 const MAX_REQUESTS: usize = 32;
 const MAX_SERVICES: usize = 4;
 
+tokio::task_local! { pub(crate) static CHAT_ROUTE: Config; }
+
 #[derive(Clone)]
 pub(crate) struct Worker {
     requests: mpsc::Sender<Request>,
@@ -30,12 +31,14 @@ pub(crate) struct Worker {
 
 struct Request {
     method: String,
+    chat: Option<Config>,
     params: Value,
     reply: oneshot::Sender<Result<Value>>,
 }
 
 struct Pending {
     tool: bool,
+    chat: Option<Config>,
     /// When the host started on it. Tools start at once; other requests run one at a time in
     /// order, and those waiting must not use up their own time.
     since: Option<Instant>,
@@ -126,7 +129,7 @@ impl Worker {
 
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let (reply, response) = oneshot::channel();
-        let request = Request { method: method.into(), params, reply };
+        let request = Request { method: method.into(), chat: CHAT_ROUTE.try_with(Clone::clone).ok(), params, reply };
         // The exchange bounds the running callback and drops every reply when it stops.
         self.requests.send(request).await.map_err(|_| anyhow::anyhow!("Python host exited"))?;
         response.await.context("Python host exited before replying")?
@@ -134,8 +137,8 @@ impl Worker {
 }
 
 async fn exchange(
-    mut input: ChildStdin,
-    output: ChildStdout,
+    mut input: impl AsyncWrite + Unpin,
+    output: impl AsyncRead + Unpin,
     mut inbox: mpsc::Receiver<Request>,
     root: PathBuf,
     config: Option<Config>,
@@ -165,9 +168,14 @@ async fn exchange(
                 let frame = json!({
                     "jsonrpc":"2.0", "id":next_id, "method":request.method, "params":request.params
                 });
+                // A request too large for the host fails alone; the worker and its other callers go on.
+                let bytes = match encode(&frame) {
+                    Ok(bytes) => bytes,
+                    Err(error) => { let _ = request.reply.send(Err(error)); continue; }
+                };
                 let tool = request.method == "tools/call";
-                pending.insert(next_id, Pending { tool, since: tool.then(Instant::now), cancelled: false, reply: request.reply });
-                send(&mut input, frame, stop).await?;
+                pending.insert(next_id, Pending { tool, chat:request.chat, since: tool.then(Instant::now), cancelled: false, reply: request.reply });
+                write(&mut input, &bytes, stop).await?;
             }
             message = receive(&mut output, &mut bytes) => {
                 let Some(message) = message? else { return Ok(()) };
@@ -178,7 +186,16 @@ async fn exchange(
                         continue;
                     }
                     let profile = root.clone();
-                    let chat = config.clone();
+                    let chat = match message["params"].get("parent").filter(|id| !id.is_null()) {
+                        Some(parent) => {
+                            let Some(request) = parent.as_u64().and_then(|id| pending.get(&id)).filter(|request| !request.reply.is_closed()) else {
+                                send(&mut input, service_response(&id, Err(anyhow::anyhow!("Plugin caller has ended"))), stop).await?;
+                                continue;
+                            };
+                            request.chat.clone().or_else(|| config.clone())
+                        }
+                        None => config.clone(),
+                    };
                     services.spawn(async move {
                         let response = plugin_inference::serve(&profile, chat.as_ref(), &message["params"]).await;
                         service_response(&id, response)
@@ -194,7 +211,12 @@ async fn exchange(
             }
             result = services.join_next(), if !services.is_empty() => {
                 if let Some(Ok(response)) = result {
-                    send(&mut input, response, stop).await?;
+                    // An answer too large for the host is replaced by an error the plugin can read.
+                    let bytes = encode(&response).or_else(|_| encode(&service_response(
+                        response["id"].as_str().unwrap_or_default(),
+                        Err(anyhow::anyhow!("Plugin service result exceeds the frame limit")),
+                    )))?;
+                    write(&mut input, &bytes, stop).await?;
                 }
             }
         }
@@ -208,13 +230,22 @@ fn service_response(id: &str, result: Result<Value>) -> Value {
     }
 }
 
-async fn send(pipe: &mut ChildStdin, message: Value, stop: &CancellationToken) -> Result<()> {
-    let mut bytes = serde_json::to_vec(&message)?;
-    ensure!(bytes.len() <= MAX_FRAME, "Python host request exceeds the frame limit");
+/// One newline-terminated frame. The host's limit counts the newline too.
+fn encode(message: &Value) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(message)?;
     bytes.push(b'\n');
+    ensure!(bytes.len() <= MAX_FRAME, "Python host request exceeds the frame limit");
+    Ok(bytes)
+}
+
+async fn send(pipe: &mut (impl AsyncWrite + Unpin), message: Value, stop: &CancellationToken) -> Result<()> {
+    write(pipe, &encode(&message)?, stop).await
+}
+
+async fn write(pipe: &mut (impl AsyncWrite + Unpin), bytes: &[u8], stop: &CancellationToken) -> Result<()> {
     tokio::select! {
         _ = stop.cancelled() => bail!("Python host stopped"),
-        result = pipe.write_all(&bytes) => result?,
+        result = pipe.write_all(bytes) => result?,
     }
     Ok(())
 }
@@ -247,6 +278,101 @@ async fn receive(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_frame_fits_the_host_limit_with_its_newline() {
+        let sized = |length: usize| serde_json::Value::String("x".repeat(length - 2));
+        assert_eq!(encode(&sized(MAX_FRAME - 1)).unwrap().len(), MAX_FRAME);
+        assert!(encode(&sized(MAX_FRAME)).is_err(), "a frame one byte over the host limit is refused here");
+    }
+
+    #[tokio::test]
+    async fn concurrent_plugin_callbacks_infer_with_their_calling_chat_models() {
+        use axum::{Json, Router, routing::post};
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let endpoint = |Json(body): Json<Value>| async move {
+                Json(json!({"choices":[{"message":{"content":json!({"model": body["model"]}).to_string()}}]}))
+            };
+            axum::serve(listener, Router::new().route("/v1/chat/completions", post(endpoint))).await.unwrap();
+        });
+        let config = |model: &str| Config {base_url:base_url.clone(),model:model.into(),api_key:String::new()};
+        let (engine_input, plugin_input) = tokio::io::duplex(65536);
+        let (mut plugin_output, engine_output) = tokio::io::duplex(65536);
+        let (requests,inbox) = mpsc::channel(MAX_REQUESTS);
+        let (exit,exited) = watch::channel(None);
+        let worker = Worker { requests, stop:CancellationToken::new(), exited };
+        let stop = worker.stop.clone();
+        let directory = home.path().to_owned();
+        let default = config("profile-default");
+        let exchange = tokio::spawn(async move {
+            let _exit = exit;
+            exchange(engine_input,engine_output,inbox,directory,Some(default),&stop).await.unwrap();
+        });
+        let host = tokio::spawn(async move {
+            let mut lines = BufReader::new(plugin_input).lines();
+            let mut parents = Vec::new();
+            for _ in 0..2 {
+                let call:Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                parents.push(call["id"].as_u64().unwrap());
+            }
+            for parent in parents.into_iter().rev() {
+                let nested = json!({"jsonrpc":"2.0","id":format!("host:{parent}"),"method":"hermes/service","params":{
+                    "parent":parent,"operation":"acomplete_structured","kwargs":{"instructions":"Return JSON",
+                    "input":[{"type":"text","text":"check"}],"schema_name":"fixture","json_schema":{"type":"object"}}}});
+                plugin_output.write_all(format!("{nested}\n").as_bytes()).await.unwrap();
+                let generated:Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let answer = json!({"jsonrpc":"2.0","id":parent,"result":generated["result"]["parsed"]["model"]});
+                plugin_output.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let (one,two) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                CHAT_ROUTE.scope(config("chat-one"),worker.request("tools/call",json!({}))),
+                CHAT_ROUTE.scope(config("chat-two"),worker.request("tools/call",json!({}))),
+            )
+        }).await.expect("both nested service calls must complete");
+        assert_eq!(one.unwrap(),"chat-one");
+        assert_eq!(two.unwrap(),"chat-two");
+        host.await.unwrap();
+        worker.stop();
+        exchange.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_request_fails_alone_and_the_worker_keeps_serving() {
+        let (engine_in, plugin_in) = tokio::io::duplex(64 * 1024);
+        let (mut plugin_out, engine_out) = tokio::io::duplex(64 * 1024);
+        let (requests, inbox) = mpsc::channel(MAX_REQUESTS);
+        let stop = CancellationToken::new();
+        let running = stop.clone();
+        let worker = tokio::spawn(async move {
+            exchange(engine_in, engine_out, inbox, PathBuf::new(), None, &running).await
+        });
+        let ask = |params: Value| {
+            let requests = requests.clone();
+            async move {
+                let (reply, response) = oneshot::channel();
+                requests.send(Request { method: "hooks/run".into(), chat:None, params, reply }).await.unwrap();
+                response.await.unwrap()
+            }
+        };
+        let error = ask(json!("x".repeat(MAX_FRAME))).await.unwrap_err();
+        assert!(error.to_string().contains("frame limit"), "{error:#}");
+        let plugin = tokio::spawn(async move {
+            let mut lines = BufReader::new(plugin_in).lines();
+            let request: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":request["params"]});
+            plugin_out.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        });
+        assert_eq!(ask(json!("small")).await.unwrap(), "small", "the next request is still answered");
+        plugin.await.unwrap();
+        stop.cancel();
+        worker.await.unwrap().unwrap();
+    }
+
     use super::*;
     use fs2::FileExt;
     use std::{fs::OpenOptions, thread};
@@ -256,11 +382,11 @@ mod tests {
         let now = Instant::now();
         let mut pending = BTreeMap::new();
         let (reply, tool_caller) = oneshot::channel();
-        pending.insert(1, Pending { tool: true, since: Some(now), cancelled: false, reply });
+        pending.insert(1, Pending { tool: true, chat:None, since: Some(now), cancelled: false, reply });
         let (reply, _first) = oneshot::channel();
-        pending.insert(2, Pending { tool: false, since: None, cancelled: false, reply });
+        pending.insert(2, Pending { tool: false, chat:None, since: None, cancelled: false, reply });
         let (reply, _second) = oneshot::channel();
-        pending.insert(3, Pending { tool: false, since: None, cancelled: false, reply });
+        pending.insert(3, Pending { tool: false, chat:None, since: None, cancelled: false, reply });
         assert!(!stuck(&mut pending, now));
         // The second ordinary request has not started, so only the first one's time counts.
         pending.remove(&2);

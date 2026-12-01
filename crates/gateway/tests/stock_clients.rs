@@ -324,10 +324,12 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
         status: Status::Complete,
         entries: vec![
             Entry::Assistant {
+                continuation: None,
                 text: "Second".into(),
                 calls: Vec::new(),
             },
             Entry::Tool {
+                content: None,
                 id: "tool-use".into(),
                 name: "fixture_tool".into(),
                 approved: true,

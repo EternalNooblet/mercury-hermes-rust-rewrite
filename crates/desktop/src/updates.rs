@@ -158,7 +158,9 @@ async fn download(update: Update) -> Result<PathBuf, String> {
 fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
     use std::process::Command;
     if cfg!(windows) {
-        Command::new(path).args(["/SILENT", "/CLOSEAPPLICATIONS"]).spawn()?;
+        // The installer shows its own window rather than running silently, so the person sees what
+        // is being installed (its publisher included) before it changes anything.
+        Command::new(path).arg("/CLOSEAPPLICATIONS").spawn()?;
         return Ok(true);
     }
     if cfg!(target_os = "macos") {

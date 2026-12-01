@@ -386,17 +386,18 @@ pub(super) fn other_command(raw: &Value, bot: &Bot) -> bool {
 fn files(message: &Value) -> Vec<File> {
     let mut files = Vec::new();
     for (kind, fallback) in [
+        ("animation", "animation.mp4"),
         ("document", "document.bin"),
         ("audio", "audio.bin"),
         ("video", "video.mp4"),
         ("voice", "voice.ogg"),
-        ("animation", "animation.mp4"),
         ("video_note", "video-note.mp4"),
         ("sticker", "sticker.webp"),
     ] {
         if let Some(file) = message
             .get(kind)
             .and_then(|file| read_file(file, fallback, kind == "voice"))
+            && !files.iter().any(|existing: &File| existing.id == file.id)
         {
             files.push(file);
         }

@@ -16,6 +16,7 @@ use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex},
     time::Duration,
+    path::Path,
 };
 
 /// Used when neither the provider nor the model's name says otherwise.
@@ -39,6 +40,10 @@ fn tokens(value: &Value) -> usize {
         Value::String(text) if text.starts_with("data:image/") => IMAGE_TOKENS,
         Value::String(text) => text.len().div_ceil(4),
         Value::Array(items) => items.iter().map(|item| tokens(item) + 1).sum(),
+        Value::Object(fields) if fields.get("type").is_some_and(|v| v == "media") => {
+            if value["mime"].as_str().is_some_and(|s| s.starts_with("image/")) { IMAGE_TOKENS }
+            else { value["data"].as_str().map_or(0, |data| data.len().div_ceil(4)) }
+        }
         Value::Object(fields) => fields.iter().map(|(key, item)| key.len().div_ceil(4) + tokens(item) + 1).sum(),
         _ => 1,
     }
@@ -78,10 +83,12 @@ async fn window(config: &Config) -> usize {
         Ok(Ok(list)) => list.into_iter().find(|model| model.id == config.model).and_then(|model| model.context_length),
         _ => None,
     };
-    let window = listed.and_then(|length| usize::try_from(length).ok()).filter(|length| *length >= 1_024)
-        .unwrap_or_else(|| known_window(&config.model));
-    WINDOWS.lock().expect("context windows").insert(key, window);
-    window
+    if let Some(window) = listed.and_then(|n| usize::try_from(n).ok()).filter(|n| *n >= 1_024) {
+        let mut windows = WINDOWS.lock().expect("context windows");
+        *windows.entry(key).or_insert(window)
+    } else {
+        known_window(&config.model)
+    }
 }
 
 /// The request size at which the conversation is compressed.
@@ -119,19 +126,25 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> bool {
         .any(|needle| text.contains(needle))
 }
 
-/// The best known window of a model, without asking its provider.
-pub fn window_for(model: &str) -> usize {
-    let found = WINDOWS.lock().expect("context windows").iter().find_map(|((_, name), window)| (name == model).then_some(*window));
-    found.unwrap_or_else(|| known_window(model))
+/// The fallback window for callers which do not know the endpoint.
+pub fn window_for(model: &str) -> usize { known_window(model) }
+
+pub fn endpoint_window(config: &Config) -> usize {
+    WINDOWS.lock().expect("context windows").get(&(config.base_url.clone(), config.model.clone()))
+        .copied().unwrap_or_else(|| known_window(&config.model))
 }
 
 /// Summarize everything but the latest turn now, at the user's request.
 pub async fn compress_history(history: &mut History, config: Config, profile: &std::path::Path) -> Result<bool> {
+    compress_history_in(history, config, profile, profile).await
+}
+
+pub async fn compress_history_in(history: &mut History, config: Config, profile: &Path, session: &Path) -> Result<bool> {
     let settings = crate::settings::ProfileSettings::load(profile)?;
     let Some(latest) = history.turns.len().checked_sub(1) else { return Ok(false) };
     let provider = Provider::new_with_options(Provider::resolve_config(config).await?, Default::default())?;
     let budget = turn_tokens(&history.turns[latest]).max(1_000);
-    compress(history, latest, &provider, budget, settings.redact_secrets).await
+    compress(history, latest, &provider, budget, settings.redact_secrets, session).await
 }
 
 /// One answer without tools, history or a saved conversation.
@@ -161,21 +174,29 @@ fn parts(text: &str, room: usize) -> impl Iterator<Item = &str> {
 }
 
 /// One turn as plain text for the summarizer.
-fn describe(turn: &Turn) -> String {
+fn describe(turn: &Turn, session: &Path) -> Result<String> {
     let clip = |text: &str, max: usize| match text.len() > max {
         true => format!("{} […]", &text[..text.floor_char_boundary(max)]),
         false => text.to_owned(),
     };
-    let mut out = format!("User: {}\n", clip(&turn.prompt, 8_000));
+    let mut out = format!("User: {}\n", turn.prompt);
     // What the prompt's @file, diff and URL references expanded to: the requirements they hold
     // must outlive the filename.
     if !turn.context.trim().is_empty() {
-        out.push_str(&format!("Referenced content:\n{}\n", clip(&turn.context, 8_000)));
+        out.push_str(&format!("Referenced content:\n{}\n", turn.context));
+    }
+    for attachment in &turn.attachments {
+        out.push_str(&format!("Attached file {} ({})\n", attachment.name, attachment.media_type));
+        if attachment.media_type == "text/plain" {
+            let data = attachment.data(session)?;
+            out.push_str(std::str::from_utf8(&data)?);
+            out.push('\n');
+        }
     }
     for entry in &turn.entries {
         match entry {
-            Entry::User { text } => out.push_str(&format!("User: {}\n", clip(text, 8_000))),
-            Entry::Assistant { text, calls } => {
+            Entry::User { text } => out.push_str(&format!("User: {text}\n")),
+            Entry::Assistant { text, calls, .. } => {
                 if !text.trim().is_empty() {
                     out.push_str(&format!("Agent: {}\n", clip(text, 8_000)));
                 }
@@ -194,16 +215,18 @@ fn describe(turn: &Turn) -> String {
         Status::Failed(_) => out.push_str("(This reply failed.)\n"),
         _ => {}
     }
-    out
+    Ok(out)
 }
 
 fn turn_tokens(turn: &Turn) -> usize {
     let entries: usize = turn.entries.iter().map(|entry| match entry {
         Entry::User { text } => text.len(),
-        Entry::Assistant { text, calls } => text.len() + calls.iter().map(|call| call.arguments.len() + call.name.len()).sum::<usize>(),
-        Entry::Tool { result, .. } => result.len(),
+        Entry::Assistant { text, calls, continuation } => text.len() + continuation.as_ref().map_or(0, |c| c.reasoning_content.len()) + calls.iter().map(|call| call.arguments.len() + call.name.len()).sum::<usize>(),
+        Entry::Tool { result, content, .. } => content.as_ref().map_or(result.len(), |c| c.estimated_tokens() * 4),
     }).sum();
-    (turn.prompt.len() + turn.context.len() + entries).div_ceil(4) + turn.attachments.len() * IMAGE_TOKENS
+    (turn.prompt.len() + turn.context.len() + entries).div_ceil(4) + turn.attachments.iter().map(|file| {
+        if file.media_type == "text/plain" { file.byte_len().div_ceil(4) } else { IMAGE_TOKENS }
+    }).sum::<usize>()
 }
 
 /// The size of the conversation as it would be sent now.
@@ -228,9 +251,10 @@ fn fold_through(history: &History, running: usize, keep: usize) -> usize {
 }
 
 /// Summarize older turns so the next request is smaller. Returns whether anything changed.
-pub(crate) async fn compress(history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool) -> Result<bool> {
+pub(crate) async fn compress(history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool, session: &Path) -> Result<bool> {
     let previous = history.active_summary().cloned();
     let already = previous.as_ref().map_or(0, |summary| summary.through);
+    let compressions = previous.as_ref().map_or(0, |summary| summary.compressions.max(1)) + 1;
     let through = fold_through(history, running, (budget as f64 * KEEP) as usize);
     if through <= already {
         return Ok(false);
@@ -240,7 +264,7 @@ pub(crate) async fn compress(history: &mut History, running: usize, provider: &P
     let mut text = previous.map(|summary| summary.text).unwrap_or_default();
     let mut piece = String::new();
     for turn in &history.turns[already..through] {
-        let next = describe(turn);
+        let next = describe(turn, session)?;
         // A turn larger than one request is summarized in parts: cut to fit, its later
         // corrections and results would be lost while the turn counts as covered.
         for part in parts(&next, room) {
@@ -253,7 +277,7 @@ pub(crate) async fn compress(history: &mut History, running: usize, provider: &P
         piece.push('\n');
     }
     text = summarize(provider, &text, &piece, redact).await;
-    history.summary = Some(Summary { through, text });
+    history.summary = Some(Summary { through, text, compressions });
     Ok(true)
 }
 
@@ -324,7 +348,7 @@ mod tests {
     fn turn(prompt: &str, reply: &str) -> Turn {
         Turn {
             attachments: vec![], prompt: prompt.into(), context: String::new(), model: "m".into(),
-            entries: vec![Entry::Assistant { text: reply.into(), calls: vec![] }], status: Status::Complete,
+            entries: vec![Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] }], status: Status::Complete,
         }
     }
 
@@ -348,6 +372,48 @@ mod tests {
         (Provider::new(Config { base_url, model: "m".into(), api_key: String::new() }).unwrap(), seen)
     }
 
+    #[test]
+    fn attachments_count_toward_the_retained_context_and_reach_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let requirement = "important attachment detail ".repeat(4_500);
+        let file = crate::Attachment::capture_bytes(dir.path(), "design.txt".into(), requirement.as_bytes()).unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn { attachments: vec![file], ..turn("summarize it", "ok") });
+        let on_wire = crate::provider::messages(&history, dir.path()).unwrap();
+        assert!(estimate(&on_wire, &[]) > 30_000);
+        assert!(conversation_size(&history, &[]) > 30_000);
+        assert_eq!(fold_through(&history, 1, 5_000), 1);
+        let description = describe(&history.turns[0], dir.path()).unwrap();
+        assert!(description.contains("design.txt"));
+        assert!(description.contains(&requirement));
+    }
+
+    #[tokio::test]
+    async fn a_catalog_recovers_after_an_outage_and_windows_stay_endpoint_scoped() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::get};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let available = Arc::new(AtomicBool::new(false));
+        let ready = available.clone();
+        let app = Router::new().route("/v1/models", get(move || {
+            let ok = ready.load(Ordering::SeqCst);
+            async move {
+                if ok { Json(json!({"data":[{"id":"same-id","context_length":4096}]})).into_response() }
+                else { StatusCode::SERVICE_UNAVAILABLE.into_response() }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"same-id".into(), api_key:String::new() };
+        let other = Config { base_url: "second-endpoint".into(), ..config.clone() };
+        WINDOWS.lock().unwrap().insert((other.base_url.clone(), other.model.clone()), 65_536);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(window(&config).await, DEFAULT_WINDOW);
+        available.store(true, Ordering::SeqCst);
+        assert_eq!(window(&config).await, 4096);
+        assert_eq!(endpoint_window(&config), 4096);
+        assert_eq!(endpoint_window(&other), 65_536);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn older_turns_are_summarized_once_and_the_transcript_is_kept() {
         let (provider, seen) = provider("They chose port 8443.").await;
@@ -356,7 +422,7 @@ mod tests {
             history.turns.push(turn(&format!("question {n} {}", "x".repeat(4_000)), "answer"));
         }
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
-        assert!(compress(&mut history, 6, &provider, 8_000, false).await.unwrap());
+        assert!(compress(&mut history, 6, &provider, 8_000, false, Path::new(".")).await.unwrap());
         assert_eq!(history.turns.len(), 7);
         let summary = history.active_summary().unwrap().clone();
         assert!(summary.through >= 3 && summary.through < 6, "{}", summary.through);
@@ -366,7 +432,7 @@ mod tests {
         assert!(text.contains("They chose port 8443.") && !text.contains("question 0") && text.contains("now"));
         // Nothing more to fold, so the cached prefix stays the same.
         let calls = seen.lock().unwrap().len();
-        assert!(!compress(&mut history, 6, &provider, 8_000, false).await.unwrap());
+        assert!(!compress(&mut history, 6, &provider, 8_000, false, Path::new(".")).await.unwrap());
         assert_eq!(seen.lock().unwrap().len(), calls);
         // A chat rewound to before the summary's end uses its real turns again.
         history.rewind(1);
@@ -380,16 +446,17 @@ mod tests {
     async fn the_end_of_a_long_turn_and_its_referenced_content_reach_the_summarizer() {
         let (provider, seen) = provider("summary").await;
         let mut history = History::default();
-        let mut long = turn("plan the release", "start");
+        let mut long = turn(&format!("{} use the final revision", "plan ".repeat(1800)), "start");
         long.context = "Referenced NOTES.md: the release must support IPv6".into();
         for n in 0..12 {
-            long.entries.push(Entry::Assistant { text: format!("step {n} {}", "x".repeat(900)), calls: vec![] });
+            long.entries.push(Entry::Assistant { continuation: None, text: format!("step {n} {}", "x".repeat(900)), calls: vec![] });
         }
-        long.entries.push(Entry::Assistant { text: "FINAL: ship on port 9000".into(), calls: vec![] });
+        long.entries.push(Entry::Assistant { continuation: None, text: "FINAL: ship on port 9000".into(), calls: vec![] });
         history.turns.push(long);
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
-        assert!(compress(&mut history, 1, &provider, 2_000, false).await.unwrap());
+        assert!(compress(&mut history, 1, &provider, 2_000, false, Path::new(".")).await.unwrap());
         let asked: String = seen.lock().unwrap().iter().map(|body| body["messages"][1]["content"].as_str().unwrap().to_owned()).collect();
+        assert!(asked.contains("use the final revision"));
         assert!(asked.contains("FINAL: ship on port 9000"), "the end of the turn was summarized");
         assert!(asked.contains("must support IPv6"), "referenced content was summarized");
     }
@@ -400,7 +467,7 @@ mod tests {
         let mut history = History::default();
         history.turns.push(turn(&format!("remember the red door {}", "x".repeat(9_000)), "noted"));
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
-        assert!(compress(&mut history, 1, &provider, 2_000, false).await.unwrap());
+        assert!(compress(&mut history, 1, &provider, 2_000, false, Path::new(".")).await.unwrap());
         assert!(history.active_summary().unwrap().text.contains("remember the red door"));
     }
 

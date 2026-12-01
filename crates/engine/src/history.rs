@@ -15,11 +15,25 @@ pub struct ToolCall {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderContinuation {
+    pub(crate) route: String,
+    pub(crate) reasoning_content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Entry {
     User { text: String },
-    Assistant { text: String, calls: Vec<ToolCall> },
-    Tool { id: String, name: String, approved: bool, result: String },
+    Assistant {
+        text: String, calls: Vec<ToolCall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation: Option<ProviderContinuation>,
+    },
+    Tool {
+        id: String, name: String, approved: bool, result: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<crate::ToolContent>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,13 +68,25 @@ pub struct Summary {
     /// How many leading turns `text` covers.
     pub through: usize,
     pub text: String,
+    /// How many times the conversation has been compressed into this summary. Older saves did
+    /// not count, and read as 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compressions: u32,
 }
+
+fn is_zero(count: &u32) -> bool { *count == 0 }
 
 impl Default for History {
     fn default() -> Self { Self { version: 1, turns: Vec::new(), summary: None } }
 }
 
 impl History {
+    pub fn clear_provider_continuations(&mut self) {
+        for entry in self.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
+            if let Entry::Assistant { continuation, .. } = entry { *continuation = None; }
+        }
+    }
+
     /// The summary, unless the chat was rewound to before the turns it covers.
     pub fn active_summary(&self) -> Option<&Summary> {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
@@ -92,6 +118,11 @@ struct Checkpoint {
 /// The saved conversation.
 pub fn read_history(dir: &Path) -> Result<History> {
     Ok(read_record(dir)?.unwrap_or_default().history)
+}
+
+/// The original one-conversation build's transcript in `dir`, with its running turn's checkpoint.
+pub fn read_original_conversation(dir: &Path) -> Result<Option<History>> {
+    Ok(read_legacy(dir)?.map(|record| record.history))
 }
 
 /// The saved conversation and the gateway state stored with it.
@@ -402,7 +433,7 @@ mod storage_tests {
 
     fn running(text: &str) -> Turn {
         Turn { attachments: vec![], prompt: "p".into(), context: String::new(), model: "m".into(),
-            entries: vec![Entry::Assistant { text: text.into(), calls: vec![] }], status: Status::Running }
+            entries: vec![Entry::Assistant { continuation: None, text: text.into(), calls: vec![] }], status: Status::Running }
     }
 
     /// A chat as an earlier version saved it.
@@ -477,7 +508,7 @@ mod storage_tests {
     fn a_json_chat_moves_once_with_its_running_turn_and_keeps_its_file() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("sessions/chat");
-        let mut history = History { summary: Some(Summary { through: 1, text: "earlier".into() }), ..Default::default() };
+        let mut history = History { summary: Some(Summary { through: 1, text: "earlier".into(), compressions: 1 }), ..Default::default() };
         history.turns = vec![Turn { status: Status::Complete, ..running("done") }, running("")];
         let authority = json!({"version":1,"receipts":[{"id":"r","n":[1,2]}],"staged":{"x":1}});
         legacy(&dir, &history, Some(authority.clone()), 7);

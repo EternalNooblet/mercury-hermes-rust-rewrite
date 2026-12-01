@@ -1,5 +1,7 @@
 mod attachment;
 pub use attachment::Attachment;
+/// The largest prompt the gateway admits; generated prompts are built to fit it.
+pub const MAX_PROMPT_BYTES: usize = 262_144;
 mod channel_attachments;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod herdr;
@@ -7,6 +9,8 @@ mod history;
 pub mod db;
 mod file_lock;
 mod mcp;
+mod tool_media;
+pub use tool_media::ToolContent;
 mod plugin_inference;
 mod plugin_worker;
 mod plugin_hooks;
@@ -20,7 +24,7 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
-pub use context::{compress_history, oneshot, window_for as context_window};
+pub use context::{compress_history, compress_history_in, endpoint_window, oneshot, window_for as context_window};
 pub mod settings;
 mod privacy;
 mod processes;
@@ -44,7 +48,7 @@ pub mod starmap;
 pub mod subagents;
 pub mod petgen;
 
-pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, conversation_json, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
+pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub use provider::{Config, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC};
 pub use history::Store as ConversationWriter;
 use history::Store;
@@ -353,7 +357,7 @@ impl Session {
                 let config = Provider::resolve_config(config).await?;
                 self.history.turns[index].model = config.model.clone();
                 let provider = Provider::new_with_options(config,options)?.renewing(&original);
-                self.run_model(index, &provider, python_memory, &events, &cancel, &controls).await
+                plugin_worker::CHAT_ROUTE.scope(original, self.run_model(index, &provider, python_memory, &events, &cancel, &controls)).await
             } => match result {
                 Ok(()) => Status::Complete,
                 Err(err) => Status::Failed(format!("{err:#}")),
@@ -385,7 +389,7 @@ impl Session {
                 Ok::<_, anyhow::Error>(text.to_owned())
             }).transpose()?;
         let runtime = allow_tools.then(|| self.plugin_runtime.get_or_insert_with(|| {
-            plugins::PluginRuntime::new(self.profile_root.clone(), Some(provider.config().clone()))
+            plugins::PluginRuntime::new(self.profile_root.clone(), Some(provider.turn_config()))
         }).clone());
         let turn = &self.history.turns[index];
         let selected = self.settings.memory_provider.clone().resolve(self.native_enrolled);
@@ -480,10 +484,10 @@ impl Session {
             self.apply_corrections(index, controls, &mut pending, events)?;
             let size = context::conversation_size(&self.history, &specs);
             let budget = context::budget(provider.config(), size).await;
-            if size > budget && context::compress(&mut self.history, index, provider, budget, self.settings.redact_secrets).await? {
+            if size > budget && context::compress(&mut self.history, index, provider, budget, self.settings.redact_secrets, &self.directory).await? {
                 self.publish(events)?;
             }
-            let mut messages = provider::messages(&self.history, &self.directory)?;
+            let mut messages = provider::conversation_messages(&self.history, &self.directory, provider.continuation_route().as_deref())?;
             let mut prompt = if text_only {
                 "You are Hermes, a helpful conversation assistant. Reply with plain text.".to_owned()
             } else {
@@ -547,7 +551,7 @@ impl Session {
             }
             let current_entries = self.history.turns[index].entries.len();
             let disclosures = std::mem::take(&mut attachment_reads);
-            self.history.turns[index].entries.push(Entry::Assistant { text: String::new(), calls: vec![] });
+            self.history.turns[index].entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
             self.publish(events)?;
             let mut saved = Instant::now();
             let host_prompt = if ego.is_some() {
@@ -626,7 +630,7 @@ impl Session {
                 };
                 let Some(reply) = reply else {
                     if matches!(self.history.turns[index].entries.last(),
-                        Some(Entry::Assistant { text, calls }) if text.is_empty() && calls.is_empty())
+                        Some(Entry::Assistant { text, calls, .. }) if text.is_empty() && calls.is_empty())
                     {
                         self.history.turns[index].entries.pop();
                     }
@@ -648,9 +652,9 @@ impl Session {
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
                         let budget = context::note_overflow(provider.config(), request_size);
-                        context::compress(&mut self.history, index, provider, budget, self.settings.redact_secrets).await?;
+                        context::compress(&mut self.history, index, provider, budget, self.settings.redact_secrets, &self.directory).await?;
                         let running = self.history.turns[index].entries.len();
-                        let mut earlier = provider::messages(&self.history, &self.directory)?;
+                        let mut earlier = provider::conversation_messages(&self.history, &self.directory, provider.continuation_route().as_deref())?;
                         earlier.truncate(earlier.len() - running - 1);
                         if self.settings.redact_secrets {privacy::redact_messages(&mut earlier);}
                         // This round's own messages: the prompt and every entry but the reply now starting.
@@ -667,6 +671,9 @@ impl Session {
                     reply => break reply?,
                 }
             };
+            if let Some(Entry::Assistant { continuation, .. }) = self.history.turns[index].entries.last_mut() {
+                *continuation = output.continuation;
+            }
             let calls = output.calls;
             if selected == settings::MemoryProvider::Reliquary && self.native_enrolled
                 && !output.reasoning_summary.trim().is_empty()
@@ -693,6 +700,7 @@ impl Session {
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let mut memory_called = false;
             for call in calls {
+                let mut media_result = None;
                 let (approved, result) = if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
                 } else if !allow_tools {
@@ -771,8 +779,28 @@ impl Session {
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                     let value = subagents::delegate(&args, provider.turn_config(), provider.options().clone(), &self.profile_root, self.tools.workspace_root(), self.native_enrolled, self.processes.as_ref().map(processes::Registry::terminals), runtime.as_ref().expect("tool execution has a plugin runtime").clone(), events, cancel.clone()).await;
                     (true, value.to_string())
-                } else { handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings,&self.profile_root).await? };
-                let result = if approved { plugin_hooks::after_tool_call(&mut mcp, &call, result).await } else { result };
+                } else {
+                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings,&self.profile_root).await?;
+                    if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
+                        media_result = Some(output);
+                        (approved, String::new())
+                    } else {
+                        (approved, output.to_string())
+                    }
+                };
+                let (result, content) = if let Some(raw) = media_result {
+                    let transformed = plugin_hooks::after_tool_value(&mut mcp, &call, raw).await;
+                    if tool_media::has_media(&transformed) {
+                        match ToolContent::capture(&transformed, &self.directory, &self.settings) {
+                            Ok((summary, content)) => (summary, Some(content)),
+                            Err(error) => (json!({"error":format!("Could not read tool media: {error}")}).to_string(), None),
+                        }
+                    } else {
+                        (transformed.as_str().map(str::to_owned).unwrap_or_else(|| transformed.to_string()), None)
+                    }
+                } else if approved {
+                    (plugin_hooks::after_tool_call(&mut mcp, &call, result).await, None)
+                } else { (result, None) };
                 let result = if call.name == "skills_list" && let Some(scope) = allowed_skills {
                     let mut value = serde_json::from_str::<Value>(&result).unwrap_or_else(|_| json!({"skills":[]}));
                     if let Some(skills) = value["skills"].as_array_mut() {
@@ -781,7 +809,7 @@ impl Session {
                     value.to_string()
                 } else { result };
                 let result=if call.name=="read_file" {result}else{self.settings.bound_tool_result(result)};
-                self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result });
+                self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
                 self.publish(events)?;
             }
         }
@@ -807,40 +835,41 @@ impl Session {
     }
 }
 
-async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings:&settings::ProfileSettings,profile:&Path) -> Result<(bool, String)> {
-    if !settings.tool_enabled(&call.name) {return Ok((false,json!({"error":"This toolset is disabled for this profile"}).to_string()));}
+async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings:&settings::ProfileSettings,profile:&Path) -> Result<(bool, Value)> {
+    if !settings.tool_enabled(&call.name) {return Ok((false,json!({"error":"This toolset is disabled for this profile"})));}
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),
-        _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}).to_string())),
+        _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
     };
     if matches!(call.name.as_str(),"terminal"|"process_manage") && let Some(registry) = processes {
         let request = match processes::Request::parse(&call.name,args) {
             Ok(request) => request,
-            Err(error) => return Ok((false,json!({"error":error.to_string()}).to_string())),
+            Err(error) => return Ok((false,json!({"error":error.to_string()}))),
         };
         if settings.needs_approval(&call.name,request.mutates(),false)
-            && !request_approval(call.clone(),events,settings.approval_timeout).await? { return Ok(denied()); }
+            && !request_approval(call.clone(),events,settings.approval_timeout).await? { return Ok((false, denial_result())); }
+        registry.configure_output(settings);
         let result=registry.invoke(request,index,&call.id).await.unwrap_or_else(|e|json!({"error":format!("{e:#}")}));
-        return Ok((true,result.to_string()));
+        return Ok((true,result));
     }
     if call.name == "memory" && let Some(memory) = memory {
         let prepared = match memory.prepare(&args) {
             Ok(prepared) => prepared,
-            Err(error) => return Ok((false, memory::error_result(&error).to_string())),
+            Err(error) => return Ok((false, memory::error_result(&error))),
         };
         let review = ToolCall { arguments: serde_json::to_string(prepared.review_payload())?, ..call.clone() };
-        if !request_approval(review, events, settings.approval_timeout).await? { return Ok(denied()); }
+        if !request_approval(review, events, settings.approval_timeout).await? { return Ok((false, denial_result())); }
         let value = memory.apply_approved(prepared).unwrap_or_else(|error| memory::error_result(&error));
-        return Ok((true, value.to_string()));
+        return Ok((true, value));
     }
     let external = mcp.iter_mut().find(|server| server.contains(&call.name));
     let mutates = if external.is_none() {
         match tools::validate(&call.name, &args, context) {
             Ok(approval) => approval.mutates_workspace,
-            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}).to_string())),
+            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
         }
     } else { false };
-    if settings.needs_approval(&call.name, mutates, external.is_some()) && !request_approval(call.clone(), events, settings.approval_timeout).await? { return Ok(denied()); }
+    if settings.needs_approval(&call.name, mutates, external.is_some()) && !request_approval(call.clone(), events, settings.approval_timeout).await? { return Ok((false, denial_result())); }
     // Local operations are bounded and have one atomic commit. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.
     let mut value = match external {
@@ -859,7 +888,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         };
         value["local"]=json!(time); value["timezone"]=json!(zone);
     }
-    Ok((true,serde_json::to_string(&value)?))
+    Ok((true, value))
 }
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {
@@ -868,5 +897,8 @@ async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -
     match tokio::time::timeout(Duration::from_secs(timeout), decision.recv()).await { Ok(decision)=>decision.context("Approval dialog closed"), Err(_)=>Ok(false) }
 }
 fn denied() -> (bool, String) {
-    (false, json!({"error":"The user denied this tool request, or approval expired"}).to_string())
+    (false, denial_result().to_string())
+}
+fn denial_result() -> Value {
+    json!({"error":"The user denied this tool request, or approval expired"})
 }

@@ -83,6 +83,7 @@ async fn execute_inner(
     let prompt = match super::preflight_with_cancel(store, claim, cancel).await {
         Ok(super::Preflight::Agent(prompt)) => prompt,
         Ok(super::Preflight::Done(output)) => return Ok(Outcome::Completed { output }),
+        Ok(super::Preflight::Unchanged) => return Ok(Outcome::Completed { output: "No change.".into() }),
         Err(_) if cancel.is_cancelled() || store.cancellation_requested(&claim.run.id).unwrap_or(false) => {
             return Ok(Outcome::Cancelled { reason: "Stopped by the user".into() });
         }

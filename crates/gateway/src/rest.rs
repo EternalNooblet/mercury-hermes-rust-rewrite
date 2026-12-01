@@ -14,10 +14,13 @@ pub(super) fn profile_matches(shared: &Shared, profile: Option<&str>, allow_all:
 }
 
 pub(super) async fn profiles(_: Access, State(shared): State<Arc<Shared>>) -> Response {
+    // Counted as the profile list counts it: installed skills that are not turned off.
+    let skill_count = hermes_engine::skill_catalog::status(shared.library.root())
+        .map_or(0, |skills| skills.installed.difference(&skills.disabled).count());
     protected(json!({"profiles":[{
         "name":shared.profile_name,"path":shared.library.root(),"is_default":shared.profile_name=="default",
         "model":shared.provider.model,"provider":provider_label(&shared.provider),
-        "has_env":!shared.provider.api_key.is_empty(),"skill_count":0,"gateway_running":true,
+        "has_env":!shared.provider.api_key.is_empty(),"skill_count":skill_count,"gateway_running":true,
         "description":"","description_auto":false,"display_name":"","bot_title":"","ui_meta":{},
         "distribution_name":null,"distribution_version":null,"distribution_source":null,"has_alias":false
     }]}))
@@ -178,15 +181,19 @@ fn message_count(history: &History) -> usize {
     history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
 }
 
-/// The listing row for one candidate, or none if its transcript cannot be read.
-fn row(shared: &Shared, candidate: &Candidate) -> Option<Value> {
+/// The listing row for one candidate. A chat whose transcript cannot be read is listed as
+/// unavailable: left out, it would make a page shorter than its total says and hide the chats after it.
+fn row(shared: &Shared, candidate: &Candidate) -> Value {
     let Candidate { summary, settings, source, cwd, live } = candidate;
-    let (history, running) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
+    let (history, running, unavailable) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
         Some(session) => {
             let view = lock(&session.view);
-            (view.history.clone(), view.running)
+            (view.history.clone(), view.running, false)
         }
-        None => (read_history(&summary.directory).ok()?, false),
+        None => match read_history(&summary.directory) {
+            Ok(history) => (history, false, false),
+            Err(_) => (History::default(), false, true),
+        },
     };
     let preview = history.turns.first().map(|t| shorten(&t.prompt, 160));
     let last_reply = history
@@ -207,18 +214,18 @@ fn row(shared: &Shared, candidate: &Candidate) -> Option<Value> {
             _ => 0,
         })
         .sum::<usize>();
-    Some(json!({
-        "id":summary.id,"title":summary.title,"source":source,"profile":shared.profile_name,
+    json!({
+        "id":summary.id,"title":summary.title,"source":source,"profile":shared.profile_name,"unavailable":unavailable,
         "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
         "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
         "ended_at":null,"message_count":message_count(&history),"tool_call_count":tool_call_count,
         "preview":preview,"last_reply_preview":last_reply,"model":settings.model.as_ref().unwrap_or(&shared.provider.model),
         "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
-    }))
+    })
 }
 
 fn rows<'a>(shared: &Shared, page: impl IntoIterator<Item = &'a Candidate>) -> Vec<Value> {
-    page.into_iter().filter_map(|candidate| row(shared, candidate)).collect()
+    page.into_iter().map(|candidate| row(shared, candidate)).collect()
 }
 
 async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Response {
@@ -362,7 +369,7 @@ pub(super) async fn sidebar(
         // is consistent across the response and its transcript is only read once.
         let mut rendered = HashMap::new();
         let mut render = |page: Vec<&Candidate>| -> Vec<Value> {
-            page.into_iter().filter_map(|candidate| {
+            page.into_iter().map(|candidate| {
                 rendered.entry(candidate.summary.id.clone())
                     .or_insert_with(|| row(shared, candidate)).clone()
             }).collect()
@@ -465,7 +472,6 @@ pub(super) async fn history(
             message["session_id"] = json!(id);
             message["message_uid"] = message["message_id"].clone();
             message["active"] = json!(1);
-            message["compacted"] = json!(0);
             if message.get("timestamp").is_none() {
                 message["timestamp"] = json!(epoch_time(&summary.created_at));
             }
@@ -485,12 +491,68 @@ pub(super) async fn history(
 mod listing_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn profile_counts_compacted_turns_and_unavailable_rows_remain_visible() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let good = library.create_session(None,Some("Earlier healthy chat")).unwrap();
+        let history = json!({"version":1,"turns":[turn("first"),turn("second")],"summary":{"through":1,"text":"first turn"}});
+        hermes_engine::restore_conversation(&good.directory,history).unwrap();
+        let later = library.create_session(None,Some("Latest chat")).unwrap();
+        hermes_engine::restore_conversation(&later.directory,json!({"version":1,"turns":[turn("latest")]})).unwrap();
+        library.set_session_flags(&later.id,None,Some(true)).unwrap();
+        let config = || GatewayConfig::new(root.path(), Config { base_url:"http://127.0.0.1:1/v1".into(), model:"test".into(),api_key:String::new() });
+        let gateway = Gateway::start(config()).await.unwrap();
+        let get = async |path: &str| reqwest::Client::new().get(format!("{}{path}", gateway.http_url()))
+            .bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
+        let profile = get("/api/profiles").await;
+        assert!(library.profiles().unwrap()[0].skill_count > 0);
+        assert_eq!(profile["profiles"][0]["skill_count"],library.profiles().unwrap()[0].skill_count);
+        let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
+        assert_eq!(rows["messages"].as_array().unwrap().len(),4);
+        assert_eq!(rows["messages"].as_array().unwrap().iter().filter(|row|row["compacted"]==1).count(),2);
+        let db=hermes_engine::db::open(root.path()).unwrap();
+        let key = format!("sessions/{}",later.id);
+        assert_eq!(db.execute("UPDATE conversations SET summary='{' WHERE id=?1",[key]).unwrap(),1);
+        drop(db);
+        let page = get("/api/sessions?limit=1").await;
+        assert_eq!(page["total"],2);
+        assert_eq!(page["sessions"][0]["id"],later.id);
+        assert_eq!(page["sessions"][0]["unavailable"],true);
+        assert_eq!(get("/api/sessions?limit=1&offset=1").await["sessions"][0]["id"],good.id);
+        gateway.shutdown().await.unwrap();
+    }
+
     fn turn(prompt: &str) -> hermes_engine::Turn {
         hermes_engine::Turn {
             prompt: prompt.into(), context: String::new(), attachments: vec![], model: "fixture".into(),
-            entries: vec![Entry::Assistant { text: format!("re: {prompt}"), calls: vec![] }],
+            entries: vec![Entry::Assistant { continuation: None, text: format!("re: {prompt}"), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         }
+    }
+
+    #[tokio::test]
+    async fn a_restored_chat_shows_when_each_message_was_sent_and_a_damaged_one_blocks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = hermes_library::Library::open(dir.path()).unwrap();
+        let restored = library.create_session(None, Some("Restored")).unwrap();
+        let mut history = serde_json::to_value(History::default()).unwrap();
+        history["turns"] = json!([turn("earlier"), turn("later")]);
+        history["authority"] = json!({"version":1,"generation":0,"receipts":[],"restored_times":{"0":1_600_000_000_000_000_000_i64,"1":1_700_000_000_000_000_000_i64}});
+        hermes_engine::restore_conversation(&restored.directory, history).unwrap();
+        // A chat whose gateway state cannot be read must not stop the gateway from starting.
+        let damaged = library.create_session(None, Some("Damaged")).unwrap();
+        let mut broken = serde_json::to_value(History::default()).unwrap();
+        broken["authority"] = json!({"version":1,"generation":0,"receipts":"unreadable"});
+        hermes_engine::restore_conversation(&damaged.directory, broken).unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+        })).await.unwrap();
+        let url = format!("{}/api/sessions/{}/messages", gateway.http_url(), restored.id);
+        let rows = reqwest::Client::new().get(url).bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
+        let times: Vec<_> = rows["messages"].as_array().unwrap().iter().map(|row| row["timestamp"].as_f64().unwrap()).collect();
+        assert_eq!(times, [1_600_000_000.0, 1_600_000_000.0, 1_700_000_000.0, 1_700_000_000.0], "{rows}");
+        gateway.shutdown().await.unwrap();
     }
 
     #[tokio::test]

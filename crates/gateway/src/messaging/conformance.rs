@@ -210,8 +210,11 @@ impl Adapter for Fixture {
             .enumerate()
             .map(|(index, body)| DeliveryPart {
                 room: intent.room.clone(),
+                effect: match &body {
+                    DeliveryBody::Retire { marker } => Effect { operation: EffectOperation::Retire { marker: marker.clone() }, ..Default::default() },
+                    _ => Effect::default(),
+                },
                 body,
-                effect: Effect::default(),
                 edit_target: if index == 0 {
                     intent.edit_target.clone()
                 } else {
@@ -1554,4 +1557,125 @@ async fn attachment_and_reply_artifact_stay_with_the_verified_account() {
     );
     artifact.finish(confirmed("artifact-reply"));
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawing_a_queued_member_frees_the_shared_conversation() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "withdrawal", false);
+    let mut access = policy();
+    access.users.insert("bob".into());
+    access.rooms.get_mut("group").unwrap().per_participant = false;
+    let gateway = model.gateway(root.path(), vec![push.config(access.clone())]).await;
+    push.ready().await;
+    let group = |id, actor: &str, text| {
+        let mut event = dm(id, "group", text);
+        event.room.kind = RoomKind::Group;
+        event.sender.id = actor.to_owned();
+        event
+    };
+    push.push(group("active", "alice", "steer wait")).await;
+    status(&gateway, |s| input(s,"active").is_some_and(|i| i["state"]=="admitted")).await;
+    push.push(group("removed", "bob", "queued")).await;
+    status(&gateway, |s| input(s,"removed").is_some_and(|i| i["state"]=="admitted")).await;
+    access.users.remove("bob");
+    gateway.set_adapter_policy("fixture", access).await.unwrap();
+    model.release_waiting_turn();
+    let _first = push.sent().await;
+    push.push(group("next","alice","still allowed")).await;
+    assert_eq!(reply(&push.sent().await.attempt), "answer still allowed");
+    let state = gateway.messaging_status().await.unwrap();
+    assert_eq!(input(&state,"removed").unwrap()["state"], "refused");
+    assert_eq!(model.requests().len(), 2);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn expiry_discards_a_held_final_and_delivers_the_following_reply() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "expired", false);
+    let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    let ingress = push.ready().await;
+    let held = dm("held","destination","steer wait");
+    push.push(held.clone()).await;
+    status(&gateway, |s| input(s,"held").is_some_and(|i| i["state"]=="admitted")).await;
+    let deadline = runtime::now() + 300;
+    let action = ingress.defer_result(held.id, held.room.clone(), held.sender.clone(), deadline).await.unwrap();
+    sleep(Duration::from_millis(360)).await;
+    model.release_waiting_turn();
+    push.push(dm("next","destination","send this")).await;
+    assert_eq!(reply(&push.sent().await.attempt), "answer send this");
+    let fetch = InboundEvent { body:InboundBody::Command(Command::FetchResult {action:action.id.clone()}), ..dm("fetch","destination","") };
+    push.push(fetch.clone()).await;
+    status(&gateway, |s| input(s,"fetch").is_some_and(|i| i["state"]=="done")).await;
+    assert_eq!(ingress.invocation_outcome(fetch.id.clone(), fetch.room.clone(), fetch.sender.clone()).await.unwrap(),Some(InvocationOutcome::Expired));
+    assert!(!ingress.release_result(action.id, fetch.id, fetch.room, fetch.sender).await.unwrap());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn progress_confirmed_after_interruption_retires_the_original_marker() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let mut push = Driver::new(Transport::Push, "progress-stop", true);
+    push.fixture.capabilities.progress = true;
+    push.fixture.capabilities.editing = true;
+    push.fixture.capabilities.effects.durable_presentation = true;
+    let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    let ingress = push.ready().await;
+    let event = dm("held","destination","hold");
+    push.push(event.clone()).await;
+    let working = push.sent().await;
+    let generation = ingress.active_execution(&event.room,&event.sender).await.unwrap().unwrap();
+    push.push(control("stop","destination",Control::Interrupt {execution_generation:generation})).await;
+    status(&gateway, |s| input(s,"held").is_some_and(|i| i["state"]=="done")).await;
+    let id = working.attempt.delivery_id.clone();
+    working.finish(DeliveryResult::Confirmed { receipt:"receipt".into(), editable_message:Some("marker".into()) });
+    let cleanup = push.sent().await;
+    assert!(matches!(&cleanup.attempt.payload.body, DeliveryBody::Retire{marker} if marker.delivery == id && marker.part == 0));
+    cleanup.finish(confirmed("retired"));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_publishes_a_completed_webhook_outside_the_display_log() {
+    use hermes_library::webhooks::{Delivery, Webhook};
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "recover-hook", false);
+    let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    push.ready().await;
+    let route = push.push(dm("route", "destination", "establish route")).await.route.unwrap();
+    let _initial = push.sent().await;
+    let library = &gateway.shared.library;
+    let hook = library.create_webhook(Webhook {
+        name:"recover".into(), deliver:format!("channel:{route}"), ..Default::default()
+    }).unwrap();
+    let summary = library.create_background_session("Webhook fixture", "webhook-fixture", |_| Ok(())).unwrap();
+    let session = gateway.shared.session(&summary.id).await.unwrap();
+    library.record_delivery_checked(&hook.name,&hook.secret,Delivery {id:Some("first".into()),status:"received".into(),..Default::default()},Some(summary.id)).unwrap();
+    let id = "webhook:recover:first";
+    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true).await.unwrap();
+    timeout(LIMIT, async {
+        while !gateway.shared.submission_receipt(&session,id).is_some_and(|r| r["status"]=="terminal") {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    for n in 0..20 {
+        library.record_delivery_checked(&hook.name,&hook.secret,Delivery {
+            id:Some(format!("later-{n}")),status:"ran (complete)".into(),..Default::default()
+        },None).unwrap();
+    }
+    drop(session);
+    gateway.shutdown().await.unwrap();
+    let restarted = model.gateway(root.path(),vec![push.config(policy())]).await;
+    push.ready().await;
+    assert_eq!(reply(&push.sent().await.attempt),"answer durable reply");
+    restarted.shutdown().await.unwrap();
+    let again = model.gateway(root.path(),vec![push.config(policy())]).await;
+    push.ready().await;
+    assert!(timeout(Duration::from_millis(400),push.sent.recv()).await.is_err());
+    again.shutdown().await.unwrap();
 }

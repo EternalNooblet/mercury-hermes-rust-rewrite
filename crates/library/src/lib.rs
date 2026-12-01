@@ -122,6 +122,10 @@ struct Catalog {
     /// Set once `last_active` has been backfilled for pre-existing sessions.
     #[serde(default)]
     activity_migrated: bool,
+    /// Chats whose folder is missing or unsafe, with their place in `sessions`. They are kept out
+    /// of each operation and put back when it saves, so one damaged chat never blocks the others.
+    #[serde(skip)]
+    unavailable: Vec<(usize, SessionRecord)>,
 }
 
 impl Default for Catalog {
@@ -133,6 +137,7 @@ impl Default for Catalog {
             selected_project: None,
             active_session: None,
             pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], activity_migrated: true,
+            unavailable: vec![],
         }
     }
 }
@@ -166,19 +171,23 @@ impl Library {
             // Upgrade the original one-conversation Rust build by copying its
             // transcript. The old conversation and lock file remain untouched.
             if catalog.sessions.is_empty() && !library.has_catalog()? {
-                let old = library.root.join("conversation.json");
-                if old.is_file() {
-                    let history: History = serde_json::from_reader(File::open(old)?).context(
-                        "Could not read the original Rust conversation for catalog migration",
-                    )?;
+                // Read as that build did, with the newest streamed response from its checkpoint.
+                let original = hermes_engine::read_original_conversation(&library.root)
+                    .context("Could not read the original Rust conversation for catalog migration")?;
+                if let Some(history) = original {
                     let mut record = library.new_record(
                         None,
                         title_from_history(&history).as_deref(),
                         SessionSource::LegacyRust,
                     );
                     let directory = library.create_directory(&record.id)?;
-                    if let Err(error) = hermes_engine::create_conversation(&directory, &history) {
-                        let _ = fs::remove_dir(&directory);
+                    // Attachments are stored beside their conversation. Copied and checked first,
+                    // so the chat is never published without them; the originals stay in place.
+                    let copied = history.turns.iter().flat_map(|turn| &turn.attachments).try_for_each(|file| {
+                        hermes_engine::Attachment::capture_bytes(&directory, file.name.clone(), &file.data(&library.root)?).map(|_| ())
+                    });
+                    if let Err(error) = copied.and_then(|()| hermes_engine::create_conversation(&directory, &history)) {
+                        let _ = fs::remove_dir_all(&directory);
                         return Err(error);
                     }
                     record.updated_at = record.created_at.clone();
@@ -186,17 +195,25 @@ impl Library {
                     catalog.sessions.push(record);
                 }
             }
-            if !catalog.activity_migrated {
-                for record in &mut catalog.sessions {
-                    if record.last_active.is_some() { continue; }
-                    let has_turns = match record.source {
-                        SessionSource::Native => hermes_engine::read_history(&library.root.join("sessions").join(&record.id))
-                            .is_ok_and(|history| !history.turns.is_empty()),
-                        _ => true,
-                    };
-                    if has_turns { record.last_active = Some(record.updated_at.clone()); }
-                }
-                catalog.activity_migrated = true;
+            // A chat's first turn is saved before the catalog records its activity, and a crash in
+            // between would leave a chat with turns hidden as empty and reused as a new one.
+            let migrating = !catalog.activity_migrated;
+            for record in &mut catalog.sessions {
+                if record.last_active.is_some() { continue; }
+                let has_turns = match record.source {
+                    SessionSource::Native => hermes_engine::conversation_turns(&library.root.join("sessions").join(&record.id))
+                        .is_ok_and(|turns| turns > 0),
+                    _ => migrating,
+                };
+                if has_turns { record.last_active = Some(record.updated_at.clone()); }
+            }
+            catalog.activity_migrated = true;
+            // A group deletion stopped by an earlier version could leave its chat owned by a group
+            // that no longer exists, hidden from every list.
+            if catalog.sessions.iter().any(|record| record.bot.as_deref().is_some_and(|owner| owner.starts_with("group:")))
+                && let Ok(groups) = library.groups()
+            {
+                bots::release_group_chats(catalog, &groups);
             }
             Ok(())
         })?;
@@ -277,6 +294,7 @@ impl Library {
                 record.last_active.is_none() && record.bot.is_none() && matches!(record.source, SessionSource::Native) && !record.archived && !record.pinned
                     && record.title == "New chat" && record.project_id.as_deref() == project_id
                     && hermes_engine::has_conversation(&self.root.join("sessions").join(&record.id)).unwrap_or(false)
+                    && hermes_engine::conversation_turns(&self.root.join("sessions").join(&record.id)).is_ok_and(|turns| turns == 0)
             }) {
                 let summary = self.summary(existing);
                 catalog.active_session = Some(existing.id.clone());
@@ -373,6 +391,7 @@ impl Library {
             catalog
                 .active_session
                 .as_deref()
+                .filter(|id| !catalog.unavailable.iter().any(|(_, record)| record.id == *id))
                 .map(|id| find_session(catalog, id).map(|session| self.summary(session)))
                 .transpose()
         })
@@ -393,32 +412,33 @@ impl Library {
     }
 
     pub fn add_project(&self, path: &Path) -> Result<Project> {
+        self.create_project(path, None, false)
+    }
+
+    /// Add a workspace, optionally naming and selecting it, as one change: a name that is refused
+    /// leaves no project behind.
+    pub fn create_project(&self, path: &Path, name: Option<&str>, select: bool) -> Result<Project> {
+        let name = name.map(project_name).transpose()?;
         let path = fs::canonicalize(path).context("Choose an existing workspace folder")?;
         ensure!(path.is_dir(), "The workspace must be an existing folder");
         self.with_catalog(true, |catalog| {
-            if let Some(project) = catalog.projects.iter().find(|project| project.path == path) {
-                return Ok(project.clone());
-            }
-            let project = Project {
-                id: new_id("project"),
-                name: path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                path,
+            let index = match catalog.projects.iter().position(|project| project.path == path) {
+                Some(index) => index,
+                None => {
+                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+                    catalog.projects.push(Project { id: new_id("project"), name, path });
+                    catalog.projects.len() - 1
+                }
             };
-            catalog.projects.push(project.clone());
+            if let Some(name) = name { catalog.projects[index].name = name.to_owned(); }
+            let project = catalog.projects[index].clone();
+            if select { select_in(catalog, Some(&project.id)); }
             Ok(project)
         })
     }
 
     pub fn rename_project(&self, id: &str, name: &str) -> Result<Project> {
-        let name = name.trim();
-        ensure!(
-            !name.is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control),
-            "Project names must contain 1–200 printable characters"
-        );
+        let name = project_name(name)?;
         self.with_catalog(true, |catalog| {
             let project = catalog.projects.iter_mut().find(|project| project.id == id)
                 .context("Workspace does not exist in this library")?;
@@ -438,13 +458,7 @@ impl Library {
             if let Some(id) = id {
                 ensure_project(catalog, id)?;
             }
-            catalog.selected_project = id.map(str::to_owned);
-            catalog.active_session = catalog
-                .sessions
-                .iter()
-                .filter(|session| !session.archived && session.project_id.as_deref() == id)
-                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-                .map(|session| session.id.clone());
+            select_in(catalog, id);
             Ok(())
         })
     }
@@ -561,11 +575,21 @@ impl Library {
             },
         };
         validate_catalog(&catalog)?;
-        for session in &catalog.sessions {
-            self.checked_directory(&session.id)?;
-        }
+        let mut index = 0;
+        catalog.sessions.retain(|session| {
+            index += 1;
+            let usable = self.checked_directory(&session.id).is_ok();
+            if !usable { catalog.unavailable.push((index - 1, session.clone())); }
+            usable
+        });
         let result = f(&mut catalog)?;
         if save {
+            for (index, record) in std::mem::take(&mut catalog.unavailable) {
+                if !catalog.sessions.iter().any(|session| session.id == record.id) {
+                    let index = index.min(catalog.sessions.len());
+                    catalog.sessions.insert(index, record);
+                }
+            }
             validate_catalog(&catalog)?;
             db::write_document(&mut db, CATALOG, saved.as_ref(), &catalog.to_document()?)
                 .context("Could not save the native conversation catalog")?;
@@ -672,6 +696,27 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
     Ok(())
 }
 
+fn project_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    ensure!(
+        !name.is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control),
+        "Project names must contain 1–200 printable characters"
+    );
+    Ok(name)
+}
+
+/// Select a project (or none) and open its most recent chat.
+fn select_in(catalog: &mut Catalog, id: Option<&str>) {
+    catalog.selected_project = id.map(str::to_owned);
+    catalog.active_session = catalog
+        .sessions
+        .iter()
+        // Bot chats are not in the session list, so one must not become the open chat.
+        .filter(|session| !session.archived && session.bot.is_none() && session.project_id.as_deref() == id)
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+        .map(|session| session.id.clone());
+}
+
 fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -687,18 +732,21 @@ fn ensure_project<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a Project> {
         .context("Workspace does not exist in this library")
 }
 fn find_session<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a SessionRecord> {
-    catalog
-        .sessions
-        .iter()
-        .find(|session| session.id == id)
-        .context("Conversation does not exist in this library")
+    match catalog.sessions.iter().find(|session| session.id == id) {
+        Some(session) => Ok(session),
+        None => Err(missing_session(catalog, id)),
+    }
 }
 fn find_session_mut<'a>(catalog: &'a mut Catalog, id: &str) -> Result<&'a mut SessionRecord> {
-    catalog
-        .sessions
-        .iter_mut()
-        .find(|session| session.id == id)
-        .context("Conversation does not exist in this library")
+    let error = missing_session(catalog, id);
+    catalog.sessions.iter_mut().find(|session| session.id == id).ok_or(error)
+}
+fn missing_session(catalog: &Catalog, id: &str) -> anyhow::Error {
+    if catalog.unavailable.iter().any(|(_, record)| record.id == id) {
+        anyhow::anyhow!("This conversation's folder is missing or damaged")
+    } else {
+        anyhow::anyhow!("Conversation does not exist in this library")
+    }
 }
 fn normalize_title(title: &str) -> String {
     title

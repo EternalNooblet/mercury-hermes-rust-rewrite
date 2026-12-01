@@ -5,6 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
@@ -239,17 +240,44 @@ impl Store {
             Some(saved) => Document::from_saved(saved)?,
             None => read_legacy(&self.root)?.unwrap_or_default(),
         };
+        let previously_live: HashSet<_> = document.runs.iter().filter(|run| run.status.live()).map(|run| run.id.clone()).collect();
         let value = operation(&mut document)?;
         ensure!(
             document.jobs.len() <= MAX_JOBS && document.runs.len() <= MAX_RUNS + 32,
             "Scheduler store exceeds its limit"
         );
-        let next = document.to_saved()?;
-        let bytes = next.body.len() + next.records.iter().map(|(.., body)| body.len()).sum::<usize>();
-        ensure!(
-            bytes as u64 <= MAX_BYTES,
-            "Scheduled jobs store is full; remove older run records first"
-        );
+        // Final status, timestamps and a bounded error must fit even if every old run has a retry key.
+        let reserved = document.runs.iter().filter(|run| run.status.live()).count() * 64 * 1024;
+        let limit = (MAX_BYTES as usize).saturating_sub(reserved);
+        let mut next = document.to_saved()?;
+        let mut excess = saved_size(&next).saturating_sub(limit);
+        if excess > 0 {
+            let runs: HashMap<_, _> = document.runs.iter().map(|run| (run.id.as_str(), run)).collect();
+            next.records.retain(|(kind, id, body)| {
+                if excess == 0 || kind != "run" { return true; }
+                let run = runs[id.as_str()];
+                if run.status.live() || run.gateway_request_id.is_some() || previously_live.contains(id) { return true; }
+                excess = excess.saturating_sub(body.len());
+                false
+            });
+            // Preserve an acknowledged keyed result. Only the result currently being committed
+            // may be shortened when old history cannot be evicted.
+            for (kind, id, body) in &mut next.records {
+                if excess == 0 { break; }
+                if kind != "run" || !previously_live.contains(id) { continue; }
+                let run = runs[id.as_str()];
+                if run.status.live() || run.output.is_empty() { continue; }
+                let mut compact = run.clone();
+                let keep = run.output.len().min(4096);
+                compact.output = format!("{}\n… (output shortened)", &run.output[..run.output.floor_char_boundary(keep)]);
+                let encoded = serde_json::to_string(&compact)?;
+                if encoded.len() < body.len() {
+                    excess = excess.saturating_sub(body.len() - encoded.len());
+                    *body = encoded;
+                }
+            }
+            ensure!(excess == 0, "Scheduled jobs store is full; remove older run records first");
+        }
         db::write_document(&mut db, DOCUMENT, saved.as_ref(), &next).context("Could not save scheduled jobs")?;
         if saved.is_none() {
             db::retire(&self.root.join(LEGACY));
@@ -319,6 +347,10 @@ impl Store {
     pub fn resume(&self, id: &str, now: DateTime<Utc>) -> Result<()> {
         self.transaction(|document| {
             let job = find(document, id)?;
+            // Resuming a job that is already running on schedule keeps its next run.
+            if job.enabled && job.next_run_at.is_some() {
+                return Ok(());
+            }
             ensure!(
                 !exhausted(job),
                 "Repeat limit reached; use Trigger now for an extra run"
@@ -367,6 +399,11 @@ impl Store {
             .iter()
             .find(|run| run.id == run_id)
             .is_none_or(|run| run.cancel_requested))
+    }
+    /// When the next enabled job is due.
+    pub fn next_due_after(&self, now: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+        Ok(self.read()?.jobs.iter().filter(|job| job.enabled)
+            .filter_map(|job| job.next_run_at.as_deref().and_then(|value| instant(value).ok())).filter(|at| *at > now).min())
     }
     pub fn claim_due(&self, now: DateTime<Utc>) -> Result<Vec<Claim>> {
         self.claim_due_matching(now, |_| true)
@@ -539,6 +576,10 @@ impl Store {
         })
     }
 }
+fn saved_size(saved: &db::Document) -> usize {
+    saved.body.len() + saved.records.iter().map(|(.., body)| body.len()).sum::<usize>()
+}
+
 fn bounded(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
@@ -620,16 +661,21 @@ fn build(mut draft: Draft, now: DateTime<Utc>, previous: Option<&Job>) -> Result
     let changed = previous.is_none_or(|job| {
         !same_timing(&job.schedule, &schedule) || (!schedule.is_once() && job.timezone() != draft.timezone)
     });
-    // A one-shot given a new time is a new occurrence, so its single run is owed again.
+    // A one-shot given a new time is a new occurrence, so its single run is owed again, and a
+    // one-shot made recurring starts counting afresh: its single run was the one-shot's.
     let completed = previous
         .filter(|job| !(schedule.is_once() && !same_timing(&job.schedule, &schedule)))
+        .filter(|job| !(job.schedule.is_once() && !schedule.is_once()))
         .map_or(0, |job| job.repeat.completed);
-    let next = if draft.paused {
-        None
-    } else if !changed {
-        previous.and_then(|job| job.next_run_at.clone())
-    } else {
-        first(&schedule, now, &draft.timezone)?.map(stamp)
+    // An unchanged schedule keeps its next run. A recurring one without one (a paused job being
+    // enabled, or a finished one given more repeats) is owed its next occurrence; an unchanged
+    // one-shot that has run stays finished.
+    let kept = previous.filter(|_| !changed).map(|job| job.next_run_at.clone());
+    let next = match kept {
+        _ if draft.paused => None,
+        Some(Some(next)) => Some(next),
+        Some(None) if schedule.is_once() => None,
+        _ => first(&schedule, now, &draft.timezone)?.map(stamp),
     };
     let name = if draft.name.trim().is_empty() {
         let source = if draft.prompt.trim().is_empty() { &script } else { &draft.prompt };
@@ -843,6 +889,85 @@ fn prune(document: &mut Document) {
 #[cfg(test)]
 mod gateway_recovery_tests {
     use super::*;
+
+    #[test]
+    fn enabling_an_unchanged_schedule_or_adding_repeats_gives_it_a_next_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let now = instant("2026-12-01T10:00:00Z").unwrap();
+        let draft = || Draft { prompt: "example".into(), schedule: "every 30 minutes".into(), ..Default::default() };
+        let paused = store.create(Draft { paused: true, ..draft() }, now).unwrap();
+        let enabled = store.update(&paused.id, draft(), now).unwrap();
+        assert_eq!((enabled.state.as_str(), enabled.next_run_at.as_deref()), ("scheduled", Some("2026-12-01T10:30:00Z")));
+        let finite = store.create(Draft { repeat: Some(1), ..draft() }, now).unwrap();
+        let now = now + Duration::minutes(30);
+        let claim = store.claim_due(now).unwrap().into_iter().find(|claim| claim.job.id == finite.id).unwrap();
+        store.begin(&claim, now).unwrap();
+        store.finish(&claim, Outcome::Completed { output: "done".into() }, now).unwrap();
+        let finished = store.jobs().unwrap().into_iter().find(|job| job.id == finite.id).unwrap();
+        assert_eq!(finished.state, "completed");
+        let more = store.update(&finite.id, Draft { repeat: Some(3), ..finished.draft() }, now).unwrap();
+        assert_eq!((more.state.as_str(), more.next_run_at.as_deref()), ("scheduled", Some("2026-12-01T11:00:00Z")));
+    }
+
+    #[test]
+    fn a_one_shot_made_recurring_has_no_hidden_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let now = instant("2026-12-01T10:00:00Z").unwrap();
+        let once = || Draft { prompt: "once".into(), schedule: "2026-12-01T12:00:00Z".into(), ..Default::default() };
+        let pending = store.create(once(), now).unwrap();
+        let recurring = store.update(&pending.id, Draft { schedule: "every 1m".into(), ..pending.draft() }, now).unwrap();
+        assert_eq!((recurring.repeat.times, recurring.enabled), (None, true));
+        let done = store.create(once(), now).unwrap();
+        let now = now + Duration::hours(2);
+        let claim = store.claim_due(now).unwrap().into_iter().find(|claim| claim.job.id == done.id).unwrap();
+        store.begin(&claim, now).unwrap();
+        store.finish(&claim, Outcome::Completed { output: "ran".into() }, now).unwrap();
+        let done = store.jobs().unwrap().into_iter().find(|job| job.id == done.id).unwrap();
+        assert_eq!(done.repeat.completed, 1);
+        let recurring = store.update(&done.id, Draft { schedule: "every 1m".into(), ..done.draft() }, now).unwrap();
+        assert_eq!((recurring.repeat.times, recurring.repeat.completed, recurring.enabled), (None, 0, true));
+    }
+
+    #[test]
+    fn resuming_an_enabled_job_keeps_its_next_run_and_capitals_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let now = instant("2026-12-01T10:00:00Z").unwrap();
+        let job = store.create(Draft { prompt: "reminder".into(), schedule: "every 1h".into(), ..Default::default() }, now).unwrap();
+        store.resume(&job.id, now + Duration::minutes(30)).unwrap();
+        assert_eq!(store.jobs().unwrap()[0].next_run_at.as_deref(), Some("2026-12-01T11:00:00Z"));
+        assert_eq!(Schedule::parse("EVERY 30 MINUTES", now, "UTC").unwrap(), Schedule::parse("every 30 minutes", now, "UTC").unwrap());
+        let fast = store.create(Draft { prompt: "tick".into(), schedule: "* * * * * */5".into(), ..Default::default() }, now).unwrap();
+        assert_eq!(store.next_due_after(now).unwrap(), Some(instant(fast.next_run_at.as_deref().unwrap()).unwrap()), "the scheduler wakes for it");
+    }
+
+    #[test]
+    fn a_run_finishes_even_when_history_fills_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { prompt: "report".into(), ..Default::default() }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "current", now).unwrap();
+        store.begin(&claim, now).unwrap();
+        store.transaction(|doc| {
+            for i in 0..128 {
+                let mut run = claim.run.clone();
+                run.id = format!("past-{i}");
+                run.status = RunStatus::Completed;
+                run.gateway_request_id = None;
+                run.output = "x".repeat(260_550);
+                doc.runs.push(run);
+            }
+            Ok(())
+        }).unwrap();
+        store.finish(&claim, Outcome::Completed { output: "y".repeat(262_144) }, now).unwrap();
+        let runs = store.runs(&job.id).unwrap();
+        let finished = runs.iter().find(|run| run.id == claim.run.id).unwrap();
+        assert_eq!(finished.status, RunStatus::Completed);
+        assert!(runs.len() < 129, "the oldest runs made room");
+    }
     #[test]
     fn routines_move_from_their_file_once_with_their_runs() {
         let dir = tempfile::tempdir().unwrap();

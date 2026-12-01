@@ -593,3 +593,94 @@ fn existing_catalog_backfills_activity_once() {
     let visible = reopened.list_sessions(&SessionQuery { hide_empty: true, ..Default::default() }).unwrap();
     assert_eq!(visible.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [used.id.as_str()]);
 }
+
+#[test]
+fn choosing_no_project_never_opens_a_bot_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path()).unwrap();
+    let chat = library.create_session(None, Some("mine")).unwrap();
+    library.touch_session(&chat.id).unwrap();
+    let bot = library.create_bot("Ada", "", "", "").unwrap();
+    let bot_chat = library.bot_chat(&bot.name).unwrap();
+    library.touch_session(&bot_chat.id).unwrap();
+    library.select_project(None).unwrap();
+    assert_eq!(library.active_session().unwrap().map(|s| s.id), Some(chat.id));
+}
+
+#[test]
+fn the_original_conversation_moves_with_its_attachments_and_running_turn() {
+    let temporary = tempfile::tempdir().unwrap();
+    let file = hermes_engine::Attachment::capture_bytes(temporary.path(), "notes.txt".into(), b"saved notes").unwrap();
+    let turn = |entries: Vec<Entry>| Turn { context: String::new(), attachments: vec![file.clone()], prompt: "Read it".into(),
+        model: "test".into(), entries, status: Status::Interrupted };
+    let mut history = History::default();
+    history.turns.push(turn(vec![Entry::Assistant { continuation: None, text: "First".into(), calls: vec![] }]));
+    let mut saved = serde_json::to_value(&history).unwrap();
+    saved["revision"] = json!(3);
+    atomic_json(&temporary.path().join("conversation.json"), &saved).unwrap();
+    let running = turn(vec![Entry::Assistant { continuation: None, text: "First, then the rest".into(), calls: vec![] }]);
+    atomic_json(&temporary.path().join("conversation.running.json"), &json!({"revision":3,"index":0,"turn":running})).unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let chat = library.sessions(None).unwrap().pop().unwrap();
+    let migrated = hermes_engine::read_history(&chat.directory).unwrap();
+    assert_eq!(migrated.turns[0], running, "the newest streamed response");
+    assert_eq!(migrated.turns[0].attachments[0].data(&chat.directory).unwrap(), b"saved notes");
+    assert!(file.data(temporary.path()).is_ok(), "the original stays");
+}
+
+#[test]
+fn a_missing_chat_folder_leaves_the_other_chats_usable() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let moved = library.create_session(None, Some("Moved")).unwrap();
+    let kept = library.create_session(None, Some("Kept")).unwrap();
+    fs::rename(&moved.directory, temporary.path().join("elsewhere")).unwrap();
+    assert_eq!(library.session(&kept.id).unwrap().title, "Kept");
+    let reopened = Library::open(temporary.path()).unwrap();
+    reopened.rename_session(&kept.id, "Still here").unwrap();
+    let error = reopened.session(&moved.id).unwrap_err().to_string();
+    assert!(error.contains("missing or damaged"), "{error}");
+    // Saving other changes keeps its entry, so putting the folder back restores it.
+    fs::rename(temporary.path().join("elsewhere"), &moved.directory).unwrap();
+    assert_eq!(reopened.session(&moved.id).unwrap().title, "Moved");
+    let titles: Vec<_> = reopened.sessions(None).unwrap().into_iter().map(|chat| chat.title).collect();
+    assert_eq!(titles.len(), 2, "{titles:?}");
+}
+
+#[test]
+fn a_chat_saved_without_its_activity_is_listed_and_never_reused() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let chat = library.create_session(None, None).unwrap();
+    let mut history = History::default();
+    history.turns.push(Turn { context: String::new(), attachments: vec![], prompt: "Saved before a crash".into(),
+        model: "test".into(), entries: vec![], status: Status::Complete });
+    // The turn is saved, and the process stops before the catalog records it.
+    save_history(&chat.directory, &history);
+    assert_ne!(library.create_session(None, None).unwrap().id, chat.id, "a chat with a turn is not a new one");
+    let reopened = Library::open(temporary.path()).unwrap();
+    assert!(reopened.session(&chat.id).unwrap().last_active.is_some());
+    assert_ne!(reopened.create_session(None, None).unwrap().id, chat.id);
+}
+
+#[test]
+fn a_chat_left_by_an_interrupted_group_deletion_is_listed_again() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let first = library.create_bot("First", "", "", "").unwrap();
+    let second = library.create_bot("Second", "", "", "").unwrap();
+    let members = [first.name, second.name];
+    let group = library.create_group("Team", &members).unwrap();
+    let chat = library.group_chat(&group.id).unwrap();
+    // An earlier version removed the group first and stopped before releasing its chat.
+    atomic_json(&temporary.path().join("groups.json"), &json!({"groups":[]})).unwrap();
+    let reopened = Library::open(temporary.path()).unwrap();
+    let released = reopened.session(&chat.id).unwrap();
+    assert!(released.archived && released.bot.is_none());
+    // A deletion now releases the chat before the group goes.
+    let group = reopened.create_group("Again", &members).unwrap();
+    let chat = reopened.group_chat(&group.id).unwrap();
+    reopened.delete_group(&group.id).unwrap();
+    assert!(reopened.groups().unwrap().is_empty());
+    assert!(reopened.session(&chat.id).unwrap().bot.is_none());
+}

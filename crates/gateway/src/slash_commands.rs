@@ -293,7 +293,8 @@ impl Shared {
             .unwrap_or("");
         let session_id = summary.id;
         let session_key = local_session_key(&self.profile_name, &session_id);
-        let response = handle.request("hermes/command", json!({"name":metadata.name,"arguments":arguments,
+        let chat = lock(&session.config).clone();
+        let response = handle.request_for_chat(chat, "hermes/command", json!({"name":metadata.name,"arguments":arguments,
             "context":{"source":{"platform":"local","chat_id":session_id,"chat_type":"dm","profile_name":self.profile_name},
                 "session_id":session_id,"session_key":session_key,"platform":"local","cwd":cwd}}))
             .await.map_err(|error| RpcError::new(4004, "command_failed", format!("Plugin command failed: {error}")))?;

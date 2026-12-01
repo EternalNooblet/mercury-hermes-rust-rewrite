@@ -943,3 +943,40 @@ async fn an_owner_notification_can_use_a_verified_home_without_starting_a_turn()
     assert!(model.requests().is_empty());
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_animation_and_its_compatibility_document_download_once() {
+    let (_root, model, fixture, gateway) = opening().await;
+    let mut item = message(141, 42, "read this animation");
+    fixture.api.lock().unwrap().files.insert("clip".into(), b"animation data".to_vec());
+    let file = json!({"file_id":"clip","file_name":"clip.mp4","file_size":14});
+    item["message"]["animation"] = file.clone();
+    item["message"]["document"] = file;
+    fixture.queue(vec![item]);
+    fixture.create(&gateway, fixture.settings(false)).await;
+    until(|| !fixture.requests("sendMessage").is_empty()).await;
+    assert_eq!(fixture.requests("getFile").len(), 1);
+    assert_eq!(model.requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_caption_edit_is_refused_without_admitting_another_turn() {
+    let (_root, model, fixture, gateway) = opening().await;
+    let mut original = message(142, 42, "");
+    let raw = original["message"].as_object_mut().unwrap();
+    raw.remove("text");
+    raw.insert("caption".into(), json!("first caption"));
+    raw.insert("document".into(), json!({"file_id":"note","file_name":"note.txt","file_size":4}));
+    fixture.api.lock().unwrap().files.insert("note".into(), b"note".to_vec());
+    fixture.queue(vec![original.clone()]);
+    fixture.create(&gateway, fixture.settings(false)).await;
+    until(|| !fixture.requests("sendMessage").is_empty()).await;
+    original["message"]["caption"] = json!("corrected caption");
+    fixture.queue(vec![json!({"update_id":143,"edited_message":original["message"]})]);
+    status(&gateway, |s| s["input"].as_array().unwrap().iter().any(|r|
+        r["id"] == "telegram-update-0-143" && r["state"] == "refused")).await;
+    assert_eq!(fixture.requests("getFile").len(), 1);
+    assert_eq!(model.requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}

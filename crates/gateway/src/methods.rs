@@ -56,9 +56,20 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
 }
 
 pub(super) async fn model_choices(config: hermes_engine::Config) -> (Vec<String>, Option<String>) {
+    let (models, warning, _) = model_catalog(config).await;
+    (models, warning)
+}
+
+/// The models to offer, a warning when the catalog could not be read, and whether the provider
+/// accepted the credentials: `Some(false)` when it refused them, `None` when it could not tell.
+async fn model_catalog(config: hermes_engine::Config) -> (Vec<String>, Option<String>, Option<bool>) {
     match hermes_engine::models::discover(config.clone()).await {
-        Ok(models) => (models.into_iter().map(|model| model.id).collect(), None),
-        Err(error) => (vec![config.model], Some(format!("{error:#}"))),
+        Ok(models) => (models.into_iter().map(|model| model.id).collect(), None, Some(true)),
+        Err(error) => {
+            let message = format!("{error:#}");
+            let refused = ["HTTP 401", "HTTP 403"].iter().any(|status| message.contains(status));
+            (vec![config.model], Some(message), refused.then_some(false))
+        }
     }
 }
 
@@ -117,7 +128,8 @@ impl Shared {
             "session.compress" => self.compress_session(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
                 let session = self.resolve(params).await?;
-                let model = lock(&session.config).model.clone();
+                let config = lock(&session.config).clone();
+                let model = &config.model;
                 let history = lock(&session.view).history.clone();
                 let summarized = history.active_summary().map_or(0, |summary| summary.through);
                 let summary = history.active_summary().map_or(0, |summary| tokens(summary.text.len()));
@@ -133,10 +145,13 @@ impl Shared {
                 }
                 let definitions = tokens(serde_json::to_string(&tools::tool_specs()).unwrap_or_default().len());
                 let used = messages + results + summary + definitions;
-                let window = hermes_engine::context_window(&model);
+                let window = hermes_engine::endpoint_window(&config);
                 let percent = used * 100 / window.max(1);
                 if method == "session.usage" {
-                    return Ok(json!({"model":model,"calls":history.turns.len(),"compressions":usize::from(summarized > 0),
+                    // Each model response is saved as an assistant entry; a summary counts its compressions.
+                    let calls = history.turns.iter().flat_map(|turn| &turn.entries).filter(|entry| matches!(entry, Entry::Assistant { .. })).count();
+                    let compressions = history.active_summary().map_or(0, |summary| summary.compressions.max(1));
+                    return Ok(json!({"model":model,"calls":calls,"compressions":compressions,
                         "context_used":used,"context_max":window,"context_percent":percent,"context_source":"estimate","context_estimated":true}));
                 }
                 let category = |id: &str, label: &str, color: &str, tokens: usize| json!({"id":id,"label":label,"color":color,"tokens":tokens});
@@ -145,13 +160,14 @@ impl Shared {
                     "context_used":used,"context_max":window,"context_percent":percent,"estimated_total":used,"context_estimated":true,"context_source":"estimate","model":model}))
             }
             "profiles.list" => {
-                let profiles = blocking(move || library.profiles()).await?;
+                let profiles = blocking(move || library.registry()?.profiles()).await?;
                 Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
             }
             "profiles.create" => {
                 let name = required_string(params, "name")?.to_owned();
                 let soul = optional_string(params, "soul")?.map(str::to_owned);
                 let (profile, wrote) = blocking(move || {
+                    let library = library.registry()?;
                     let profile = library.create_profile(&name)?;
                     if let Some(soul) = &soul { library.set_profile_soul(&name, soul)?; }
                     Ok((profile, soul.is_some()))
@@ -161,6 +177,7 @@ impl Shared {
             "profiles.describe" => {
                 let name = optional_string(params, "name")?.unwrap_or(&self.profile_name).to_owned();
                 blocking(move || {
+                    let library = library.registry()?;
                     let home = library.profile_path(&name)?;
                     ensure!(home.is_dir(), "No such profile");
                     let profile = library.profiles()?.into_iter().find(|p| p.name == name);
@@ -186,10 +203,7 @@ impl Shared {
                     .ok_or_else(|| RpcError::invalid("A project folder is required"))?.to_owned();
                 let select = params["use"].as_bool().unwrap_or(false);
                 let created = blocking(move || {
-                    let mut created = library.add_project(Path::new(&path))?;
-                    if let Some(name) = name.filter(|name| !name.trim().is_empty()) { created = library.rename_project(&created.id, &name)?; }
-                    if select { library.select_project(Some(&created.id))?; }
-                    Ok(created)
+                    library.create_project(Path::new(&path), name.as_deref().filter(|name| !name.trim().is_empty()), select)
                 }).await?;
                 Ok(json!({"project":project(&created)}))
             }
@@ -242,8 +256,8 @@ impl Shared {
             }
             "model.options" => {
                 let config = self.provider.clone();
-                let (listed, warning) = model_choices(config.clone()).await;
-                Ok(json!({"providers":[{"slug":"current","name":config.base_url,"total_models":listed.len(),"models":listed,"is_current":true,"api_url":config.base_url,"authenticated":true,"warning":warning}],"model":config.model,"provider":"current"}))
+                let (listed, warning, authenticated) = model_catalog(config.clone()).await;
+                Ok(json!({"providers":[{"slug":"current","name":config.base_url,"total_models":listed.len(),"models":listed,"is_current":true,"api_url":config.base_url,"authenticated":authenticated,"warning":warning}],"model":config.model,"provider":"current"}))
             }
             "setup.status" => {
                 let ready = self.provider.validate().is_ok();
@@ -324,7 +338,8 @@ impl Shared {
                 let mut rows = Vec::new();
                 for session in live {
                     for row in session.processes.list().await.map_err(RpcError::internal)? {
-                        rows.push(json!({"session_id":row["session_id"],"command":row["command"],"status":row["status"],"uptime":row["uptime"].as_u64().unwrap_or(0)}));
+                        // A terminal from an earlier start reports no uptime: null, not "just started".
+                        rows.push(json!({"session_id":row["session_id"],"command":row["command"],"status":row["status"],"uptime":row["uptime"]}));
                     }
                 }
                 Ok(json!({"processes":rows}))
@@ -333,9 +348,18 @@ impl Shared {
                 let days = params["days"].as_u64().unwrap_or(30).clamp(1, 3650);
                 let since = chrono::Utc::now() - chrono::Duration::days(days as i64);
                 blocking(move || {
-                    let recent: Vec<_> = library.sessions(None)?.into_iter().filter(|s| epoch(s.recency()) >= since.timestamp() as f64).collect();
-                    let messages: usize = recent.iter().filter_map(|s| hermes_engine::read_history(&s.directory).ok())
-                        .map(|history| history.turns.iter().map(|turn| 1 + turn.entries.len()).sum::<usize>()).sum();
+                    let since = since.timestamp() as f64;
+                    let recent: Vec<_> = library.sessions(None)?.into_iter().filter(|s| epoch(s.recency()) >= since).collect();
+                    // Only the messages sent in the period count, not every message of a chat that
+                    // was active in it.
+                    let messages: usize = recent.iter().filter_map(|s| {
+                        let (history, authority) = hermes_engine::read_conversation(&s.directory).ok()?;
+                        let sent = turn_times(authority.as_ref());
+                        Some(history.turns.iter().enumerate()
+                            // A turn saved without its time is no older than its chat.
+                            .filter(|(index, _)| sent.get(index).copied().unwrap_or_else(|| epoch(&s.created_at)) >= since)
+                            .map(|(_, turn)| 1 + turn.entries.len()).sum::<usize>())
+                    }).sum();
                     Ok(json!({"days":days,"sessions":recent.len(),"messages":messages}))
                 }).await
             }
@@ -351,7 +375,7 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
-        let changed = hermes_engine::compress_history(&mut history, config, self.library.root()).await.map_err(RpcError::internal)?;
+        let changed = hermes_engine::compress_history_in(&mut history, config, self.library.root(), &session.dir).await.map_err(RpcError::internal)?;
         if changed {
             let mut view = lock(&session.view);
             if view.running || view.history.turns != history.turns {
@@ -378,20 +402,38 @@ impl Shared {
         {
             return Err(RpcError::invalid("Choose a route on this profile's messaging gateway"));
         }
-        let draft = cron::Draft {
+        // A limit that was given but cannot be one is refused, never read as "no limit".
+        let repeat = match &params["repeat"] {
+            Value::Null => None,
+            value => Some(value.as_u64().and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid("repeat must be a whole number of runs up to 4294967295"))?),
+        };
+        let mut draft = cron::Draft {
             deliver: deliver.to_owned(),
             name: name.clone().unwrap_or_default(),
             prompt: optional_string(params, "prompt")?.unwrap_or_default().into(),
             schedule: optional_string(params, "schedule")?.unwrap_or("0 9 * * *").into(),
-            repeat: params["repeat"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            repeat,
             ..Default::default()
         };
+        if let Some(timezone) = optional_string(params, "timezone")? {
+            draft.timezone = timezone.to_owned();
+        }
         let shared = self.clone();
         let result = blocking(move || {
             let find = || -> Result<String> {
                 let wanted = name.as_deref().context("name is required")?;
                 let jobs = store.jobs()?;
-                Ok(jobs.iter().find(|job| job.id == wanted || job.name == wanted).context("No such job")?.id.clone())
+                // An ID names one job. A name shared by several is refused rather than guessed.
+                if let Some(job) = jobs.iter().find(|job| job.id == wanted) {
+                    return Ok(job.id.clone());
+                }
+                let named: Vec<_> = jobs.iter().filter(|job| job.name == wanted).map(|job| job.id.as_str()).collect();
+                match named.as_slice() {
+                    [id] => Ok((*id).to_owned()),
+                    [] => anyhow::bail!("No such job"),
+                    ids => anyhow::bail!("Several jobs are named {wanted}; use one of their IDs: {}", ids.join(", ")),
+                }
             };
             let now = chrono::Utc::now();
             let id = match action.as_str() {
@@ -433,16 +475,29 @@ fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
         "enabled":settings.tool_enabled(names[0]),"tools":names})).collect()
 }
 
+/// When each turn was sent, in seconds, from the gateway state saved with a conversation.
+fn turn_times(authority: Option<&Value>) -> std::collections::HashMap<usize, f64> {
+    authority.and_then(|authority| authority["receipts"].as_array()).into_iter().flatten()
+        .filter_map(|receipt| Some((receipt["turn_index"].as_u64()? as usize, receipt["admitted_ns"].as_i64().filter(|ns| *ns > 0)?)))
+        .map(|(index, ns)| (index, ns as f64 / 1e9)).collect()
+}
+
 fn complete_path(base: &Path, word: &str) -> Vec<Value> {
     let word = word.trim_start_matches('@');
-    let (folder, prefix) = word.rsplit_once('/').map_or(("", word), |(folder, prefix)| (folder, prefix));
+    // "/name" lists the root folder: split at its only slash, the folder would read as empty,
+    // the working folder.
+    let (folder, prefix) = match word.rsplit_once('/') {
+        Some(("", prefix)) => ("/", prefix),
+        Some(pair) => pair,
+        None => ("", word),
+    };
     let mut names: Vec<_> = fs::read_dir(base.join(folder)).into_iter().flatten().flatten()
         .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path().is_dir()))
         .filter(|(name, _)| name.to_lowercase().starts_with(&prefix.to_lowercase()) && (prefix.starts_with('.') || !name.starts_with('.')))
         .collect();
     names.sort();
     names.into_iter().take(50).map(|(name, dir)| {
-        let path = if folder.is_empty() { name.clone() } else { format!("{folder}/{name}") };
+        let path = match folder { "" => name.clone(), "/" => format!("/{name}"), _ => format!("{folder}/{name}") };
         json!({"text":if dir { format!("{path}/") } else { path },"display":name,"kind":if dir {"folder"} else {"file"}})
     }).collect()
 }
@@ -483,9 +538,158 @@ fn battery() -> Option<Value> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn profile_project_and_usage_responses_match_the_stored_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profiles/work");
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(&profile, config)).await.unwrap();
+        let shared = &gateway.shared;
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        assert_eq!(shared.profile_name, "work");
+        assert_eq!(call("profiles.describe",json!({})).await.unwrap()["name"],"work");
+        assert_eq!(call("profiles.list",json!({})).await.unwrap()["profiles"][0]["name"],"default");
+        call("profiles.create",json!({"name":"sibling"})).await.unwrap();
+        assert!(dir.path().join("profiles/sibling").is_dir());
+        assert!(!profile.join("profiles/sibling").exists());
+        let folder = dir.path().join("example");
+        fs::create_dir(&folder).unwrap();
+        assert!(call("projects.create",json!({"primary_path":folder,"name":"x".repeat(201)})).await.is_err());
+        assert!(shared.library.projects().unwrap().is_empty());
+        let mut history = json!({"version":1,"summary":{"text":"prior","through":1,"compressions":3},"turns":[{"prompt":"old","model":"m","entries":[{"role":"assistant","text":"first tool","calls":[{"id":"a","name":"read_file","arguments":"{}"}]},{"role":"tool","id":"a","name":"read_file","result":"sample","approved":true},{"role":"assistant","text":"second round","calls":[]}],"status":{"state":"complete"}},{"prompt":"new","model":"m","entries":[{"role":"assistant","text":"answer","calls":[]}],"status":{"state":"complete"}}]});
+        let stamp=chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        let rec = |i: usize, time: i64| json!({"id":format!("review-{i}"),"text":"msg","attachments":[],"model":"m","options":{},"sequence":i+1,"generation":i+1,"status":"terminal","outcome":"complete","turn_index":i,"admitted_ns":time});
+        let mut auth=serde_json::to_value(Authority::default()).unwrap();
+        auth["receipts"]=json!([rec(0,stamp-40*86400*1000000000),rec(1,stamp)]);
+        history["authority"]=auth;
+        let s = shared.library.create_session(None,Some("Active chat")).unwrap();
+        hermes_engine::restore_conversation(&s.directory,history).unwrap();
+        let metrics=call("insights.get",json!({"days":1})).await.unwrap();
+        assert_eq!(metrics["messages"],2);
+        let usage=call("session.usage",json!({"session_id":s.id})).await.unwrap();
+        assert_eq!(usage["calls"],3);
+        assert_eq!(usage["compressions"],3);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn absolute_completions_ignore_names_in_the_current_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("only-in-review-directory"),"").unwrap();
+        let rows = complete_path(dir.path(),"/only-in-review-directory");
+        assert!(rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn streamed_snapshot_and_replay_cover_every_delta_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let shared = &gateway.shared;
+        let id = shared.library.create_session(None, None).unwrap().id;
+        let session = shared.session(&id).await.unwrap();
+        let client = peer(true);
+        let mut stream = TurnStream {
+            first_tool_feedback: None, unattended: false, approval_context: None, id: "turn".into(),
+            segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
+        };
+        let cancel = CancellationToken::new();
+        let history = |text: &str| serde_json::from_value(json!({"version":1,"turns":[{
+            "prompt":"hello","model":"fixture","entries":[{"role":"assistant","text":text,"calls":[]}],
+            "status":{"state":"running"}}]})).unwrap();
+        shared.handle_event(&session, Event::Snapshot(history("")), &mut stream, &cancel);
+        shared.handle_event(&session, Event::Text("🌱".into()), &mut stream, &cancel);
+        let first = shared.snapshot(&session, &client, false);
+        assert_eq!(first["messages"][1]["text"], "🌱");
+        assert_eq!(first["native_history"]["turns"][0]["entries"][0]["text"], "🌱");
+        shared.handle_event(&session, Event::Snapshot(history("🌱")), &mut stream, &cancel);
+        shared.handle_event(&session, Event::Text(" grows".into()), &mut stream, &cancel);
+        let replay = shared.replay(&json!({"session_id":id,"last_sequence":first["last_sequence"]}), &client).await.unwrap();
+        assert_eq!(replay["count"], 1);
+        let final_snapshot = shared.snapshot(&session, &client, false);
+        assert_eq!(final_snapshot["messages"][1]["text"], "🌱 grows");
+        assert_eq!(final_snapshot["last_sequence"], replay["last_sequence"]);
+        assert_eq!(stream.offset, 8);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_info_and_revision_describe_the_same_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let id = gateway.shared.library.create_session(None, None).unwrap().id;
+        let session = gateway.shared.session(&id).await.unwrap();
+        let revision = lock(&session.view).revision;
+        lock(&session.config).model = revision.to_string();
+        let stop = CancellationToken::new();
+        let writer = std::thread::spawn({
+            let stop = stop.clone();
+            let session = session.clone();
+            move || while !stop.is_cancelled() {
+                let mut config = lock(&session.config);
+                let mut view = lock(&session.view);
+                view.revision += 1;
+                config.model = view.revision.to_string();
+            }
+        });
+        let client = peer(true);
+        let consistent = (0..500).all(|_| {
+            let snapshot = gateway.shared.snapshot(&session, &client, false);
+            snapshot["info"]["model"] == snapshot["revision"].to_string()
+        });
+        stop.cancel();
+        writer.join().unwrap();
+        assert!(consistent, "snapshot returned the model from a different revision");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_options_report_the_catalog_authentication_outcome() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/accepted/models", get(|| async { axum::Json(json!({"data":[{"id":"fixture"}]})) }))
+            .route("/refused/models", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/unavailable/models", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (route, authenticated) in [("accepted", Some(true)), ("refused", Some(false)), ("unavailable", None)] {
+            let config = Config { base_url: format!("http://{address}/{route}"), model: "fixture".into(), api_key: "fixture".into() };
+            let profile = tempfile::tempdir().unwrap();
+            let gateway = Gateway::start(GatewayConfig::new(profile.path(), config)).await.unwrap();
+            let options = gateway.shared.dispatch("model.options", &json!({}), &peer(true)).await.unwrap();
+            assert_eq!(options["providers"][0]["authenticated"], json!(authenticated), "{route}");
+            gateway.shutdown().await.unwrap();
+        }
+        server.abort();
+    }
+
     fn peer(local_native: bool) -> Peer {
         let (tx, _rx) = mpsc::channel(64);
         Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native }
+    }
+
+    #[tokio::test]
+    async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let call = |params: Value| { let shared = gateway.shared.clone(); async move { shared.dispatch("cron.manage", &params, &peer(true)).await } };
+        let error = call(json!({"action":"create","name":"finite","prompt":"sample","repeat":4_294_967_296_u64})).await.unwrap_err();
+        assert!(error.message.contains("repeat"), "{}", error.message);
+        assert!(call(json!({"action":"create","name":"finite","prompt":"sample","repeat":"three"})).await.is_err());
+        assert!(gateway.shared.scheduler.jobs().unwrap().is_empty());
+        call(json!({"action":"create","name":"daily","prompt":"sample","repeat":3,"timezone":"Australia/Sydney"})).await.unwrap();
+        let job = gateway.shared.scheduler.jobs().unwrap().pop().unwrap();
+        assert_eq!((job.timezone(), job.repeat.times), ("Australia/Sydney", Some(3)));
+        assert!(call(json!({"action":"create","name":"bad zone","prompt":"sample","timezone":"Mars/Base"})).await.is_err());
+        call(json!({"action":"create","name":"daily","prompt":"another"})).await.unwrap();
+        let error = call(json!({"action":"pause","name":"daily"})).await.unwrap_err();
+        assert!(error.message.contains("Several jobs"), "{}", error.message);
+        assert!(gateway.shared.scheduler.jobs().unwrap().iter().all(|job| job.enabled), "neither was paused");
+        call(json!({"action":"pause","name":job.id})).await.unwrap();
+        gateway.shutdown().await.unwrap();
     }
 
     #[tokio::test]
