@@ -823,7 +823,8 @@ fn log_page(data: &Value, a: &Manage, limits: OutputLimits) -> Value {
         .collect::<Vec<_>>()
         .join("\n");
     let mut page = json!({"session_id":data["session_id"],"status":data["status"],"exit_code":data["exit_code"],
-        "output":"","offset":offset,"total_lines":lines.len(),"truncated":data["truncated"],"next_byte_offset":output.len()});
+        // Reserve enough room for either the numeric continuation or null at the end.
+        "output":"","offset":offset,"total_lines":lines.len(),"truncated":data["truncated"],"next_byte_offset":output.len().max(1000)});
     let start = output.floor_char_boundary(a.byte_offset.unwrap_or(0).min(output.len()));
     let cut = start + limits.prefix(&output[start..], limits.bytes.saturating_sub(page.to_string().len()));
     page["output"] = json!(&output[start..cut]);
@@ -1057,7 +1058,7 @@ mod tests {
             for action in ["wait","poll","poll","poll"] {
                 let page = call(process,"process_manage",json!({"action":action,"session_id":id,"timeout":5})).await?;
                 let shown: Value = serde_json::from_str(&settings.bound_tool_result(page.to_string()))?;
-                output.push_str(shown["output"].as_str().context("missing visible output")?);
+                output.push_str(shown["output"].as_str().expect("missing visible output"));
             }
             assert_eq!(output,text);
             let mut position = 0;
@@ -1065,13 +1066,35 @@ mod tests {
             loop {
                 let page = call(process,"process_manage",json!({"action":"log","session_id":id,"offset":0,"byte_offset":position})).await?;
                 let shown: Value = serde_json::from_str(&settings.bound_tool_result(page.to_string()))?;
-                log.push_str(shown["output"].as_str().context("missing log output")?);
+                log.push_str(shown["output"].as_str().expect("missing log output"));
                 let Some(next) = shown["next_byte_offset"].as_u64() else { break };
                 assert!(next > position);
                 position = next;
             }
             assert_eq!(log,text);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_log_page_keeps_its_output_when_the_byte_budget_is_exact() -> Result<()> {
+        let settings = ProfileSettings {tool_output_bytes:512, ..Default::default()};
+        let text = format!("{}xxxxx", "\u{1}".repeat(61));
+        let data = json!({"session_id":"proc_fixture","status":"exited","exit_code":0,
+            "output":text,"truncated":false});
+        let (mut position, mut output) = (0, String::new());
+        loop {
+            let Request::Manage(request) = Request::parse("process_manage", json!({"action":"log","session_id":"proc_fixture","byte_offset":position}))?
+                else { unreachable!() };
+            let page = log_page(&data, &request, OutputLimits::from(&settings));
+            let shown: Value = serde_json::from_str(&settings.bound_tool_result(page.to_string()))?;
+            assert_eq!(shown["session_id"], "proc_fixture");
+            output.push_str(shown["output"].as_str().context("Missing visible output")?);
+            let Some(next) = shown["next_byte_offset"].as_u64() else { break };
+            assert!(next > position);
+            position = next;
+        }
+        assert_eq!(output, text);
         Ok(())
     }
 

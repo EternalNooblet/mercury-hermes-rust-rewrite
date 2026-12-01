@@ -419,3 +419,73 @@ pub fn valid_id(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::processes::{Registry, Request};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    #[tokio::test]
+    async fn a_failed_or_cancelled_agent_attachment_stops_its_new_terminal() -> Result<()> {
+        for cancelled in [false, true] {
+            let profile = tempfile::tempdir()?;
+            let mut core = Core::new(profile.path())?;
+            let home = profile.path().join("terminal-host");
+            let binary = home.join("fixture-core");
+            fs::write(&binary, r#"#!/bin/sh
+while IFS= read -r query; do
+    case "$query" in
+        *'"method":"hello"'*)
+            printf '%s\n' '{"id":1,"result":{"generation":1,"version":"0.1.22"}}' ;;
+        *'"method":"terminal.list"'*)
+            printf '%s\n' '{"id":1,"result":{"terminals":[]}}' ;;
+        *'"method":"terminal.run"'*)
+            printf started > launched
+            printf '%s\n' '{"id":1,"result":{}}' ;;
+        *'"method":"terminal.get"'*)
+            if mkdir attaching 2>/dev/null; then
+                if [ -f cancel ]; then IFS= read -r never; fi
+                exit 0
+            fi
+            printf '%s\n' '{"id":1,"result":{"state":"live","pid":42}}' ;;
+        *'"method":"terminal.kill"'*)
+            printf stopped > killed
+            printf '%s\n' '{"id":1,"result":{}}' ;;
+        *) exit 1 ;;
+    esac
+done
+"#)?;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+            core.binary = binary;
+            if cancelled { fs::write(home.join("cancel"), "")?; }
+            let id = core.agent_launch_id("chat", "7:call")?;
+            let mut registry = Registry::new(profile.path(), profile.path())
+                .with_terminals(Some((core.clone(), "chat".into())));
+            let request = Request::parse("terminal", json!({"command":"sleep 30","pty":true,"background":true}))?;
+            let task = tokio::spawn(async move { registry.invoke(request, 7, "call").await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !home.join("attaching").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            assert!(home.join("launched").exists());
+            if cancelled {
+                assert_eq!(core.lookup(&id)?.context("Missing pending launch")?.release_turn, Some(7));
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                assert!(task.await?.is_err());
+            }
+            let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+                while !home.join("killed").exists() || core.lookup(&id)?.is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await;
+            assert!(stopped.is_ok(), "The new terminal survived failed or cancelled attachment");
+            stopped??;
+        }
+        Ok(())
+    }
+}

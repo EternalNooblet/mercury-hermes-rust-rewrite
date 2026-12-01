@@ -317,7 +317,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
                 endpoint(headers, Json(msg)).await
             }
         }).delete(move |headers: HeaderMap| async move {
-            *closed.lock().unwrap() = headers.get("x-session-key").cloned();
+            *closed.lock().unwrap() = Some(headers);
             StatusCode::NO_CONTENT
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -328,7 +328,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         assert_eq!(*seen.lock().unwrap(), vec![json!({"jsonrpc":"2.0","id":"probe","result":{}}),
             json!({"jsonrpc":"2.0","id":42,"error":{"code":-32601,"message":"Method not found"}})]);
         client.close().await;
-        assert_eq!(deleted.lock().unwrap().as_ref().and_then(|value| value.to_str().ok()), Some("fixture"));
+        let headers = deleted.lock().unwrap().clone().unwrap();
+        for (name, value) in [("x-session-key", "fixture"), ("authorization", "Bearer fixture-token"),
+            ("mcp-session-id", "session-a"), ("mcp-protocol-version", VERSION)] {
+            assert_eq!(headers.get(name).unwrap(), value);
+        }
         server.abort();
     }
 
