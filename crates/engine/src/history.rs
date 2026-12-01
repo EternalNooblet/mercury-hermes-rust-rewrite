@@ -54,7 +54,13 @@ pub struct Summary {
     /// How many leading turns `text` covers.
     pub through: usize,
     pub text: String,
+    /// How many times the conversation has been compressed into this summary. Older saves did
+    /// not count, and read as 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compressions: u32,
 }
+
+fn is_zero(count: &u32) -> bool { *count == 0 }
 
 impl Default for History {
     fn default() -> Self { Self { version: 1, turns: Vec::new(), summary: None } }
@@ -482,7 +488,7 @@ mod storage_tests {
     fn a_json_chat_moves_once_with_its_running_turn_and_keeps_its_file() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("sessions/chat");
-        let mut history = History { summary: Some(Summary { through: 1, text: "earlier".into() }), ..Default::default() };
+        let mut history = History { summary: Some(Summary { through: 1, text: "earlier".into(), compressions: 1 }), ..Default::default() };
         history.turns = vec![Turn { status: Status::Complete, ..running("done") }, running("")];
         let authority = json!({"version":1,"receipts":[{"id":"r","n":[1,2]}],"staged":{"x":1}});
         legacy(&dir, &history, Some(authority.clone()), 7);

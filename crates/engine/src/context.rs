@@ -231,6 +231,7 @@ fn fold_through(history: &History, running: usize, keep: usize) -> usize {
 pub(crate) async fn compress(history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool) -> Result<bool> {
     let previous = history.active_summary().cloned();
     let already = previous.as_ref().map_or(0, |summary| summary.through);
+    let compressions = previous.as_ref().map_or(0, |summary| summary.compressions.max(1)) + 1;
     let through = fold_through(history, running, (budget as f64 * KEEP) as usize);
     if through <= already {
         return Ok(false);
@@ -253,7 +254,7 @@ pub(crate) async fn compress(history: &mut History, running: usize, provider: &P
         piece.push('\n');
     }
     text = summarize(provider, &text, &piece, redact).await;
-    history.summary = Some(Summary { through, text });
+    history.summary = Some(Summary { through, text, compressions });
     Ok(true)
 }
 

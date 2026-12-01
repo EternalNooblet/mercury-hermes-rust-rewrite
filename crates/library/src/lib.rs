@@ -412,32 +412,33 @@ impl Library {
     }
 
     pub fn add_project(&self, path: &Path) -> Result<Project> {
+        self.create_project(path, None, false)
+    }
+
+    /// Add a workspace, optionally naming and selecting it, as one change: a name that is refused
+    /// leaves no project behind.
+    pub fn create_project(&self, path: &Path, name: Option<&str>, select: bool) -> Result<Project> {
+        let name = name.map(project_name).transpose()?;
         let path = fs::canonicalize(path).context("Choose an existing workspace folder")?;
         ensure!(path.is_dir(), "The workspace must be an existing folder");
         self.with_catalog(true, |catalog| {
-            if let Some(project) = catalog.projects.iter().find(|project| project.path == path) {
-                return Ok(project.clone());
-            }
-            let project = Project {
-                id: new_id("project"),
-                name: path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                path,
+            let index = match catalog.projects.iter().position(|project| project.path == path) {
+                Some(index) => index,
+                None => {
+                    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+                    catalog.projects.push(Project { id: new_id("project"), name, path });
+                    catalog.projects.len() - 1
+                }
             };
-            catalog.projects.push(project.clone());
+            if let Some(name) = name { catalog.projects[index].name = name.to_owned(); }
+            let project = catalog.projects[index].clone();
+            if select { select_in(catalog, Some(&project.id)); }
             Ok(project)
         })
     }
 
     pub fn rename_project(&self, id: &str, name: &str) -> Result<Project> {
-        let name = name.trim();
-        ensure!(
-            !name.is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control),
-            "Project names must contain 1–200 printable characters"
-        );
+        let name = project_name(name)?;
         self.with_catalog(true, |catalog| {
             let project = catalog.projects.iter_mut().find(|project| project.id == id)
                 .context("Workspace does not exist in this library")?;
@@ -457,14 +458,7 @@ impl Library {
             if let Some(id) = id {
                 ensure_project(catalog, id)?;
             }
-            catalog.selected_project = id.map(str::to_owned);
-            catalog.active_session = catalog
-                .sessions
-                .iter()
-                // Bot chats are not in the session list, so one must not become the open chat.
-                .filter(|session| !session.archived && session.bot.is_none() && session.project_id.as_deref() == id)
-                .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-                .map(|session| session.id.clone());
+            select_in(catalog, id);
             Ok(())
         })
     }
@@ -700,6 +694,27 @@ fn validate_catalog(catalog: &Catalog) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn project_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    ensure!(
+        !name.is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control),
+        "Project names must contain 1–200 printable characters"
+    );
+    Ok(name)
+}
+
+/// Select a project (or none) and open its most recent chat.
+fn select_in(catalog: &mut Catalog, id: Option<&str>) {
+    catalog.selected_project = id.map(str::to_owned);
+    catalog.active_session = catalog
+        .sessions
+        .iter()
+        // Bot chats are not in the session list, so one must not become the open chat.
+        .filter(|session| !session.archived && session.bot.is_none() && session.project_id.as_deref() == id)
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+        .map(|session| session.id.clone());
 }
 
 fn safe_id(id: &str) -> bool {
