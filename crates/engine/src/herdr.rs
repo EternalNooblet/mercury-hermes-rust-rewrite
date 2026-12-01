@@ -45,6 +45,8 @@ pub struct Terminal {
     pub shell: String,
     pub conversation_id: Option<String>,
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release_turn: Option<usize>,
     name: String,
     #[serde(default)]
     closed: bool,
@@ -215,6 +217,7 @@ impl Core {
             name: String::new(),
             conversation_id: None,
             tool_call_id: None,
+            release_turn: None,
             closed: true,
             argv_digest: None,
         };
@@ -243,7 +246,7 @@ impl Core {
             Some(key) => self.shell_launch_id(key),
             None => random_id()?,
         };
-        self.launch(id, cwd, &[shell], None, None, cols, rows).await
+        self.launch(id, cwd, &[shell], None, None, None, cols, rows).await
     }
     pub async fn launch_agent_pty(
         &self,
@@ -252,12 +255,23 @@ impl Core {
         cwd: &Path,
         argv: &[String],
     ) -> Result<String> {
+        self.launch_agent_pty_for_turn(conversation_id, tool_call_id, cwd, argv, None).await
+    }
+
+    pub(crate) fn agent_launch_id(&self, conversation: &str, call: &str) -> Result<String> {
+        let key = serde_json::to_vec(&(&self.session, conversation, call))?;
+        Ok(URL_SAFE_NO_PAD.encode(hash(&key)))
+    }
+
+    pub(crate) async fn launch_agent_pty_for_turn(
+        &self, conversation_id: &str, tool_call_id: &str, cwd: &Path, argv: &[String],
+        release_turn: Option<usize>,
+    ) -> Result<String> {
         ensure!(
             !conversation_id.is_empty() && !tool_call_id.is_empty(),
             "Missing PTY launch owner"
         );
-        let key = serde_json::to_vec(&(&self.session, conversation_id, tool_call_id))?;
-        let id = URL_SAFE_NO_PAD.encode(hash(&key));
+        let id = self.agent_launch_id(conversation_id, tool_call_id)?;
         Ok(self
             .launch(
                 id,
@@ -265,6 +279,7 @@ impl Core {
                 argv,
                 Some(conversation_id),
                 Some(tool_call_id),
+                release_turn,
                 80,
                 24,
             )
@@ -279,6 +294,7 @@ impl Core {
         argv: &[String],
         conversation: Option<&str>,
         call: Option<&str>,
+        release_turn: Option<usize>,
         cols: u16,
         rows: u16,
     ) -> Result<Terminal> {
@@ -315,6 +331,7 @@ impl Core {
             argv_digest: Some(hex(&hash(&serde_json::to_vec(argv)?))),
             conversation_id: conversation.map(str::to_owned),
             tool_call_id: call.map(str::to_owned),
+            release_turn,
         };
         // Verify the runtime before reserving a durable external effect.
         let mut rpc = wire::Connection::open(self, false).await?;

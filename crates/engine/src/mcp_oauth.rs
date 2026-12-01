@@ -131,6 +131,14 @@ fn wait_until(listener: TcpListener, state: &str, deadline: std::time::Instant) 
 /// A usable bearer token for this server, refreshed when close to expiry; None when never signed in.
 pub(crate) async fn token(data: &Path, server: &str) -> Result<Option<String>> {
     let path = token_path(data, server);
+    if !path.exists() { return Ok(None); }
+    // The token is atomically replaced. A stable adjacent file serializes refreshes across processes.
+    let lock_path = path.with_extension("lock");
+    let _refresh = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Ok(file)
+    }).await??;
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
     let mut state: Value = serde_json::from_str(&crate::secret::unseal(text.trim())?)?;
     if state["expires_at"].as_i64().unwrap_or(0) > now() + 60 { return Ok(state["access_token"].as_str().map(str::to_owned)); }
@@ -210,6 +218,33 @@ mod tests {
         assert_eq!(token(data.path(), "srv").await.unwrap().as_deref(), Some("fresh"), "the refresh token was kept and tried again");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
+    #[tokio::test]
+    async fn two_chats_share_a_rotated_refresh_token() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let endpoint = Router::new().route("/token", post({
+            let calls = calls.clone();
+            move || {
+                let issued = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Json(if issued { json!({"access_token":"fresh","refresh_token":"rotated","expires_in":3600}) }
+                         else { json!({"error":"invalid_grant"}) })
+                }
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let data = tempfile::tempdir().unwrap();
+        save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url})).unwrap();
+        let (first, second) = tokio::join!(token(data.path(), "fixture"), token(data.path(), "fixture"));
+        assert_eq!(first.unwrap().as_deref(), Some("fresh"));
+        assert_eq!(second.unwrap().as_deref(), Some("fresh"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
     mod reqwest { pub fn blocking_get(url: &str) -> std::io::Result<()> {
         use std::io::{Read, Write};
         let u = ::reqwest::Url::parse(url).unwrap();

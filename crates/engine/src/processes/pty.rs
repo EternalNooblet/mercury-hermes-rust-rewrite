@@ -12,6 +12,30 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// A new terminal may already be running when attachment fails or its future is cancelled.
+/// Its durable receipt stays available for a later stop if the service cannot be reached.
+pub(super) struct PendingLaunch(Option<(Core, String)>);
+
+impl PendingLaunch {
+    pub fn new(core: &Core, id: String) -> Result<Self> {
+        Ok(Self(core.lookup(&id)?.is_none().then(|| (core.clone(), id))))
+    }
+
+    pub fn attached(&mut self) { self.0 = None; }
+}
+
+impl Drop for PendingLaunch {
+    fn drop(&mut self) {
+        if let Some((core, id)) = self.0.take() {
+            tokio::spawn(async move {
+                if let Ok(Some(terminal)) = core.lookup(&id) {
+                    let _ = core.kill(&terminal).await;
+                }
+            });
+        }
+    }
+}
+
 pub(super) enum Input {
     Pipe(ChildStdin),
     Pty(Arc<AsyncMutex<TerminalInput>>),
@@ -42,6 +66,7 @@ impl Job {
             done,
             log: log.clone(),
             cursor: 0,
+            unread: Default::default(),
             turn: usize::MAX,
             persist_on_release: false,
         };

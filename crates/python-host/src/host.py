@@ -350,11 +350,7 @@ class PluginHost:
                 try:
                     result = call(callback, (), params.get("kwargs", {}))
                     if result is not None:
-                        text = dumps(result)
-                        try:
-                            results.append(json.loads(text))
-                        except ValueError:
-                            results.append(text)
+                        results.append(result)
                 except Exception as exc:
                     if name == "pre_tool_call" or name in _LIFECYCLE_HOOKS:
                         raise

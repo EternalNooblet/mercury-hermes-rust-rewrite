@@ -238,6 +238,18 @@ fn launch_plugin(src: &str, allow_services: bool) -> (tempfile::TempDir, Host) {
 }
 
 #[test]
+fn hook_transformations_preserve_json_text() {
+    let (_dir, mut host) = launch_plugin(r#"
+import json
+def register(ctx):
+    ctx.register_hook("transform_tool_result", lambda **_: json.dumps({"text": "replacement"}))
+"#, false);
+    let reply = host.request("hermes/hook", json!({"name":"transform_tool_result","kwargs":{}}));
+    assert_eq!(reply["result"]["results"], json!([r#"{"text": "replacement"}"#]));
+    host.expect_exit();
+}
+
+#[test]
 fn commands_and_session_memory_share_one_plugin_activation() {
     let (dir, mut host) = launch_plugin(COMMAND_AND_MEMORY, true);
     let info = host.request("hermes/describe", json!({}));
