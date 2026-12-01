@@ -141,18 +141,25 @@ async fn test_remote(url: String, token: String) -> Result<String, String> {
     Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · Hermes {version}") }))
 }
 
+/// The remote probe. The Hermes path is quoted as the tunnel launch quotes it, so the probe tests
+/// the same command: a path with spaces works, and nothing in it runs as another command.
+fn probe_script(hermes_path: &str) -> String {
+    let hermes = if hermes_path.trim().is_empty() { "\"$(command -v hermes || echo $HOME/.local/bin/hermes)\"".to_owned() } else { super::ssh_tunnel::quoted(hermes_path.trim()) };
+    format!("uname -sm; {hermes} --version 2>&1 | head -1")
+}
+
 /// ssh into the host and look for Hermes, like the desktop's SSH probe.
 fn test_ssh(ssh: Ssh) -> Result<String, String> {
     let host = ssh.host.trim();
     if host.is_empty() { return Err("Enter an SSH host before connecting.".into()); }
     if host.starts_with('-') || ssh.user.starts_with('-') { return Err("That host is not valid.".into()); }
     let target = if ssh.user.trim().is_empty() { host.to_owned() } else { format!("{}@{host}", ssh.user.trim()) };
-    let hermes = if ssh.hermes_path.trim().is_empty() { "$(command -v hermes || echo ~/.local/bin/hermes)".to_owned() } else { ssh.hermes_path.trim().replace('\'', "") };
+
     let mut command = std::process::Command::new("ssh");
     command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "StrictHostKeyChecking=accept-new"]);
     if !ssh.port.trim().is_empty() { command.args(["-p", ssh.port.trim()]); }
     if !ssh.key.trim().is_empty() { command.args(["-i", ssh.key.trim()]); }
-    command.arg("--").arg(&target).arg(format!("uname -sm; {hermes} --version 2>&1 | head -1"));
+    command.arg("--").arg(&target).arg(probe_script(&ssh.hermes_path));
     let output = command.output().map_err(|_| "ssh is not available on this computer.".to_owned())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() && stdout.trim().is_empty() {
@@ -516,4 +523,22 @@ fn cloud_agents(state: &State, dark: bool) -> Element<'_, Message> {
         }
     }
     col.into()
+}
+
+#[cfg(all(test, unix))]
+mod probe_tests {
+    #[test]
+    fn the_probe_runs_a_hermes_path_with_spaces_and_runs_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("My Tools");
+        std::fs::create_dir(&folder).unwrap();
+        let hermes = folder.join("hermes; touch pwned");
+        std::fs::write(&hermes, "#!/bin/sh\necho 'Hermes Agent v9'\n").unwrap();
+        std::fs::set_permissions(&hermes, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new("sh").current_dir(dir.path())
+            .arg("-c").arg(super::probe_script(hermes.to_str().unwrap())).output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Hermes Agent v9"), "{output:?}");
+        assert!(!dir.path().join("pwned").exists());
+    }
 }

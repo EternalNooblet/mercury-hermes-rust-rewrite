@@ -32,7 +32,7 @@ impl Drop for Guard {
 }
 
 /// `value` as one POSIX shell word: an apostrophe in a path is kept, not dropped.
-fn quoted(value: &str) -> String {
+pub(super) fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

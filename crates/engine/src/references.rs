@@ -57,7 +57,10 @@ fn resolve(workspace: &Path, target: &str) -> Result<PathBuf, String> {
     let expanded = match target.strip_prefix("~/") { Some(rest) => directories::BaseDirs::new().map(|d| d.home_dir().join(rest)).ok_or("no home directory")?, None => PathBuf::from(target) };
     let path = if expanded.is_absolute() { expanded } else { workspace.join(expanded) };
     let path = path.canonicalize().map_err(|_| "not found".to_owned())?;
+    // Compare canonical forms: on Windows the resolved path is `\\?\C:\…` and a plain home folder
+    // never prefixes it.
     if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
+        let home = home.canonicalize().unwrap_or(home);
         if SENSITIVE.iter().any(|s| path.starts_with(home.join(s))) { return Err("refused: that path holds credentials".into()); }
     }
     Ok(path)
@@ -159,16 +162,44 @@ fn expand_folder(r: &Reference, workspace: &Path) -> Result<String, String> {
     Ok(format!("📁 {} ({} tokens)\n{listing}", r.raw, tokens(&listing)))
 }
 
+/// Git with only the repository's own config, and none of its code-running settings.
+fn git_without_code(workspace: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(workspace).env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=", "-c", "core.pager=cat"]);
+    command
+}
+
+/// `filter.<driver>` for every filter driver the repository configures. Reading config runs nothing.
+fn filter_drivers(workspace: &Path) -> Vec<String> {
+    let Ok(output) = git_without_code(workspace).args(["config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"]).output() else {
+        return Vec::new();
+    };
+    let mut drivers: Vec<String> = String::from_utf8_lossy(&output.stdout).split('\0')
+        .filter_map(|name| name.rsplit_once('.').map(|(driver, _)| driver.to_owned()))
+        .filter(|driver| !driver.is_empty())
+        .collect();
+    drivers.sort();
+    drivers.dedup();
+    drivers
+}
+
 fn expand_git(r: &Reference, workspace: &Path) -> Result<String, String> {
     let args: Vec<String> = match r.kind.as_str() {
         "diff" => vec!["diff".into()],
         "staged" => vec!["diff".into(), "--staged".into()],
         _ => vec!["log".into(), format!("-{}", r.value.parse::<u32>().unwrap_or(1).clamp(1, 10)), "-p".into()],
     };
-    // Repository config must never run code: no hooks, fsmonitor, external diff or textconv.
-    let mut command = Command::new("git");
-    command.current_dir(workspace).env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=", "-c", "core.pager=cat"]).args(&args);
+    // Repository config must never run code: no hooks, fsmonitor, external diff or textconv,
+    // and no clean/process filter, which a working-tree diff would otherwise run.
+    let mut command = git_without_code(workspace);
+    for driver in filter_drivers(workspace) {
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            command.arg("-c").arg(format!("{driver}.{setting}"));
+        }
+    }
+    command.args(&args);
     if args[0] == "diff" || args[0] == "log" { command.args(["--no-ext-diff", "--no-textconv"]); }
     let output = command.output().map_err(|_| "git is not available".to_owned())?;
     if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).trim().chars().take(300).collect()); }
@@ -303,6 +334,27 @@ mod tests {
         assert!(read_line_capped(&mut reader, &mut line, MAX_FILE_BYTES as usize).unwrap());
         assert_eq!(line, b"after\n", "and reading goes on after it");
     }
+    #[test]
+    fn a_diff_reference_runs_no_filter_the_repository_configures() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").current_dir(dir.path()).env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1").args(args).output().unwrap().status.success(), "{args:?}");
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::write(dir.path().join("f.txt"), "one\n").unwrap();
+        std::fs::write(dir.path().join(".gitattributes"), "f.txt filter=x\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "start"]);
+        let marker = dir.path().join("ran");
+        git(&["config", "filter.x.clean", &format!("touch '{}'; cat", marker.display())]);
+        std::fs::write(dir.path().join("f.txt"), "two\n").unwrap();
+        let reference = Reference { raw: "@diff".into(), kind: "diff".into(), value: String::new() };
+        let shown = expand_git(&reference, dir.path()).unwrap();
+        assert!(!marker.exists(), "the repository's clean filter must not run");
+        assert!(shown.contains("+two"), "{shown}");
+    }
+
     #[test]
     fn parses_the_hermes_reference_grammar() {
         let refs = parse("look at @file:src/main.rs:10-20, @folder:docs and @diff; also @git:3 @url:https://example.com/a. not me@file:x");
