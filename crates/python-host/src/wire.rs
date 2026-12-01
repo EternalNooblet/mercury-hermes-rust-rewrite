@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
-    io::{BufRead, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -66,16 +66,15 @@ pub struct Wire {
 
 impl Wire {
     /// Requests, and cancellation callbacks to run outside the read pump.
-    pub fn read_requests(self: &Arc<Self>) -> (Receiver<Request>, Receiver<Cancel>) {
+    pub fn read_requests(self: &Arc<Self>, input: impl Read + Send + 'static) -> (Receiver<Request>, Receiver<Cancel>) {
         let (send, requests) = mpsc::sync_channel(64);
         let (cancel, cancelled) = mpsc::channel();
         let wire = self.clone();
-        std::thread::spawn(move || wire.read(send, cancel));
+        std::thread::spawn(move || wire.read(BufReader::new(input), send, cancel));
         (requests, cancelled)
     }
 
-    fn read(self: &Arc<Self>, requests: SyncSender<Request>, cancelled: mpsc::Sender<Cancel>) {
-        let mut input = std::io::stdin().lock();
+    fn read(self: &Arc<Self>, mut input: impl BufRead, requests: SyncSender<Request>, cancelled: mpsc::Sender<Cancel>) {
         let mut line = Vec::new();
         loop {
             line.clear();

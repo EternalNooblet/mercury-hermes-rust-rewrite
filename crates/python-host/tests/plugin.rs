@@ -370,3 +370,26 @@ def register(ctx):
     let reply = host.request("tools/call", json!({"name": "start_worker", "arguments": {}}));
     assert_eq!(reply["result"]["content"][0]["text"].as_str(), Some(r#"{"exitcode": 3}"#), "{reply}");
 }
+
+#[cfg(windows)]
+#[test]
+fn inspecting_stdin_handle_does_not_deadlock_on_windows() {
+    // Regression test for DLLs (such as numpy's MinGW/OpenBLAS runtime) whose DllMain
+    // calls GetFileType(GetStdHandle(STD_INPUT_HANDLE)) while the MCP read pump is
+    // blocked reading from the inherited stdin pipe.
+    let (_dir, mut host) = launch_plugin(r#"
+import ctypes
+def probe_stdin(args, **_):
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetStdHandle.restype = ctypes.c_void_p
+    kernel32.GetFileType.argtypes = [ctypes.c_void_p]
+    handle = kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+    return {"file_type": int(kernel32.GetFileType(handle))}
+def register(ctx):
+    ctx.register_tool("probe_stdin", "stdin", {"name": "probe_stdin", "description": "", "parameters": {"type": "object"}}, probe_stdin)
+"#, false);
+    host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let reply = host.request("tools/call", json!({"name": "probe_stdin", "arguments": {}}));
+    // FILE_TYPE_CHAR == 2 (NUL device), never FILE_TYPE_PIPE == 3.
+    assert_eq!(reply["result"]["content"][0]["text"].as_str(), Some(r#"{"file_type": 2}"#), "{reply}");
+}

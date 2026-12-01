@@ -157,6 +157,67 @@ fn python_command(args: &[String]) -> Option<(&str, &[String])> {
 }
 
 #[cfg(windows)]
+struct FdReader(libc::c_int);
+
+#[cfg(windows)]
+impl std::io::Read for FdReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = buf.len().min(libc::c_uint::MAX as usize) as libc::c_uint;
+        let n = unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), len) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FdReader {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn SetHandleInformation(object: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn detach_mcp_stdin() -> Result<FdReader, &'static str> {
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    // SAFETY: called while single-threaded, before Python or the MCP read pump starts.
+    // Move the inherited MCP pipe off fd 0 / STD_INPUT_HANDLE and point fd 0 at NUL so
+    // Windows DLLs (e.g. OpenBLAS/MinGW CRT) calling GetFileType(STD_INPUT_HANDLE) cannot
+    // deadlock behind the read pump's pending synchronous ReadFile on the MCP pipe.
+    // Disable inheritance on the duplicate so child processes cannot hold the pipe open.
+    let dup = unsafe { libc::dup(0) };
+    if dup < 0 {
+        return Err("could not duplicate stdin");
+    }
+    let handle = unsafe { libc::get_osfhandle(dup) };
+    if handle == -1
+        || unsafe { SetHandleInformation(handle as *mut std::ffi::c_void, HANDLE_FLAG_INHERIT, 0) }
+            == 0
+    {
+        unsafe {
+            libc::close(dup);
+        }
+        return Err("could not disable handle inheritance on stdin");
+    }
+    if let Err(error) = redirect_worker_stdin() {
+        unsafe {
+            libc::close(dup);
+        }
+        return Err(error);
+    }
+    Ok(FdReader(dup))
+}
+
+#[cfg(windows)]
 fn redirect_worker_stdin() -> Result<(), &'static str> {
     // SAFETY: the worker is still single-threaded. Replace CPython's CRT stdin descriptor
     // and close only the temporary descriptor we opened.
@@ -244,6 +305,16 @@ fn call_tool(host: &Py<PyAny>, request: &Value, tool: &wire::ToolCall) -> Result
 }
 
 fn serve(plugin_dir: &Path, packages: Option<PathBuf>) -> i32 {
+    #[cfg(windows)]
+    let mcp_stdin = match detach_mcp_stdin() {
+        Ok(reader) => reader,
+        Err(error) => {
+            eprintln!("Could not detach MCP stdin: {error}");
+            return 1;
+        }
+    };
+    #[cfg(not(windows))]
+    let mcp_stdin = std::io::stdin();
     start();
     let Ok(plugin_dir) = plugin_dir.canonicalize() else {
         eprintln!("No plugin at {}", plugin_dir.display());
@@ -252,7 +323,7 @@ fn serve(plugin_dir: &Path, packages: Option<PathBuf>) -> i32 {
     let name = plugin_dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let home = std::env::var("HERMES_HOME").ok().filter(|value| !value.is_empty());
     let wire = Arc::new(wire::Wire::default());
-    let (incoming, cancelled) = wire.read_requests();
+    let (incoming, cancelled) = wire.read_requests(mcp_stdin);
     let host = Python::attach(|py| -> PyResult<Py<PyAny>> {
         let helper = helper(py)?;
         let compat = if home.is_some() {
