@@ -1073,6 +1073,36 @@ mod tests {
             }
             assert_eq!(log,text);
         }
+
+        let settings = ProfileSettings {tool_output_line_length:32, tool_output_bytes:512, ..Default::default()};
+        let core = crate::herdr::Core::new(workspace.path())?;
+        let id = core.agent_launch_id("chat", "7:call")?;
+        let terminal = serde_json::from_value(json!({"id":id,"cwd":workspace.path(),"shell":"sh","name":"fixture",
+            "conversation_id":"chat","tool_call_id":"7:call"}))?;
+        let (_, done) = watch::channel(Some(Exit {code:Some(0), error:None}));
+        let log = Arc::new(Mutex::new(Log::default()));
+        log.lock().unwrap().push(false, text.as_bytes());
+        let job = Job {id:id.clone(), pid:Some(42), stdin:None, pty:Some((core.clone(), terminal)),
+            stop:CancellationToken::new(), done, log, cursor:0, unread:OutputTail::default(), turn:7, persist_on_release:false};
+        let mut pty = Registry::new(workspace.path(), workspace.path()).with_terminals(Some((core,"chat".into())));
+        pty.configure_output(&settings);
+        pty.jobs.push_back(job);
+        let (mut next_id, mut output) = (id.clone(), String::new());
+        for _ in 0..10 {
+            let page = call(&mut pty,"process_manage",json!({"action":"poll","session_id":next_id})).await?;
+            let encoded = settings.bound_tool_result(page.to_string());
+            assert!(encoded.len() <= settings.tool_output_bytes);
+            let shown: Value = serde_json::from_str(&encoded)?;
+            assert_eq!(shown["session_id"], id);
+            assert_eq!(shown["terminal_id"], id);
+            assert_eq!(shown["exit_code"], 0);
+            next_id = shown["session_id"].as_str().expect("missing continuation ID").to_owned();
+            output.push_str(shown["output"].as_str().expect("missing PTY output"));
+            if shown["more_output"] == false { break; }
+        }
+        assert_eq!(output, text);
+        let oversized = json!({"session_id":id,"terminal_id":id,"output":vec!["x".repeat(32); 30]});
+        assert!(settings.bound_tool_result(oversized.to_string()).len() <= settings.tool_output_bytes);
         Ok(())
     }
 
