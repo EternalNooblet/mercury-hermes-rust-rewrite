@@ -100,7 +100,8 @@ impl Shared {
             selected_group = route.group;
             let is_current = selected.is_empty() || matches!(selected, "current" | "cpa-current")
                 || selected.starts_with("cpa-current-") || selected == provider_label(&entries[0].config);
-            let id = route.endpoint.as_ref().filter(|_| !is_current).map_or("current", |endpoint| endpoint.id.as_str());
+            let id = route.endpoint.as_ref().filter(|_| !is_current)
+                .and_then(|endpoint| endpoint.id.as_deref()).unwrap_or("current");
             entries.retain(|entry| entry.id == id);
         }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(32);

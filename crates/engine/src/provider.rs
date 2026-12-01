@@ -1043,6 +1043,12 @@ impl Provider {
             route.wire = wire;
         }
         self.set_protocol(route.wire.into())?;
+        if let Some(max) = &mut self.options.max_output_tokens
+            && let Some(limit) = route.max_output_tokens.and_then(|limit| u32::try_from(limit).ok())
+            && limit > 0
+        {
+            *max = (*max).min(limit);
+        }
         self.cliproxyapi_route = route;
         Ok(self)
     }
@@ -1265,18 +1271,14 @@ impl Provider {
     fn apply_generation_options(&self, body: &mut Value) -> Result<()> {
         if self.config.kind != ProviderKind::CliProxyApi {
             return match self.protocol {
-                Protocol::Responses => self.options.apply_responses_reasoning(body),
+                Protocol::Responses => self.options.apply_responses(body),
                 _ => self.options.apply(body, self.protocol == Protocol::Anthropic),
             };
         }
         let mut options = self.options.clone();
         let selected = options.reasoning_effort.take();
         match self.protocol {
-            Protocol::Responses => {
-                if let Some(max) = options.max_output_tokens {
-                    body["max_output_tokens"] = json!(max);
-                }
-            }
+            Protocol::Responses => options.apply_responses(body)?,
             Protocol::Anthropic | Protocol::OpenAi => options.apply(body, self.protocol == Protocol::Anthropic)?,
         }
         if self.protocol == Protocol::Anthropic && options.max_output_tokens.is_none()

@@ -2,7 +2,7 @@ use axum::{Json, Router, routing::post};
 use hermes_engine::Config;
 use hermes_gateway::{
     Gateway, GatewayConfig,
-    messaging::test_support::{dispatch, set_telegram_transport},
+    messaging::test_support::{dispatch, set_telegram_transport, transcript},
 };
 use hermes_telegram::{Method, RequestFuture, Token, Transport};
 use serde_json::{Value, json};
@@ -151,6 +151,132 @@ async fn model_options_lists_cliproxyapi_groups() {
         4403
     );
     gateway.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn current_group_sessions_require_reselection_after_billing_key_rotation() {
+    hermes_cliproxyapi_plugin::register();
+    use axum::http::{HeaderMap, header};
+    use hermes_engine::{
+        ProviderKind,
+        cliproxyapi::{BillingGateway, CliproxyApiOptions, GroupOverride},
+    };
+    use hermes_gateway::RunningGateway;
+    use std::time::Duration;
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let billing = calls.clone();
+    let listing = || async { Json(json!({"data":[{"id":"devin/fixture","owned_by":"cognition"}]})) };
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(listing))
+        .route("/billing/v1/models", axum::routing::get(listing))
+        .route("/billing/v1/chat/completions", post(move |headers: HeaderMap| {
+            let route = match headers["authorization"].to_str().unwrap() {
+                "Bearer fixture-group-before" => "original",
+                "Bearer fixture-group-after" => "replacement",
+                _ => panic!("unexpected billing route"),
+            };
+            billing.lock().unwrap().push(route);
+            async {
+                ([(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+            }
+        }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let start = async |group_key: &str| {
+        let mut settings = CliproxyApiOptions::default();
+        settings.billing = Some(BillingGateway {
+            base_url: format!("{base}/billing/v1"),
+            api_key: "fixture-default-billing".into(),
+        });
+        settings.groups.insert("devin".into(), GroupOverride {
+            billing_api_key: group_key.into(), ..Default::default()
+        });
+        let config = Config {
+            base_url: format!("{base}/v1"),
+            model: "devin/fixture".into(),
+            api_key: "fixture-cpa-client".into(),
+            kind: ProviderKind::CliProxyApi,
+            cliproxyapi: Some(Arc::new(settings)),
+        };
+        Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap()
+    };
+    let resume = async |gateway: &RunningGateway, id: &Value| {
+        dispatch(gateway, "session.resume", &json!({"session_id":id}), true).await.unwrap()
+    };
+    let select = async |gateway: &RunningGateway, id: &Value, request_id: &str| {
+        let snapshot = resume(gateway, id).await;
+        dispatch(gateway, "session.mutate", &json!({
+            "session_id":id, "operation":"model", "request_id":request_id,
+            "expected_revision":snapshot["revision"],
+            "expected_generation":snapshot["execution_generation"],
+            "payload":{"provider":"cpa-current-devin","model":"devin/fixture"},
+        }), true).await.unwrap()
+    };
+    let submit = async |gateway: &RunningGateway, id: &Value| {
+        dispatch(gateway, "prompt.submit", &json!({
+            "session_id":id,"text":"Reply with OK",
+        }), true).await
+    };
+    let prompt = async |gateway: &RunningGateway, id: &Value| {
+        let turn = transcript(gateway, id.as_str().unwrap()).await["turns"].as_array().unwrap().len();
+        submit(gateway, id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let history = transcript(gateway, id.as_str().unwrap()).await;
+                let status = &history["turns"][turn]["status"];
+                if matches!(status["state"].as_str(), Some("complete" | "failed" | "interrupted")) {
+                    break status.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("turn did not finish")
+    };
+
+    let original = start("fixture-group-before").await;
+    let created = dispatch(&original, "session.create", &json!({"provider":"cpa-current-devin"}), true)
+        .await.unwrap()["session_id"].clone();
+    let changed = dispatch(&original, "session.create", &json!({}), true)
+        .await.unwrap()["session_id"].clone();
+    select(&original, &changed, "choose-group").await;
+    let legacy = dispatch(&original, "session.create", &json!({
+        "generation_options":{"provider_group":"devin"},
+    }), true).await.unwrap()["session_id"].clone();
+    original.shutdown().await.unwrap();
+
+    // Represent a session saved before current-provider scopes were persisted.
+    let legacy_file = dir.path().join("sessions").join(legacy.as_str().unwrap()).join("gateway.json");
+    let mut legacy_settings: Value = serde_json::from_slice(&std::fs::read(&legacy_file).unwrap()).unwrap();
+    assert!(legacy_settings.as_object_mut().unwrap().remove("model_endpoint").is_some());
+    std::fs::write(&legacy_file, serde_json::to_vec(&legacy_settings).unwrap()).unwrap();
+
+    let original = start("fixture-group-before").await;
+    for id in [&created, &changed] {
+        let reopened = resume(&original, id).await;
+        assert_eq!(reopened["info"]["provider"], "cpa-current-devin");
+        assert!(reopened["info"]["credential_warning"].is_null());
+        assert_eq!(prompt(&original, id).await["state"], "complete");
+    }
+    assert_eq!(*calls.lock().unwrap(), ["original", "original"]);
+    original.shutdown().await.unwrap();
+
+    let replacement = start("fixture-group-after").await;
+    for id in [&created, &changed, &legacy] {
+        let reopened = resume(&replacement, id).await;
+        assert_eq!(reopened["info"]["provider"], "cpa-current-devin");
+        assert_eq!(reopened["info"]["credential_warning"], "The selected provider changed. Select it again.");
+        assert_eq!(submit(&replacement, id).await.unwrap_err(), 4001);
+    }
+    assert_eq!(*calls.lock().unwrap(), ["original", "original"]);
+    select(&replacement, &created, "reselect-group").await;
+    resume(&replacement, &created).await;
+    assert_eq!(prompt(&replacement, &created).await["state"], "complete");
+    assert_eq!(*calls.lock().unwrap(), ["original", "original", "replacement"]);
+    replacement.shutdown().await.unwrap();
     server.abort();
 }
 

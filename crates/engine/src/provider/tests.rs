@@ -969,15 +969,19 @@ fn an_empty_final_output_keeps_the_streamed_items() {
 }
 
 #[tokio::test]
-async fn ordinary_responses_chat_shows_item_only_text() {
-    let router = Router::new().route("/responses", post(|| async {
+async fn ordinary_responses_chat_applies_the_output_cap_and_shows_item_only_text() {
+    let router = Router::new().route("/responses", post(|Json(body): Json<Value>| async move {
+        assert_eq!(body["max_output_tokens"], 24);
         sse(concat!(
             r#"data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"done"}]}}"#, "\n\n",
             r#"data: {"type":"response.completed","response":{"output":[]}}"#, "\n\n",
         ))
     }));
     let (base, server) = serve(router).await;
-    let mut provider = Provider::new(config(&base)).unwrap();
+    let mut provider = Provider::new_with_options(config(&base), crate::models::GenerationOptions {
+        max_output_tokens: Some(24),
+        ..Default::default()
+    }).unwrap();
     provider.protocol = Protocol::Responses;
     provider.endpoint = format!("{base}/responses").parse().unwrap();
     let mut text = String::new();

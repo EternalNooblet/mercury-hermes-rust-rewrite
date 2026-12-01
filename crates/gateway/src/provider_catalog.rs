@@ -1,15 +1,19 @@
 //! Scoped endpoint choices used by the native model picker and session authority.
 use super::{Config, RpcError, Shared, provider_label};
 use anyhow::{Context, Result, ensure};
-use hermes_engine::{CLIPROXYAPI, ProviderKind, cliproxyapi::{CliproxyApiOptions, ImportedProfile}, credentials::EndpointStore, models};
+use hermes_engine::{ProviderKind, cliproxyapi::{CliproxyApiOptions, ImportedProfile}, credentials::EndpointStore, models};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Read, path::Path, sync::Arc};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ModelEndpoint {
-    pub id: String,
+    /// An absent ID binds the selection to the gateway's configured provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     scope: [u8; 32],
 }
+
+pub(super) const PROVIDER_CHANGED: &str = "The selected provider changed. Select it again.";
 
 fn scope(config: &Config) -> Option<[u8; 32]> {
     let root = models::cliproxyapi_endpoint_key(config)?;
@@ -21,18 +25,32 @@ fn scope(config: &Config) -> Option<[u8; 32]> {
 }
 
 impl ModelEndpoint {
-    pub(super) fn new(id: String, config: &Config) -> Result<Self> {
+    pub(super) fn new(id: Option<String>, config: &Config) -> Result<Self> {
         let scope = scope(config).context("Invalid CLIProxyAPI endpoint")?;
         Ok(Self { id, scope })
     }
 
-    pub(super) fn load(&self, home: &Path) -> Result<Config> {
-        let config = EndpointStore::open(&home.join("providers"))?.config(&self.id)?;
-        ensure!(
-            scope(&config) == Some(self.scope),
-            "The selected provider changed. Select it again."
-        );
+    pub(super) fn load(&self, home: &Path, current: &Config) -> Result<Config> {
+        let config = match &self.id {
+            Some(id) => EndpointStore::open(&home.join("providers"))?.config(id)?,
+            None => current.clone(),
+        };
+        ensure!(scope(&config) == Some(self.scope), "{PROVIDER_CHANGED}");
         Ok(config)
+    }
+}
+
+pub(super) fn changed_provider(model: String) -> Config {
+    let mut settings = CliproxyApiOptions::default();
+    settings.imported = Some(ImportedProfile {
+        error: Some(PROVIDER_CHANGED.into()),
+        ..Default::default()
+    });
+    Config {
+        kind: ProviderKind::CliProxyApi,
+        model,
+        cliproxyapi: Some(Arc::new(settings)),
+        ..Default::default()
     }
 }
 
@@ -82,7 +100,7 @@ impl Shared {
             .and_then(|file| serde_json::from_reader(file.take(4096)).ok());
         if let Some(saved) = saved {
             let config = match &saved.endpoint {
-                Some(endpoint) => endpoint.load(self.library.root()).ok(),
+                Some(endpoint) => endpoint.load(self.library.root(), &self.provider).ok(),
                 None => Some(self.provider.clone()),
             };
             if let Some(mut config) = config
@@ -95,21 +113,10 @@ impl Shared {
                     config,
                 };
             }
-            let mut settings = CliproxyApiOptions::default();
-            settings.imported = Some(ImportedProfile {
-                error: Some("The selected CLIProxyAPI provider changed. Select it again.".into()),
-                ..Default::default()
-            });
             return Selection {
                 endpoint: saved.endpoint,
                 group: saved.group,
-                config: Config {
-                    kind: ProviderKind::CliProxyApi,
-                    base_url: CLIPROXYAPI.into(),
-                    model: saved.model,
-                    cliproxyapi: Some(Arc::new(settings)),
-                    ..Default::default()
-                },
+                config: changed_provider(saved.model),
             };
         }
         let mut route = Selection {
@@ -123,7 +130,7 @@ impl Shared {
                 .find(|entry| entry.preferred && scope(&entry.config) == scope(&route.config))
         {
             route.group = entry.default_group;
-            route.endpoint = ModelEndpoint::new(entry.id, &route.config).ok();
+            route.endpoint = ModelEndpoint::new(Some(entry.id), &route.config).ok();
         }
         route
     }
@@ -183,7 +190,7 @@ impl Shared {
             ));
         }
         Ok(Selection {
-            endpoint: Some(ModelEndpoint::new(id, &config).map_err(RpcError::internal)?),
+            endpoint: Some(ModelEndpoint::new(Some(id), &config).map_err(RpcError::internal)?),
             group,
             config,
         })

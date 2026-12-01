@@ -1,6 +1,6 @@
 use axum::{Json, Router, extract::State, response::{Sse, sse::Event as SseEvent}, routing::post};
 use futures_util::stream;
-use hermes_engine::{CancellationToken, Config, Entry, Session, Status};
+use hermes_engine::{CancellationToken, Config, Entry, Session, Status, models::GenerationOptions};
 use serde_json::{Value, json};
 use std::{convert::Infallible, sync::{Arc, Mutex}};
 use tempfile::tempdir;
@@ -57,7 +57,8 @@ async fn provider_fallbacks_reach_messaging_and_scheduled_turns() {
         let controls = TurnControls { model_route_pinned: origin == "pinned", ..Default::default() };
         let mut config = primary.clone();
         config.api_key = format!("fixture-primary-{index}");
-        session.run_controlled_turn(config, Default::default(), format!("Prompt for {origin}"), vec![], events.clone(), CancellationToken::new(), controls).await.unwrap();
+        let options = GenerationOptions { max_output_tokens: Some(24), ..Default::default() };
+        session.run_controlled_turn(config, options, format!("Prompt for {origin}"), vec![], events.clone(), CancellationToken::new(), controls).await.unwrap();
         let turn = session.history().turns.last().unwrap();
         if origin == "pinned" {
             assert!(matches!(&turn.status, Status::Failed(_)), "{:?}", turn.status);
@@ -70,6 +71,7 @@ async fn provider_fallbacks_reach_messaging_and_scheduled_turns() {
     let backups = backup_calls.lock().unwrap();
     assert_eq!(backups.len(), 3);
     assert!(backups.iter().all(|request| request["model"] == "backup"));
+    assert!(backups.iter().all(|request| request["max_tokens"] == 24));
     for server in servers { server.abort(); }
 }
 
@@ -113,7 +115,7 @@ async fn provider_fallback_keeps_completed_tools_and_restores_primary_next_turn(
 
     let fallback_requests = Requests::default();
     let backup = Router::new()
-        .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"devin/backup","owned_by":"cognition"}]})) }))
+        .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"devin/backup","owned_by":"cognition","max_output_tokens":12}]})) }))
         .route("/v1/chat/completions", post(|State(seen): State<Requests>, headers: HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer fallback-test-backup-key");
             seen.lock().unwrap().push(body);
@@ -138,8 +140,9 @@ async fn provider_fallback_keeps_completed_tools_and_restores_primary_next_turn(
     let primary = Config { base_url: primary_url, model: "primary".into(), api_key: "fallback-test-primary-key".into(), ..Default::default() };
     let mut session = Session::open_for_profile(chat.path(), Some(workspace.path()), profile.path()).unwrap();
     let (events, _rx) = async_channel::unbounded();
-    session.turn(primary.clone(), "Use the clock. Fixture text contains fallback-test-primary-key.".into(),
-        events.clone(), CancellationToken::new()).await.unwrap();
+    let options = GenerationOptions { max_output_tokens: Some(24), ..Default::default() };
+    session.turn_with_options(primary.clone(), options, "Use the clock. Fixture text contains fallback-test-primary-key.".into(),
+        vec![], events.clone(), CancellationToken::new()).await.unwrap();
     let turn = &session.history().turns[0];
     assert_eq!(turn.status, Status::Complete);
     assert_eq!(turn.model, "devin/backup");
@@ -149,6 +152,7 @@ async fn provider_fallback_keeps_completed_tools_and_restores_primary_next_turn(
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request["model"], "devin/backup");
+        assert_eq!(request["max_tokens"], 12);
         assert!(!request.to_string().contains("fallback-test-primary-key"));
         assert!(request["messages"].as_array().unwrap().iter().any(|message|
             message["role"] == "tool" && message["tool_call_id"] == "clock-1"));
@@ -164,7 +168,9 @@ async fn provider_fallback_keeps_completed_tools_and_restores_primary_next_turn(
     assert_eq!(session.history().turns[3].model, "devin/backup");
     assert_eq!(session.history().turns[4].model, "devin/backup");
     assert_eq!(session.history().turns[4].status, Status::Complete);
-    assert_eq!(primary_requests.lock().unwrap().len(), 5);
+    let requests = primary_requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[..2].iter().all(|request| request["max_tokens"] == 24));
     assert_eq!(fallback_requests.lock().unwrap().len(), 3);
     primary_server.abort();
     backup_server.abort();

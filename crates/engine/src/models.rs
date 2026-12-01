@@ -224,8 +224,11 @@ impl GenerationOptions {
         Ok(())
     }
 
-    pub(crate) fn apply_responses_reasoning(&self, body: &mut Value) -> Result<()> {
+    pub(crate) fn apply_responses(&self, body: &mut Value) -> Result<()> {
         self.validate()?;
+        if let Some(value) = self.max_output_tokens {
+            body["max_output_tokens"] = json!(value);
+        }
         if let Some(effort) = &self.reasoning_effort {
             let effort = if effort == "ultra" { "max" } else { effort };
             body["reasoning"] = json!({"effort": effort});

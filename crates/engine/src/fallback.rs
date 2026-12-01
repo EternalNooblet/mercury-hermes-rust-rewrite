@@ -186,6 +186,7 @@ impl Chain {
             }
             let options = GenerationOptions {
                 provider_group: group,
+                max_output_tokens: self.options.max_output_tokens,
                 reasoning_effort: proxy
                     .then(|| self.options.reasoning_effort.clone())
                     .flatten(),

@@ -174,16 +174,15 @@ fn valid_word(word: &str) -> bool {
         && !word.starts_with('-')
 }
 
-async fn listing(config: &Config, refresh: bool) -> (Vec<Model>, bool) {
+async fn listing(config: &Config, refresh: bool) -> (Option<Vec<Model>>, bool) {
     match models::list_catalog(config.clone(), refresh).await {
-        Ok(models) => (models, false),
+        Ok(models) => (Some(models), false),
         Err(_) => {
             let config = config.clone();
             let models = tokio::task::spawn_blocking(move || models::cached_catalog(&config))
                 .await
                 .ok()
-                .flatten()
-                .unwrap_or_default();
+                .flatten();
             (models, true)
         }
     }
@@ -243,7 +242,9 @@ async fn open_menu(root: &Path, current: Config, args: &str) -> Result<Menu> {
         ));
     };
     let group = group.filter(|group| *group != "--groups");
-    let (mut catalog, stale) = listing(&endpoint.config, refresh).await;
+    let (catalog, stale) = listing(&endpoint.config, refresh).await;
+    let has_catalog = catalog.is_some();
+    let mut catalog = catalog.unwrap_or_default();
     catalog
         .retain(|model| valid_word(&model.id) && !endpoint.config.contains_credential(&model.id));
     let mut groups = BTreeMap::new();
@@ -287,7 +288,7 @@ async fn open_menu(root: &Path, current: Config, args: &str) -> Result<Menu> {
         })
     };
     let default = group.is_none()
-        && catalog.is_empty()
+        && !has_catalog
         && valid_word(&endpoint.config.model)
         && !endpoint.config.contains_credential(&endpoint.config.model);
     if let Some(selected) = select {
@@ -378,7 +379,8 @@ pub(super) async fn apply(
                     (Some(route), Some(model), 3) => {
                         let name = route.endpoint.as_ref()
                             .filter(|endpoint| current.endpoint.as_ref() != Some(endpoint))
-                            .map_or("current", |endpoint| endpoint.id.as_str());
+                            .and_then(|endpoint| endpoint.id.as_deref())
+                            .unwrap_or("current");
                         format!("use {name} {} {model}", route.group.as_deref().unwrap_or("-"))
                     }
                     _ => "--invalid-provider".into(),
@@ -394,7 +396,7 @@ pub(super) async fn apply(
         None => Menu::text("Model selection requires a channel operator."),
     };
     if let Some(selection) = &mut menu.selected && selection.endpoint.is_none() {
-        selection.endpoint = current.endpoint.as_ref().map(|endpoint| endpoint.id.clone());
+        selection.endpoint = current.endpoint.as_ref().and_then(|endpoint| endpoint.id.clone());
     }
     if global && words.is_empty() {
         menu = Menu::text("Supply a model with /model <model ID> --global.");
@@ -419,7 +421,7 @@ pub(super) async fn apply(
                         let saved = chosen.and_then(|mut config| {
                             config.model.clone_from(&selection.model);
                             let endpoint = selection.endpoint.as_ref().map(|id| {
-                                crate::provider_catalog::ModelEndpoint::new(id.clone(), &config)
+                                crate::provider_catalog::ModelEndpoint::new(Some(id.clone()), &config)
                             }).transpose()?;
                             owner.save_profile_model(crate::provider_catalog::Selection {
                                 endpoint, group: selection.group.clone(), config,

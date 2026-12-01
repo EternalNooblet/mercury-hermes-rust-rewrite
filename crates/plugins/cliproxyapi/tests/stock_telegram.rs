@@ -32,6 +32,76 @@ async fn telegram_cpa_replies_to_the_operator_without_a_model_turn() {
 }
 
 #[tokio::test]
+async fn telegram_model_picker_keeps_an_authoritative_empty_catalog() {
+    hermes_cliproxyapi_plugin::register();
+    use axum::response::IntoResponse;
+    use hermes_engine::{Config, ProviderKind};
+    use hermes_gateway_core::{Gateway, GatewayConfig, messaging::test_support::dispatch};
+
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let listing = Arc::new(Mutex::new(None::<Value>));
+    let catalog = listing.clone();
+    let router = Router::new().route("/v1/models", get(move || {
+        let response = catalog.lock().unwrap().clone();
+        async move {
+            match response {
+                Some(body) => Json(body).into_response(),
+                None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            }
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut config = GatewayConfig::new(root.path(), Config {
+        base_url,
+        model: "devin/retired".into(),
+        api_key: format!("fixture-{}", root.path().file_name().unwrap().to_string_lossy()),
+        kind: ProviderKind::CliProxyApi,
+        ..Default::default()
+    });
+    config.stock_adapters.push(STOCK_ADAPTER);
+    let gateway = Gateway::start(config).await.unwrap();
+    let mut settings = fixture.settings(true);
+    settings["access"]["operators"] = json!(["42"]);
+    fixture.create(&gateway, settings).await;
+
+    let ask = async |update, text: &str| {
+        let index = fixture.requests("sendMessage").len();
+        assert_eq!(fixture.receive(&gateway, &message(update, 42, text), true).await, StatusCode::NO_CONTENT);
+        until(|| fixture.requests("sendMessage").len() > index).await;
+        fixture.requests("sendMessage")[index].clone()
+    };
+    let unavailable = ask(100, "/model show current - --refresh").await;
+    assert!(unavailable["reply_markup"].to_string().contains("devin/retired"));
+    *listing.lock().unwrap() = Some(json!({"data":[{"id":"devin/retired","owned_by":"cognition"}]}));
+    let populated = ask(101, "/model show current - --refresh").await;
+    assert!(populated["reply_markup"].to_string().contains("devin/retired"));
+
+    *listing.lock().unwrap() = Some(json!({"data":[]}));
+    let empty = ask(102, "/model show current - --refresh").await;
+    assert!(empty["text"].as_str().unwrap().contains("No matching models."));
+    assert!(!empty["reply_markup"].to_string().contains("devin/retired"));
+    let options = dispatch(&gateway, "model.options", &json!({}), true).await.unwrap();
+    assert_eq!(options["providers"][0]["models"], json!([]));
+    let rejected = ask(103, "/model devin/retired").await;
+    assert!(rejected["text"].as_str().unwrap().contains("This model is unavailable"));
+
+    *listing.lock().unwrap() = None;
+    let cached = ask(104, "/model show current - --refresh").await;
+    let text = cached["text"].as_str().unwrap();
+    assert!(text.contains("Could not refresh the catalog"));
+    assert!(text.contains("No matching models."));
+    assert!(!cached["reply_markup"].to_string().contains("devin/retired"));
+    let rejected = ask(105, "/model devin/retired").await;
+    assert!(rejected["text"].as_str().unwrap().contains("This model is unavailable"));
+
+    gateway.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn telegram_model_refresh_and_picker_route_to_a_named_cpa_group() {
     hermes_cliproxyapi_plugin::register();
     use axum::http::{HeaderMap, header};

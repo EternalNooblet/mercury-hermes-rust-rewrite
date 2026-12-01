@@ -836,15 +836,15 @@ impl Shared {
             RpcError::internal(error)
         })?;
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
+        let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
-            Some(selection) => selection.load(self.library.root()).unwrap_or_else(|_| Config {
-                kind: hermes_engine::ProviderKind::CliProxyApi, ..Default::default()
-            }),
+            Some(selection) => selection.load(self.library.root(), &self.provider)
+                .unwrap_or_else(|_| changed()),
+            // Older grouped choices have no proof of their original billing scope.
+            None if settings.generation_options.provider_group.is_some() => changed(),
             None => {
                 let route = self.profile_model();
-                if settings.generation_options.provider_group.is_none() {
-                    settings.generation_options.provider_group = route.group;
-                }
+                settings.generation_options.provider_group = route.group;
                 route.config
             }
         };
@@ -984,23 +984,29 @@ impl Shared {
     }
 
     fn session_info(&self, summary: &SessionSummary, settings: &Settings, config: &Config, view: &View) -> Value {
+        let endpoint = settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref());
+        let group = settings.generation_options.provider_group.as_deref();
+        let provider = match (endpoint, group) {
+            (Some(id), Some(group)) => format!("{id}-{group}"),
+            (Some(id), None) => id.to_owned(),
+            (None, Some(group)) if config.kind == hermes_engine::ProviderKind::CliProxyApi => {
+                format!("cpa-current-{group}")
+            }
+            _ => provider_label(config).to_owned(),
+        };
+        let provider_changed = config.cliproxyapi.as_ref()
+            .and_then(|options| options.imported.as_ref())
+            .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
-            "model":config.model,"provider":settings.model_endpoint.as_ref().map_or_else(
-                || settings.generation_options.provider_group.as_ref()
-                    .filter(|_| config.kind == hermes_engine::ProviderKind::CliProxyApi)
-                    .map_or_else(|| provider_label(config).to_owned(), |group| format!("cpa-current-{group}")),
-                |endpoint| settings.generation_options.provider_group.as_ref().map_or_else(
-                    || endpoint.id.clone(), |group| format!("{}-{group}", endpoint.id),
-                ),
-            ),"profile_id":self.profile_id,"profile_name":self.profile_name,
+            "model":config.model,"provider":provider,"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
             "approval_mode":"manual","yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
             "terminal_backend":"rust","replay_epoch":self.epoch,"last_sequence":view.sequence,
-            "credential_warning": if settings.model_endpoint.is_some() && config.base_url.is_empty() {
-                Some("The selected provider changed. Select it again.")
+            "credential_warning": if provider_changed {
+                Some(provider_catalog::PROVIDER_CHANGED)
             } else if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") {
                 Some("Set HERMES_RUST_API_KEY or OPENROUTER_API_KEY before starting the gateway")
             } else { None }
@@ -1478,9 +1484,8 @@ impl Shared {
                 "Service tier selection is not implemented by this provider runtime",
             ));
         }
-        let provider = self.select_model_provider(
-            optional_string(params, "provider")?.unwrap_or_default(), peer.local_native,
-        )?;
+        let provider_name = optional_string(params, "provider")?.unwrap_or_default();
+        let mut provider = self.select_model_provider(provider_name, peer.local_native)?;
         let title = optional_string(params, "title")?
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("New conversation");
@@ -1544,6 +1549,11 @@ impl Shared {
             }
             config.validate_model_route(options.provider_group.as_deref())
                 .map_err(|error| RpcError::invalid(error.to_string()))?;
+            if provider.endpoint.is_none() && (!provider_name.is_empty() || options.provider_group.is_some()) {
+                provider.endpoint = Some(provider_catalog::ModelEndpoint::new(None, &config).map_err(RpcError::internal)?);
+            }
+        } else if options.provider_group.is_some() {
+            return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
         }
         let mut creation = json!({"title":title,"model":model,"cwd":cwd,"source":source});
         if let Some(endpoint) = &provider.endpoint { creation["provider"] = json!(endpoint); }
@@ -2080,20 +2090,17 @@ impl Shared {
                     &view,
                 ));
             }
-            let selected = optional_string(payload, "provider")?.map(|provider| {
+            let provider_name = optional_string(payload, "provider")?;
+            let selected = provider_name.map(|provider| {
                 self.select_model_provider(provider, peer.local_native)
             }).transpose()?;
-            let endpoint_changed = selected.as_ref().is_some_and(|route| route.endpoint != settings.model_endpoint);
-            if endpoint_changed && view.authority.receipts.iter().any(|receipt| receipt.status != "terminal") {
-                return Err(RpcError::fenced("session_busy", "Settle queued turns before changing providers", &view));
-            }
             reject_options(payload, &["reasoning", "confirm"])?;
             let model = required_string(payload, "model")?;
             if model.trim().is_empty() || model.len() > 256 {
                 return Err(RpcError::invalid("model must contain 1-256 bytes"));
             }
             let mut saved = settings.clone();
-            if config.model != model || endpoint_changed {
+            if config.model != model {
                 saved.generation_options.provider_group = None;
             }
             if let Some(route) = &selected {
@@ -2109,11 +2116,24 @@ impl Shared {
                 saved.generation_options.provider_group = Some(group.clone());
             }
             let target = selected.as_ref().map_or(&*config, |route| &route.config);
+            let group = saved.generation_options.provider_group.as_deref();
             if target.kind == hermes_engine::ProviderKind::CliProxyApi {
                 let mut target = target.clone();
                 target.model = model.into();
-                target.validate_model_route(saved.generation_options.provider_group.as_deref())
+                target.validate_model_route(group)
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
+                if saved.model_endpoint.is_none()
+                    && (provider_name.is_some_and(|name| !name.is_empty()) || group.is_some())
+                {
+                    saved.model_endpoint = Some(provider_catalog::ModelEndpoint::new(None, &target).map_err(RpcError::internal)?);
+                }
+            } else if group.is_some() {
+                return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
+            }
+            if saved.model_endpoint != settings.model_endpoint
+                && view.authority.receipts.iter().any(|receipt| receipt.status != "terminal")
+            {
+                return Err(RpcError::fenced("session_busy", "Settle queued turns before changing providers", &view));
             }
             saved.metadata_revision += 1;
             saved.save(&session.dir).map_err(RpcError::internal)?;
@@ -2127,8 +2147,13 @@ impl Shared {
             }
             let mut saved = settings.clone();
             saved.metadata_revision += 1;
+            if saved.model_endpoint.is_none() && saved.generation_options.provider_group.is_some() {
+                // An unbound chat can inherit a group on reopen. Keep its stored choice on rename.
+                saved.generation_options.provider_group =
+                    Settings::read(&session.dir).map_err(RpcError::internal)?.generation_options.provider_group;
+            }
             saved.save(&session.dir).map_err(RpcError::internal)?;
-            *settings = saved;
+            settings.metadata_revision = saved.metadata_revision;
             *summary = self
                 .library
                 .rename_session(&id, title)
