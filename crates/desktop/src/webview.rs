@@ -47,7 +47,7 @@ pub(super) fn decide(url: &str, root: &Path) -> Decision {
 pub(super) struct Host {
     pub window: Option<window::Id>,
     /// The file currently loaded, if the webview is up.
-    shown: Option<PathBuf>,
+    shown: Option<(PathBuf, u64)>,
     visible: bool,
     bounds: Option<Rectangle>,
     /// The last http(s) link the guest tried to open, for the header's button.
@@ -83,7 +83,7 @@ impl Operation<Option<Rectangle>> for FindPane {
 impl Host {
     /// Bring the webview in line with what the UI shows. `file` is the HTML
     /// artifact to show (None hides it); `scale` maps Iced units to window points.
-    pub fn sync<M: Send + 'static>(&mut self, file: Option<PathBuf>, background: Color, scale: f32, bounds_message: fn(Option<Rectangle>) -> M) -> Task<M> {
+    pub fn sync<M: Send + 'static>(&mut self, file: Option<PathBuf>, revision: u64, background: Color, scale: f32, bounds_message: fn(Option<Rectangle>) -> M) -> Task<M> {
         #[cfg(debug_assertions)]
         if std::env::var_os("HERMES_RUST_WEBVIEW_TRACE").is_some() { eprintln!("webview sync: window={:?} file={:?} bounds={:?} visible={}", self.window, file, self.bounds, self.visible); }
         let Some(id) = self.window else { return Task::none() };
@@ -94,18 +94,18 @@ impl Host {
                 window::run(id, |_| LIVE.with(|live| { if let Some(live) = live.borrow().as_ref() { let _ = live.webview.set_visible(false); } })).discard()
             }
             Some(file) => {
-                let reload = self.shown.as_ref() != Some(&file);
-                if reload { self.shown = Some(file.clone()); if let Ok(mut offered) = self.offered.lock() { *offered = None; } }
                 let Some(bounds) = self.bounds else {
                     // Measure the pane first; place() runs when the bounds arrive.
                     return widget::operate(FindPane(None)).map(bounds_message);
                 };
                 let offered = self.offered.clone();
-                let first = !self.visible || reload;
+                let document = (file.clone(), revision);
+                let reload = self.shown.as_ref() != Some(&document);
+                if reload { self.shown = Some(document); self.clear_offer(); }
                 self.visible = true;
                 let measure = widget::operate(FindPane(None)).map(bounds_message);
                 let place = window::run(id, move |window| place(window, &file, bounds, background, scale, offered, reload)).discard();
-                if first { Task::batch([place, measure]) } else { place }
+                Task::batch([place, measure])
             }
         }
     }
@@ -160,6 +160,20 @@ fn place(window: &dyn window::Window, file: &Path, bounds: Rectangle, background
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_visible_preview_remeasures_its_bounds_and_tracks_the_opened_revision() {
+        let mut host = Host {window:Some(window::Id::unique()), ..Default::default()};
+        host.measured(Some(Rectangle {x:0.0,y:0.0,width:200.0,height:100.0}));
+        let file = PathBuf::from("report.html");
+        let tick = |_:Option<Rectangle>| ();
+        let _initial = host.sync(Some(file.clone()), 1, Color::WHITE, 1.0, tick);
+        let next = host.sync(Some(file.clone()), 1, Color::WHITE, 1.0, tick);
+        assert_eq!(next.units(), 2, "a visible document is placed and measured");
+        host.offered.lock().unwrap().replace("https://example.test/old".into());
+        let _new = host.sync(Some(file), 2, Color::WHITE, 1.0, tick);
+        assert!(host.offered_link().is_none(), "the refreshed document starts with a fresh guest");
+    }
+
     use super::*;
     #[test]
     fn navigation_policy() {

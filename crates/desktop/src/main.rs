@@ -864,7 +864,8 @@ impl Hermes {
         }
         let background = ui::palette(self.dark).background;
         let scale = self.appearance.preferences.ui_scale as f32 / 100.0;
-        self.webview.sync(file, background, scale, Message::WebviewBounds)
+        let revision = if self.screen == Screen::Artifacts { self.artifacts.preview_generation() } else { 0 };
+        self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
         let edits_settings = matches!(&message,
@@ -1075,7 +1076,6 @@ impl Hermes {
                 self.rename = None; self.attach_menu = false; self.layout_menu = false;
                 if screen == Screen::Webhooks { let _ = webhooks::update(self, webhooks::Action::Refresh); }
                 if screen == Screen::Profiles { let _ = profiles::update(self, profiles::Action::Refresh); }
-                if screen == Screen::Pets { let _ = pets::update(self, pets::Action::Open); }
                 if screen == Screen::Starmap { let _ = starmap::update(self, starmap::Action::Refresh); }
                 if screen == Screen::Files {
                     self.screen = Screen::Chat;
@@ -1098,6 +1098,7 @@ impl Hermes {
                     return Task::none();
                 }
                 self.screen = screen;
+                if screen == Screen::Pets { return pets::update(self, pets::Action::Open); }
                 if screen == Screen::Workspaces { return self.project_discovery.refresh(self.projects.clone(), false).map(Message::ProjectDiscovery); }
                 if screen==Screen::Tools{return capabilities::open(self);}
                 if screen == Screen::Messaging { return self.messaging.load(self.library.clone()).map(Message::Messaging); }

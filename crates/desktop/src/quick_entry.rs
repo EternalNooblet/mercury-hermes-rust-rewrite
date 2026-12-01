@@ -94,8 +94,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let prompt = app.quick_entry.text.trim().to_owned();
             if prompt.is_empty() { return Task::none(); }
             let target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
+            if app.running { return Task::none(); }
             let hide = close(app);
-            if app.running { app.note("Hermes is busy with another reply — try again when it finishes."); return hide; }
             app.screen = super::Screen::Chat;
             Task::batch([hide, app.quick_chat(prompt, target == Target::NewChat)])
         }
@@ -114,4 +114,25 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         row![text(hint).size(11).color(p.muted), Space::new().width(Fill),
             pick_list([Target::NewChat, Target::Current], Some(target), |t| Message::QuickEntry(Action::Target(t))).text_size(12).padding([3, 8])].align_y(Alignment::Center),
     ].spacing(8)).padding(14).width(Fill).height(Fill).style(move |_| ui::panel(p.background, 12.0, Some(p.border))).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_busy_submission_preserves_the_quick_entry_window_and_draft() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.running = true;
+            let window = window::Id::unique();
+            app.quick_entry.window = Some(window);
+            for target in [Target::Current, Target::NewChat] {
+                app.quick_entry.target = Some(target);
+                app.quick_entry.text = "keep this draft".into();
+                let _task = update(&mut app, Action::Submit);
+                assert_eq!(app.quick_entry.window, Some(window));
+                assert_eq!(app.quick_entry.text, "keep this draft");
+            }
+        });
+    }
 }

@@ -2,17 +2,20 @@
 //! date dividers. The newest run of sessions has no divider; older rows are
 //! bucketed Earlier today → Yesterday → Earlier this week → Last week →
 //! Earlier this month → Month → Month Year, with a 4 AM day rollover.
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const TARGET_HEAD_SESSIONS: f64 = 5.0;
 const MIN_RUN_BREAK_MS: i64 = 30 * MINUTE;
 const MAX_RUN_GAP_MS: i64 = 8 * HOUR;
-const DAY_ROLLOVER_HOURS: i64 = 4;
+fn local_day<T: TimeZone>(at: DateTime<T>) -> NaiveDate {
+    let date = at.date_naive();
+    if at.hour() < 4 { date.pred_opt().unwrap_or(date) } else { date }
+}
 
 fn nominal_day(ms: i64) -> NaiveDate {
-    Local.timestamp_millis_opt(ms - DAY_ROLLOVER_HOURS * HOUR).single().map_or_else(|| DateTime::UNIX_EPOCH.date_naive(), |d| d.date_naive())
+    Local.timestamp_millis_opt(ms).single().map_or_else(|| DateTime::UNIX_EPOCH.date_naive(), local_day)
 }
 
 /// `(key, label)` for a timestamp. Monday is the first day of the week.
@@ -87,5 +90,19 @@ mod tests {
         let now = at(2026, 11, 21, 15);
         assert_eq!(bucket(at(2026, 11, 21, 2), now).1, "Yesterday");
         assert_eq!(dividers(&[now, now - MINUTE, now - 2 * MINUTE], now), vec![None, None, None]);
+    }
+}
+
+#[cfg(test)]
+mod rollover_tests {
+    use super::*;
+    #[test]
+    fn the_spring_clock_change_keeps_the_four_am_calendar_boundary() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let after = DateTime::parse_from_rfc3339("2026-03-08T04:30:00-04:00").unwrap();
+            let before = DateTime::parse_from_rfc3339("2026-03-08T03:59:00-04:00").unwrap();
+            assert_eq!(nominal_day(after.timestamp_millis()), after.date_naive());
+            assert_eq!(nominal_day(before.timestamp_millis()), before.date_naive().pred_opt().unwrap());
+        });
     }
 }

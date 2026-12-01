@@ -94,6 +94,15 @@ impl Tab {
                 (r as usize + 1).saturating_sub(n),
             ));
         }
+        let cursor = self.editor.cursor();
+        if cursor.selection.is_some() {
+            let selected = self.editor.selection();
+            let mut updated = text_editor::Content::with_text(&contents);
+            updated.move_to(cursor);
+            // Keep the selected frame if scrolling would replace the text being copied.
+            if updated.selection() == selected { self.editor = updated; }
+            return;
+        }
         self.editor = text_editor::Content::with_text(&contents);
         self.editor.move_to(text_editor::Cursor {
             position: text_editor::Position {
@@ -497,7 +506,9 @@ impl TerminalPane {
             Action::Display(action) => {
                 if let Some(tab) = self.current_mut() {
                     if !matches!(action, text_editor::Action::Edit(_)) {
+                        let selected = tab.editor.cursor().selection.is_some();
                         tab.editor.perform(action);
+                        if selected && tab.editor.cursor().selection.is_none() { tab.refresh(); }
                     }
                 }
             }
@@ -674,6 +685,20 @@ fn terminal_key(key: text_editor::KeyPress) -> Option<text_editor::Binding<Actio
         Key::Named(Named::Home) => b"\x1b[H".to_vec(),
         Key::Named(Named::End) => b"\x1b[F".to_vec(),
         Key::Named(Named::Delete) => b"\x1b[3~".to_vec(),
+        Key::Named(Named::PageUp) => b"\x1b[5~".to_vec(),
+        Key::Named(Named::PageDown) => b"\x1b[6~".to_vec(),
+        Key::Named(Named::F1) => b"\x1bOP".to_vec(),
+        Key::Named(Named::F2) => b"\x1bOQ".to_vec(),
+        Key::Named(Named::F3) => b"\x1bOR".to_vec(),
+        Key::Named(Named::F4) => b"\x1bOS".to_vec(),
+        Key::Named(Named::F5) => b"\x1b[15~".to_vec(),
+        Key::Named(Named::F6) => b"\x1b[17~".to_vec(),
+        Key::Named(Named::F7) => b"\x1b[18~".to_vec(),
+        Key::Named(Named::F8) => b"\x1b[19~".to_vec(),
+        Key::Named(Named::F9) => b"\x1b[20~".to_vec(),
+        Key::Named(Named::F10) => b"\x1b[21~".to_vec(),
+        Key::Named(Named::F11) => b"\x1b[23~".to_vec(),
+        Key::Named(Named::F12) => b"\x1b[24~".to_vec(),
         _ => key.text?.as_bytes().to_vec(),
     };
     Some(Binding::Custom(Action::Input(bytes)))
@@ -682,6 +707,33 @@ fn terminal_key(key: text_editor::KeyPress) -> Option<text_editor::Binding<Actio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn process_output_keeps_selected_text_available_to_copy() {
+        let mut tab = Tab { name: "fixture".into(), bookmark: PathBuf::new(), terminal_id:None,
+            generation:0, commands:None, closing:false, parser:vt100::Parser::new(4,30,0),
+            editor:text_editor::Content::new(), notice:None };
+        tab.parser.process(b"select me");
+        tab.refresh();
+        tab.editor.move_to(text_editor::Cursor { position:text_editor::Position { line:0, column:6 },
+            selection:Some(text_editor::Position { line:0, column:0 }) });
+        let selected = tab.editor.selection().unwrap();
+        tab.parser.process(b" now");
+        tab.refresh();
+        assert_eq!(tab.editor.selection(), Some(selected));
+    }
+
+    #[test]
+    fn paging_and_function_keys_reach_the_terminal_program() {
+        for (key, bytes) in [(Named::PageUp, "\x1b[5~"), (Named::PageDown, "\x1b[6~"),
+            (Named::F1, "\x1bOP"), (Named::F5, "\x1b[15~"), (Named::F12, "\x1b[24~")] {
+            let key = Key::Named(key);
+            let event = text_editor::KeyPress { key:key.clone(), modified_key:key, text:None,
+                physical_key:iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::PageDown),
+                modifiers:iced::keyboard::Modifiers::empty(), status:text_editor::Status::Focused{is_hovered:false} };
+            assert!(matches!(terminal_key(event), Some(text_editor::Binding::Custom(Action::Input(sent))) if sent == bytes.as_bytes()));
+        }
+    }
+
     #[test]
     fn emulator_applies_terminal_control_sequences() {
         let mut p = vt100::Parser::new(4, 20, 0);

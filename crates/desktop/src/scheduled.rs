@@ -867,7 +867,7 @@ impl Scheduled {
             meta("Frequency", job.schedule.display()),
             meta("Last", job.last_run_at.as_deref().unwrap_or("—")),
             meta(next_label, job.next_run_at.as_deref().unwrap_or("—")),
-            meta("Deliver to", "This desktop"),
+            meta("Deliver to", delivery_label(&job.deliver)),
             meta("Timezone", job.timezone()),
             meta(
                 "Model",
@@ -960,7 +960,7 @@ impl Scheduled {
                     .padding(8),
             )
             .push(text("Deliver to").size(12))
-            .push(checkbox(true).label("This desktop"))
+            .push(text(delivery_label(&editor.draft.deliver)).size(13))
             .push(text("Model").size(12))
             .push(
                 text_input("Default (global model)", &editor.model)
@@ -1099,6 +1099,10 @@ fn meta<'a>(label: &'a str, value: &'a str) -> Element<'a, Action> {
     .into()
 }
 
+fn delivery_label(deliver: &str) -> &str {
+    match deliver { "" | "local" => "This desktop", route => route }
+}
+
 #[cfg(test)]
 mod trigger_tests {
     use super::*;
@@ -1183,5 +1187,15 @@ mod trigger_tests {
         assert_ne!(scheduled.trigger_identity("job").unwrap(), request);
         assert!(scheduled.shown_run.is_none());
         assert!(TriggerResult::from_reply(&json!({"session_id":null,"status":"completed"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn delivery_labels_identify_the_route_saved_with_the_job() {
+        assert_eq!(delivery_label("local"), "This desktop");
+        assert_eq!(delivery_label("channel:work"), "channel:work");
     }
 }
