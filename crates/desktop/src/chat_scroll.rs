@@ -20,18 +20,26 @@ pub(super) struct Anchor {
     pub fraction: f32,
 }
 
-pub(super) fn turn_id(turn: usize) -> Id {
-    Id::from(format!("conversation.turn.{turn}"))
+pub(super) fn scroll_id(hud: bool) -> &'static str {
+    if hud { "hud.conversation" } else { "conversation" }
 }
 
-/// Measure which turn is currently at the top of `scroll_id`'s viewport.
-pub(super) fn measure_anchor(scroll_id: &'static str, turn_count: usize) -> Task<Option<Anchor>> {
+pub(super) fn turn_id(hud: bool, turn: usize) -> Id {
+    if hud {
+        Id::from(format!("hud.conversation.turn.{turn}"))
+    } else {
+        Id::from(format!("conversation.turn.{turn}"))
+    }
+}
+
+/// Measure which turn is currently at the top of the active transcript's viewport.
+pub(super) fn measure_anchor(hud: bool, turn_count: usize) -> Task<Option<Anchor>> {
     if turn_count == 0 {
         return Task::none();
     }
-    let turn_ids = (0..turn_count).map(turn_id).collect();
+    let turn_ids = (0..turn_count).map(|i| turn_id(hud, i)).collect();
     widget::operate(MeasureAnchor {
-        scroll_id: Id::new(scroll_id),
+        scroll_id: Id::new(scroll_id(hud)),
         turn_ids,
         viewport: None,
         turns: Vec::new(),
@@ -40,13 +48,13 @@ pub(super) fn measure_anchor(scroll_id: &'static str, turn_count: usize) -> Task
 
 /// Compute the post-reflow scroll offset that keeps `anchor` at the viewport top.
 pub(super) fn resolve_anchor(
-    scroll_id: &'static str,
+    hud: bool,
     anchor: Anchor,
     fallback: Option<AbsoluteOffset>,
 ) -> Task<Option<AbsoluteOffset>> {
     widget::operate(ResolveAnchor {
-        scroll_id: Id::new(scroll_id),
-        target_id: turn_id(anchor.turn),
+        scroll_id: Id::new(scroll_id(hud)),
+        target_id: turn_id(hud, anchor.turn),
         fraction: anchor.fraction,
         fallback,
         viewport: None,
@@ -80,9 +88,6 @@ impl Operation<Option<Anchor>> for MeasureAnchor {
     }
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-        if self.viewport.is_none() {
-            return;
-        }
         let Some(id) = id else { return };
         if let Some(index) = self.turn_ids.iter().position(|candidate| candidate == id) {
             self.turns.push((index, bounds.y, bounds.height));
@@ -140,7 +145,7 @@ impl Operation<Option<AbsoluteOffset>> for ResolveAnchor {
     }
 
     fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
-        if self.viewport.is_some() && id == Some(&self.target_id) {
+        if id == Some(&self.target_id) {
             self.found = Some((bounds.y, bounds.height));
         }
     }
@@ -173,23 +178,23 @@ mod tests {
     fn anchor_tracks_visible_turn_across_width_reflow() {
         // Wide layout: 20 turns, each 200 px tall starting at content_top = 40.0.
         // Viewport top is at scroll_y = 2450.0 -> turn 12 (2400..2600), fraction = 0.25.
-        let scroll_id = Id::new("conversation");
+        let main_scroll = Id::new(scroll_id(false));
         let mut measure = MeasureAnchor {
-            scroll_id: scroll_id.clone(),
-            turn_ids: (0..20).map(turn_id).collect(),
+            scroll_id: main_scroll.clone(),
+            turn_ids: (0..20).map(|i| turn_id(false, i)).collect(),
             viewport: None,
             turns: Vec::new(),
         };
         let mut dummy = DummyScrollable;
         measure.scrollable(
-            Some(&scroll_id),
+            Some(&main_scroll),
             Rectangle::new(Point::new(0.0, 40.0), iced::Size::new(719.0, 600.0)),
             Rectangle::new(Point::new(0.0, 40.0), iced::Size::new(719.0, 4000.0)),
             Vector::new(0.0, 2450.0),
             &mut dummy,
         );
         for i in 0..20 {
-            let id = turn_id(i);
+            let id = turn_id(false, i);
             measure.container(
                 Some(&id),
                 Rectangle::new(Point::new(0.0, 40.0 + i as f32 * 200.0), iced::Size::new(719.0, 200.0)),
@@ -204,22 +209,22 @@ mod tests {
         // Narrow layout (e.g. Files pane opened): earlier turns wrap to 300 px tall each.
         // Turn 12 now starts at 12 * 300 = 3600 px; 25% into turn 12 is 3675 px (not 2450 px!).
         let mut resolve = ResolveAnchor {
-            scroll_id: scroll_id.clone(),
-            target_id: turn_id(anchor.turn),
+            scroll_id: main_scroll.clone(),
+            target_id: turn_id(false, anchor.turn),
             fraction: anchor.fraction,
             fallback: Some(AbsoluteOffset { x: 0.0, y: 2450.0 }),
             viewport: None,
             found: None,
         };
         resolve.scrollable(
-            Some(&scroll_id),
+            Some(&main_scroll),
             Rectangle::new(Point::new(0.0, 40.0), iced::Size::new(481.0, 600.0)),
             Rectangle::new(Point::new(0.0, 40.0), iced::Size::new(481.0, 6000.0)),
             Vector::new(0.0, 0.0),
             &mut dummy,
         );
         for i in 0..20 {
-            let id = turn_id(i);
+            let id = turn_id(false, i);
             resolve.container(
                 Some(&id),
                 Rectangle::new(Point::new(0.0, 40.0 + i as f32 * 300.0), iced::Size::new(481.0, 300.0)),
@@ -229,5 +234,77 @@ mod tests {
             panic!("expected resolved offset");
         };
         assert!((offset.y - 3675.0).abs() < 1e-3, "{offset:?}");
+    }
+
+    #[test]
+    fn dual_window_hud_and_main_transcripts_do_not_mix_bounds() {
+        let mut dummy = DummyScrollable;
+        let feed = |op: &mut dyn Operation<Option<AbsoluteOffset>>, hud_first: bool, dummy: &mut DummyScrollable| {
+            let main_pass = |op: &mut dyn Operation<Option<AbsoluteOffset>>, dummy: &mut DummyScrollable| {
+                let id = Id::new(scroll_id(false));
+                op.scrollable(
+                    Some(&id),
+                    Rectangle::new(Point::new(0.0, 40.0), iced::Size::new(719.0, 600.0)),
+                    Rectangle::new(Point::new(0.0, 40.0), iced::Size::new(719.0, 5000.0)),
+                    Vector::new(0.0, 0.0),
+                    dummy,
+                );
+                for i in 0..25 {
+                    let tid = turn_id(false, i);
+                    op.container(Some(&tid), Rectangle::new(Point::new(0.0, 40.0 + i as f32 * 200.0), iced::Size::new(719.0, 200.0)));
+                }
+            };
+            let hud_pass = |op: &mut dyn Operation<Option<AbsoluteOffset>>, dummy: &mut DummyScrollable| {
+                let id = Id::new(scroll_id(true));
+                op.scrollable(
+                    Some(&id),
+                    Rectangle::new(Point::new(0.0, 10.0), iced::Size::new(480.0, 400.0)),
+                    Rectangle::new(Point::new(0.0, 10.0), iced::Size::new(480.0, 8000.0)),
+                    Vector::new(0.0, 0.0),
+                    dummy,
+                );
+                for i in 0..25 {
+                    let tid = turn_id(true, i);
+                    op.container(Some(&tid), Rectangle::new(Point::new(0.0, 10.0 + i as f32 * 320.0), iced::Size::new(480.0, 320.0)));
+                }
+            };
+            if hud_first {
+                hud_pass(op, dummy);
+                main_pass(op, dummy);
+            } else {
+                main_pass(op, dummy);
+                hud_pass(op, dummy);
+            }
+        };
+
+        // Opening HUD from turn 12 (fraction 0.5) resolves HUD's turn 12 (12*320 + 160 = 4000) in both orders.
+        for hud_first in [false, true] {
+            let mut resolve_hud = ResolveAnchor {
+                scroll_id: Id::new(scroll_id(true)),
+                target_id: turn_id(true, 12),
+                fraction: 0.5,
+                fallback: None,
+                viewport: None,
+                found: None,
+            };
+            feed(&mut resolve_hud, hud_first, &mut dummy);
+            let Outcome::Some(Some(offset)) = resolve_hud.finish() else { panic!("expected hud offset") };
+            assert!((offset.y - 4000.0).abs() < 1e-3, "hud_first={hud_first}: {offset:?}");
+        }
+
+        // Closing HUD from turn 16 (fraction 0.25) resolves main's turn 16 (16*200 + 50 = 3250) in both orders.
+        for hud_first in [false, true] {
+            let mut resolve_main = ResolveAnchor {
+                scroll_id: Id::new(scroll_id(false)),
+                target_id: turn_id(false, 16),
+                fraction: 0.25,
+                fallback: None,
+                viewport: None,
+                found: None,
+            };
+            feed(&mut resolve_main, hud_first, &mut dummy);
+            let Outcome::Some(Some(offset)) = resolve_main.finish() else { panic!("expected main offset") };
+            assert!((offset.y - 3250.0).abs() < 1e-3, "hud_first={hud_first}: {offset:?}");
+        }
     }
 }

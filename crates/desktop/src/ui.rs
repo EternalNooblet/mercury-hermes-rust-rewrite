@@ -543,7 +543,7 @@ impl Hermes {
     fn chat(&self) -> Element<'_, Message> {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
-        content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript() });
+        content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) });
         if self.attach_menu {
             let p = palette(self.dark);
             content = content.push(container(column![
@@ -612,7 +612,7 @@ impl Hermes {
             band = band.push(container(self.draft_files.view().map(Message::Attachment)).padding([2, 10]));
         }
         for approval in &self.approvals { band = band.push(container(self.approval_view(approval)).padding([0, 10])); }
-        if !self.history.turns.is_empty() || self.running { band = band.push(container(self.transcript()).height(Fill)); }
+        if !self.history.turns.is_empty() || self.running { band = band.push(container(self.transcript(true)).height(Fill)); }
         // Over the native frost the band is a uniform tint, not a slab (Electron's glass rule).
         let tint = if super::hud_native::FADES { Color { a: 0.78, ..p.background } } else { p.background };
         let band = container(band.padding(iced::Padding { bottom: 8.0, ..Default::default() })).width(Fill).height(Fill)
@@ -628,7 +628,7 @@ impl Hermes {
         layers.width(Fill).height(Fill).into()
     }
 
-    fn transcript(&self) -> Element<'_, Message> {
+    fn transcript(&self, hud: bool) -> Element<'_, Message> {
         let p = palette(self.dark);
         let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, hermes_library::SessionSource::Hermes { .. }));
         let mut messages = column![].spacing(18).padding([20, 24]);
@@ -699,7 +699,7 @@ impl Hermes {
                 Status::Failed(reason) => turn_block = turn_block.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text("Send a follow-up to try again.").size(11).color(p.muted)].spacing(5)).padding([8, 12])),
                 _ => {},
             }
-            messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(turn_index)).width(Fill));
+            messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(hud, turn_index)).width(Fill));
         }
         // A routine's chat shows its run live while the scheduler executes it; the finished turn replaces this.
         if let (Some(current), Some(library)) = (&self.current, &self.library) && current.title.starts_with("Routine · ")
@@ -708,8 +708,8 @@ impl Hermes {
             messages = messages.push(container(row![icon("watch", 12, p.accent), text(status).size(11).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center)).padding([0, 12]));
         }
         for approval in &self.approvals { messages = messages.push(self.approval_view(approval)); }
-        scrollable(container(messages).width(Fill)).id(SCROLL_ID).height(Fill)
-            .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset_reversed().y < 48.0, viewport.absolute_offset())).into()
+        scrollable(container(messages).width(Fill)).id(super::chat_scroll::scroll_id(hud)).height(Fill)
+            .on_scroll(move |viewport| Message::Scrolled(hud, viewport.absolute_offset_reversed().y < 48.0, viewport.absolute_offset())).into()
     }
 
     fn approval_view<'a>(&self, approval: &'a Approval) -> Element<'a, Message> {

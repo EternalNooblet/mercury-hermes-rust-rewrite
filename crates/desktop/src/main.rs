@@ -219,7 +219,7 @@ enum Message {
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action),
     FolderChosen(Result<Option<PathBuf>, String>), Dismiss,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
-    Scrolled(bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
+    Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
     SystemTheme(iced::theme::Mode), ToggleSidebar, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
     SettingsView(settings::View), ToggleSettingsNavigation,
@@ -266,7 +266,7 @@ impl fmt::Debug for Message {
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(_) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
             Self::Dismiss => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
-            Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(_) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
+            Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
@@ -909,6 +909,12 @@ impl Hermes {
             self.hud.window,
         )
     }
+    fn hud_transcript_active(&self) -> bool {
+        self.hud.on && self.hud.window.is_some()
+    }
+    fn active_scroll_id(&self) -> &'static str {
+        chat_scroll::scroll_id(self.hud_transcript_active())
+    }
     fn schedule_chat_scroll_restore(&mut self) -> Task<Message> {
         self.pending_scroll_restore = true;
         self.scroll_restore_epoch = self.scroll_restore_epoch.wrapping_add(1);
@@ -926,13 +932,15 @@ impl Hermes {
             self.pending_scroll_restore = false;
             return Task::none();
         }
+        let hud = self.hud_transcript_active();
+        let scroll_id = chat_scroll::scroll_id(hud);
         if self.follow_stream {
-            widget::operation::snap_to_end(SCROLL_ID).chain(Self::finish_chat_scroll_restore(epoch))
+            widget::operation::snap_to_end(scroll_id).chain(Self::finish_chat_scroll_restore(epoch))
         } else if let Some(anchor) = self.chat_anchor {
-            chat_scroll::resolve_anchor(SCROLL_ID, anchor, self.chat_scroll)
-                .map(move |offset| Message::ApplyChatScroll(epoch, offset))
+            chat_scroll::resolve_anchor(hud, anchor, self.chat_scroll)
+                .map(move |offset| Message::ApplyChatScroll(epoch, hud, offset))
         } else if let Some(offset) = self.chat_scroll {
-            widget::operation::scroll_to(SCROLL_ID, offset).chain(Self::finish_chat_scroll_restore(epoch))
+            widget::operation::scroll_to(scroll_id, offset).chain(Self::finish_chat_scroll_restore(epoch))
         } else {
             self.pending_scroll_restore = false;
             Task::none()
@@ -1350,8 +1358,8 @@ impl Hermes {
                 if url.starts_with("https://") || url.starts_with("http://") { if let Err(error) = open_url(&url) { self.error(error); } }
                 else { self.note("Only HTTP and HTTPS links can be opened from a response."); }
             }
-            Message::Scrolled(bottom, offset) => {
-                if self.pending_scroll_restore {
+            Message::Scrolled(is_hud, bottom, offset) => {
+                if self.pending_scroll_restore || is_hud != self.hud_transcript_active() {
                     return Task::none();
                 }
                 self.follow_stream = bottom;
@@ -1359,12 +1367,12 @@ impl Hermes {
                 if bottom {
                     self.chat_anchor = None;
                 } else {
-                    return chat_scroll::measure_anchor(SCROLL_ID, self.history.turns.len())
-                        .map(Message::ChatAnchorMeasured);
+                    return chat_scroll::measure_anchor(is_hud, self.history.turns.len())
+                        .map(move |anchor| Message::ChatAnchorMeasured(is_hud, anchor));
                 }
             }
-            Message::ChatAnchorMeasured(anchor) => {
-                if !self.pending_scroll_restore && !self.follow_stream {
+            Message::ChatAnchorMeasured(is_hud, anchor) => {
+                if !self.pending_scroll_restore && !self.follow_stream && is_hud == self.hud_transcript_active() {
                     self.chat_anchor = anchor;
                 }
             }
@@ -1373,16 +1381,16 @@ impl Hermes {
                 self.chat_scroll = None;
                 self.chat_anchor = None;
                 self.pending_scroll_restore = false;
-                return widget::operation::snap_to_end(SCROLL_ID);
+                return widget::operation::snap_to_end(self.active_scroll_id());
             }
             Message::RestoreChatScroll(epoch) => return self.restore_chat_scroll(epoch),
-            Message::ApplyChatScroll(epoch, offset) => {
-                if epoch != self.scroll_restore_epoch {
+            Message::ApplyChatScroll(epoch, is_hud, offset) => {
+                if epoch != self.scroll_restore_epoch || is_hud != self.hud_transcript_active() {
                     return Task::none();
                 }
                 if let Some(offset) = offset {
                     self.chat_scroll = Some(offset);
-                    return widget::operation::scroll_to(SCROLL_ID, offset)
+                    return widget::operation::scroll_to(chat_scroll::scroll_id(is_hud), offset)
                         .chain(Self::finish_chat_scroll_restore(epoch));
                 }
                 self.pending_scroll_restore = false;
