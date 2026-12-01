@@ -9,7 +9,7 @@ use super::{Hermes, Message, Screen, ui};
 use iced::{
     Alignment, Border, Color, Element, Fill, Font, Length, Padding,
     widget::{
-        Space, button, column, container, image, row, scrollable, svg, text_input,
+        Space, button, column, container, image, responsive, row, scrollable, svg, text_input,
     },
 };
 
@@ -23,13 +23,19 @@ pub(super) enum View {
 }
 
 pub(super) fn provider(app: &Hermes) -> Element<'_, Message> {
-    let view = if app.portal_starting || app.portal_login.is_some() {
-        View::Accounts
-    } else {
-        app.settings_view
-    };
-    let (crumb, content) = match view {
-        View::Models => ("Model", models(app)),
+    responsive(move |size| shell(app, size.width, false)).into()
+}
+
+pub(super) fn imports(app: &Hermes) -> Element<'_, Message> {
+    responsive(move |size| shell(app, size.width, true)).into()
+}
+
+fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
+    match view {
+        View::Models => (
+            "Model",
+            settings_content(super::models::model_rows(app, compact)),
+        ),
         View::About=>("About",about(app)),
         View::Billing=>("Billing",super::billing::view(app)),
         View::Vault=>("Credential Vault",super::vault::view(app)),
@@ -43,35 +49,137 @@ pub(super) fn provider(app: &Hermes) -> Element<'_, Message> {
             let title=match page{View::Chat=>"Chat",View::Workspace=>"Workspace",View::Safety=>"Safety",View::Memory=>"Memory & Context",View::Advanced=>"Advanced",_=>"Sessions"};
             (title, super::profile_settings::view(app,page))
         }
-        View::Accounts => ("Providers  ›  Accounts", accounts(app)),
-        View::ApiKeys => ("Providers  ›  API keys", api_keys(app)),
-        View::CustomEndpoints => ("Providers  ›  Custom Endpoints", endpoints(app)),
-    };
-    shell(app, crumb, content, false)
-}
-
-pub(super) fn imports(app: &Hermes) -> Element<'_, Message> {
-    shell(
-        app,
-        "Sessions  ›  Import",
-        app.imports
-            .view(app.project.as_ref(), app.running)
-            .map(Message::Import),
-        true,
-    )
+        View::Accounts => ("Accounts", accounts(app)),
+        View::ApiKeys => ("API keys", api_keys(app)),
+        View::CustomEndpoints => ("Custom Endpoints", endpoints(app)),
+    }
 }
 
 /// The redesign's Settings page (settings/index.tsx in the portal shell,
 /// portal-pages.css, portal-layout.css): a page nav panel with the "Settings"
 /// title in the display face and 40px rows, then a 640px column with the page H1.
-fn shell<'a>(
-    app: &'a Hermes,
-    crumb: &'static str,
-    content: Element<'a, Message>,
-    importing: bool,
-) -> Element<'a, Message> {
+fn shell(app: &Hermes, width: f32, importing: bool) -> Element<'_, Message> {
+    const SIDEBAR_WIDTH: f32 = 260.0;
+    const COMPACT_WIDTH: f32 = 720.0;
+
     let p = ui::palette(app.dark);
-    let view = if app.portal_starting || app.portal_login.is_some() { View::Accounts } else { app.settings_view };
+    let compact = width < COMPACT_WIDTH;
+    let show_navigation = compact && app.settings_navigation_open;
+    let view = if app.portal_starting || app.portal_login.is_some() {
+        View::Accounts
+    } else {
+        app.settings_view
+    };
+    // Keep the page at the same child index when the sidebar is collapsed.
+    let (panel, hairline): (Element<'_, Message>, Element<'_, Message>) = if compact {
+        (Space::new().into(), Space::new().into())
+    } else {
+        (
+            container(navigation(app, view, importing))
+                .width(SIDEBAR_WIDTH)
+                .height(Fill)
+                .style(move |_| container::Style {
+                    background: Some(p.sidebar.into()),
+                    ..Default::default()
+                })
+                .into(),
+            container(Space::new().width(1).height(Fill))
+                .style(move |_| container::Style {
+                    background: Some(p.border.into()),
+                    ..Default::default()
+                })
+                .into(),
+        )
+    };
+    let nav_button: Element<'_, Message> = if compact {
+        let (glyph, label) = if show_navigation {
+            ("arrow-left", "Back")
+        } else {
+            ("layout-sidebar-left", "Settings")
+        };
+        button(
+            row![
+                ui::icon(glyph, 14, p.foreground),
+                text(label).size(13).color(p.foreground),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::ToggleSettingsNavigation)
+        .padding(6)
+        .style(button::text)
+        .into()
+    } else {
+        Space::new().into()
+    };
+    let close = button(icon("x", 16.0, p.muted))
+        .on_press(Message::Navigate(Screen::Chat))
+        .padding(6)
+        .style(button::text);
+    let body = if show_navigation {
+        navigation(app, view, importing)
+    } else {
+        let (title, content) = if importing {
+            (
+                "Import",
+                app.imports
+                    .view(app.project.as_ref(), app.running)
+                    .map(Message::Import),
+            )
+        } else {
+            page(app, view, compact)
+        };
+        let title = text(title)
+            .size(40)
+            .font(super::appearance::DISPLAY_FONT)
+            .line_height(1.1);
+        let column_body = column![
+            container(title).padding([0, 32]),
+            Space::new().height(32),
+            content,
+        ]
+        .height(Fill)
+        .max_width(640);
+        container(column_body)
+            .center_x(Fill)
+            .padding(Padding {
+                top: if compact { 20.0 } else { 60.0 },
+                ..Padding::ZERO
+            })
+            .height(Fill)
+            .into()
+    };
+    let main = column![
+        row![nav_button, Space::new().width(Fill), close]
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                top: 10.0,
+                right: 12.0,
+                left: 12.0,
+                ..Padding::ZERO
+            }),
+        body,
+    ]
+    .width(Fill)
+    .height(Fill);
+    let background = if app.artwork.is_some() {
+        super::shell_art::roles::stage_veil(app.dark)
+    } else {
+        p.background
+    };
+    container(row![panel, hairline, main])
+        .width(Fill)
+        .height(Fill)
+        .style(move |_| container::Style {
+            background: Some(background.into()),
+            text_color: Some(p.foreground),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn navigation<'a>(app: &'a Hermes, view: View, importing: bool) -> Element<'a, Message> {
+    let p = ui::palette(app.dark);
     let query = app.settings_query.trim().to_lowercase();
     let visible = |label: &str| query.is_empty() || label.to_lowercase().contains(&query);
     let mut nav = column![].spacing(4);
@@ -122,28 +230,11 @@ fn shell<'a>(
     let nav = scrollable(nav).height(Fill).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3).margin(0)))
         .style(move |theme, status| { let mut style = scrollable::default(theme, status);
             style.vertical_rail.scroller.background = Color { a: 0.12, ..p.foreground }.into(); style.vertical_rail.background = None; style });
-    let panel = container(column![head, Space::new().height(20), nav])
-        .padding(Padding { top: 30.0, right: 20.0, bottom: 16.0, left: 20.0 }).width(260).height(Fill)
-        .style(move |_| container::Style { background: Some(p.sidebar.into()), ..Default::default() });
-    let hairline = container(Space::new().width(1).height(Fill)).style(move |_| container::Style { background: Some(p.border.into()), ..Default::default() });
-    let close = button(icon("x", 16.0, p.muted)).on_press(Message::Navigate(Screen::Chat)).padding(6).style(button::text);
-    let title = crumb.rsplit("  ›  ").next().unwrap_or(crumb);
-    let column_body = column![
-        container(text(title).size(40).font(super::appearance::DISPLAY_FONT).line_height(1.1)).padding([0, 32]),
-        Space::new().height(32),
-        content,
-    ].height(Fill).max_width(640);
-    let main = column![
-        row![Space::new().width(Fill), close].padding(Padding { top: 10.0, right: 12.0, ..Padding::ZERO }),
-        container(column_body).center_x(Fill).padding(Padding { top: 60.0, ..Padding::ZERO }).height(Fill),
-    ].width(Fill).height(Fill);
-    let portal = app.artwork.is_some();
-    container(row![panel, hairline, main]).width(Fill).height(Fill)
-        .style(move |_| container::Style { background: Some(if portal { super::shell_art::roles::stage_veil(app.dark) } else { p.background }.into()),
-            text_color: Some(p.foreground), ..Default::default() }).into()
-}
-fn models(app: &Hermes) -> Element<'_, Message> {
-    settings_content(super::models::model_rows(app))
+    container(column![head, Space::new().height(20), nav])
+        .padding(Padding { top: 30.0, right: 20.0, bottom: 16.0, left: 20.0 })
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 fn accounts(app: &Hermes) -> Element<'_, Message> {

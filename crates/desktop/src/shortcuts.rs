@@ -342,6 +342,10 @@ impl State {
     pub fn combos(&self, action: Action) -> Vec<String> {
         self.bindings.combos(action)
     }
+    pub(super) fn shortcut_label(&self, action: Action) -> Option<String> {
+        self.combos(action).first().map(|combo| format_combo(combo))
+    }
+
     pub fn palette_bindings(&self) -> Vec<(commands::Command, Vec<String>)> {
         use commands::Command;
         [
@@ -648,81 +652,82 @@ fn allowed_in_input(action: Action, combo: &str) -> bool {
         || matches!(action, Action::Models | Action::Shortcuts | Action::Palette)
 }
 pub fn format_combo(combo: &str) -> String {
+    let macos = cfg!(target_os = "macos");
     let mut parts = combo.split('+').collect::<Vec<_>>();
-    if cfg!(target_os = "macos") && parts.starts_with(&["mod", "ctrl"]) {
+    if macos && parts.starts_with(&["mod", "ctrl"]) {
         parts.swap(0, 1);
     }
     parts
         .into_iter()
-        .map(|part| match part {
-            "mod" => {
-                if cfg!(target_os = "macos") {
-                    "⌘".into()
-                } else {
-                    "Ctrl".into()
+        .map(|part| {
+            let label = match (part, macos) {
+                ("mod", true) => "⌘",
+                ("ctrl", true) => "⌃",
+                ("alt", true) => "⌥",
+                ("shift", true) => "⇧",
+                ("enter", true) => "↵",
+                ("backspace", true) => "⌫",
+                ("tab", true) => "⇥",
+                ("up", true) => "↑",
+                ("down", true) => "↓",
+                ("left", true) => "←",
+                ("right", true) => "→",
+                ("mod" | "ctrl", false) => "Ctrl",
+                ("alt", false) => "Alt",
+                ("shift", false) => "Shift",
+                ("enter", false) => "Enter",
+                ("backspace", false) => "Backspace",
+                ("tab", false) => "Tab",
+                ("up", false) => "Up",
+                ("down", false) => "Down",
+                ("left", false) => "Left",
+                ("right", false) => "Right",
+                ("escape", _) => "Esc",
+                ("delete", _) => "Del",
+                ("space", _) => "Space",
+                ("home", _) => "Home",
+                ("end", _) => "End",
+                ("pageup", _) => "PgUp",
+                ("pagedown", _) => "PgDn",
+                (other, _) if other.len() == 1 || other.starts_with('f') => {
+                    return other.to_uppercase();
                 }
-            }
-            "ctrl" => {
-                if cfg!(target_os = "macos") {
-                    "⌃".into()
-                } else {
-                    "Ctrl".into()
-                }
-            }
-            "alt" => {
-                if cfg!(target_os = "macos") {
-                    "⌥".into()
-                } else {
-                    "Alt".into()
-                }
-            }
-            "shift" => {
-                if cfg!(target_os = "macos") {
-                    "⇧".into()
-                } else {
-                    "Shift".into()
-                }
-            }
-            "enter" => "↵".into(),
-            "escape" => "Esc".into(),
-            "backspace" => "⌫".into(),
-            "delete" => "Del".into(),
-            "tab" => "⇥".into(),
-            "space" => "Space".into(),
-            "up" => "↑".into(),
-            "down" => "↓".into(),
-            "left" => "←".into(),
-            "right" => "→".into(),
-            "pageup" => "PgUp".into(),
-            "pagedown" => "PgDn".into(),
-            other => {
-                if other.len() == 1 || other.starts_with('f') {
-                    other.to_uppercase()
-                } else {
-                    other.into()
-                }
-            }
+                (other, _) => other,
+            };
+            label.to_owned()
         })
-        .collect::<Vec<String>>()
-        .join(if cfg!(target_os = "macos") { "" } else { "+" })
+        .collect::<Vec<_>>()
+        .join(if macos { "" } else { "+" })
+}
+
+#[cfg(test)]
+#[test]
+fn shortcut_labels_use_platform_key_names() {
+    if cfg!(target_os = "macos") {
+        assert_eq!(format_combo("mod+enter"), "⌘↵");
+        assert_eq!(format_combo("ctrl+shift+tab"), "⌃⇧⇥");
+    } else {
+        assert_eq!(format_combo("mod+enter"), "Ctrl+Enter");
+        assert_eq!(format_combo("ctrl+shift+tab"), "Ctrl+Shift+Tab");
+        assert_eq!(format_combo("alt+backspace"), "Alt+Backspace");
+    }
 }
 
 pub fn view(app: &Hermes) -> Element<'_, AppMessage> {
     let state = &app.shortcuts;
     let p = ui::palette(app.dark);
-    let opener = state
-        .combos(Action::Shortcuts)
-        .first()
-        .map(|combo| format_combo(combo))
-        .unwrap_or_default();
-    let header = row![
+    let hint = if let Some(opener) = state.shortcut_label(Action::Shortcuts) {
         // Only the shortcut itself is set in the key-symbol face.
         row![
             text("Click a shortcut to rebind it · ").size(11).color(p.muted),
             text(opener).size(11).color(p.muted),
             text(" reopens this panel.").size(11).color(p.muted),
         ]
-        .align_y(Alignment::Center),
+    } else {
+        row![text("Click a shortcut to rebind it.").size(11).color(p.muted)]
+    };
+    let header = row![
+        hint.align_y(Alignment::Center),
         Space::new().width(Fill),
         button(text("Reset all").size(12))
             .on_press(AppMessage::Shortcuts(Message::ResetAll))

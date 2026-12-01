@@ -265,7 +265,15 @@ impl Hermes {
     fn sidebar(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let top = row![Space::new().width(75), icon_button("layout-sidebar-left", "Hide sidebar", Message::ToggleSidebar, p), Space::new().width(Fill)].height(34).align_y(Alignment::Center);
-        let mut new_session = button(row![icon("robot", 16, p.muted), text("New session").size(13), Space::new().width(Fill), keycap("⌘", p), keycap("N", p)].spacing(8).align_y(Alignment::Center))
+        let mut new_label = row![
+            icon("robot", 16, p.muted),
+            text("New session").size(13),
+            Space::new().width(Fill),
+        ].spacing(8).align_y(Alignment::Center);
+        if let Some(shortcut) = self.shortcuts.shortcut_label(shortcuts::Action::NewSession) {
+            new_label = new_label.push(keycap(shortcut, p));
+        }
+        let mut new_session = button(new_label)
             .height(28).padding([0, 8]).width(Fill).style(quiet_button);
         if !self.running { new_session = new_session.on_press(Message::NewChat); }
         let nav = column![new_session,
@@ -413,7 +421,12 @@ impl Hermes {
                 .push(icon_button("layout", "Layout", Message::ToggleLayout, p))
                 .push(icon_button("arrow-swap", "Flip panes", Message::FlipPanes, p))
                 .push(icon_button("layout-sidebar-right", "Files", Message::Navigate(Screen::Files), p))
-                .push(icon_button("comment-discussion", "Enter HUD mode · ⌘⇧H", Message::Hud(super::hud::Action::Toggle), p));
+                .push(icon_button(
+                    "comment-discussion",
+                    shortcut_tooltip("Enter HUD mode", self.shortcuts.shortcut_label(shortcuts::Action::Hud)),
+                    Message::Hud(super::hud::Action::Toggle),
+                    p,
+                ));
         }
         mouse_area(container(row![title, Space::new().width(Fill), controls].align_y(Alignment::Center)).padding([0, 12]).height(34).width(Fill))
             .on_press(Message::DragWindow).into()
@@ -431,7 +444,7 @@ impl Hermes {
         let sb = &self.statusbar;
         let backend_ready = self.library.is_some() && self.chat.ready;
         // Left: command center, backend health, workspace, agents, scheduled jobs.
-        let command = tooltip(button(container(text("⌘").size(12).color(p.muted)).center_x(Fill).center_y(Fill))
+        let command = tooltip(button(container(icon("terminal", 12, p.muted)).center_x(Fill).center_y(Fill))
                 .on_press(Message::Navigate(Screen::CommandCenter)).padding(0).width(28).height(20)
                 .style(move |t, s| bar_button(t, s, self.screen == Screen::CommandCenter)),
             text("Open Command Center").size(11), tooltip::Position::Top);
@@ -575,7 +588,13 @@ impl Hermes {
         let p = palette(self.dark);
         let title = self.current.as_ref().map_or("New chat".to_owned(), |c| c.title.clone());
         let strip = mouse_area(container(row![Space::new().width(10), icon("comment-discussion", 12, p.muted), text(short(&title, 48)).size(11).color(p.muted),
-            Space::new().width(Fill), icon_button("screen-normal", "Leave HUD mode · ⌘⇧H", Message::Hud(super::hud::Action::Toggle), p)]
+            Space::new().width(Fill),
+            icon_button(
+                "screen-normal",
+                shortcut_tooltip("Leave HUD mode", self.shortcuts.shortcut_label(shortcuts::Action::Hud)),
+                Message::Hud(super::hud::Action::Toggle),
+                p,
+            )]
             .spacing(6).align_y(Alignment::Center)).padding([0, 8]).height(30).width(Fill)).on_press(Message::Hud(super::hud::Action::Drag));
         let mut band = column![strip].spacing(4);
         if let Some(banner) = &self.banner { band = band.push(self.banner_view(banner)); }
@@ -742,7 +761,14 @@ impl Hermes {
         if self.models.current_model(&self.config).is_some_and(|model|model.supports("reasoning") || model.supports("reasoning_effort")) {
             controls=controls.push(container(button(row![text(self.models.reasoning_label()).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
-        if self.running && has_payload { controls = controls.push(icon_button("layers", "Queue message · ⌘ Enter", Message::QueueCurrent, p)); }
+        if self.running && has_payload {
+            controls = controls.push(icon_button(
+                "layers",
+                format!("Queue message · {}", shortcuts::format_combo("mod+enter")),
+                Message::QueueCurrent,
+                p,
+            ));
+        }
         // Wake-word listening keeps the mic open but is not dictation.
         let dictation_busy=(self.voice.recording && !self.voice.wake_listening) || (self.voice.authorizing && !self.voice.wake_listening) || self.voice.finishing;
         let dictation_label=if self.voice.recording {"Finish dictation"} else if self.voice.authorizing || self.voice.finishing {"Cancel dictation"} else {self.voice.dictation_unavailable().unwrap_or("Dictate")};
@@ -871,7 +897,18 @@ pub(super) fn icon<'a>(name: &str, size: u16, color: Color) -> widget::Text<'a> 
         "copy" => '\u{ebcc}', "ellipsis" => '\u{ea7c}', "check" => '\u{eab2}', "tools" => '\u{eb6d}', "shield" => '\u{eb53}', "remote" => '\u{eb3a}', "root-folder" => '\u{eb46}', "primitive-square" => '\u{ea72}', _ => '\u{ea71}' };
     text(glyph.to_string()).font(Font::with_name("codicon")).size(u32::from(size)).color(color)
 }
-fn icon_button<'a>(name: &str, label: &'a str, message: Message, p: Palette) -> Element<'a, Message> {
+fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
+    match shortcut {
+        Some(shortcut) => format!("{label} · {shortcut}"),
+        None => label.to_owned(),
+    }
+}
+fn icon_button<'a>(
+    name: &str,
+    label: impl iced::widget::text::IntoFragment<'a>,
+    message: Message,
+    p: Palette,
+) -> Element<'a, Message> {
     tooltip(button(icon(name, 14, p.muted)).on_press(message).width(24).height(24).padding(5).style(quiet_button), text(label).size(11), tooltip::Position::Bottom).into()
 }
 fn menu_action<'a>(name: &str, label: &'a str, message: Message, p: Palette) -> Element<'a, Message> {
@@ -917,9 +954,10 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 /// Uppercase tab labels. Iced has no letter-spacing, and the UI font lacks
 /// hair spaces, so labels are drawn as-is.
 fn spaced(label: &str) -> String { label.to_owned() }
-fn keycap<'a>(label: &'a str, p: Palette) -> Element<'a, Message> {
-    // Full ink: the muted tone on the keycap fill left ⌘ barely visible.
-    container(text(label).size(10).color(Color { a: 0.8, ..p.foreground })).width(18).height(18).center_x(18).center_y(18)
+fn keycap<'a>(label: String, p: Palette) -> Element<'a, Message> {
+    container(text(label).size(10).color(Color { a: 0.8, ..p.foreground }))
+        .padding([0, 5])
+        .center_y(18)
         .style(move |_| panel(Color { a: 0.5, ..p.secondary }, 4.0, Some(p.border))).into()
 }
 /// Pane divider: a single hairline in the border ink (flat, not boxed).

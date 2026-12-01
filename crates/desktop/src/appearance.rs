@@ -15,10 +15,11 @@ use std::{
     fmt,
     path::Path,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) const MONO_FONT_BYTES: &[u8] =
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -386,15 +387,86 @@ pub(super) fn text<'a>(value: impl widget::text::IntoFragment<'a>) -> widget::Te
     // wrong glyph. Labels with key symbols use a face that has every one of them: Menlo, on
     // every Mac (the only platform whose labels use them).
     // Emoji (a bot's icon) likewise come from the color emoji face.
-    let font = if has_emoji(&value) { EMOJI_FONT } else if has_key_symbols(&value) { KEY_SYMBOL_FONT } else { font() };
-    widget::text(value).font(font)
+    if has_emoji(&value) {
+        let face = emoji_font(&value).unwrap_or_else(font);
+        return widget::text(value).font(face).shaping(widget::text::Shaping::Advanced);
+    }
+    let face = if cfg!(target_os = "macos") && has_key_symbols(&value) {
+        Font::with_name("Menlo")
+    } else {
+        font()
+    };
+    widget::text(value).font(face)
 }
 
-const KEY_SYMBOL_FONT: Font = if cfg!(target_os = "macos") { Font::with_name("Menlo") } else { Font::DEFAULT };
-const EMOJI_FONT: Font = if cfg!(target_os = "macos") { Font::with_name("Apple Color Emoji") } else { Font::DEFAULT };
+const EMOJI_FAMILY: &str = if cfg!(target_os = "macos") {
+    "Apple Color Emoji"
+} else if cfg!(target_os = "windows") {
+    "Segoe UI Emoji"
+} else {
+    "Noto Color Emoji"
+};
+
+fn system_emoji_face() -> Option<&'static iced::advanced::graphics::text::cosmic_text::Font> {
+    use iced::advanced::graphics::text::{cosmic_text, font_system};
+    use cosmic_text::fontdb::{Family, Query, Weight};
+
+    static FACE: OnceLock<Option<Arc<cosmic_text::Font>>> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let mut fonts = font_system().write().ok()?;
+        let fonts = fonts.raw();
+        let id = fonts.db().query(&Query {
+            families: &[Family::Name(EMOJI_FAMILY)],
+            ..Query::default()
+        })?;
+        fonts.get_font(id, Weight::NORMAL)
+    })
+    .as_deref()
+}
+
+pub(super) fn emoji_font(value: &str) -> Option<Font> {
+    use iced::advanced::graphics::text::cosmic_text::harfrust;
+
+    if value.is_empty() {
+        return None;
+    }
+    let face = system_emoji_face()?;
+    let glyphs = face.as_swash().charmap();
+    let supported = value.graphemes(true).all(|cluster| {
+        let base = cluster.chars().next().expect("graphemes are nonempty");
+        if base.len_utf8() == cluster.len() {
+            return glyphs.map(base) != 0;
+        }
+        // Shape the whole cluster in this face, without font fallback or invisible
+        // glyphs for the joiners. A split flag produces two visible glyphs.
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(cluster);
+        buffer.guess_segment_properties();
+        buffer.set_flags(harfrust::BufferFlags::REMOVE_DEFAULT_IGNORABLES);
+        let shaped = face.shaper().shape(buffer, &[]);
+        let [glyph] = shaped.glyph_infos() else {
+            return false;
+        };
+        // An unsupported tag sequence may degrade to a plain black flag.
+        let has_tags = cluster.chars().any(|c| matches!(c, '\u{e0020}'..='\u{e007f}'));
+        glyph.glyph_id != 0 && (!has_tags || glyph.glyph_id != u32::from(glyphs.map(base)))
+    });
+    supported.then_some(Font::with_name(EMOJI_FAMILY))
+}
+
+#[test]
+fn emoji_font_requires_a_single_glyph_per_cluster() {
+    if system_emoji_face().is_none() {
+        return;
+    }
+
+    assert!(emoji_font("🤖").is_some());
+    assert!(emoji_font("😀😀").is_some());
+    assert!(emoji_font("😀\u{200d}😀").is_none());
+}
 
 pub(super) fn has_key_symbols(value: &str) -> bool {
-    value.chars().any(|c| matches!(c, '⌘' | '⇧' | '⌥' | '⌃' | '⌄' | '↵' | '⌫' | '⎋' | '⇥' | '↪' | '▦' | '◇'))
+    value.chars().any(|c| matches!(c, '⌘' | '⇧' | '⌥' | '⌃' | '⌄' | '↵' | '⌫' | '⎋' | '⇥' | '↪' | '▦' | '◇' | '↑' | '↓' | '←' | '→'))
 }
 
 fn has_emoji(value: &str) -> bool {
