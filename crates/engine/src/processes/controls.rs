@@ -196,7 +196,7 @@ mod tests {
         let job = Job {
             id: "fixture".into(), pid: None, stdin: None, pty: None,
             stop: CancellationToken::new(), done, log: Default::default(), cursor: 0,
-            turn: 0, persist_on_release: false,
+            turn: 0, persist_on_release: false, unread: Default::default(),
         };
         controls.register(&job, Path::new("."), "test process");
         controls.entries.lock().unwrap()[0].started -= Duration::from_secs(3);
