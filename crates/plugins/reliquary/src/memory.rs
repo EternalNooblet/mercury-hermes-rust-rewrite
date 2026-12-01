@@ -107,8 +107,8 @@ impl EmbeddedMemory {
         let gateway = Gateway::new();
         let settings = ProfileSettings::load(&home)?;
         let ego = settings.memory_ego_enabled;
-        let phy_perception =
-            settings.memory_phy_perception_enabled && settings.memory_perception_endpoint.is_some();
+        let phy_perception = settings.memory_phy_perception_enabled
+            && super::switchboard::perception_decision_configured(&home, &settings)?;
         let owner_path = |id: OwnerId, kind: OwnerKind| -> Result<PathBuf> {
             let owner = topology
                 .owners
@@ -598,22 +598,22 @@ impl MemoryStore for EmbeddedMemory {
         self.gateway.set_perception_runtime(None)?;
         let settings = ProfileSettings::load(&self.home)?;
         let phy_perception = settings.memory_phy_perception_enabled;
-        let perception = settings.memory_perception_endpoint;
+        let perception = super::switchboard::perception_decision_configured(&self.home, &settings)?;
         let ego_authority = self
             .ego_authority
             .as_ref()
             .filter(|_| settings.memory_ego_enabled);
-        if perception.is_none() && ego_authority.is_none() {
+        if !perception && ego_authority.is_none() {
             return Ok(());
         }
         let Some((runtime, identity)) = super::hosted::from_profile(&self.home, config)? else {
             ensure!(
-                perception.is_none(),
+                !perception,
                 "Configure the Reliquary embedding route before enabling Perception"
             );
             return Ok(());
         };
-        let runtime = if let Some(endpoint) = &perception {
+        let runtime = if let Some(endpoint) = &settings.memory_perception_endpoint {
             super::hosted::with_native_perception(&self.home, endpoint, runtime)?
         } else {
             runtime
@@ -623,7 +623,7 @@ impl MemoryStore for EmbeddedMemory {
                 self.check_embedding_identity(owner, instance, &identity)?;
             }
         }
-        if perception.is_some() {
+        if perception {
             self.gateway.set_perception_runtime(Some(&runtime))?;
         }
         if let Some(authority) = ego_authority {
@@ -642,7 +642,7 @@ impl MemoryStore for EmbeddedMemory {
             }
         }
         if phy_perception
-            && perception.is_some()
+            && perception
             && let Some(authority) = &self.phy_perception_authority
         {
             *phy = Some(authority.start_phy_perception(self.phy)?);
@@ -653,8 +653,8 @@ impl MemoryStore for EmbeddedMemory {
     fn needs_profile_remount(&self) -> Result<bool> {
         let settings = ProfileSettings::load(&self.home)?;
         let ego = settings.memory_ego_enabled;
-        let phy_perception =
-            settings.memory_phy_perception_enabled && settings.memory_perception_endpoint.is_some();
+        let phy_perception = settings.memory_phy_perception_enabled
+            && super::switchboard::perception_decision_configured(&self.home, &settings)?;
         Ok(!self.active_phy_unchanged()?
             || settings.memory_persistent_agent && !self.persistent_agent
             || settings.memory_shared_phylactery != self.shared_phy_setting

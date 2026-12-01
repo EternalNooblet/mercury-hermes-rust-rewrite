@@ -314,7 +314,10 @@ fn update_other(app:&mut Hermes,action:Action)->Task<Message>{
                 )?;
                 Ok((saved, embedding_applied))
             })();
-            let reload = result.is_ok() && (state.saved.memory_perception_endpoint.is_some() || state.saved.memory_ego_enabled);
+            let shared_decision = switchboard_route(state, ModelSlot::GeneralDecision).is_some()
+                || state.switchboard_edits.iter().any(|(slot, _)| *slot == ModelSlot::GeneralDecision);
+            let reload = result.is_ok() && (state.saved.memory_perception_endpoint.is_some()
+                || state.saved.memory_ego_enabled || shared_decision);
             state.feedback = Some(match result {
                 Ok((saved, embedding_applied)) => {
                     state.switchboard_edits.clear();
@@ -479,6 +482,7 @@ fn slot_name(slot: ModelSlot) -> &'static str {
         ModelSlot::GeneralDecision => "General decision",
         ModelSlot::EntityResolutionDecision => "Entity resolution decision",
         ModelSlot::MemoryRetrievalDecision => "Memory retrieval decision",
+        ModelSlot::MemoryContext => "Memory Context",
         ModelSlot::EntityResolution => "Entity resolution",
         ModelSlot::Dream => "Dream",
         ModelSlot::Embedding => "Embeddings",
@@ -595,11 +599,14 @@ fn switchboard_rows(app: &Hermes) -> Vec<Element<'_, Message>> {
     ));
     let mut endpoints = vec![SwitchboardEndpointChoice {
         value: String::new(),
-        label: "Off".into(),
+        label: if switchboard_route(state, ModelSlot::GeneralDecision).is_some() {
+            "Use General decision".into()
+        } else {
+            "Off".into()
+        },
     }];
     endpoints.extend(
         app.models.endpoints.iter()
-            .filter(|endpoint| endpoint.model == "typesafe/jev-1.13")
             .map(|endpoint| SwitchboardEndpointChoice {
                 value: endpoint.id.clone(),
                 label: endpoint.name.clone(),
@@ -618,7 +625,7 @@ fn switchboard_rows(app: &Hermes) -> Vec<Element<'_, Message>> {
     }).text_size(11).width(165);
     rows.push(super::settings::card_row(
         "Perception decision",
-        "Choose a saved native decisions endpoint for typesafe/jev-1.13.",
+        "Choose a saved native decisions endpoint to override General decision for Perception.",
         picker.into(),
         app.dark,
     ));

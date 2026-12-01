@@ -34,9 +34,11 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
                         .last()
                         .unwrap();
                     let response = if schema == "decision_response" {
+                        assert_eq!(request["model"], "fixture");
                         json!({"version":1,"approved":input["state"]["candidates"].as_array().unwrap()
                             .iter().map(|row| row["memory"].clone()).collect::<Vec<_>>()})
                     } else {
+                        assert_eq!(request["model"], "fixture-context");
                         let refs = input["lookups"]
                             .as_array()
                             .unwrap()
@@ -195,6 +197,19 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
             "approval_mode":"off","mcp_tools":false,
         }),
         false,
+    )
+    .unwrap();
+    crate::switchboard::save_switchboard_config(
+        home,
+        &[(
+            reliquary_memory::ModelSlot::MemoryContext,
+            Some(reliquary_memory::HostedModelRoute {
+                endpoint: "chat".into(),
+                model: Some("fixture-context".into()),
+                reasoning_effort: None,
+                embedding: None,
+            }),
+        )],
     )
     .unwrap();
     let home_for_mount = home.to_path_buf();

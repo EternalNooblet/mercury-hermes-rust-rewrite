@@ -316,8 +316,16 @@ impl Hermes {
         let Some(library) = self.library.as_ref() else {
             return Task::none();
         };
+        #[cfg(feature = "reliquary")]
+        let shared_decision = hermes_reliquary_plugin::switchboard_config(library.root())
+            .is_ok_and(|config| {
+                config.model(hermes_reliquary_plugin::ModelSlot::GeneralDecision).is_some()
+            });
+        #[cfg(not(feature = "reliquary"))]
+        let shared_decision = false;
         if hermes_engine::settings::ProfileSettings::load(library.root())
             .is_ok_and(|settings| settings.memory_perception_endpoint.is_some())
+            || shared_decision
         {
             return self.sync_workspace_memory(library.root().to_owned());
         }

@@ -47,6 +47,16 @@ pub fn switchboard_config(home: &Path) -> Result<HostedSwitchboardConfig> {
     Ok(config)
 }
 
+pub(super) fn perception_decision_configured(
+    home: &Path,
+    settings: &ProfileSettings,
+) -> Result<bool> {
+    Ok(settings.memory_perception_endpoint.is_some()
+        || switchboard_config(home)?
+            .model(ModelSlot::GeneralDecision)
+            .is_some())
+}
+
 /// Update only the edited slots, then atomically save the credential-free CVCFG.
 pub fn save_switchboard_config(
     home: &Path,
