@@ -295,6 +295,49 @@ impl EmbeddedMemory {
         Ok((owner, instance))
     }
 
+    fn copied_source_owner(&self, binding: &CaptureBinding) -> Result<(OwnerId, &Instance)> {
+        ensure!(binding.profile_id == self.profile_id && binding.principal_id == self.principal_id,
+            "Copied source belongs to another profile or principal");
+        let owner = binding.rel_id.parse()?;
+        Ok((owner, self.instances.get(&owner).context("Original memory owner unavailable")?))
+    }
+
+    fn archive_routes<'a>(&self, projects: &'a [Project], project_id: Option<&str>, include_related: bool) -> Result<Vec<(OwnerId, &'a str)>> {
+        let mut routes = Vec::new();
+        if self.persistent_agent || project_id.is_none() || include_related {
+            routes.push((self.general, "General"));
+        }
+        if let Some(project_id) = project_id {
+            let project = projects
+                .iter()
+                .find(|project| project.id == project_id)
+                .context("The current project is unavailable")?;
+            if let Some(owner) = self.projects.get(project_id) {
+                routes.push((*owner, project.name.as_str()));
+            } else if self.managed_projects.is_none() {
+                if !routes.iter().any(|(owner, _)| *owner == self.general) { routes.push((self.general, "General")); }
+            } else {
+                anyhow::bail!("The current project has no assigned Archive");
+            }
+        } else if include_related {
+            routes.extend(projects.iter().filter_map(|project| {
+                self.projects
+                    .get(&project.id)
+                    .map(|owner| (*owner, project.name.as_str()))
+            }));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        routes.retain(|(owner, _)| seen.insert(*owner));
+        Ok(routes)
+    }
+
+    fn archive_source_visible(&self, source: &CopiedSource, projects: &[Project], project: Option<&str>, related: bool) -> bool {
+        let origin = source.binding.project_id.as_deref();
+        source.binding.profile_id == self.profile_id && source.binding.principal_id == self.principal_id
+            && source.binding.rel_id == self.general.to_string()
+            && (origin == project || related && (origin.is_none() || project.is_none() && projects.iter().any(|p| Some(p.id.as_str()) == origin)))
+    }
+
     pub(super) fn knowledge_scope(&self, binding: Option<&CaptureBinding>) -> RelDependencyScope {
         if !self.persistent_agent {
             return RelDependencyScope::All;
@@ -470,7 +513,8 @@ impl EmbeddedMemory {
             source.terminal = true;
             save_state(path, source, true)?;
         }
-        let Ok((owner, instance)) = self.route(&source.binding) else {
+        // Cleanup operates on the original REL. Chats can outlive the PHY selected for new admissions.
+        let Ok((owner, instance)) = self.copied_source_owner(&source.binding) else {
             return Ok(false);
         };
         self.stop_before_removal(owner, instance, source, config)?;
@@ -1104,39 +1148,9 @@ impl MemoryStore for EmbeddedMemory {
             config.api_key.is_empty() || !query.contains(&config.api_key),
             "Invalid Archive query"
         );
-        let mut routes = Vec::new();
-        if project_id.is_none() || include_related {
-            routes.push((None, self.general, "General"));
-        }
-        if let Some(project_id) = project_id {
-            let project = projects
-                .iter()
-                .find(|project| project.id == project_id)
-                .context("The current project is unavailable")?;
-            if let Some(owner) = self.projects.get(project_id) {
-                routes.push((Some(project_id), *owner, project.name.as_str()));
-            } else if self.managed_projects.is_none() {
-                routes.push((Some(project_id), self.general, "General"));
-            } else {
-                anyhow::bail!("The current project has no assigned Archive");
-            }
-        } else if include_related {
-            routes.extend(projects.iter().filter_map(|project| {
-                self.projects
-                    .get(&project.id)
-                    .map(|owner| (Some(project.id.as_str()), *owner, project.name.as_str()))
-            }));
-        }
         let mut hits = Vec::new();
-        for (project, owner, name) in routes {
-            let binding = CaptureBinding {
-                profile_id: self.profile_id.clone(),
-                principal_id: self.principal_id.clone(),
-                project_id: project.map(str::to_owned),
-                rel_id: owner.to_string(),
-                phy_id: self.phy.to_string(),
-            };
-            let (_, instance) = self.route(&binding)?;
+        for (owner, name) in self.archive_routes(projects, project_id, include_related)? {
+            let instance = self.instances.get(&owner).context("Archive owner unavailable")?;
             let runtime = self
                 .runtime(owner, instance, config)?
                 .context("Configure an Archive embedding endpoint first")?;
@@ -1169,7 +1183,16 @@ impl MemoryStore for EmbeddedMemory {
                 };
                 let mut pending = false;
                 for row in &rows {
-                    if row.source.profile_id != binding.profile_id
+                    if self.persistent_agent && owner == self.general {
+                        let path = self.source_path(&row.source.session_id)?;
+                        let Some(file) = regular_file(&path)? else { pending = true; break };
+                        let copied: CopiedSource = read_state(file)?;
+                        if copied.session_id != row.source.session_id || !self.archive_source_visible(&copied, projects, project_id, include_related) {
+                            pending = true;
+                            break;
+                        }
+                    }
+                    if row.source.profile_id != self.profile_id
                         || self.source_change_pending(sources, &row.source.session_id)?
                     {
                         pending = true;
@@ -1271,6 +1294,56 @@ mod tests {
     use hermes_engine::{Entry, Status};
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn project_archive_search_uses_the_primary_capture_rel_and_honors_source_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+        let mut projects = Vec::new();
+        for name in ["first", "second"] {
+            let path = temp.path().join(name);
+            fs::create_dir(&path).unwrap();
+            projects.push(library.add_project(&path).unwrap());
+        }
+        ProfileSettings::update(library.root(),json!({"memory_persistent_agent":true}).as_object().unwrap()).unwrap();
+        let memory = crate::storage::open(&library, "default", true).unwrap().unwrap();
+        let chat = library.create_session(Some(&projects[0].id),None).unwrap();
+        let binding = memory.binding_for_new_session(&chat).unwrap().unwrap();
+        let routes = memory.archive_routes(&projects,Some(&projects[0].id),false).unwrap();
+        assert!(routes.iter().any(|(owner,_)| owner.to_string()==binding.rel_id));
+        assert!(routes.iter().any(|(owner,_)| *owner==memory.projects[&projects[0].id]));
+        let copied = CopiedSource { binding, session_id:chat.id, source_sha256:[0;32],
+            import_id:"fixture".into(),latest_import:None,terminal:false,tombstoned:false };
+        assert!(memory.archive_source_visible(&copied,&projects,Some(&projects[0].id),false));
+        assert!(!memory.archive_source_visible(&copied,&projects,Some(&projects[1].id),true));
+        assert!(memory.archive_source_visible(&copied,&projects,None,true));
+    }
+
+    #[test]
+    fn cleanup_after_switching_private_owners_settles_against_the_original_rel() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
+        let memory = crate::storage::open(&library,"default",true).unwrap().unwrap();
+        let chat = library.create_session(None,None).unwrap();
+        let binding = memory.binding_for_new_session(&chat).unwrap().unwrap();
+        let path = memory.source_path(&chat.id).unwrap();
+        ensure_directory(path.parent().unwrap()).unwrap();
+        let copied = CopiedSource { binding:binding.clone(),session_id:chat.id.clone(),source_sha256:[0;32],
+            import_id:"a".repeat(64), latest_import:None,terminal:false,tombstoned:false };
+        save_new_state(&path,&copied).unwrap();
+        drop(memory);
+        let replacement = Phylactery::create(temp.path().join("another.phy")).unwrap();
+        ProfileSettings::update(library.root(),json!({"memory_shared_phylactery":replacement.path()}).as_object().unwrap()).unwrap();
+        let memory = crate::storage::open(&library,"default",true).unwrap().unwrap();
+        assert_ne!(binding.phy_id,memory.phy.to_string());
+        let mut foreign = binding;
+        foreign.principal_id = "another principal".into();
+        assert!(memory.copied_source_owner(&foreign).is_err());
+        let config = Config {base_url:String::new(),model:String::new(),api_key:String::new()};
+        assert!(memory.terminal_source(&chat.id,&config).unwrap());
+        let saved: CopiedSource = read_state(File::open(path).unwrap()).unwrap();
+        assert!(saved.tombstoned);
+    }
 
     /// Deleting a chat must not hand its text to a model on the way out.
     #[tokio::test(flavor = "multi_thread")]

@@ -772,3 +772,26 @@ async fn check_native_ego_request(persistent_agent: bool) {
     assert!(ego.identity().is_err());
     assert!(ego.pin(PinRequest::ListPins { scope: PinScope::Phy }).is_err());
 }
+
+#[test]
+fn restoring_an_export_at_the_same_path_enrolls_independent_memory_owners() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Library::open(temp.path().join("catalog")).unwrap();
+    let profile = Library::open(catalog.create_profile("work").unwrap().path).unwrap();
+    let original = open(&profile, "work", true).unwrap().unwrap();
+    let original_rels = original.instances.keys().copied().collect::<Vec<_>>();
+    let original_phy = original.phy;
+    drop(original);
+    let archive = temp.path().join("export.tar.gz");
+    catalog.export_profile("work", &archive).unwrap();
+    let listing = std::process::Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+    assert!(listing.status.success());
+    assert!(!String::from_utf8(listing.stdout).unwrap().lines().any(|path| path == "work/plugin-data/reliquary-storage.json"));
+    catalog.delete_profile_with_cleanup("work", |home| purge_profile_data(home, "work")).unwrap();
+    catalog.import_profile(&archive).unwrap();
+    let profile = Library::open(catalog.profile_path("work").unwrap()).unwrap();
+    let restored = open(&profile, "work", true).unwrap().unwrap();
+    assert!(!original_rels.is_empty() && !restored.instances.is_empty());
+    assert!(original_rels.iter().all(|owner| !restored.instances.contains_key(owner)));
+    assert_ne!(original_phy, restored.phy);
+}
