@@ -651,6 +651,29 @@ async fn slash_result_stays_ephemeral_and_respects_requester_grants() {
 }
 
 #[tokio::test]
+async fn cpa_slash_refuses_requests_without_the_provider_plugin() {
+    let (_root, model, fixture, gateway) = setup().await;
+    let mut settings = fixture.settings(FIRST, true);
+    settings["access"]["users"] = json!([ACTOR, "UPEER"]);
+    let mut peer = receiver(&fixture, &gateway, settings).await;
+    let endpoint = format!("{}actions/cpa-fixture", fixture.origin);
+    let slash = |actor, envelope, trigger| json!({
+        "type":"slash_commands","envelope_id":envelope,"accepts_response_payload":true,
+        "payload":{"api_app_id":APP,"team_id":FIRST,"channel_id":"DROOM","user_id":actor,
+            "trigger_id":trigger,"command":"/cpa","text":"quota","response_url":endpoint}
+    });
+    let denied = peer.ack(slash("UPEER", "cpa-denied", "cpa-0")).await;
+    assert_eq!(denied["payload"]["text"], "This Mercury command is unavailable here.");
+    assert!(fixture.calls("response_url").is_empty());
+    let ack = peer.ack(slash(ACTOR, "cpa-command", "cpa-1")).await;
+    assert_eq!(ack["payload"], json!({"response_type":"ephemeral","text":"This Mercury command is unavailable here."}));
+    assert!(fixture.calls("response_url").is_empty());
+    assert!(fixture.calls("chat.postMessage").is_empty());
+    assert!(model.requests().is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn deferred_slash_response_uses_the_scoped_handle_at_most_once() {
     let (_root, model, fixture, gateway) = setup().await;
     let mut peer = receiver(&fixture, &gateway, fixture.settings(FIRST, true)).await;

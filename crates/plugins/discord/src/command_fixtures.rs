@@ -81,6 +81,41 @@ async fn open_model_picker(
 }
 
 #[tokio::test]
+async fn discord_cpa_refuses_requests_without_the_provider_plugin() {
+    let root = tempfile::tempdir().unwrap();
+    let model = Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER);
+    let mut fixture = Fixtures::start().await;
+    let settings = json!({
+        "grants":{"users":["7","8"]}, "operators":["7"],
+        "guilds":{"11":{"channels":{"21":{}}}},"commands":{"sync":false}
+    });
+    let gateway = model.gateway(root.path(), vec![fixture.configuration_with(root.path(), settings)]).await;
+    fixture.activate(&gateway).await;
+    let mut wire = fixture.wire().await;
+    wire.authentication(2).await;
+    fixture.ready(&wire, "cpa-command").await;
+    let mut request = model_interaction(2, "7", "20", None);
+    request["data"] = json!({"name":"cpa","options":[{"name":"args","value":"quota current"}]});
+    wire.dispatch(2, "INTERACTION_CREATE", request).await;
+    let Write::Callback(unavailable) = fixture.next_write("unavailable CPA request", |write| matches!(write, Write::Callback(_))).await
+        else { unreachable!() };
+    assert_eq!(unavailable["type"], 4);
+    assert_eq!(unavailable["data"]["flags"], 64);
+    assert!(unavailable["data"]["content"].as_str().unwrap().contains("refused"));
+
+    let mut request = model_interaction(3, "8", "21", None);
+    request["data"] = json!({"name":"cpa","options":[]});
+    wire.dispatch(3, "INTERACTION_CREATE", request).await;
+    let Write::Callback(denied) = fixture.next_write("denied CPA request", |write| matches!(write, Write::Callback(_))).await
+        else { unreachable!() };
+    assert_eq!(denied["type"], 4);
+    assert_eq!(denied["data"]["flags"], 64);
+    assert!(denied["data"]["content"].as_str().unwrap().contains("refused"));
+    assert!(model.requests().is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn discord_model_selection_uses_the_native_catalog_and_fences_private_pickers() {
     let root = tempfile::tempdir().unwrap();
     let model = Model::new().await.with_stock_adapter(crate::STOCK_ADAPTER);

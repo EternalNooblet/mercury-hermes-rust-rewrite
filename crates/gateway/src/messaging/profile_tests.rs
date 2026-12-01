@@ -132,6 +132,8 @@ async fn open(root: &Path, factories: &[Fixture], policy: &AccessPolicy) -> Runn
     let mut config = GatewayConfig::new(
         root,
         hermes_engine::Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
             api_key: String::new(),

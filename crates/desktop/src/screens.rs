@@ -86,8 +86,8 @@ async fn capture_screens() {
     let _ = app.update(Message::Navigate(Screen::Chat));
     // Reasoning picker: a catalog model with an effort control shows the pill;
     // a pick is saved and survives a restart.
-    let reasoning_model = hermes_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(), context_length: None,
-        max_output_tokens: None, supported_parameters: vec!["reasoning".into()], free: true };
+    let reasoning_model = hermes_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(),
+        supported_parameters: vec!["reasoning".into()], free: true, ..Default::default() };
     app.models.catalog = vec![reasoning_model.clone()];
     shoot(&app, &mut renderer, "05-reasoning-pill").await;
     let pill = iced::Rectangle::new(iced::Point::new(1050.0, 738.0), iced::Size::new(60.0, 24.0));
@@ -95,7 +95,7 @@ async fn capture_screens() {
     assert!(app.reasoning.anchor.is_some(), "the picker opens on its trigger");
     let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
     assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(app.models.reasoning_label(), "High");
+    assert_eq!(app.models.reasoning_label(app.config.kind), "High");
     shoot(&app, &mut renderer, "06-reasoning-open").await;
     let _ = app.update(Message::Reasoning(reasoning::Action::Close));
     drop(app);

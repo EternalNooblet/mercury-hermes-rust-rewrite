@@ -7,7 +7,7 @@ const INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Provider {
     pub(crate) async fn resolve_for_inference(&self) -> Result<Option<Self>> {
-        if !self.config.api_key.trim().is_empty()
+        if !self.config.kind.is_auto() || !self.config.api_key.trim().is_empty()
             || !(crate::portal::is_portal(&self.config.base_url)
                 || crate::accounts::for_base_url(&self.config.base_url).is_some())
         {
@@ -18,8 +18,7 @@ impl Provider {
     }
 
     pub(crate) fn validate_structured_options(&self) -> Result<()> {
-        self.options
-            .apply(&mut json!({}), self.protocol == Protocol::Anthropic)
+        self.apply_generation_options(&mut json!({}))
     }
 
     pub(crate) async fn complete_json(
@@ -42,7 +41,7 @@ impl Provider {
                         "name":name,"strict":true,"schema":schema
                     }}
                 });
-                self.options.apply(&mut body, false)?;
+                self.apply_generation_options(&mut body)?;
                 let reply = self
                     .request_json(&self.endpoint, &body, RESPONSE_BYTES)
                     .await?;
@@ -62,7 +61,7 @@ impl Provider {
                 let mut body = anthropic_body(model, messages, &[])?;
                 body["stream"] = json!(false);
                 body["output_config"] = json!({"format":{"type":"json_schema","schema":schema}});
-                self.options.apply(&mut body, true)?;
+                self.apply_generation_options(&mut body)?;
                 let reply = self
                     .request_json(&self.endpoint, &body, RESPONSE_BYTES)
                     .await?;
@@ -80,7 +79,7 @@ impl Provider {
             }
             Protocol::Responses => {
                 let mut body = responses_body(model, messages, &[]);
-                self.options.apply_responses_reasoning(&mut body)?;
+                self.apply_generation_options(&mut body)?;
                 body["text"] = json!({"format":{"type":"json_schema", "name":name,
                     "strict":true, "schema":schema}});
                 let request = self
@@ -129,7 +128,7 @@ impl Provider {
                 let mut body = json!({"model":model,"messages":messages,"tools":[local],
                     "parallel_tool_calls":false,"response_format":{"type":"json_schema","json_schema":{
                         "name":name,"strict":true,"schema":schema}}});
-                self.options.apply(&mut body, false)?;
+                self.apply_generation_options(&mut body)?;
                 body
             }
             Protocol::Anthropic => {
@@ -137,7 +136,7 @@ impl Provider {
                 body["stream"] = json!(false);
                 body["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":true});
                 body["output_config"] = json!({"format":{"type":"json_schema","schema":schema}});
-                self.options.apply(&mut body, true)?;
+                self.apply_generation_options(&mut body)?;
                 body
             }
             Protocol::Responses => {
@@ -145,7 +144,7 @@ impl Provider {
                 body["parallel_tool_calls"] = json!(false);
                 body["include"] = json!(["reasoning.encrypted_content"]);
                 body["text"] = json!({"format":{"type":"json_schema","name":name,"strict":true,"schema":schema}});
-                self.options.apply_responses_reasoning(&mut body)?;
+                self.apply_generation_options(&mut body)?;
                 body
             }
         };

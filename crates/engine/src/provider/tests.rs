@@ -25,6 +25,8 @@ const OPENAI_TEXT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content
 
 fn config(base_url: impl Into<String>) -> Config {
     Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: base_url.into(),
         model: "fixture-model".into(),
         api_key: String::new(),
@@ -762,11 +764,11 @@ fn permits_empty_usage_trailer_after_finish_but_rejects_late_tokens() {
 
 #[test]
 fn codex_subscription_uses_the_responses_protocol() {
-    let config = Config { base_url: "https://chatgpt.com/backend-api/codex".into(), model: "gpt-5.5".into(), api_key: "t".into() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://chatgpt.com/backend-api/codex".into(), model: "gpt-5.5".into(), api_key: "t".into() };
     let (protocol, url) = config.endpoint().unwrap();
     assert_eq!(protocol, Protocol::Responses);
     assert_eq!(url.as_str(), "https://chatgpt.com/backend-api/codex/responses");
-    let minimax = Config { base_url: "https://api.minimax.io/anthropic".into(), model: "MiniMax-M2".into(), api_key: "t".into() };
+    let minimax = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://api.minimax.io/anthropic".into(), model: "MiniMax-M2".into(), api_key: "t".into() };
     let (protocol, url) = minimax.endpoint().unwrap();
     assert_eq!((protocol, url.as_str()), (Protocol::Anthropic, "https://api.minimax.io/anthropic/v1/messages"));
     let body = responses_body("gpt-5.5", vec![
@@ -1028,7 +1030,7 @@ async fn a_managed_sign_in_is_renewed_before_every_model_request() {
 #[test]
 fn work_started_from_a_managed_turn_resolves_its_sign_in_again() {
     let account = crate::accounts::CATALOG.iter().find(|a| crate::accounts::for_base_url(a.base_url).is_some()).unwrap();
-    let original = Config { base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
+    let original = Config { kind: Default::default(), cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
     let resolved = Config { api_key: "resolved-fixture-token".into(), ..original.clone() };
     let provider = Provider::new(resolved.clone()).unwrap().renewing(&original);
     assert!(provider.turn_config().api_key.is_empty(), "a delegated child renews the sign-in, not the parent's token");
@@ -1057,7 +1059,7 @@ async fn provider_continuations_survive_a_tool_round_and_reopen_only_on_the_orig
     let (url, server) = serve(router).await;
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(scratch.path().join("agent-settings.json"),json!({"mcp_tools":false,"memory_enabled":false,"user_profile_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
-    let settings = Config { base_url:format!("{url}/v1"), model:"thinking-fixture".into(), api_key:String::new() };
+    let settings = Config { base_url:format!("{url}/v1"), model:"thinking-fixture".into(), api_key:String::new(), kind:Default::default(), cliproxyapi:None };
     let (events,_reader) = async_channel::unbounded();
     for model in ["thinking-fixture", "thinking-fixture", "different-model"] {
         let mut session = crate::Session::open(scratch.path()).unwrap();

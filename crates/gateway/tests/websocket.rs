@@ -211,6 +211,8 @@ impl Provider {
     }
     fn config(&self) -> Config {
         Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{}/v1", self.address),
             model: "fixture-model".into(),
             api_key: String::new(),
@@ -719,7 +721,7 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     let ids: Vec<_> = (0..65).map(|index| {
         library.create_session(None, Some(&format!("Saved chat {index}"))).unwrap().id
     }).collect();
-    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
     let mut viewer = Client::native(&gateway).await;
     let mut other = Client::native(&gateway).await;
@@ -1165,6 +1167,8 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
 
     let jev = EndpointStore::open(&library.root().join("providers")).unwrap()
         .save(Some("jev"), "Native Jev", &Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{}/v1/decisions", memory_provider.address),
             model: "typesafe/jev-1.13".into(),
             api_key: "fixture-jev-key".into(),
@@ -2416,7 +2420,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", address.local_addr().unwrap());
     let provider = tokio::spawn(async move { axum::serve(address, router).await.unwrap(); });
-    let config = Config { base_url, model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url, model: "fixture".into(), api_key: String::new() };
 
     let binary = Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
     let gateway = PortableGateway::start(binary, &home, &config).await;
