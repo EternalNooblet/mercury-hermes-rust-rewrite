@@ -307,6 +307,7 @@ impl Hermes {
             }
         }
         self.fresh_draft = summary.is_empty_draft();
+        self.refresh_archived_availability();
         self.tabs.activate(&summary, self.fresh_draft);
         self.current = Some(summary);
         self.save_tabs();
@@ -692,6 +693,7 @@ impl Hermes {
                     })
                     .collect();
                 self.fresh_draft = self.history.turns.is_empty() && !self.running;
+                self.refresh_archived_availability();
                 if let Some(prompt) = self.chat.quick_prompt.take() {
                     self.composer = text_editor::Content::with_text(&prompt);
                     return self.send();

@@ -371,12 +371,15 @@ impl Hermes {
         if !self.running || selected { chat = chat.on_press(Message::SelectChat(summary.id.clone())); }
         let mut row = column![mouse_area(chat).on_right_press(Message::SessionMenu(summary.id.clone()))];
         if self.session_menu.as_ref() == Some(&summary.id) {
-            row = row.push(container(column![
+            let mut menu = column![
                 menu_action("pinned", if summary.pinned { "Unpin" } else { "Pin" }, Message::TogglePin(summary.id.clone()), p),
                 menu_action("edit", "Rename", Message::RenameFor(summary.id.clone()), p),
                 menu_action("multiple-windows", "Open in new window", Message::OpenInWindow(summary.id.clone()), p),
-                menu_action("archive", if summary.archived { "Unarchive" } else { "Archive" }, Message::ArchiveSession(summary.id.clone(), !summary.archived), p),
-            ].spacing(1)).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+            ].spacing(1);
+            if self.connections.config.mode == connections::Mode::Local {
+                menu = menu.push(menu_action("archive", if summary.archived { "Unarchive" } else { "Archive" }, Message::ArchiveSession(summary.id.clone(), !summary.archived), p));
+            }
+            row = row.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
         }
         row.into()
     }
