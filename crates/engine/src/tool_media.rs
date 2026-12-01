@@ -1,0 +1,292 @@
+//! MCP binary results are conversation-owned snapshots. The transcript contains their
+//! descriptions, while a request to a compatible provider reads the verified bytes.
+use crate::{Attachment, settings::ProfileSettings};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolBlock {
+    Text { text: String },
+    Media { file: Attachment },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolContent {
+    blocks: Vec<ToolBlock>,
+    #[serde(default)]
+    is_error: bool,
+}
+
+fn binary(block: &Value) -> Option<(&str, &Value)> {
+    match block["type"].as_str()? {
+        "image" | "audio" => Some((block["mimeType"].as_str().unwrap_or(""), &block["data"])),
+        "resource" if block["resource"].get("blob").is_some() => Some((
+            block["resource"]["mimeType"].as_str().unwrap_or(""),
+            &block["resource"]["blob"],
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn has_media(value: &Value) -> bool {
+    value["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|b| binary(b).is_some()))
+}
+
+impl ToolContent {
+    pub(crate) fn capture(
+        value: &Value,
+        session: &Path,
+        settings: &ProfileSettings,
+    ) -> Result<(String, Self)> {
+        let input = value["content"]
+            .as_array()
+            .context("Missing MCP result content")?;
+        let structured = value
+            .get("structuredContent")
+            .map(|v| json!({"type":"text","text":v.to_string()}));
+        let mut blocks = Vec::new();
+        let mut files = Vec::new();
+        let mut remaining = settings.tool_output_bytes;
+        let mut descriptions = Vec::new();
+        for block in input.iter().chain(structured.iter()) {
+            if let Some((mime, data)) = binary(block) {
+                let mime = match mime {
+                    "audio/x-wav" | "audio/wave" => "audio/wav",
+                    "audio/mp3" => "audio/mpeg",
+                    mime => mime,
+                };
+                ensure!(
+                    files.len() < crate::attachment::MAX_ATTACHMENTS,
+                    "Too many tool attachments"
+                );
+                let bytes = STANDARD.decode(data.as_str().context("Missing tool media data")?)?;
+                let file = Attachment::capture_tool_media(session, mime, &bytes)?;
+                descriptions.push(format!("[{} attachment]", file.media_type));
+                files.push(file.clone());
+                blocks.push(ToolBlock::Media { file });
+            } else if remaining > 0 {
+                let text = block["text"]
+                    .as_str()
+                    .or_else(|| block["resource"]["text"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| block.to_string());
+                let mut kept = String::new();
+                for (i, line) in text
+                    .split('\n')
+                    .take(settings.tool_output_lines)
+                    .enumerate()
+                {
+                    if i > 0 && remaining > 0 {
+                        kept.push('\n');
+                        remaining -= 1;
+                    }
+                    for c in line.chars().take(settings.tool_output_line_length) {
+                        if c.len_utf8() > remaining {
+                            break;
+                        }
+                        kept.push(c);
+                        remaining -= c.len_utf8();
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                if !kept.is_empty() {
+                    descriptions.push(kept.clone());
+                    blocks.push(ToolBlock::Text { text: kept });
+                }
+            }
+        }
+        Attachment::validate_set(&files)?;
+        let is_error = value["isError"] == true;
+        let summary = json!({"content":descriptions,"isError":is_error}).to_string();
+        Ok((
+            settings.bound_tool_result(summary),
+            Self { blocks, is_error },
+        ))
+    }
+
+    pub fn attachments(&self) -> impl Iterator<Item = &Attachment> {
+        self.blocks.iter().filter_map(|block| match block {
+            ToolBlock::Media { file } => Some(file),
+            ToolBlock::Text { .. } => None,
+        })
+    }
+
+    pub(crate) fn parts(&self, session: &Path) -> Result<Value> {
+        Attachment::validate_group(self.attachments())?;
+        let mut parts = Vec::new();
+        for block in &self.blocks {
+            match block {
+                ToolBlock::Text { text } => parts.push(json!({"type":"text","text":text})),
+                ToolBlock::Media { file } => {
+                    let data = STANDARD.encode(file.tool_data(session)?);
+                    parts.push(
+                        json!({"type":"media","mime":file.media_type,"name":file.name,"data":data}),
+                    );
+                }
+            }
+        }
+        Ok(json!({"parts":parts,"is_error":self.is_error}))
+    }
+
+    pub(crate) fn estimated_tokens(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| match b {
+                ToolBlock::Text { text } => text.len().div_ceil(4),
+                ToolBlock::Media { file } if file.media_type.starts_with("image/") => 1600,
+                ToolBlock::Media { file } => file.byte_len().div_ceil(4),
+            })
+            .sum()
+    }
+}
+
+pub(crate) fn legacy_parts(result: &str, session: &Path) -> Option<Value> {
+    if !result.contains("\"mimeType\"") {
+        return None;
+    }
+    let value: Value = serde_json::from_str(result).ok()?;
+    let raw = if value["truncated"] == true {
+        &value["result"]
+    } else {
+        &value
+    };
+    if !has_media(raw) {
+        return None;
+    }
+    // An older clipped result may already have lost image bytes. Never pass corrupted data as an image.
+    Some(
+        match ToolContent::capture(raw, session, &ProfileSettings::default())
+            .and_then(|(_, content)| content.parts(session))
+        {
+            Ok(parts) => parts,
+            Err(_) => {
+                json!({"parts":[{"type":"text","text":"The saved tool attachment is unavailable."}],"is_error":true})
+            }
+        },
+    )
+}
+
+pub(crate) fn provider_parts(content: &Value, protocol: crate::provider::Protocol) -> Vec<Value> {
+    use crate::provider::Protocol;
+    content["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            let text = |value: &str| match protocol {
+                Protocol::Responses => json!({"type":"input_text","text":value}),
+                _ => json!({"type":"text","text":value}),
+            };
+            if part["type"] == "text" {
+                return text(part["text"].as_str().unwrap_or_default());
+            }
+            let mime = part["mime"].as_str().unwrap_or_default();
+            let data = &part["data"];
+            let url = || format!("data:{mime};base64,{}", data.as_str().unwrap_or_default());
+            match (protocol, mime) {
+                (Protocol::OpenAi, mime) if mime.starts_with("image/") => {
+                    json!({"type":"image_url","image_url":{"url":url()}})
+                }
+                (Protocol::OpenAi, "audio/wav" | "audio/mpeg") => {
+                    json!({"type":"input_audio","input_audio":{
+                "format":if mime=="audio/wav" {"wav"} else {"mp3"},"data":data}})
+                }
+                (Protocol::OpenAi, "application/pdf") => {
+                    json!({"type":"file","file":{"filename":part["name"],"file_data":url()}})
+                }
+                (Protocol::Responses, mime) if mime.starts_with("image/") => {
+                    json!({"type":"input_image","image_url":url()})
+                }
+                (Protocol::Responses, "application/pdf") => {
+                    json!({"type":"input_file","filename":part["name"],"file_data":url()})
+                }
+                (Protocol::Anthropic, mime)
+                    if mime.starts_with("image/") || mime == "application/pdf" =>
+                {
+                    json!({
+                        "type":if mime=="application/pdf" {"document"} else {"image"},
+                        "source":{"type":"base64","media_type":mime,"data":data}
+                    })
+                }
+                _ => text(&format!(
+                    "The tool returned a {mime} attachment that this protocol cannot receive."
+                )),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn chat_messages(messages: Vec<Value>) -> Vec<Value> {
+    let mut result = Vec::with_capacity(messages.len());
+    let mut attachments = Vec::new();
+    for mut message in messages {
+        if message["role"] != "tool" {
+            // Every outstanding call needs its tool response before a user media message.
+            result.append(&mut attachments);
+        } else if let Some(content) = message
+            .as_object_mut()
+            .and_then(|object| object.remove("tool_media"))
+        {
+            let id = message["tool_call_id"].as_str().unwrap_or_default();
+            let mut parts =
+                vec![json!({"type":"text","text":format!("Media returned by tool call {id}.")})];
+            parts.extend(
+                provider_parts(&content, crate::provider::Protocol::OpenAi)
+                    .into_iter()
+                    .filter(|part| part["type"] != "text"),
+            );
+            attachments.push(json!({"role":"user","content":parts}));
+        }
+        result.push(message);
+    }
+    result.append(&mut attachments);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::Protocol;
+
+    #[test]
+    fn tool_audio_and_documents_survive_text_limits_and_keep_their_call_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+        wav.extend_from_slice(&[1; 1024]);
+        let pdf = b"%PDF-1.7\nfixture";
+        let raw = json!({"content":[{"type":"audio","mimeType":"audio/wav","data":STANDARD.encode(&wav)},
+            {"type":"resource","resource":{"uri":"file:///fixture.pdf","mimeType":"application/pdf","blob":STANDARD.encode(pdf)}}]});
+        let settings = ProfileSettings {
+            tool_output_bytes: 512,
+            tool_output_line_length: 32,
+            ..Default::default()
+        };
+        let (text, saved) = ToolContent::capture(&raw, home.path(), &settings).unwrap();
+        assert!(!text.contains(&STANDARD.encode(&wav)));
+        let data = saved.parts(home.path()).unwrap();
+        let chat = chat_messages(vec![
+            json!({"role":"tool","tool_call_id":"one","content":text,"tool_media":data}),
+            json!({"role":"tool","tool_call_id":"two","content":"another result"}),
+        ]);
+        assert_eq!(chat[1]["tool_call_id"], "two");
+        assert_eq!(
+            chat[2]["content"][1]["input_audio"]["data"],
+            STANDARD.encode(&wav)
+        );
+        assert_eq!(chat[2]["content"][2]["file"]["filename"], "tool-result.pdf");
+        let messages = provider_parts(&data, Protocol::Anthropic);
+        assert_eq!(messages[0]["type"], "text");
+        assert_eq!(messages[1]["source"]["data"], STANDARD.encode(pdf));
+        let responses = provider_parts(&data, Protocol::Responses);
+        assert_eq!(responses[1]["type"], "input_file");
+        assert_eq!(legacy_parts(&raw.to_string(), home.path()).unwrap(), data);
+    }
+}

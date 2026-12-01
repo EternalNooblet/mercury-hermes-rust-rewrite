@@ -255,7 +255,7 @@ impl PendingMemoryCapture {
         for (index, entry) in turn.entries.iter().enumerate() {
             match entry {
                 Entry::User { .. } => {}
-                Entry::Assistant { text, calls } => {
+                Entry::Assistant { text, calls, .. } => {
                     if round > 0 {
                         add(
                             anchor,
@@ -321,6 +321,7 @@ impl PendingMemoryCapture {
                     name,
                     result,
                     approved,
+                    ..
                 } => {
                     if captured_calls.remove(id.as_str()) {
                         add(
@@ -377,7 +378,7 @@ impl PendingMemoryCapture {
                     entry_indices.push(index);
                 }
             }
-        } else if let [Entry::Assistant { text, calls }] = turn.entries.as_slice()
+        } else if let [Entry::Assistant { text, calls, .. }] = turn.entries.as_slice()
             && turn.status == Status::Complete
             && calls.is_empty()
             && !text.is_empty()
@@ -482,6 +483,7 @@ mod tests {
             model: "test".into(),
             status: Status::Complete,
             entries: vec![Entry::Assistant {
+                continuation: None,
                 text: "answer".into(),
                 calls: vec![],
             }],
@@ -496,6 +498,7 @@ mod tests {
         tool_turn.entries.insert(
             0,
             Entry::Assistant {
+                continuation: None,
                 text: "Checking the source.".into(),
                 calls: vec![crate::ToolCall {
                     id: "call-1".into(),
@@ -507,6 +510,7 @@ mod tests {
         tool_turn.entries.insert(
             1,
             Entry::Tool {
+                content: None,
                 id: "call-1".into(),
                 name: "read_file".into(),
                 approved: true,

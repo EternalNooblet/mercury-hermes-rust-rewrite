@@ -187,9 +187,13 @@ impl Provider {
                         function["name"].as_str().unwrap_or_default().to_owned(),
                         serde_json::from_str(function["arguments"].as_str().unwrap_or_default())
                             .context("Invalid local tool arguments")?,
-                        vec![
-                            json!({"role":"assistant","content":message["content"],"tool_calls":calls}),
-                        ],
+                        {
+                            let mut assistant = json!({"role":"assistant","content":message["content"],"tool_calls":calls});
+                            if let Some(reasoning) = message["reasoning_content"].as_str() {
+                                assistant["reasoning_content"] = json!(reasoning);
+                            }
+                            vec![assistant]
+                        },
                     )
                 }
                 Protocol::Anthropic => {

@@ -1,6 +1,7 @@
 """Run the registrations and callbacks in one embedded Python plugin process."""
 
 import asyncio
+from contextvars import ContextVar
 import importlib.util
 import inspect
 import json
@@ -150,12 +151,16 @@ class PluginRegistration:
             release()
 
 
+# Async plugin callbacks share one event loop across conversations.
+_parent_request = ContextVar("parent_request", default=None)
+
+
 class _Inference:
     def __init__(self, service):
         self._service = service
 
     async def _request(self, operation, args, kwargs):
-        payload = json.dumps({"args": args, "kwargs": kwargs}, allow_nan=False)
+        payload = json.dumps({"args": args, "kwargs": kwargs, "parent": _parent_request.get()}, allow_nan=False)
         return json.loads(await asyncio.to_thread(self._service.request, operation, payload))
 
     async def aembed(self, *args, **kwargs):
@@ -467,11 +472,19 @@ class PluginHost:
     def prepare_tool(self):
         return _Running()
 
-    def call_tool_json(self, encoded, running):
-        return json.dumps(self._call_tool(json.loads(encoded), running), default=str, allow_nan=False)
+    def call_tool_json(self, encoded, running, parent):
+        token = _parent_request.set(parent)
+        try:
+            return json.dumps(self._call_tool(json.loads(encoded), running), default=str, allow_nan=False)
+        finally:
+            _parent_request.reset(token)
 
-    def dispatch_json(self, method, encoded):
-        return json.dumps(self._dispatch(method, json.loads(encoded)), default=str, allow_nan=False)
+    def dispatch_json(self, method, encoded, parent):
+        token = _parent_request.set(parent)
+        try:
+            return json.dumps(self._dispatch(method, json.loads(encoded)), default=str, allow_nan=False)
+        finally:
+            _parent_request.reset(token)
 
 
 def start(plugin_dir, name, packages, home, compat, service, version):

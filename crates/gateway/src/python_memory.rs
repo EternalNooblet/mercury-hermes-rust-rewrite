@@ -143,12 +143,12 @@ struct PythonSource {
     settings: Settings,
     history: History,
     authority: Authority,
-    secret: String,
+    route: hermes_engine::Config,
 }
 
 impl PythonSource {
     fn protected(&self) -> [&str; 1] {
-        [&self.secret]
+        [&self.route.api_key]
     }
 
     fn history_for(&self, selection: &PythonSelection, through: Option<usize>) -> Authority {
@@ -418,16 +418,18 @@ impl Shared {
             return Ok(None);
         }
 
-        if let Some(active) = &lane.active
+        if let Some(active) = &mut lane.active
             && active.selection == *selection
             && self.plugins.is_current(&active.handle.plugin).await
         {
+            active.handle.plugin = active.handle.plugin.for_chat(source.route.clone());
             return Ok(Some(active.handle.clone()));
         }
         lane.close().await;
         let Some(plugin) = self.python_plugin(&selection.id).await else {
             return Ok(None);
         };
+        let plugin = plugin.for_chat(source.route.clone());
         let history = source.history_for(selection, None);
         plugin
             .request(
@@ -512,14 +514,18 @@ impl Shared {
         let Ok(summary) = self.library.session(id) else {
             return Ok(None);
         };
-        let secret = self
+        let settings = Settings::read(&summary.directory)?;
+        let route = self
             .sessions
             .lock()
             .await
             .get(id)
-            .map(|live| lock(&live.config).api_key.clone())
-            .unwrap_or_else(|| self.provider.api_key.clone());
-        let settings = Settings::read(&summary.directory)?;
+            .map(|live| lock(&live.config).clone())
+            .unwrap_or_else(|| {
+                let mut route = self.provider.clone();
+                if let Some(model) = &settings.model { route.model.clone_from(model); }
+                route
+            });
         let Some(record) = CommittedRecord::read(&summary.directory)? else {
             return Ok(None);
         };
@@ -528,7 +534,7 @@ impl Shared {
             settings,
             history: record.history,
             authority,
-            secret,
+            route,
         }))
     }
 

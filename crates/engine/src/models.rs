@@ -3,6 +3,7 @@ use crate::{Config, accounts, portal, provider::Provider};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Model {
@@ -133,34 +134,56 @@ async fn discover_catalog(requests: Vec<reqwest::RequestBuilder>) -> Result<Vec<
 }
 
 async fn read_catalog(request: reqwest::RequestBuilder) -> Result<Vec<Model>> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| anyhow!("Could not reach the provider model catalog"))?;
-    ensure!(
-        response.status().is_success(),
-        "Model discovery returned HTTP {}; check this provider's connection and credentials",
-        response.status()
-    );
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| anyhow!("Model catalog download was interrupted"))?
-    {
+    let mut models = Vec::new();
+    let mut total_bytes = 0;
+    let mut seen = HashSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut page = request.try_clone().context("Cannot repeat a model catalog request")?;
+        if let Some(after) = &cursor { page = page.query(&[("after_id", after)]); }
+        let mut response = page
+            .send()
+            .await
+            .map_err(|_| anyhow!("Could not reach the provider model catalog"))?;
         ensure!(
-            bytes.len() + chunk.len() <= 16 * 1_048_576,
-            "Model catalog exceeded the maximum size"
+            response.status().is_success(),
+            "Model discovery returned HTTP {}; check this provider's connection and credentials",
+            response.status()
         );
-        bytes.extend_from_slice(&chunk);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow!("Model catalog download was interrupted"))?
+        {
+            ensure!(
+                total_bytes + bytes.len() + chunk.len() <= 16 * 1_048_576,
+                "Model catalog exceeded the maximum size"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        let value: Value =
+            serde_json::from_slice(&bytes).context("Provider returned an invalid model catalog")?;
+        let entries = value
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| value.get("models").and_then(Value::as_array))
+            .context("Provider returned no model list")?;
+        total_bytes += bytes.len();
+        models.extend(catalog_entries(entries));
+        ensure!(models.len() <= 20_000, "Model catalog exceeded the model limit");
+        if value["has_more"] != true { break; }
+        let next = value["last_id"].as_str().filter(|id| !id.is_empty()).context("Missing model catalog cursor")?;
+        ensure!(seen.len() < 256 && seen.insert(next.to_owned()), "Invalid model catalog pagination");
+        cursor = Some(next.to_owned());
     }
-    let value: Value =
-        serde_json::from_slice(&bytes).context("Provider returned an invalid model catalog")?;
-    let entries = value
-        .get("data")
-        .and_then(Value::as_array)
-        .or_else(|| value.get("models").and_then(Value::as_array))
-        .context("Provider returned no model list")?;
+    let mut ids = HashSet::new();
+    models.retain(|model| ids.insert(model.id.clone()));
+    models.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+    Ok(models)
+}
+
+fn catalog_entries(entries: &[Value]) -> Vec<Model> {
     let mut models = Vec::new();
     for entry in entries.iter().take(20_000) {
         let Some(id) = entry
@@ -224,19 +247,31 @@ async fn read_catalog(request: reqwest::RequestBuilder) -> Result<Vec<Model>> {
             free: zero("prompt") && zero("completion"),
         });
     }
-    models.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    models.dedup_by(|a, b| a.id == b.id);
-    Ok(models)
+    models
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_reads_later_pages_and_returns_each_model_id_once() {
+        use axum::{extract::Query, Json, Router, routing::get};
+        let app = Router::new().route("/v1/models", get(|Query(query): Query<std::collections::HashMap<String,String>>| async move {
+            if query.get("after_id").is_some_and(|id| id == "same") {
+                Json(json!({"data":[{"id":"last"},{"id":"same","name":"Gamma"}],"has_more":false}))
+            } else {
+                Json(json!({"data":[{"id":"same","name":"Alpha"},{"id":"middle","name":"Beta"}],"has_more":true,"last_id":"same"}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(), api_key:String::new() };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let rows = discover(config).await.unwrap();
+        assert_eq!(rows.iter().filter(|model| model.id == "same").count(), 1);
+        assert!(rows.iter().any(|model| model.id == "last"));
+        server.abort();
+    }
 
     #[tokio::test]
     async fn managed_catalog_configuration_resolves_account_tokens() {

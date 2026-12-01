@@ -309,6 +309,8 @@ async def register(host):
     assert_eq!(inference["method"], "hermes/service");
     assert_eq!(inference["params"]["operation"], "acomplete_structured");
     assert_eq!(inference["params"]["kwargs"]["input"], "question");
+    assert_eq!(inference["params"]["parent"], 1);
+    assert!(setup["params"]["parent"].is_null());
     host.send(json!({"jsonrpc": "2.0", "id": inference["id"], "result": {"parsed": "answer"}}));
     let reply = host.read("command reply");
     assert_eq!(reply["id"], 1);

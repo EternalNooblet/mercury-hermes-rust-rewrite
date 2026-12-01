@@ -414,12 +414,13 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
                                 .into(),
                         })
                         .collect();
-                    turn.entries.push(Entry::Assistant { text, calls });
+                    turn.entries.push(Entry::Assistant { continuation: None, text, calls });
                 }
             }
             Some("tool") => {
                 if let Some(turn) = history.turns.last_mut() {
                     turn.entries.push(Entry::Tool {
+                        content: None,
                         id: row["tool_call_id"].as_str().unwrap_or_default().into(),
                         name: row["name"].as_str().unwrap_or_default().into(),
                         approved: row["approved"].as_bool().unwrap_or(true),

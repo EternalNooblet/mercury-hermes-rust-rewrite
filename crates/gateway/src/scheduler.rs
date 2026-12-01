@@ -493,7 +493,7 @@ mod tests {
         let (claim, _) = bound_claim(&gateway).await;
         let turn = hermes_engine::Turn {
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
-            entries: vec![hermes_engine::Entry::Assistant { text: "done".into(), calls: vec![] }],
+            entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         };
         assert!(publish_routine_turn(&gateway.shared, store, &claim, &turn).await.unwrap());
@@ -519,7 +519,7 @@ mod tests {
         let mut history = hermes_engine::History::default();
         history.turns.push(hermes_engine::Turn {
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
-            entries: vec![hermes_engine::Entry::Assistant { text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete,
+            entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete,
         });
         hermes_engine::restore_conversation(&run.directory, serde_json::to_value(&history).unwrap()).unwrap();
         let (gateway, server) = isolated_gateway(dir.path()).await;

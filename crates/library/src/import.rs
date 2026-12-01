@@ -757,7 +757,7 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
                         .to_owned(),
                 );
             }
-            turn.entries.push(Entry::Assistant { text, calls });
+            turn.entries.push(Entry::Assistant { continuation: None, text, calls });
         } else {
             warnings.insert("Historical tool results are recorded with approval=false because Hermes history does not prove native user approval. Import never executes tools.".to_owned());
             let id = message
@@ -778,6 +778,7 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
                 })
                 .unwrap_or_else(|| "imported_tool".to_owned());
             turn.entries.push(Entry::Tool {
+                content: None,
                 id,
                 name,
                 approved: false,

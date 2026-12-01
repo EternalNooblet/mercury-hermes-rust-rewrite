@@ -221,7 +221,7 @@ setTimeout(()=>{ try { window.open('https://popup.example/'); } catch(e) {} }, 3
     let session = library.create_session(None, Some("HTML report")).unwrap();
     let mut history = History::default();
     history.turns.push(hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "make a report".into(), model: "m".into(),
-        entries: vec![Entry::Assistant { text: format!("Here it is: [report.html]({})", site.join("report.html").display()), calls: vec![] }], status: hermes_engine::Status::Complete });
+        entries: vec![Entry::Assistant { continuation: None, text: format!("Here it is: [report.html]({})", site.join("report.html").display()), calls: vec![] }], status: hermes_engine::Status::Complete });
     hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
     library.touch_session(&session.id).unwrap();
 }
