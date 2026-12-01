@@ -634,21 +634,22 @@ impl Hermes {
         let mut messages = column![].spacing(18).padding([20, 24]);
         if imported { messages = messages.push(text("Imported session · Historical tool records do not establish approval in this app.").size(11).color(p.muted)); }
         for (turn_index, turn) in self.history.turns.iter().enumerate() {
+            let mut turn_block = column![].spacing(18).width(Fill);
             let (visible, speaker) = super::group_prompt(&turn.prompt);
             if !visible.is_empty() || !turn.attachments.is_empty() {
                 let mut user_content=column![text(visible).size(appearance::chat_size(13.0)).line_height(1.4)].spacing(3);
                 for file in &turn.attachments { user_content=user_content.push(text(&file.name).size(12).color(p.muted)); }
                 let user = container(user_content).padding([9, 12]).width(Fill)
                     .style(move |_| panel(p.card, 4.0, Some(Color { a: 0.5, ..p.border })));
-                messages = messages.push(user);
+                turn_block = turn_block.push(user);
             }
             if let Some(name) = speaker {
-                messages = messages.push(row![icon("hubot", 12, p.accent), text(name).size(12).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center));
+                turn_block = turn_block.push(row![icon("hubot", 12, p.accent), text(name).size(12).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center));
             }
             for (entry_index, entry) in turn.entries.iter().enumerate() {
                 match entry {
                     Entry::User { text: body } => {
-                        messages = messages.push(container(text(body).size(appearance::chat_size(13.0)).line_height(1.4))
+                        turn_block = turn_block.push(container(text(body).size(appearance::chat_size(13.0)).line_height(1.4))
                             .padding([9, 12]).width(Fill)
                             .style(move |_| panel(p.card, 4.0, Some(Color { a: 0.5, ..p.border }))));
                     }
@@ -675,7 +676,7 @@ impl Hermes {
                             }
                             assistant = assistant.push(actions);
                         }
-                        messages = messages.push(container(assistant).padding([0, 12]));
+                        turn_block = turn_block.push(container(assistant).padding([0, 12]));
                     }
                     Entry::Tool { id, name, approved, result } => {
                         let failed = serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some());
@@ -688,16 +689,17 @@ impl Hermes {
                                 header = header.push(button(text("Open terminal").size(10)).on_press(Message::OpenAgentTerminal(session_id)).padding([3, 7]).style(quiet_button));
                             }
                         }
-                        messages = messages.push(container(column![header,
+                        turn_block = turn_block.push(container(column![header,
                             text(short(result, 1600)).size(11).font(Font::MONOSPACE).color(p.muted)].spacing(5)).padding([4, 12]));
                     }
                 }
             }
             match &turn.status {
-                Status::Interrupted => messages = messages.push(text("Stopped. Partial response saved.").size(11).color(p.muted)),
-                Status::Failed(reason) => messages = messages.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text("Send a follow-up to try again.").size(11).color(p.muted)].spacing(5)).padding([8, 12])),
+                Status::Interrupted => turn_block = turn_block.push(text("Stopped. Partial response saved.").size(11).color(p.muted)),
+                Status::Failed(reason) => turn_block = turn_block.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text("Send a follow-up to try again.").size(11).color(p.muted)].spacing(5)).padding([8, 12])),
                 _ => {},
             }
+            messages = messages.push(container(turn_block).id(super::chat_scroll::turn_id(turn_index)).width(Fill));
         }
         // A routine's chat shows its run live while the scheduler executes it; the finished turn replaces this.
         if let (Some(current), Some(library)) = (&self.current, &self.library) && current.title.starts_with("Routine · ")

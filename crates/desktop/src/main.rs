@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Native Hermes client. Execution and durable transcripts belong to the engine.
 mod ui;
+mod chat_scroll;
 mod sync;
 mod hud_native;
 mod wake_model;
@@ -218,7 +219,7 @@ enum Message {
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action),
     FolderChosen(Result<Option<PathBuf>, String>), Dismiss,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
-    Scrolled(bool, widget::scrollable::AbsoluteOffset), JumpToLatest, RestoreChatScroll,
+    Scrolled(bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
     SystemTheme(iced::theme::Mode), ToggleSidebar, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
     SettingsView(settings::View), ToggleSettingsNavigation,
@@ -265,7 +266,7 @@ impl fmt::Debug for Message {
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(_) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
             Self::Dismiss => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
-            Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::RestoreChatScroll => "RestoreChatScroll",
+            Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(_) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
@@ -312,7 +313,7 @@ struct Hermes {
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
     banner: Option<Banner>, approvals: Vec<Approval>, chat: chat_view::View,
-    run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, rename: Option<String>, browsing: bool,
+    run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, browsing: bool,
     portal_login: Option<portal::DeviceLogin>, portal_cancel: Option<CancellationToken>, portal_starting: bool, portal_id: u64,
     files: files::Files, git: git::GitPanel, imports: imports::ImportPanel, terminal: terminal::TerminalPane, artifacts: artifacts::Artifacts,
     dark: bool, sidebar_open: bool, flipped: bool, right_pane: Option<RightPane>, layout_menu: bool, attach_menu: bool,
@@ -364,7 +365,7 @@ impl Hermes {
             workspace_rename: None,
             archive_results: None,
             banner: None, approvals: vec![], chat: chat_view::View::default(), run_id: 0, running: false, stopping: false,
-            follow_stream: true, chat_scroll: None, rename: None, browsing: false, portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
+            follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, browsing: false, portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
             files: files::Files::new(), git: git::GitPanel::new(PathBuf::new()), imports: imports::ImportPanel::default(), terminal: terminal::TerminalPane::new(), artifacts: artifacts::Artifacts::default(),
             dark: false, sidebar_open: true, flipped: false, right_pane: None, layout_menu: false, attach_menu: false,
             capabilities:capabilities::State::default(), billing:billing::State::default(), notifications:notifications::State::default(), profile_settings:profile_settings::State::default(), settings_view: settings::View::default(),
@@ -908,18 +909,32 @@ impl Hermes {
             self.hud.window,
         )
     }
-    fn schedule_chat_scroll_restore() -> Task<Message> {
-        Task::perform(async { tokio::task::yield_now().await; }, |_| Message::RestoreChatScroll)
+    fn schedule_chat_scroll_restore(&mut self) -> Task<Message> {
+        self.pending_scroll_restore = true;
+        self.scroll_restore_epoch = self.scroll_restore_epoch.wrapping_add(1);
+        let epoch = self.scroll_restore_epoch;
+        Task::perform(async { tokio::task::yield_now().await; }, move |_| Message::RestoreChatScroll(epoch))
     }
-    fn restore_chat_scroll(&self) -> Task<Message> {
+    fn finish_chat_scroll_restore(epoch: u64) -> Task<Message> {
+        Task::perform(async { tokio::task::yield_now().await; }, move |_| Message::FinishChatScrollRestore(epoch))
+    }
+    fn restore_chat_scroll(&mut self, epoch: u64) -> Task<Message> {
+        if epoch != self.scroll_restore_epoch {
+            return Task::none();
+        }
         if !self.chat_mounted() {
+            self.pending_scroll_restore = false;
             return Task::none();
         }
         if self.follow_stream {
-            widget::operation::snap_to_end(SCROLL_ID)
+            widget::operation::snap_to_end(SCROLL_ID).chain(Self::finish_chat_scroll_restore(epoch))
+        } else if let Some(anchor) = self.chat_anchor {
+            chat_scroll::resolve_anchor(SCROLL_ID, anchor, self.chat_scroll)
+                .map(move |offset| Message::ApplyChatScroll(epoch, offset))
         } else if let Some(offset) = self.chat_scroll {
-            widget::operation::scroll_to(SCROLL_ID, offset)
+            widget::operation::scroll_to(SCROLL_ID, offset).chain(Self::finish_chat_scroll_restore(epoch))
         } else {
+            self.pending_scroll_restore = false;
             Task::none()
         }
     }
@@ -929,7 +944,8 @@ impl Hermes {
         if self.screen != Screen::Provider || self.settings_view != settings::View::Vault { self.vault.dismiss(); }
         if self.commands.is_open() { self.refresh_palette_context(); }
         if self.chat_mounted() && self.chat_layout_key() != before_layout {
-            return Task::batch([task, Self::schedule_chat_scroll_restore()]);
+            let restore = self.schedule_chat_scroll_restore();
+            return Task::batch([task, restore]);
         }
         task
     }
@@ -1334,9 +1350,48 @@ impl Hermes {
                 if url.starts_with("https://") || url.starts_with("http://") { if let Err(error) = open_url(&url) { self.error(error); } }
                 else { self.note("Only HTTP and HTTPS links can be opened from a response."); }
             }
-            Message::Scrolled(bottom, offset) => { self.follow_stream = bottom; self.chat_scroll = Some(offset); }
-            Message::JumpToLatest => { self.follow_stream = true; self.chat_scroll = None; return widget::operation::snap_to_end(SCROLL_ID); }
-            Message::RestoreChatScroll => return self.restore_chat_scroll(),
+            Message::Scrolled(bottom, offset) => {
+                if self.pending_scroll_restore {
+                    return Task::none();
+                }
+                self.follow_stream = bottom;
+                self.chat_scroll = Some(offset);
+                if bottom {
+                    self.chat_anchor = None;
+                } else {
+                    return chat_scroll::measure_anchor(SCROLL_ID, self.history.turns.len())
+                        .map(Message::ChatAnchorMeasured);
+                }
+            }
+            Message::ChatAnchorMeasured(anchor) => {
+                if !self.pending_scroll_restore && !self.follow_stream {
+                    self.chat_anchor = anchor;
+                }
+            }
+            Message::JumpToLatest => {
+                self.follow_stream = true;
+                self.chat_scroll = None;
+                self.chat_anchor = None;
+                self.pending_scroll_restore = false;
+                return widget::operation::snap_to_end(SCROLL_ID);
+            }
+            Message::RestoreChatScroll(epoch) => return self.restore_chat_scroll(epoch),
+            Message::ApplyChatScroll(epoch, offset) => {
+                if epoch != self.scroll_restore_epoch {
+                    return Task::none();
+                }
+                if let Some(offset) = offset {
+                    self.chat_scroll = Some(offset);
+                    return widget::operation::scroll_to(SCROLL_ID, offset)
+                        .chain(Self::finish_chat_scroll_restore(epoch));
+                }
+                self.pending_scroll_restore = false;
+            }
+            Message::FinishChatScrollRestore(epoch) => {
+                if epoch == self.scroll_restore_epoch {
+                    self.pending_scroll_restore = false;
+                }
+            }
             Message::Files(files::Action::OpenFolder) => { self.screen = Screen::Workspaces; return self.update(Message::BrowseWorkspace); }
             Message::Files(action) => return self.files.update(action).map(Message::Files),
             Message::Terminal(terminal::Action::AddToChat(selection)) => {
