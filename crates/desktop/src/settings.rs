@@ -13,6 +13,8 @@ use iced::{
     },
 };
 
+pub(super) const SEARCH_INPUT: &str = "settings-search";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum View {
     #[default]
@@ -218,7 +220,7 @@ fn navigation<'a>(app: &'a Hermes, view: View, importing: bool) -> Element<'a, M
     nav = push(nav, "info", "About", "version updates", !importing && view == View::About, false, Message::SettingsView(View::About));
     let search = row![
         icon("search", 14.0, p.muted),
-        text_input("Search settings...", &app.settings_query).on_input(Message::SettingsSearch).size(13).padding([6, 0])
+        text_input("Search settings...", &app.settings_query).id(SEARCH_INPUT).on_input(Message::SettingsSearch).size(13).padding([6, 0])
             .style(move |theme, status| { let mut style = text_input::default(theme, status); style.background = Color::TRANSPARENT.into();
                 style.border.width = 0.0; style.value = p.foreground; style.placeholder = p.muted; style }),
     ].spacing(8).align_y(Alignment::Center);

@@ -338,9 +338,22 @@ impl Hermes {
     pub(super) fn models_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
+                if self.models.picker {
+                    return iced::widget::operation::focus(SEARCH_INPUT);
+                }
                 self.models.picker = true;
                 self.models.query.clear();
-                self.models.return_focus = None;
+                // Fallback target when a button click already cleared input focus; a live
+                // `is_focused` match from `FOCUS_TARGETS` overrides this before dismissal.
+                self.models.return_focus = if self.screen == Screen::Chat || self.hud.on {
+                    Some(super::COMPOSER_ID)
+                } else if self.screen == Screen::Provider && self.settings_view == settings::View::Models {
+                    Some(MODEL_ID_INPUT)
+                } else if self.screen == Screen::Provider {
+                    Some(settings::SEARCH_INPUT)
+                } else {
+                    None
+                };
                 let probe = Task::batch(FOCUS_TARGETS.into_iter().map(|id| {
                     iced::widget::operation::is_focused(id)
                         .map(move |focused| Message::Models(Action::CapturedFocus(id, focused)))
@@ -1046,10 +1059,11 @@ fn medium() -> Font {
 }
 
 const SEARCH_INPUT: &str = "models-search";
-const FOCUS_TARGETS: [&str; 4] = [
+const FOCUS_TARGETS: [&str; 5] = [
     super::COMPOSER_ID,
     "hermes-session-search",
     MODEL_ID_INPUT,
+    settings::SEARCH_INPUT,
     "hermes-terminal-surface",
 ];
 
