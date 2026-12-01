@@ -1,6 +1,6 @@
 //! Public Hermes schedule forms and IANA wall-clock matching, without a daemon.
 use anyhow::{Result, bail, ensure};
-use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -47,9 +47,10 @@ impl Schedule {
                 display: input.into(),
             });
         }
-        if input.contains('T')
-            || (input.len() >= 10 && input.as_bytes()[4] == b'-' && input.as_bytes()[7] == b'-')
-        {
+        // Every accepted timestamp starts with its date. A `T` elsewhere, as in "EVERY 30 MINUTES",
+        // does not make one.
+        let bytes = input.as_bytes();
+        if bytes.len() >= 10 && bytes[..4].iter().all(u8::is_ascii_digit) && bytes[4] == b'-' && bytes[7] == b'-' {
             let at = parse_timestamp(input, zone)?;
             return Ok(Self::Once {
                 run_at: stamp(at),
@@ -300,6 +301,15 @@ impl CronFields {
                 dom || dow
             };
             if self.month.contains(&date.month()) && day_matches {
+                if steady(date, zone) {
+                    // Without a clock change that day, wall-clock order is time order: the first
+                    // listed time after `after` is the answer, found without trying the others.
+                    if let Some(at) = self.first_after(date, zone, after)? {
+                        return Ok(at);
+                    }
+                    date = date.succ_opt().ok_or_else(|| anyhow::anyhow!("Cron date exceeds supported range"))?;
+                    continue;
+                }
                 let mut earliest = None;
                 for &hour in &self.hour {
                     for &minute in &self.minute {
@@ -332,6 +342,40 @@ impl CronFields {
         bail!("Cron expression has no occurrence within eight years")
     }
 }
+impl CronFields {
+    /// The first listed time on `date` after `after`, for a day with no clock change.
+    fn first_after(&self, date: NaiveDate, zone: Tz, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
+        let start = after.with_timezone(&zone);
+        let from = (start.date_naive() == date).then(|| (start.hour(), start.minute(), start.second()));
+        let (hour_from, minute_from, second_from) = from.unwrap_or((0, 0, 0));
+        for &hour in self.hour.range(hour_from..) {
+            let minutes = if from.is_some() && hour == hour_from { minute_from } else { 0 };
+            for &minute in self.minute.range(minutes..) {
+                let seconds = if from.is_some() && hour == hour_from && minute == minute_from { second_from } else { 0 };
+                for &second in self.second.range(seconds..) {
+                    let wall = date.and_hms_opt(hour, minute, second).ok_or_else(|| anyhow::anyhow!("Invalid clock time"))?;
+                    if let LocalResult::Single(at) = zone.from_local_datetime(&wall) {
+                        let at = at.with_timezone(&Utc);
+                        if at > after {
+                            return Ok(Some(at));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Whether every wall-clock time on `date` exists once with one offset.
+fn steady(date: NaiveDate, zone: Tz) -> bool {
+    let offset = |hour, minute, second| match date.and_hms_opt(hour, minute, second).map(|wall| zone.from_local_datetime(&wall)) {
+        Some(LocalResult::Single(at)) => Some(at.offset().fix()),
+        _ => None,
+    };
+    offset(0, 0, 0).is_some_and(|start| offset(23, 59, 59) == Some(start))
+}
+
 fn field(input: &str, min: u32, max: u32, names: u8) -> Result<BTreeSet<u32>> {
     let number = |raw: &str| -> Result<u32> {
         let lower = raw.to_lowercase();
@@ -452,5 +496,18 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(iso,Schedule::Once{run_at,..} if run_at=="2026-01-01T22:00:00Z"));
+    }
+    #[test]
+    fn a_frequent_cron_finds_the_next_second_without_scanning_the_day() {
+        let after = DateTime::parse_from_rfc3339("2026-12-01T23:59:58.5Z").unwrap().with_timezone(&Utc);
+        let every_second = CronFields::parse("* * * * * *").unwrap();
+        assert_eq!(every_second.next(after, chrono_tz::UTC).unwrap().to_rfc3339(), "2026-12-01T23:59:59+00:00");
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            every_second.next(after, chrono_tz::UTC).unwrap();
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+        let fields = CronFields::parse("30 9 * * * 15").unwrap();
+        assert_eq!(fields.next(after, chrono_tz::Australia::Sydney).unwrap().to_rfc3339(), "2026-12-02T22:30:15+00:00");
     }
 }

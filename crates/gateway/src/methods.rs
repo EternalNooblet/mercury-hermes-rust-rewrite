@@ -378,20 +378,38 @@ impl Shared {
         {
             return Err(RpcError::invalid("Choose a route on this profile's messaging gateway"));
         }
-        let draft = cron::Draft {
+        // A limit that was given but cannot be one is refused, never read as "no limit".
+        let repeat = match &params["repeat"] {
+            Value::Null => None,
+            value => Some(value.as_u64().and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError::invalid("repeat must be a whole number of runs up to 4294967295"))?),
+        };
+        let mut draft = cron::Draft {
             deliver: deliver.to_owned(),
             name: name.clone().unwrap_or_default(),
             prompt: optional_string(params, "prompt")?.unwrap_or_default().into(),
             schedule: optional_string(params, "schedule")?.unwrap_or("0 9 * * *").into(),
-            repeat: params["repeat"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            repeat,
             ..Default::default()
         };
+        if let Some(timezone) = optional_string(params, "timezone")? {
+            draft.timezone = timezone.to_owned();
+        }
         let shared = self.clone();
         let result = blocking(move || {
             let find = || -> Result<String> {
                 let wanted = name.as_deref().context("name is required")?;
                 let jobs = store.jobs()?;
-                Ok(jobs.iter().find(|job| job.id == wanted || job.name == wanted).context("No such job")?.id.clone())
+                // An ID names one job. A name shared by several is refused rather than guessed.
+                if let Some(job) = jobs.iter().find(|job| job.id == wanted) {
+                    return Ok(job.id.clone());
+                }
+                let named: Vec<_> = jobs.iter().filter(|job| job.name == wanted).map(|job| job.id.as_str()).collect();
+                match named.as_slice() {
+                    [id] => Ok((*id).to_owned()),
+                    [] => anyhow::bail!("No such job"),
+                    ids => anyhow::bail!("Several jobs are named {wanted}; use one of their IDs: {}", ids.join(", ")),
+                }
             };
             let now = chrono::Utc::now();
             let id = match action.as_str() {
@@ -486,6 +504,28 @@ mod tests {
     fn peer(local_native: bool) -> Peer {
         let (tx, _rx) = mpsc::channel(64);
         Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native }
+    }
+
+    #[tokio::test]
+    async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let call = |params: Value| { let shared = gateway.shared.clone(); async move { shared.dispatch("cron.manage", &params, &peer(true)).await } };
+        let error = call(json!({"action":"create","name":"finite","prompt":"sample","repeat":4_294_967_296_u64})).await.unwrap_err();
+        assert!(error.message.contains("repeat"), "{}", error.message);
+        assert!(call(json!({"action":"create","name":"finite","prompt":"sample","repeat":"three"})).await.is_err());
+        assert!(gateway.shared.scheduler.jobs().unwrap().is_empty());
+        call(json!({"action":"create","name":"daily","prompt":"sample","repeat":3,"timezone":"Australia/Sydney"})).await.unwrap();
+        let job = gateway.shared.scheduler.jobs().unwrap().pop().unwrap();
+        assert_eq!((job.timezone(), job.repeat.times), ("Australia/Sydney", Some(3)));
+        assert!(call(json!({"action":"create","name":"bad zone","prompt":"sample","timezone":"Mars/Base"})).await.is_err());
+        call(json!({"action":"create","name":"daily","prompt":"another"})).await.unwrap();
+        let error = call(json!({"action":"pause","name":"daily"})).await.unwrap_err();
+        assert!(error.message.contains("Several jobs"), "{}", error.message);
+        assert!(gateway.shared.scheduler.jobs().unwrap().iter().all(|job| job.enabled), "neither was paused");
+        call(json!({"action":"pause","name":job.id})).await.unwrap();
+        gateway.shutdown().await.unwrap();
     }
 
     #[tokio::test]

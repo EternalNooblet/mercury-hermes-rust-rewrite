@@ -77,7 +77,7 @@ const MAX_SESSIONS: usize = 64;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_REPLAY_EVENTS: usize = 512;
 const MAX_REPLAY_BYTES: usize = 524_288;
-const MAX_PROMPT_BYTES: usize = 262_144;
+const MAX_PROMPT_BYTES: usize = hermes_engine::MAX_PROMPT_BYTES;
 
 /// Methods implemented by this crate. Other methods return JSON-RPC -32601.
 pub const METHODS: &[&str] = &[

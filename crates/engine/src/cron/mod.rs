@@ -97,7 +97,9 @@ impl Job {
             workdir: self.workdir.clone(),
             model: self.model.clone(),
             provider: self.provider.clone(),
-            repeat: self.repeat.times,
+            // A one-shot's single run is implied by its schedule, not a limit the user chose: made
+            // recurring, it runs without one.
+            repeat: self.repeat.times.filter(|_| !self.schedule.is_once()),
             deliver: self.deliver.clone(),
             catch_up: self.catch_up,
             grace_minutes: self.grace_minutes,
