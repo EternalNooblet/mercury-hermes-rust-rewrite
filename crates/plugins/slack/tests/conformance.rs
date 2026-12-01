@@ -1034,10 +1034,17 @@ async fn rate_limit_on_one_workspace_method_preserves_other_workspace_delivery()
         state["verification"]["slack-two"]["socket"] == "ready"
     })
     .await;
-    fixture.fail_next(FIRST, "chat.postMessage", StatusCode::TOO_MANY_REQUESTS);
+    let limited = (FIRST.to_owned(), "chat.postMessage".to_owned());
+    fixture
+        .service
+        .lock()
+        .unwrap()
+        .rate_limited
+        .insert(limited.clone());
     peer.ack(event(FIRST, "rate", "EvRate", "DROOM", 45, "rate limited"))
         .await;
-    until(|| fixture.calls("chat.postMessage").len() == 1).await;
+    // Keep the first workspace limited even if its cooldown expires before the next event.
+    until(|| fixture.calls("chat.postMessage").len() >= 2).await;
     peer.ack(event(
         SECOND,
         "second",
@@ -1047,15 +1054,45 @@ async fn rate_limit_on_one_workspace_method_preserves_other_workspace_delivery()
         "still eligible",
     ))
     .await;
-    until(|| fixture.calls("chat.postMessage").len() == 3).await;
+    until(|| {
+        fixture
+            .service
+            .lock()
+            .unwrap()
+            .sent
+            .keys()
+            .any(|(team, _)| team == SECOND)
+    })
+    .await;
+    assert!(
+        !fixture
+            .service
+            .lock()
+            .unwrap()
+            .sent
+            .keys()
+            .any(|(team, _)| team == FIRST)
+    );
+    fixture.service.lock().unwrap().rate_limited.remove(&limited);
+    until(|| fixture.service.lock().unwrap().sent.len() == 2).await;
+    let mut accepted = fixture
+        .service
+        .lock()
+        .unwrap()
+        .sent
+        .keys()
+        .map(|(team, ts)| (ts.clone(), team.clone()))
+        .collect::<Vec<_>>();
+    accepted.sort();
     let calls = fixture.calls("chat.postMessage");
     assert_eq!(
-        calls
-            .iter()
-            .map(|call| call.team.as_str())
+        accepted
+            .into_iter()
+            .map(|(_, team)| team)
             .collect::<Vec<_>>(),
-        [FIRST, SECOND, FIRST]
+        [SECOND, FIRST]
     );
+    assert_eq!(calls.iter().filter(|call| call.team == SECOND).count(), 1);
     assert!(calls.iter().all(|call| call.body["channel"] == "DROOM"));
     gateway.shutdown().await.unwrap();
 }

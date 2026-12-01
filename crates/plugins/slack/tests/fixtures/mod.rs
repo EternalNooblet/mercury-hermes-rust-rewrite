@@ -15,7 +15,7 @@ use hermes_gateway_core::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -71,6 +71,7 @@ pub struct Service {
     pub alternate_app: Option<String>,
     pub wrong_install: Option<String>,
     pub failures: BTreeMap<(String, String), VecDeque<StatusCode>>,
+    pub rate_limited: BTreeSet<(String, String)>,
     pub denied_channel: Option<String>,
     pub membership_pages: usize,
     pub pause_read: Option<Arc<Semaphore>>,
@@ -335,11 +336,13 @@ async fn api(
             method: method.clone(),
             body: body.clone(),
         });
-        if let Some(code) = state
-            .failures
-            .get_mut(&(team.into(), method.clone()))
-            .and_then(VecDeque::pop_front)
-        {
+        let key = (team.into(), method.clone());
+        let failure = if state.rate_limited.contains(&key) {
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        } else {
+            state.failures.get_mut(&key).and_then(VecDeque::pop_front)
+        };
+        if let Some(code) = failure {
             return (
                 code,
                 [(header::RETRY_AFTER, "1")],
