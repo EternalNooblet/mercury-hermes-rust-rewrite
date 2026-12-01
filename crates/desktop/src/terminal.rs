@@ -637,6 +637,14 @@ impl TerminalPane {
 
 fn terminal_key(key: text_editor::KeyPress) -> Option<text_editor::Binding<Action>> {
     use text_editor::Binding;
+    if matches!(key.status, text_editor::Status::Focused { .. }) && key.key == Key::Named(Named::Insert) {
+        if key.modifiers == iced::keyboard::Modifiers::SHIFT {
+            return Some(Binding::Custom(Action::Paste));
+        }
+        if key.modifiers == iced::keyboard::Modifiers::CTRL {
+            return Some(Binding::Copy);
+        }
+    }
     if key.modifiers.logo() || (key.modifiers.control() && key.modifiers.shift()) {
         return match key.key.as_ref() {
             Key::Character("c") => Some(Binding::Copy),
