@@ -84,16 +84,16 @@ fn account_health_reports_renewal_and_cooldown_without_private_data() {
     );
 
     let error_text = account_row(&error, now, false);
-    assert!(error_text.contains("Subscription expired"), "{error_text}");
-    assert!(error_text.contains("Renew"), "{error_text}");
+    assert!(error_text.contains("Subscription expired"), "missing subscription status");
+    assert!(error_text.contains("Renew"), "missing renewal guidance");
     for secret in [
         "internal.test",
         "user@example.com",
         "private-index",
-        "example@example.com",
+        "devin-example@example.com",
         "::1",
     ] {
-        assert!(!error_text.contains(secret), "{error_text}");
+        assert!(!error_text.contains(secret), "health report exposes a private field");
     }
     let cooling_text = account_row(&cooling, now, false);
     assert!(cooling_text.contains(&format!("cooling until {}", utc(retry))));
@@ -103,7 +103,7 @@ fn account_health_reports_renewal_and_cooldown_without_private_data() {
     assert_eq!(cooling.state(expires + TimeDelta::seconds(1)), "error");
     let summary = health_summary("Devin".into(), &[&error, &cooling, &limited], now, true);
     for marker in ["next retry", "next free", "1 requires sign-in"] {
-        assert!(summary.contains(marker), "{summary}");
+        assert!(summary.contains(marker), "health summary is missing {marker}");
     }
     let limited_text = account_row(&limited, now, false);
     assert!(limited_text.contains("day 100% used"));
