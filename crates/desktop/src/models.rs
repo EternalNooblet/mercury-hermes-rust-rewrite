@@ -347,10 +347,17 @@ impl Hermes {
                 // `is_focused` match from `FOCUS_TARGETS` overrides this before dismissal.
                 self.models.return_focus = if self.screen == Screen::Chat || self.hud.on {
                     Some(super::COMPOSER_ID)
-                } else if self.screen == Screen::Provider && self.settings_view == settings::View::Models {
+                } else if self.screen == Screen::Provider
+                    && self.settings_view == settings::View::Models
+                {
                     Some(MODEL_ID_INPUT)
-                } else if self.screen == Screen::Provider {
-                    Some(settings::SEARCH_INPUT)
+                } else if self.screen == Screen::Provider
+                    && matches!(
+                        self.settings_view,
+                        settings::View::ApiKeys | settings::View::CustomEndpoints
+                    )
+                {
+                    Some(settings::PROVIDER_MODEL_INPUT)
                 } else {
                     None
                 };
@@ -730,6 +737,8 @@ pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
 }
 
 pub(super) const MODEL_ID_INPUT: &str = "settings-model-id";
+const TEMPERATURE_INPUT: &str = "settings-model-temperature";
+const MAX_OUTPUT_INPUT: &str = "settings-model-max-output";
 
 pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
@@ -846,6 +855,7 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         }
         if model.supports("temperature") {
             content = content.push(setting_input(
+                TEMPERATURE_INPUT,
                 "Temperature",
                 "Default",
                 &app.models.temperature,
@@ -855,6 +865,7 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         }
         if model.supports("max_tokens") || model.supports("max_completion_tokens") {
             content = content.push(setting_input(
+                MAX_OUTPUT_INPUT,
                 "Maximum output tokens",
                 "Default",
                 &app.models.max_output,
@@ -1026,6 +1037,7 @@ fn model_button<'a>(
         .into()
 }
 fn setting_input<'a>(
+    id: &'static str,
     label: &'static str,
     placeholder: &'static str,
     value: &'a str,
@@ -1033,6 +1045,7 @@ fn setting_input<'a>(
     running: bool,
 ) -> Element<'a, Message> {
     let mut field = text_input(placeholder, value)
+        .id(id)
         .size(12)
         .padding(7)
         .width(150);
@@ -1059,11 +1072,17 @@ fn medium() -> Font {
 }
 
 const SEARCH_INPUT: &str = "models-search";
-const FOCUS_TARGETS: [&str; 5] = [
+const FOCUS_TARGETS: [&str; 11] = [
     super::COMPOSER_ID,
     "hermes-session-search",
     MODEL_ID_INPUT,
+    TEMPERATURE_INPUT,
+    MAX_OUTPUT_INPUT,
     settings::SEARCH_INPUT,
+    settings::PROVIDER_MODEL_INPUT,
+    settings::PROVIDER_API_KEY_INPUT,
+    settings::PROVIDER_ENDPOINT_NAME_INPUT,
+    settings::PROVIDER_BASE_URL_INPUT,
     "hermes-terminal-surface",
 ];
 

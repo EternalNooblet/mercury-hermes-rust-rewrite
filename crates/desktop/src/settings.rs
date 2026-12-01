@@ -14,6 +14,10 @@ use iced::{
 };
 
 pub(super) const SEARCH_INPUT: &str = "settings-search";
+pub(super) const PROVIDER_MODEL_INPUT: &str = "settings-provider-model-id";
+pub(super) const PROVIDER_API_KEY_INPUT: &str = "settings-provider-api-key";
+pub(super) const PROVIDER_ENDPOINT_NAME_INPUT: &str = "settings-provider-endpoint-name";
+pub(super) const PROVIDER_BASE_URL_INPUT: &str = "settings-provider-base-url";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum View {
@@ -430,9 +434,9 @@ fn api_keys(app: &Hermes) -> Element<'_, Message> {
     }
     content=content.push(super::models::endpoint_rows(app));
     if !app.is_portal() {
-        let mut key=text_input("Paste API key",&app.config.api_key).secure(true).padding(9).size(13);
-        let mut model=text_input("Model ID",&app.config.model).padding(9).size(13);
-        let mut name=text_input("Endpoint name",&app.models.endpoint_name).padding(9).size(13);
+        let mut key=text_input("Paste API key",&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+        let mut model=text_input("Model ID",&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+        let mut name=text_input("Endpoint name",&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
         if !app.running {key=key.on_input(Message::ApiKey);model=model.on_input(Message::Model);name=name.on_input(|value|Message::Models(Action::Name(value)));}
         content=content.push(Space::new().height(8)).push(text(super::models::provider_label(app)).size(14).font(semibold())).push(name).push(key).push(model)
             .push(text("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.").size(12).color(p.muted))
@@ -448,10 +452,10 @@ fn api_keys(app: &Hermes) -> Element<'_, Message> {
 fn endpoints(app: &Hermes) -> Element<'_, Message> {
     use super::models::{Action,Preset};
     let p=ui::palette(app.dark);
-    let mut endpoint=text_input("https://example.com/v1",&app.config.base_url).padding(9).size(13);
-    let mut model=text_input("Model ID",&app.config.model).padding(9).size(13);
-    let mut key=text_input("API key (optional)",&app.config.api_key).secure(true).padding(9).size(13);
-    let mut name=text_input("Endpoint name",&app.models.endpoint_name).padding(9).size(13);
+    let mut endpoint=text_input("https://example.com/v1",&app.config.base_url).id(PROVIDER_BASE_URL_INPUT).padding(9).size(13);
+    let mut model=text_input("Model ID",&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+    let mut key=text_input("API key (optional)",&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+    let mut name=text_input("Endpoint name",&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
     if !app.running {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
     let mut content=column![section_heading("globe","Local / custom endpoint",app.dark),
         text("Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint.").size(12).color(p.muted),
