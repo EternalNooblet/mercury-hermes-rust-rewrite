@@ -19,19 +19,11 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
             let due = async { match soonest { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } };
             let claims = tokio::select! {
                 _ = shared.shutdown.cancelled() => break,
-                Some(id) = done_rx.recv() => { active.remove(&id); continue; },
+                // A finished run frees its job and a slot, so an occurrence that came due while it
+                // ran is claimed now: its time is past, so no wake below would fire for it.
+                Some(id) = done_rx.recv() => { active.remove(&id); claim_due(&shared, &store) },
                 _ = shared.scheduler_notify.notified() => Vec::new(),
-                _ = async { tokio::select! { _ = interval.tick() => {}, _ = due => {} } } => {
-                    let mut claims = match store.gateway_claims() { Ok(claims) => claims, Err(error) => { eprintln!("scheduler recovery: {error:#}"); vec![] } };
-                    let _admissions = lock(&shared.admissions);
-                    if !shared.shutdown.is_cancelled() {
-                        // Script-only jobs never call a model, so a broken model setting must not stop them.
-                        let model_ready = shared.provider.validate().is_ok();
-                        let due = store.claim_due_matching(chrono::Utc::now(), |job| model_ready || job.no_agent());
-                        match due { Ok(due) => claims.extend(due), Err(error) => eprintln!("scheduler claim: {error:#}") }
-                    }
-                    claims
-                }
+                _ = async { tokio::select! { _ = interval.tick() => {}, _ = due => {} } } => claim_due(&shared, &store),
             };
             let mut claims = claims;
             if claims.is_empty() { claims = store.gateway_claims().unwrap_or_default(); }
@@ -48,6 +40,18 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
         }
         for worker in workers { let _ = worker.await; }
     })
+}
+
+fn claim_due(shared: &Shared, store: &Store) -> Vec<Claim> {
+    let mut claims = match store.gateway_claims() { Ok(claims) => claims, Err(error) => { eprintln!("scheduler recovery: {error:#}"); vec![] } };
+    let _admissions = lock(&shared.admissions);
+    if !shared.shutdown.is_cancelled() {
+        // Script-only jobs never call a model, so a broken model setting must not stop them.
+        let model_ready = shared.provider.validate().is_ok();
+        let due = store.claim_due_matching(chrono::Utc::now(), |job| model_ready || job.no_agent());
+        match due { Ok(due) => claims.extend(due), Err(error) => eprintln!("scheduler claim: {error:#}") }
+    }
+    claims
 }
 
 async fn session_for(shared: &Arc<Shared>, store: &Store, claim: &Claim, workspace: &Path, model: &str) -> Result<Arc<LiveSession>> {
@@ -362,7 +366,8 @@ mod tests {
     async fn a_seconds_schedule_runs_twice_before_the_next_poll() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("scripts")).unwrap();
-        fs::write(dir.path().join("scripts/tick.py"), "print('tick')").unwrap();
+        // Each run outlasts the one-second interval, so the next occurrence comes due while it is live.
+        fs::write(dir.path().join("scripts/tick.py"), "import time\ntime.sleep(1.5)\nprint('tick')").unwrap();
         let store = Store::open_view(dir.path()).unwrap();
         let job = store.create(cron::Draft {
             script: "tick.py".into(), no_agent: true, repeat: Some(2),
