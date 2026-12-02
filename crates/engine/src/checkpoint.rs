@@ -822,3 +822,5 @@ mod tests {
         assert_eq!(fs::read_to_string(workspace.join("note.txt")).unwrap(), "later edit");
     }
 }
+mod terminal;
+pub use terminal::{TerminalPlan, TerminalRestore, TerminalSummary, TerminalToken};
