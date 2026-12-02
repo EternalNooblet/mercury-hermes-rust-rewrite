@@ -275,20 +275,17 @@ fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Docum
 
 /// Read, change and save one document while holding one immediate SQLite transaction.
 ///
-/// The callback sees the document and its revision from the same transaction. Returning an
-/// error rolls back the complete operation, including any attempted record changes.
+/// The callback sees the document from the same transaction. Returning an error rolls back the
+/// complete operation, including any attempted record changes.
 pub(crate) fn edit_document<T>(
     root: &Path,
     name: &str,
-    edit: impl FnOnce(Option<Document>, Option<i64>) -> Result<(Document, T)>,
+    edit: impl FnOnce(Option<&Document>) -> Result<(Document, T)>,
 ) -> Result<T> {
     let mut db = open(root)?;
     let change = writing(&mut db)?;
     let before = read_document_in(&change, name)?;
-    let revision = before.as_ref().map(|_| {
-        change.query_row("SELECT revision FROM documents WHERE name = ?1", [name], |row| row.get(0))
-    }).transpose()?;
-    let (after, result) = edit(before.clone(), revision)?;
+    let (after, result) = edit(before.as_ref())?;
     write_document_in(&change, name, before.as_ref(), &after)?;
     change.commit().context("Could not save to the chat database")?;
     Ok(result)

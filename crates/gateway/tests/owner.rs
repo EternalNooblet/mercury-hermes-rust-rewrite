@@ -77,6 +77,14 @@ async fn managed_skill_cli_uses_the_private_owner_and_exact_review() {
     assert!(approve.status.success(), "{}", String::from_utf8_lossy(&approve.stderr));
     assert_eq!(store.list(false).unwrap()[0].name, "fixture");
 
+    let protect = invoke(&["protect", "fixture", "1"]);
+    assert!(protect.status.success(), "{}", String::from_utf8_lossy(&protect.stderr));
+    assert!(!invoke(&["unprotect", "fixture", "1"]).status.success());
+    assert!(store.list(false).unwrap()[0].protected);
+    let unprotect = invoke(&["unprotect", "fixture", "2"]);
+    assert!(unprotect.status.success(), "{}", String::from_utf8_lossy(&unprotect.stderr));
+    assert!(!store.list(false).unwrap()[0].protected);
+
     owner.stop().await.unwrap();
     drop(gateway);
 }

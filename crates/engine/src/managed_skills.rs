@@ -86,7 +86,7 @@ impl Store {
     pub fn propose(&self, operations: Vec<Operation>) -> Result<ReviewSummary> {
         validate_operations(&operations)?;
         let id = review_id();
-        db::edit_document(&self.root, DOCUMENT, |document, _| {
+        db::edit_document(&self.root, DOCUMENT, |document| {
             let mut library = Library::from_document(document)?;
             ensure!(
                 !library.reviews.contains_key(&id),
@@ -158,7 +158,7 @@ impl Store {
             !expected_revision.is_empty() && expected_revision.len() <= 160,
             "Invalid managed skill review revision"
         );
-        db::edit_document(&self.root, DOCUMENT, |document, _| {
+        db::edit_document(&self.root, DOCUMENT, |document| {
             let mut library = Library::from_document(document)?;
             let stored = library
                 .reviews
@@ -202,7 +202,7 @@ impl Store {
         protected: bool,
     ) -> Result<SkillSummary> {
         validate_name(name)?;
-        db::edit_document(&self.root, DOCUMENT, |document, _| {
+        db::edit_document(&self.root, DOCUMENT, |document| {
             let mut library = Library::from_document(document)?;
             let skill = library
                 .skills
@@ -346,7 +346,7 @@ struct Library {
 }
 
 impl Library {
-    fn from_document(document: Option<Document>) -> Result<Self> {
+    fn from_document(document: Option<&Document>) -> Result<Self> {
         let Some(document) = document else {
             return Ok(Self::default());
         };
@@ -355,25 +355,25 @@ impl Library {
             "Unsupported managed skill store format"
         );
         let mut out = Self::default();
-        for (kind, id, body) in document.records {
+        for (kind, id, body) in &document.records {
             match kind.as_str() {
                 "skill" => {
-                    validate_name(&id)?;
+                    validate_name(id)?;
                     let skill: Skill =
-                        serde_json::from_str(&body).context("Invalid managed skill record")?;
-                    validate_skill(&id, &skill)?;
+                        serde_json::from_str(body).context("Invalid managed skill record")?;
+                    validate_skill(id, &skill)?;
                     ensure!(
-                        out.skills.insert(id, skill).is_none(),
+                        out.skills.insert(id.clone(), skill).is_none(),
                         "Duplicate managed skill record"
                     );
                 }
                 "review" => {
-                    validate_review_id(&id)?;
+                    validate_review_id(id)?;
                     let review: StoredReview =
-                        serde_json::from_str(&body).context("Invalid managed skill review")?;
-                    ensure!(review.review.id == id, "Managed skill review ID mismatch");
+                        serde_json::from_str(body).context("Invalid managed skill review")?;
+                    ensure!(&review.review.id == id, "Managed skill review ID mismatch");
                     ensure!(
-                        out.reviews.insert(id, review).is_none(),
+                        out.reviews.insert(id.clone(), review).is_none(),
                         "Duplicate managed skill review"
                     );
                 }
@@ -440,14 +440,13 @@ impl Library {
 }
 
 fn document_bytes(document: &Document) -> Result<usize> {
-    document.body.len()
-        + document
-            .records
-            .iter()
-            .try_fold(0usize, |total, (kind, id, body)| {
-                total.checked_add(kind.len() + id.len() + body.len())
-            })
-            .context("Managed skill store is too large")
+    document
+        .records
+        .iter()
+        .try_fold(document.body.len(), |total, (kind, id, body)| {
+            total.checked_add(kind.len() + id.len() + body.len())
+        })
+        .context("Managed skill store is too large")
 }
 
 impl Review {
@@ -465,7 +464,7 @@ fn load(root: &Path) -> Result<Library> {
     let Some(mut db) = db::open_existing(root)? else {
         return Ok(Library::default());
     };
-    Library::from_document(db::read_document(&mut db, DOCUMENT)?)
+    Library::from_document(db::read_document(&mut db, DOCUMENT)?.as_ref())
 }
 
 fn summary(name: String, skill: &Skill) -> SkillSummary {
@@ -488,10 +487,9 @@ fn apply(skills: &mut BTreeMap<String, Skill>, operations: &[Operation]) -> Resu
                     operation.expected_revision.is_none(),
                     "New managed skills do not have a revision"
                 );
-                ensure!(
-                    !skills.contains_key(&operation.name),
-                    "Managed skill already exists"
-                );
+                if skills.contains_key(&operation.name) {
+                    return Err(SkillConflict::StaleRevision.into());
+                }
                 let mut files = BTreeMap::new();
                 for edit in &operation.files {
                     let FileEdit::Put { path, content } = edit else {
@@ -1054,6 +1052,32 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<SkillConflict>(),
             Some(&SkillConflict::Protected)
+        );
+    }
+
+    #[test]
+    fn a_profile_snapshot_retains_pending_reviews_and_fences_competing_creates() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let first = store.propose(vec![create("snapshot")]).unwrap();
+        let second = store.propose(vec![create("snapshot")]).unwrap();
+        let reviewed_diff = store.review(&first.id).unwrap().changes;
+
+        let restored_dir = tempfile::tempdir().unwrap();
+        assert!(db::snapshot(root.path(), &restored_dir.path().join(db::FILE)).unwrap());
+        let restored = Store::new(restored_dir.path());
+        assert_eq!(restored.reviews().unwrap().len(), 2);
+        assert!(restored.list(false).unwrap().is_empty());
+        assert_eq!(restored.review(&first.id).unwrap().changes, reviewed_diff);
+        restored.resolve(&first.id, &first.revision, true).unwrap();
+        let conflict = restored
+            .resolve(&second.id, &second.revision, true)
+            .unwrap_err();
+        assert_eq!(conflict.downcast_ref(), Some(&SkillConflict::StaleRevision));
+        assert_eq!(restored.list(false).unwrap()[0].revision, 1);
+        assert_eq!(
+            restored.review(&second.id).unwrap().status,
+            ReviewStatus::Pending
         );
     }
 

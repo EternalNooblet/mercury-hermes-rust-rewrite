@@ -45,6 +45,12 @@ struct Client {
     events: tokio::sync::broadcast::Receiver<ClientMessage>,
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.client.close();
+    }
+}
+
 impl Client {
     async fn native(gateway: &ProcessGateway) -> Self {
         let client = GatewayClient::new(ClientOptions::default());
@@ -342,25 +348,12 @@ async fn approve_tool(client: &mut Client, session_id: &str, name: &str) {
         .await;
 }
 
-async fn run_turn(client: &mut Client, session_id: &str, submission_id: &str, text: &str) {
-    client
-        .ok(
-            "prompt.submit",
-            json!({
-                "session_id":session_id, "submission_id":submission_id, "text":text,
-            }),
-        )
-        .await;
-    let complete = client.event("message.complete").await;
-    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
-}
-
-async fn run_tool_turn(
+async fn run_turn(
     client: &mut Client,
     session_id: &str,
     submission_id: &str,
     text: &str,
-    tool_name: &str,
+    tools: &[&str],
 ) {
     client
         .ok(
@@ -370,7 +363,9 @@ async fn run_tool_turn(
             }),
         )
         .await;
-    approve_tool(client, session_id, tool_name).await;
+    for name in tools {
+        approve_tool(client, session_id, name).await;
+    }
     let complete = client.event("message.complete").await;
     assert_eq!(complete["payload"]["status"], "complete", "{complete}");
 }
@@ -394,12 +389,12 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
         .unwrap_err();
     assert_eq!(forwarded.reason(), Some("permission_denied"));
 
-    run_tool_turn(
+    run_turn(
         &mut public,
         &sid,
         "managed-create",
         "stage create",
-        "skill_manage",
+        &["skill_manage"],
     )
     .await;
     assert!(provider.state.lock().unwrap().advertised_manage);
@@ -416,6 +411,7 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
         &next_sid,
         "hidden-before-approval",
         "discover managed skill",
+        &["skills_list"],
     )
     .await;
     assert!(
@@ -481,6 +477,7 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
         &fresh_sid,
         "visible-after-restart",
         "discover managed skill",
+        &["skills_list", "skill_view", "skill_view"],
     )
     .await;
     let state = provider.state.lock().unwrap();
@@ -502,6 +499,7 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
             .iter()
             .any(|row| row.to_string().contains(GUIDE.trim()))
     );
+    drop(state);
     drop(reopened);
 
     // Stage an edit, reject that exact immutable review, and verify the
@@ -511,12 +509,12 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
         .ok("session.create", json!({"title":"Rejected edit"}))
         .await;
     let edited_sid = edited["session_id"].as_str().unwrap().to_owned();
-    run_tool_turn(
+    run_turn(
         &mut editor,
         &edited_sid,
         "managed-edit",
         "stage edit",
-        "skill_manage",
+        &["skill_manage"],
     )
     .await;
     let pending = private_request(home.path(), "skill.review.list", json!({}))
@@ -554,6 +552,7 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
         &sid,
         "visible-after-reject",
         "discover managed skill",
+        &["skills_list", "skill_view", "skill_view"],
     )
     .await;
     let state = provider.state.lock().unwrap();
@@ -569,6 +568,7 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
             .iter()
             .any(|row| row.to_string().contains("updated Aurora checklist"))
     );
+    drop(state);
     drop(after_reject);
     gateway.shutdown().await;
 }

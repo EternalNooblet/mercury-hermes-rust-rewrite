@@ -378,6 +378,7 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert_eq!(text, "answer for alpha | answer for beta");
     let requests = seen.lock().unwrap();
     assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")), "children cannot delegate");
+    assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "skill_manage")), "children cannot stage managed skills");
     assert!(requests.iter().any(|r| r["child"] == false && r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")));
     assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
 }
@@ -542,7 +543,7 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
         assert!(hermes_engine::managed_skills::Store::new(profile.path()).reviews().unwrap().is_empty());
     }
     assert!(requests.lock().unwrap().iter().all(|request| {
-        request["tools"].as_array().is_some_and(|tools| {
+        request["tools"].as_array().is_none_or(|tools| {
             tools.iter().all(|tool| tool["function"]["name"] != "skill_manage")
         })
     }));
