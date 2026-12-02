@@ -618,6 +618,9 @@ struct LiveSession {
 }
 
 struct View {
+    /// Identifies this in-memory event buffer, rather than the gateway process.
+    /// Reopening an evicted conversation starts a new sequence space.
+    replay_epoch: String,
     history: History,
     running: bool,
     generation: u64,
@@ -811,8 +814,38 @@ impl Shared {
             && !lock(&session.member_controls).values().any(|controls| controls.has_running_jobs())
     }
 
+    fn staged_switch_slot(session: &Arc<LiveSession>, peer: &Peer) -> bool {
+        if Arc::strong_count(session) != 1 || lock(&session.view).running || session.processes.has_running_jobs() {
+            return false;
+        }
+        let peers = lock(&session.peers);
+        let sole_peer = peers.len() == 1 && peers.contains_key(&peer.id);
+        drop(peers);
+        sole_peer
+            && !lock(&session.member_controls)
+                .values()
+                .any(|controls| controls.has_running_jobs())
+    }
+
     async fn session(&self, id: &str) -> std::result::Result<Arc<LiveSession>, RpcError> {
+        self.open_session(id, None).await.map(|(session, _)| session)
+    }
+
+    async fn open_session(
+        &self,
+        id: &str,
+        staged_peer: Option<&Peer>,
+    ) -> std::result::Result<(Arc<LiveSession>, Option<String>), RpcError> {
         let mut sessions = self.sessions.lock().await;
+        self.open_session_locked(&mut sessions, id, staged_peer).await
+    }
+
+    async fn open_session_locked(
+        &self,
+        sessions: &mut HashMap<String, Arc<LiveSession>>,
+        id: &str,
+        staged_peer: Option<&Peer>,
+    ) -> std::result::Result<(Arc<LiveSession>, Option<String>), RpcError> {
         if let Some(session) = sessions.get(id) {
             let bot = lock(&session.summary).bot.clone().filter(|name| !name.starts_with("group:"));
             let _bot_guard = if let Some(name) = bot.as_deref() {
@@ -820,9 +853,19 @@ impl Shared {
                     4001, "bot_deleting", "This bot is being deleted; retry after the operation completes",
                 ))?)
             } else { None };
-            return Ok(session.clone());
+            return Ok((session.clone(), None));
         }
-        if !Self::has_session_capacity(&mut sessions) {
+        let staged_slot = if !Self::has_session_capacity(sessions) && sessions.len() == MAX_SESSIONS {
+            staged_peer.and_then(|peer| {
+                sessions
+                    .iter()
+                    .find(|(_, session)| Self::staged_switch_slot(session, peer))
+                    .map(|(id, _)| id.clone())
+            })
+        } else {
+            None
+        };
+        if sessions.len() >= MAX_SESSIONS && staged_slot.is_none() {
             return Err(RpcError::new(
                 4001,
                 "session_limit",
@@ -919,6 +962,7 @@ impl Shared {
                 clarifications: BTreeMap::new(),
                 approvals: BTreeMap::new(),
                 authority,
+                replay_epoch: new_id(),
                 sequence: 0,
                 replay: VecDeque::new(),
                 replay_bytes: 0,
@@ -927,7 +971,7 @@ impl Shared {
             }),
         });
         sessions.insert(id.into(), session.clone());
-        Ok(session)
+        Ok((session, staged_slot))
     }
 
     fn emit(&self, session: &LiveSession, kind: &str, payload: Value) {
@@ -947,7 +991,7 @@ impl Shared {
         self.messaging.close_requests(id, &ended);
         view.sequence += 1;
         let mut params = json!({"type":kind,"session_id":id,"payload":payload,
-            "seq":view.sequence,"replay_epoch":self.epoch,"authority_epoch":self.authority_epoch,"execution_generation":view.generation});
+            "seq":view.sequence,"replay_epoch":view.replay_epoch,"authority_epoch":self.authority_epoch,"execution_generation":view.generation});
         if let Some(admission) = &view.current_admission {
             params["admission_id"] = json!(admission);
         }
@@ -964,16 +1008,18 @@ impl Shared {
                 view.evicted_through = view.evicted_through.max(event["seq"].as_u64().unwrap_or(0));
             }
         }
-        let frame = json!({"jsonrpc":"2.0","method":"event","params":params});
-        // Keep the view lock until queued, preserving sequence order across concurrent controls.
-        lock(&session.peers).retain(|_, peer| {
-            if peer.tx.try_send(frame.clone()).is_err() {
-                peer.stop.cancel();
-                false
-            } else {
-                true
-            }
-        });
+        let frame: Arc<str> = json!({"jsonrpc":"2.0","method":"event","params":params}).to_string().into();
+        // Queueing is synchronous and ordered with the view.  A lagging subscription
+        // is isolated by SocketEvents; it must not close the whole peer connection.
+        for peer in lock(&session.peers).values() {
+            peer.events.publish(id, frame.clone(), || {
+                json!({"jsonrpc":"2.0","method":"event","params":{
+                    "type":"session.replay_gap","session_id":id,
+                    "payload":{"latest_seq":view.sequence,"replay_epoch":view.replay_epoch,
+                        "snapshot_required":true,"reason":"backpressure"}
+                }}).to_string().into()
+            });
+        }
     }
 
     fn info(&self, session: &LiveSession) -> Value {
@@ -992,7 +1038,7 @@ impl Shared {
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
             "approval_mode":"manual","yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
-            "terminal_backend":"rust","replay_epoch":self.epoch,"last_sequence":view.sequence,
+            "terminal_backend":"rust","replay_epoch":view.replay_epoch,"last_sequence":view.sequence,
             "credential_warning": if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") { Some("Set HERMES_RUST_API_KEY or OPENROUTER_API_KEY before starting the gateway") } else { None }
         })
     }
@@ -1002,6 +1048,21 @@ impl Shared {
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
+        self.snapshot_locked(session, peer, omit, &summary, &settings, &config, &view)
+    }
+
+    /// The resume path already owns the locks through `view`; do not reacquire
+    /// them between choosing a replay cut and registering the subscription.
+    fn snapshot_locked(
+        &self,
+        _session: &LiveSession,
+        peer: &Peer,
+        omit: bool,
+        summary: &SessionSummary,
+        settings: &Settings,
+        config: &Config,
+        view: &View,
+    ) -> Value {
         let info = self.session_info(&summary, &settings, &config, &view);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
@@ -1013,7 +1074,7 @@ impl Shared {
             "turn_started_at":view.started});
         if peer.canonical {
             result["authority_epoch"] = json!(self.authority_epoch);
-            result["replay_epoch"] = json!(self.epoch);
+            result["replay_epoch"] = json!(view.replay_epoch);
             result["last_sequence"] = json!(view.sequence);
             result["subscription_id"] = json!(format!("{}:{id}", peer.id));
             result["revision"] = json!(view.revision);
@@ -1094,20 +1155,22 @@ impl Shared {
             }
             "session.resume" | "session.activate" => {
                 let id = required_string(params, "session_id")?;
-                if params["detach_others"] == true {
-                    for (previous, session) in self.sessions.lock().await.iter() {
-                        if previous != id {
-                            lock(&session.peers).remove(&peer.id);
-                        }
-                    }
-                }
-                let session = self.session(id).await?;
-                lock(&session.peers).insert(peer.id.clone(), peer.clone());
-                Ok(self.snapshot(
+                let detach_others = params["detach_others"] == true;
+                // Keep the table through opening, membership commit, and any
+                // staged-slot reclaim. No second peer can claim the old lane.
+                let mut sessions = self.sessions.lock().await;
+                let (session, staged_slot) = self
+                    .open_session_locked(&mut sessions, id, detach_others.then_some(peer))
+                    .await?;
+                self.attach_session(
                     &session,
+                    id,
                     peer,
-                    params["omit_messages"].as_bool().unwrap_or(false),
-                ))
+                    params,
+                    detach_others,
+                    staged_slot,
+                    &mut sessions,
+                )
             }
             "session.history" => {
                 let session = self.resolve(params).await?;
@@ -1369,7 +1432,7 @@ impl Shared {
                 let id = required_string(params, "session_id")?;
                 let session = self.attached(params, peer).await?;
                 let mut sessions = self.sessions.lock().await;
-                lock(&session.peers).remove(&peer.id);
+                peer.unsubscribe(&session, id);
                 if Arc::strong_count(&session) == 2 && Self::detached_idle(&session) {
                     sessions.remove(id);
                 }
@@ -1408,6 +1471,115 @@ impl Shared {
         let id = required_string(params, "session_id")?;
         self.session(id).await
     }
+
+    /// Atomically cut the session state, install its subscription, and stage
+    /// only the events the caller could not have seen before attachment.
+    fn attach_session(
+        &self,
+        session: &Arc<LiveSession>,
+        id: &str,
+        peer: &Peer,
+        params: &Value,
+        detach_others: bool,
+        staged_slot: Option<String>,
+        sessions: &mut HashMap<String, Arc<LiveSession>>,
+    ) -> RpcResult {
+        let supplied_cursor = params["last_sequence"]
+            .as_u64()
+            .or_else(|| params["last_seen"].as_u64());
+        let supplied_epoch = optional_string(params, "replay_epoch")?.map(str::to_owned);
+        let omit = params["omit_messages"].as_bool().unwrap_or(false);
+        // Always consume the remembered read cut. An explicit cursor takes
+        // precedence, but a later refresh must not resurrect the old cut.
+        let remembered = peer.events.take_replay(id);
+
+        let summary = lock(&session.summary);
+        let settings = lock(&session.settings);
+        let config = lock(&session.config);
+        let view = lock(&session.view);
+        let already_live = peer.events.is_live(id);
+        let (cursor, cursor_epoch, remembered_gap): (u64, Option<String>, bool) = match (supplied_cursor, remembered) {
+            (Some(cursor), _) if already_live => (cursor, supplied_epoch, false),
+            (None, _) if already_live => (view.sequence, Some(view.replay_epoch.clone()), false),
+            (Some(cursor), _) => (cursor, supplied_epoch, false),
+            (None, Some(position)) => (
+                position.sequence,
+                Some(position.epoch),
+                position.snapshot_required,
+            ),
+            // A new subscription receives a complete snapshot at this cut, so
+            // it has no historical tail to enqueue.
+            (None, None) => (view.sequence, Some(view.replay_epoch.clone()), false),
+        };
+        let (mut snapshot_required, events) = self.replay_window(
+            &view,
+            cursor,
+            cursor_epoch.as_deref(),
+            remembered_gap,
+        );
+        let mut snapshot = self.snapshot_locked(
+            session,
+            peer,
+            omit,
+            &summary,
+            &settings,
+            &config,
+            &view,
+        );
+        let frames: Vec<Arc<str>> = if snapshot_required {
+            Vec::new()
+        } else {
+            events
+                .into_iter()
+                .map(|mut event| {
+                    event["replayed"] = json!(true);
+                    json!({"jsonrpc":"2.0","method":"event","params":event})
+                        .to_string()
+                        .into()
+                })
+                .collect()
+        };
+        // Keep the attachment and cut under the same view lock.  SocketEvents
+        // owns a bounded per-session queue, so this does not await the writer.
+        if !already_live {
+            peer.subscribe(session, id);
+            if !peer.events.attach(id, true, frames) {
+                snapshot_required = true;
+            }
+        }
+        if snapshot_required {
+            snapshot["snapshot_required"] = json!(true);
+            snapshot["truncated"] = json!(true);
+        }
+        drop(view);
+        drop(config);
+        drop(settings);
+        drop(summary);
+
+        // Validate/open and attach before a foreground switch severs the old
+        // lane.  A missing or capacity-rejected target therefore leaves the
+        // caller's current subscriptions unchanged.
+        if detach_others {
+            let others: Vec<_> = sessions
+                .iter()
+                .filter(|(previous, _)| previous.as_str() != id)
+                .map(|(previous, other)| (previous.clone(), other.clone()))
+                .collect();
+            for (previous, other) in others {
+                peer.unsubscribe(&other, &previous);
+            }
+            if let Some(staged) = staged_slot {
+                if sessions
+                    .get(&staged)
+                    .is_some_and(|other| Self::detached_idle(other))
+                {
+                    sessions.remove(&staged);
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
     async fn attached(
         &self,
         params: &Value,
@@ -1619,8 +1791,16 @@ impl Shared {
             creates.insert(key, (fingerprint, id.clone()));
         }
         let session = self.session(&id).await?;
-        lock(&session.peers).insert(peer.id.clone(), peer.clone());
-        Ok(self.snapshot(&session, peer, false))
+        // Keep registry membership through the first subscription. A concurrent
+        // catalog eviction must not leave a new lane on an orphaned Arc.
+        let sessions = self.sessions.lock().await;
+        if !sessions.get(&id).is_some_and(|live| Arc::ptr_eq(live, &session)) {
+            return Err(RpcError::new(4004, "not_found", "The conversation was removed while opening it"));
+        }
+        peer.subscribe(&session, &id);
+        let snapshot = self.snapshot(&session, peer, false);
+        drop(sessions);
+        Ok(snapshot)
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {
@@ -1763,37 +1943,65 @@ impl Shared {
         Ok(rows)
     }
 
-    async fn replay(&self, params: &Value, _peer: &Peer) -> RpcResult {
+    fn replay_window(
+        &self,
+        view: &View,
+        cursor: u64,
+        cursor_epoch: Option<&str>,
+        prior_gap: bool,
+    ) -> (bool, Vec<Value>) {
+        let first = view
+            .replay
+            .front()
+            .and_then(|event| event["seq"].as_u64())
+            .unwrap_or(view.sequence.saturating_add(1));
+        // A non-zero cursor is meaningful only in a particular live buffer.
+        // The epoch check makes a same-process eviction/reopen unambiguous even
+        // when the new sequence happens to reach the old number again.
+        let truncated = prior_gap
+            || cursor_epoch.is_some_and(|epoch| epoch != view.replay_epoch)
+            || (cursor != 0 && cursor_epoch.is_none())
+            || cursor > view.sequence
+            || cursor < view.evicted_through
+            || (cursor < view.sequence && cursor.saturating_add(1) < first);
+        let events = if truncated {
+            Vec::new()
+        } else {
+            view.replay
+                .iter()
+                .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq > cursor))
+                .cloned()
+                .collect()
+        };
+        (truncated, events)
+    }
+
+    async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;
+        let id = lock(&session.summary).id.clone();
         let cursor = params["last_sequence"]
             .as_u64()
             .or_else(|| params["last_seen"].as_u64())
             .unwrap_or(0);
-        let mismatch =
-            optional_string(params, "replay_epoch")?.is_some_and(|epoch| epoch != self.epoch);
+        let cursor_epoch = optional_string(params, "replay_epoch")?;
         let view = lock(&session.view);
-        let first = view
-            .replay
-            .front()
-            .and_then(|e| e["seq"].as_u64())
-            .unwrap_or(view.sequence + 1);
-        let truncated = mismatch
-            || cursor > view.sequence
-            || cursor < view.evicted_through
-            || (cursor < view.sequence && cursor + 1 < first);
-        let events: Vec<_> = if mismatch {
-            vec![]
-        } else {
-            view.replay
-                .iter()
-                .filter(|e| e["seq"].as_u64().unwrap_or(0) > cursor)
-                .cloned()
-                .collect()
-        };
+        let (truncated, events) = self.replay_window(&view, cursor, cursor_epoch, false);
+        // events.since deliberately does not subscribe or grant control.  It
+        // does leave a cut for the later atomic resume to bridge.
+        if !peer.events.is_live(&id) {
+            peer.events.remember_replay(
+                &id,
+                socket_events::ReplayPosition {
+                    epoch: view.replay_epoch.clone(),
+                    sequence: view.sequence,
+                    snapshot_required: truncated,
+                },
+            );
+        }
         Ok(
             json!({"count":events.len(),"events":events,"latest_seq":view.sequence,"last_sequence":view.sequence,
-            "truncated":truncated,"snapshot_required":truncated,"epoch":self.epoch,"replay_epoch":self.epoch,"open_requests":[]}),
+            "truncated":truncated,"snapshot_required":truncated,"epoch":self.epoch,"replay_epoch":view.replay_epoch,"open_requests":[]}),
         )
     }
 
