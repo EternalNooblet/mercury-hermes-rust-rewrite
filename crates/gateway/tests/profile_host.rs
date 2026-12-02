@@ -396,9 +396,23 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
         beta_id
     );
 
-    // Stopping alpha removes only its mount. Beta's owner and session remain ready.
+    // A lexical alias resolves to the same canonical profile and cannot start a second owner.
+    let alpha_alias = alpha_home.join("..").join("alpha");
+    assert!(Gateway::start(config(&alpha_alias, &model)).await.is_err());
+    let old_mount = alpha.api_base_url();
+    let old_instance = alpha.instance_id().to_owned();
+    let old_token = alpha.local_token().await.unwrap();
+
+    // Stopping alpha removes its old mount and lock, while beta remains ready.
     assert!(host.stop_profile(&alpha_home).await.unwrap());
     assert!(!host.stop_profile(&failure_home).await.unwrap());
+    let old_health = http
+        .get(format!("{old_mount}/health"))
+        .bearer_auth(old_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_health.status(), reqwest::StatusCode::NOT_FOUND);
     assert_eq!(
         beta_private
             .request("runtime.describe", json!({}))
@@ -424,6 +438,35 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
             .is_ok()
     );
 
+    // Reopen through the noncanonical path: it resolves to the same profile and stored session,
+    // but receives a new authority instance and a fresh mount.
+    let reopened_alpha = host
+        .start_profile(config(&alpha_alias, &model))
+        .await
+        .unwrap();
+    assert_ne!(reopened_alpha.api_base_url(), old_mount);
+    assert_ne!(reopened_alpha.instance_id(), old_instance.as_str());
+    let reopened_client = GatewayClient::new(ClientOptions::default());
+    reopened_alpha.connect(&reopened_client).await.unwrap();
+    let reopened_identity = reopened_client
+        .request("runtime.describe", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(reopened_identity["profile_id"], alpha_id);
+    assert!(
+        reopened_client
+            .request("session.info", json!({"session_id":alpha_session}))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        beta_private
+            .request("runtime.describe", json!({}))
+            .await
+            .unwrap()["profile_id"],
+        beta_id
+    );
+
     for client in [
         alpha_private,
         beta_private,
@@ -432,6 +475,7 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
         submitter,
         controller,
         beta_reader,
+        reopened_client,
     ] {
         client.close();
     }
