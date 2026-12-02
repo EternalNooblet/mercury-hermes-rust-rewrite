@@ -18,6 +18,18 @@ Provider configuration is the engine's `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODE
 
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `HERMES_RUST_GATEWAY_TOKEN` supplies a token without writing it. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
+### Shared profile listener
+
+```sh
+hermes-gateway gateway host --port 8765 --profile /existing/first-home --profile /existing/second-home
+```
+
+The host publishes a loopback listener and one startup result for each requested profile. Each ready profile has its own mounted API base, private control socket, profile lock, provider configuration and ticket store. The CLI uses the process provider defaults. Embedders can supply a separate `GatewayConfig` to each `GatewayHost::start_profile` call and stop one authority with `GatewayHost::stop_profile`. A startup error is reported for its own profile, and other profiles keep serving.
+
+Use `owner::discover(home)` and `OwnerConnection::connect` for the native connection in either mode. `OwnerConnection::api_base_url` includes the profile mount for HTTP clients. Each mounted profile accepts its own local bearer and tickets. Published deployments use the standalone listener.
+
+The private owner can mint a one-use native ticket with `OwnerConnection::mint_scoped`. Supply a `SessionGrant` with an actor, existing session IDs and explicit `Discover`, `Read`, `Submit` or `Control` permissions. `rpc.discover` reports the methods granted to that client. `Read` grants a session subscription. A client can submit or control work with those permissions alone, without subscribing to the transcript or events.
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.

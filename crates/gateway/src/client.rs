@@ -53,6 +53,14 @@ pub(crate) fn local_origin(origin: &str) -> Result<reqwest::Url, ClientError> {
     Ok(url)
 }
 
+fn reuse_existing_connection(allowed: bool) -> Result<(), ClientError> {
+    if allowed {
+        Ok(())
+    } else {
+        Err(ClientError::Transport("close the active gateway connection before connecting to this authority"))
+    }
+}
+
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 pub const APPROVAL_RESPOND_TIMEOUT: Duration = Duration::from_secs(300);
@@ -205,6 +213,7 @@ pub struct GatewayClient {
 }
 struct Connection {
     generation: u64,
+    allow_reuse: bool,
     tx: mpsc::Sender<Value>,
     stop: CancellationToken,
 }
@@ -293,7 +302,7 @@ impl GatewayClient {
         let request = url
             .into_client_request()
             .map_err(|_| ClientError::Transport("invalid gateway WebSocket request"))?;
-        self.open(request).await
+        self.open(request, true).await
     }
     /// Mint the actual upstream 30-second ticket and remove it from the URL;
     /// it travels only in the native WebSocket subprotocol. Loopback only.
@@ -308,9 +317,6 @@ impl GatewayClient {
         self.connect_ticketed(origin, token, true).await
     }
     async fn connect_ticketed(&self, origin: &str, token: &str, remote: bool) -> Result<(), ClientError> {
-        if lock(&self.inner.connection).is_some() {
-            return Ok(());
-        }
         let base = reqwest::Url::parse(origin)
             .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
         let loopback = loopback(&base);
@@ -329,6 +335,10 @@ impl GatewayClient {
             }));
         }
         let prefix = base.path().trim_end_matches('/').to_owned();
+        let allow_reuse = prefix.is_empty() || !crate::host::valid_mount(&prefix);
+        if let Some(connection) = lock(&self.inner.connection).as_ref() {
+            return reuse_existing_connection(allow_reuse && connection.allow_reuse);
+        }
         let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.inner.options.connect_timeout);
@@ -355,17 +365,23 @@ impl GatewayClient {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or(ClientError::Transport("native gateway returned no ticket"))?;
-        self.open_ticket(base, &prefix, ticket).await
+        self.open_ticket(base, &prefix, ticket, allow_reuse).await
     }
     pub(crate) async fn connect_local_grant(&self, api_base: &str, ticket: &str) -> Result<(), ClientError> {
+        self.connect_local_ticket(api_base, ticket, false).await
+    }
+    pub(crate) async fn connect_scoped_grant(&self, api_base: &str, ticket: &str) -> Result<(), ClientError> {
+        self.connect_local_ticket(api_base, ticket, true).await
+    }
+    async fn connect_local_ticket(&self, api_base: &str, ticket: &str, scoped: bool) -> Result<(), ClientError> {
         let base = local_gateway_url(api_base)?;
         let mount = base.path().trim_end_matches('/').to_owned();
         if !crate::host::valid_mount(&mount) {
             return Err(ClientError::Transport("invalid local profile mount"));
         }
-        self.open_ticket(base, &mount, ticket).await
+        self.open_ticket(base, &mount, ticket, !scoped && mount.is_empty()).await
     }
-    async fn open_ticket(&self, mut base: reqwest::Url, prefix: &str, ticket: &str) -> Result<(), ClientError> {
+    async fn open_ticket(&self, mut base: reqwest::Url, prefix: &str, ticket: &str, allow_reuse: bool) -> Result<(), ClientError> {
         base.set_scheme(if base.scheme() == "https" { "wss" } else { "ws" })
             .map_err(|_| ClientError::Transport("invalid native WebSocket origin"))?;
         base.set_path(&format!("{prefix}/api/ws"));
@@ -381,15 +397,16 @@ impl GatewayClient {
             ))
             .map_err(|_| ClientError::Transport("invalid native ticket"))?,
         );
-        self.open(request).await
+        self.open(request, allow_reuse).await
     }
     async fn open(
         &self,
         request: tokio_tungstenite::tungstenite::http::Request<()>,
+        allow_reuse: bool,
     ) -> Result<(), ClientError> {
         let _guard = self.inner.connect_guard.lock().await;
-        if lock(&self.inner.connection).is_some() {
-            return Ok(());
+        if let Some(connection) = lock(&self.inner.connection).as_ref() {
+            return reuse_existing_connection(allow_reuse && connection.allow_reuse);
         }
         let generation = self.inner.socket_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.set_state(ConnectionState::Connecting);
@@ -413,6 +430,7 @@ impl GatewayClient {
         let _processing = lock(&self.inner.processing);
         *lock(&self.inner.connection) = Some(Connection {
             generation,
+            allow_reuse,
             tx,
             stop: stop.clone(),
         });
@@ -753,6 +771,7 @@ mod tests {
         let client = GatewayClient::default();
         let (tx, rx) = mpsc::channel(16);
         *lock(&client.inner.connection) = Some(Connection {
+            allow_reuse: true,
             generation: 1,
             tx,
             stop: CancellationToken::new(),

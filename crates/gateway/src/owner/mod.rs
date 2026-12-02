@@ -113,7 +113,7 @@ impl ScopedSessionTicket {
     }
 
     pub async fn connect(self, client: &GatewayClient) -> Result<()> {
-        client.connect_local_grant(&self.api_base_url, &self.ticket).await?;
+        client.connect_scoped_grant(&self.api_base_url, &self.ticket).await?;
         Ok(())
     }
 }
