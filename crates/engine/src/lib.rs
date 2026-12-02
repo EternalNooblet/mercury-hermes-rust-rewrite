@@ -85,8 +85,9 @@ pub struct TurnControls {
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
     pub clarify: bool,
     pub channel_tools: bool,
-    pub channel_policy: ChannelTurnPolicy,
+    /// Receives the mode selected for the turn before the first tool can run.
     pub on_approval_mode: Option<Box<dyn FnOnce(&str) + Send + Sync>>,
+    pub channel_policy: ChannelTurnPolicy,
 }
 
 /// Owner-supplied controls that apply to just one channel execution.
