@@ -100,6 +100,14 @@ Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to des
 
 `/cron list` is available to native callers. Adding a routine with `/cron add <schedule> -- <prompt>` and changing routines require the private profile connection, as do changes to `/approvals`. Checkpoint commands require the profile’s checkpoint setting. Restoring checkpoints and compressing history require an idle chat. `/cpa` and `/identity` require their profile features and a private connection with an active local chat. Existing plugin commands use that same attachment policy.
 
+### Session loops
+
+Use `/loop 5m check the fixture --times 3` on a private owner connection with the conversation attached. The first wakeup is due immediately. Add `--later` to wait one period, or omit the interval for a cadence that backs off when replies stay the same. `--forever` removes the default budget, and an explicit `--times` still limits the number of wakeups. `--until` takes an evidence-based stop condition.
+
+Use `/loop status`, `/loop pause`, `/loop resume`, and `/loop stop` on the originating conversation. Setting a new loop replaces the existing definition. Pausing, stopping, or replacing a loop cancels its queued wakeup. Work already running can settle under its original receipt. A retry with the same `request_id` returns the original control response.
+
+Wakeups use the conversation’s durable queue and unattended approval policy. An interrupted wakeup or a wakeup with an unknown result pauses the loop. Recover unknown work through its admission receipt before resuming. Archived conversations hold their loop, and history compression keeps it attached to the same session.
+
 `/heartbeat` and `/hb` return a migration hint for `/loop … --later --forever`. Check the catalog for commands available in this build.
 
 ## Persistence and limits
