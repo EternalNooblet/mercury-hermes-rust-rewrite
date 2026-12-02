@@ -163,6 +163,7 @@ impl GatewayHost {
         let key = home_key(&id);
         let mount = format!("{MOUNT_ROOT}{}", new_id());
         let stop = CancellationToken::new();
+        let abandoned = stop.clone().drop_guard();
         {
             let mut registry = lock(&self.registry);
             ensure!(!registry.closed, "Gateway host is shutting down");
@@ -214,9 +215,13 @@ impl GatewayHost {
                 eprintln!("Hosted profile stopped: {error:#}");
             }
         });
-        outcome
+        let result = outcome
             .await
-            .context("Profile startup task stopped unexpectedly")?
+            .context("Profile startup task stopped unexpectedly")?;
+        if result.is_ok() {
+            abandoned.disarm();
+        }
+        result
     }
 
     /// Drain the authority owning the canonical home and wait for its lock.
