@@ -323,9 +323,11 @@ pub fn set_enabled(root: &Path, name: &str, on: bool) -> Result<()> {
         plugin.enabled = on;
     }
     let ids: Vec<String> = plugin.skills.iter().map(|s| format!("plugin/{name}/{s}")).collect();
-    save(root, &list)?;
-    for id in ids { crate::skill_catalog::enable(root, &id, on)?; }
-    Ok(())
+    if on {
+        crate::skill_catalog::commit_plugin_enable(root, &ids, || save(root, &list))
+    } else {
+        save(root, &list)
+    }
 }
 
 /// The streamable-http servers of an installed plugin, for sign-in: (server name, url).
