@@ -1069,7 +1069,8 @@ impl Shared {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }).await.map_err(|_| RpcError::internal("Scheduler has not bound this run yet; retry with the same request_id"))?.map_err(RpcError::internal)?;
-                Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error}))
+                Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error,
+                    "delivery":run.delivery}))
             }
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
