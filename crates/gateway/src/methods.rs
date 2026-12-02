@@ -605,8 +605,13 @@ mod tests {
         assert_eq!(first["native_history"]["turns"][0]["entries"][0]["text"], "🌱");
         shared.handle_event(&session, Event::Snapshot(history("🌱")), &mut stream, &cancel);
         shared.handle_event(&session, Event::Text(" grows".into()), &mut stream, &cancel);
-        let replay = shared.replay(&json!({"session_id":id,"last_sequence":first["last_sequence"]}), &client).await.unwrap();
+        let replay = shared.replay(&json!({
+            "session_id":id,"last_sequence":first["last_sequence"],"replay_epoch":first["replay_epoch"]
+        }), &client).await.unwrap();
         assert_eq!(replay["count"], 1);
+        let unqualified = shared.replay(&json!({"session_id":id,"last_sequence":first["last_sequence"]}), &client).await.unwrap();
+        assert_eq!(unqualified["snapshot_required"], true);
+        assert_eq!(unqualified["events"], json!([]));
         let final_snapshot = shared.snapshot(&session, &client, false);
         assert_eq!(final_snapshot["messages"][1]["text"], "🌱 grows");
         assert_eq!(final_snapshot["last_sequence"], replay["last_sequence"]);
