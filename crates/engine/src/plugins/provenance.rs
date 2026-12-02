@@ -237,6 +237,11 @@ fn hash_dir(hash: &mut Digest, root: &Path, relative: &str) -> Result<()> {
             hash_dir(hash, root, &rel)?;
         } else {
             frame(hash, b"file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                hash.update(&(meta.permissions().mode() & 0o111).to_be_bytes());
+            }
             hash.update(&meta.len().to_be_bytes());
             let mut file = fs::File::open(entry.path())?;
             let mut buf = [0u8; 65536];
@@ -451,9 +456,13 @@ pub fn provenance_status(root: &Path, plugin: &Installed) -> ProvenanceStatus {
             "Plugin package generation evidence is missing"
         );
         let packages = if python {
+            let generation = plugin
+                .python_package_generation
+                .as_deref()
+                .context("Plugin package generation is missing")?;
             Some(python_packages::selected(
                 &root.join("plugin-data").join(&plugin.name),
-                plugin.python_package_generation.as_deref(),
+                Some(generation),
             )?)
         } else {
             None
@@ -464,7 +473,14 @@ pub fn provenance_status(root: &Path, plugin: &Installed) -> ProvenanceStatus {
             &package.python_dependencies,
             packages.as_deref(),
         )?;
-        ensure!(actual == *p, "Plugin files or dependency packages changed");
+        ensure!(
+            actual.checkout_sha256 == p.checkout_sha256,
+            "Plugin checkout files changed; review the edits and reinstall"
+        );
+        ensure!(
+            actual.python_packages_sha256 == p.python_packages_sha256,
+            "Plugin dependency package files changed; reinstall the reviewed pin"
+        );
         Ok(())
     })();
     match checked {
@@ -492,7 +508,7 @@ pub(crate) struct PluginAdmission {
     plugin: Installed,
 }
 impl PluginAdmission {
-    pub(super) fn new(root: &Path, plugin: &Installed) -> Self {
+    pub(crate) fn new(root: &Path, plugin: &Installed) -> Self {
         Self {
             root: root.to_path_buf(),
             plugin: plugin.clone(),
@@ -529,11 +545,22 @@ impl PluginAdmission {
     pub(crate) fn check(&self) -> Result<()> {
         self.current(true, true).map(|_| ())
     }
-    pub(super) fn verify(&self) -> Result<()> {
+    pub(super) fn check_configured(&self) -> Result<()> {
+        self.current(false, true).map(|_| ())
+    }
+    pub(crate) fn verify(&self) -> Result<()> {
         let p = self.current(true, true)?;
         require_admitted(&self.root, &p)
     }
-    pub(super) fn can_unload(&self) -> bool {
+    pub(crate) async fn verify_for_dispatch(&self) -> Result<()> {
+        self.check()?;
+        let admission = self.clone();
+        tokio::task::spawn_blocking(move || admission.verify())
+            .await
+            .context("Could not verify plugin artifacts")??;
+        self.check()
+    }
+    pub(crate) fn can_unload(&self) -> bool {
         self.current(false, false)
             .and_then(|p| require_admitted(&self.root, &p))
             .is_ok()

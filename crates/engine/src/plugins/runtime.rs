@@ -26,16 +26,6 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use tokio::sync::Notify;
 
-impl PluginAdmission {
-    pub(crate) async fn verify_for_dispatch(&self) -> Result<()> {
-        self.check()?;
-        let admission = self.clone();
-        tokio::task::spawn_blocking(move || admission.verify())
-            .await.context("Could not verify plugin artifacts")??;
-        self.check()
-    }
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 pub struct PluginCommand {
     pub name: String,
@@ -223,7 +213,7 @@ impl PluginRuntime {
         let mut candidates = Vec::new();
         let root = self.root.clone();
         let Ok(verified) = tokio::task::spawn_blocking(move || {
-            listed.into_iter().filter(|plugin| valid_name(&plugin.name)).map(|plugin| {
+            listed.into_iter().filter(|plugin| valid_name(&plugin.name) && plugin.servers.iter().any(|kind| kind == "python")).map(|plugin| {
                 let provenance = provenance_status(&root, &plugin);
                 (plugin, provenance)
             }).collect::<Vec<_>>()
@@ -240,12 +230,11 @@ impl PluginRuntime {
             if policy_issue.is_some() {
                 blocked.insert(id.clone());
             }
-            let python = installed.servers.iter().any(|kind| kind == "python");
             let plugin_root = dir(&self.root).join(&id);
-            let exclusive = python && policy_issue.is_none() && ["plugin.yaml", "plugin.yml"].iter().find_map(|file| {
+            let exclusive = policy_issue.is_none() && ["plugin.yaml", "plugin.yml"].iter().find_map(|file| {
                 fs::read_to_string(plugin_root.join(file)).ok()
             }).is_some_and(|manifest| yaml_field(&manifest, "kind") == "exclusive");
-            let activation = if python && policy_issue.is_none() && installed.enabled && (!exclusive || selected.as_ref() == Some(&id)) {
+            let activation = if policy_issue.is_none() && installed.enabled && (!exclusive || selected.as_ref() == Some(&id)) {
                 present.insert(id.clone());
                 let key = Revision::read(&self.root, &installed);
                 let reusable = active.get(&id).filter(|slot| {
