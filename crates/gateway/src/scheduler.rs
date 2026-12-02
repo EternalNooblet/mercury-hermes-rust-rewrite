@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 
 pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
+    let settlement = shared.admitted_operations.token();
     tokio::spawn(async move {
+        let _settlement = settlement;
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         let (done_tx, mut done_rx) = mpsc::unbounded_channel();
         let mut active = HashSet::new();
@@ -18,7 +20,9 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
                 .and_then(|at| (at - now).to_std().ok()).filter(|wait| *wait < Duration::from_secs(15));
             let due = async { match soonest { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } };
             let claims = tokio::select! {
+                biased;
                 _ = shared.shutdown.cancelled() => break,
+                _ = shared.admission_paused.cancelled() => break,
                 // A finished run frees its job and a slot, so an occurrence that came due while it
                 // ran is claimed now: its time is past, so no wake below would fire for it.
                 Some(id) = done_rx.recv() => { active.remove(&id); claim_due(&shared, &store) },
@@ -45,7 +49,7 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
 fn claim_due(shared: &Shared, store: &Store) -> Vec<Claim> {
     let mut claims = match store.gateway_claims() { Ok(claims) => claims, Err(error) => { eprintln!("scheduler recovery: {error:#}"); vec![] } };
     let _admissions = lock(&shared.admissions);
-    if !shared.shutdown.is_cancelled() {
+    if shared.is_accepting_work() {
         // Script-only jobs never call a model, so a broken model setting must not stop them.
         let model_ready = shared.provider.validate().is_ok();
         let due = store.claim_due_matching(chrono::Utc::now(), |job| model_ready || job.no_agent());
@@ -57,6 +61,8 @@ fn claim_due(shared: &Shared, store: &Store) -> Vec<Claim> {
 async fn session_for(shared: &Arc<Shared>, store: &Store, claim: &Claim, workspace: &Path, model: &str) -> Result<Arc<LiveSession>> {
     let _guard = shared.creates.lock().await;
     let id = if let Some(id) = &claim.run.gateway_session { id.clone() } else {
+        let _admissions = lock(&shared.admissions);
+        shared.require_admission().map_err(|error| anyhow::anyhow!(error.message))?;
         // A background chat: it never takes over the user's open "New chat" or the profile's
         // default project, and a retry after a crash finds the same chat by its run.
         let settings = Settings { source: "scheduled".into(), cwd: Some(workspace.to_owned()), model: Some(model.to_owned()), ..Default::default() };
@@ -93,6 +99,20 @@ fn saved_admission(shared: &Shared, claim: &Claim, submission: &str) -> Result<O
     }))
 }
 
+impl Shared {
+    pub(super) fn drain_scheduler_pending(&self) -> Result<bool> {
+        for claim in self.scheduler.gateway_claims()? {
+            let submission = format!("cron:{}", claim.run.id);
+            if saved_admission(self, &claim, &submission)?
+                .is_some_and(|saved| matches!(saved.receipt.status.as_str(), "started" | "terminal"))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 fn fail_unadmitted(store: &Store, claim: &Claim, error: impl std::fmt::Display) -> Result<()> {
     let outcome = if store.cancellation_requested(&claim.run.id)? {
         Outcome::Cancelled { reason: "Stopped by the user".into() }
@@ -106,7 +126,7 @@ async fn wait_for_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim, sessi
     loop {
         if shared.shutdown.is_cancelled() { return Ok(None); }
         let cancellation_requested = store.cancellation_requested(&claim.run.id).unwrap_or(true);
-        let (finished, cancelled_queued) = {
+        let (finished, cancelled_queued, deferred) = {
             let mut view = lock(&session.view);
             let index = view.authority.receipts.iter().position(|receipt| receipt.input_id.as_deref() == Some(submission))
                 .context("Scheduled admission is missing")?;
@@ -132,13 +152,14 @@ async fn wait_for_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim, sessi
                 receipt: receipt.clone(),
                 turn: receipt.turn_index.and_then(|index| view.history.turns.get(index).cloned()),
             });
-            (finished, cancelled_queued)
+            let deferred = !shared.is_accepting_work() && receipt.status != "started";
+            (finished, cancelled_queued, deferred)
         };
         if cancelled_queued {
             shared.emit(session, "session.info", shared.info(session));
-            if let Some(next) = shared.claim_next(session)? { shared.spawn_worker(session.clone(), next).await; }
+            shared.start_next(session.clone())?;
         }
-        if finished.is_some() { return Ok(finished); }
+        if finished.is_some() || deferred { return Ok(finished); }
         // Unknown external effects remain fenced until explicitly resolved.
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -261,13 +282,19 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                 fail_unadmitted(&store, &claim, "Hermes restarted while this job's script was running")?;
                 return Ok(());
             }
+            if !shared.is_accepting_work() { return Ok(()); }
             let mut prompt = claim.job.prompt.clone();
             if outside_agent {
-                if let Err(error) = store.begin(&claim, chrono::Utc::now()) {
+                let started = {
+                    let _admissions = lock(&shared.admissions);
+                    if !shared.is_accepting_work() { return Ok(()); }
+                    store.begin(&claim, chrono::Utc::now())
+                };
+                if let Err(error) = started {
                     fail_unadmitted(&store, &claim, format!("{error:#}"))?;
                     return Ok(());
                 }
-                match cron::preflight_with_cancel(&store, &claim, &shared.shutdown).await {
+                match cron::preflight_with_cancel(&store, &claim, &shared.admission_paused).await {
                     Ok(cron::Preflight::Agent(text)) => prompt = text,
                     // The monitor's source is as it was: the run is recorded, and nothing is sent.
                     Ok(cron::Preflight::Unchanged) => {
@@ -282,28 +309,40 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                         return Ok(());
                     }
                     Err(error) => {
-                        if shared.shutdown.is_cancelled() { return Ok(()); }
+                        if !shared.is_accepting_work() { return Ok(()); }
                         fail_unadmitted(&store, &claim, format!("{error:#}"))?;
                         return Ok(());
                     }
                 }
             }
             let mut config = shared.provider.clone();
-            let workspace = match prepare_workspace(&store, &claim, &mut config) {
+            let workspace = {
+                let _admissions = lock(&shared.admissions);
+                if !shared.is_accepting_work() { return Ok(()); }
+                prepare_workspace(&store, &claim, &mut config)
+            };
+            let workspace = match workspace {
                 Ok(workspace) => workspace,
                 Err(error) => { fail_unadmitted(&store, &claim, format!("{error:#}"))?; return Ok(()); }
             };
             let session = match session_for(&shared, &store, &claim, &workspace, &config.model).await {
                 Ok(session) => session,
+                Err(_) if !shared.is_accepting_work() => return Ok(()),
                 Err(error) => { fail_unadmitted(&store, &claim, format!("{error:#}"))?; return Ok(()); }
             };
-            if claim.run.status == RunStatus::Claimed && !outside_agent
-                && let Err(error) = store.begin(&claim, chrono::Utc::now())
-            {
-                fail_unadmitted(&store, &claim, format!("{error:#}"))?;
-                return Ok(());
+            if claim.run.status == RunStatus::Claimed && !outside_agent {
+                let started = {
+                    let _admissions = lock(&shared.admissions);
+                    if !shared.is_accepting_work() { return Ok(()); }
+                    store.begin(&claim, chrono::Utc::now())
+                };
+                if let Err(error) = started {
+                    fail_unadmitted(&store, &claim, format!("{error:#}"))?;
+                    return Ok(());
+                }
             }
             if let Err(error) = shared.submit_background(session.clone(), prompt, submission.clone(), !claim.run.manual).await {
+                if error.data["reason"] == "owner_draining" { return Ok(()); }
                 // A failed directory sync can follow a successful atomic write.
                 // Re-read the receipt before declaring that no work was admitted.
                 let record = read_record(&session.dir)?;
@@ -315,9 +354,10 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
             }
             session
         };
-        let finished = wait_for_turn(&shared, &store, &claim, &session, &submission).await?;
-        if shared.shutdown.is_cancelled() { return Ok(()); }
-        finished.context("Scheduled admission did not finish")?
+        let Some(finished) = wait_for_turn(&shared, &store, &claim, &session, &submission).await? else {
+            return Ok(());
+        };
+        finished
     };
     let turn = finished.turn;
     if let Some(turn) = &turn
@@ -383,6 +423,31 @@ mod tests {
         }).await;
         gateway.shutdown().await.unwrap();
         assert!(completed.is_ok(), "both occurrences must run before the 15-second recovery poll");
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_stays_recoverable_when_admission_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let store = &gateway.shared.scheduler;
+        let now = chrono::Utc::now();
+        let job = store.create(cron::Draft {
+            prompt: "scheduled".into(),
+            paused: true,
+            ..Default::default()
+        }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "manual", now).unwrap();
+        gateway.shared.admission_paused.cancel();
+
+        run(gateway.shared.clone(), store.clone(), claim).await.unwrap();
+
+        let runs = store.gateway_claims().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.status, RunStatus::Claimed);
+        assert!(runs[0].run.gateway_session.is_none());
+        assert!(!gateway.shared.drain_scheduler_pending().unwrap());
+        gateway.shutdown().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -643,7 +708,8 @@ mod tests {
         let submission = format!("cron:{}", claim.run.id);
         gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "terminal").await;
-        for worker in std::mem::take(&mut *gateway.shared.turns.lock().await) { worker.await.unwrap(); }
+        let workers = std::mem::take(&mut *lock(&gateway.shared.turns));
+        for worker in workers { worker.await.unwrap(); }
         let id = lock(&session.summary).id.clone();
         let workspace = lock(&session.settings).cwd.clone().unwrap();
         let path = session.dir.clone();

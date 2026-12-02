@@ -301,6 +301,8 @@ impl Shared {
     pub(super) async fn attach_file(&self, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
         let name = required_string(params, "name")?.to_owned();
+        let _admissions = lock(&self.admissions);
+        self.require_admission()?;
         let attachment = if let Some(descriptor) = params.get("staged_upload").filter(|v| !v.is_null()) {
             let source = upload::resolve_staged(self.library.root(),descriptor).map_err(|e| RpcError::invalid(e.to_string()))?;
             let mut snapshot = Attachment::capture(&session.dir,&source).map_err(|e| RpcError::invalid(e.to_string()))?;
@@ -412,9 +414,19 @@ impl Shared {
         self.admit(session, text, attachments, Some(id), true, AdmissionOrigin::Channel, None).await
     }
 
+    pub(super) fn start_channel_turn(
+        self: &Arc<Self>, session: Arc<LiveSession>, id: &str, permissions: ChannelExecution,
+    ) -> Result<()> {
+        let _admissions = lock(&self.admissions);
+        if let Some(first) = self.claim_channel(&session, id, permissions)? {
+            self.register_worker(session, first);
+        }
+        Ok(())
+    }
+
     pub(super) fn claim_channel(&self, session: &LiveSession, id: &str, permissions: ChannelExecution) -> Result<Option<Receipt>> {
         ensure!(lock(&session.settings).channel_route.is_some(), "Expected a channel session");
-        self.claim_pending(session, Some((id, permissions)))
+        self.claim_pending_locked(session, Some((id, permissions)))
     }
 
     /// Settle a withdrawn channel input without claiming a turn. A running
@@ -448,9 +460,17 @@ impl Shared {
         self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Telegram, None).await
     }
 
+    pub(super) fn start_telegram_turn(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
+        let _admissions = lock(&self.admissions);
+        if let Some(first) = self.claim_telegram_turn(&session)? {
+            self.register_worker(session, first);
+        }
+        Ok(())
+    }
+
     pub(super) fn claim_telegram_turn(&self, session: &LiveSession) -> Result<Option<Receipt>> {
         ensure!(lock(&session.settings).is_telegram_session(), "Expected a Telegram conversation");
-        self.claim_pending(session, None)
+        self.claim_pending_locked(session, None)
     }
 
     pub(crate) fn submission_receipt(&self, session: &LiveSession, submission_id: &str) -> Option<Value> {
@@ -574,7 +594,7 @@ impl Shared {
             memory_retention: None,
             group: None,
         };
-        let first = {
+        let started = {
             let _admissions = lock(&self.admissions);
             let settings = lock(&session.settings);
             let config = lock(&session.config);
@@ -596,9 +616,7 @@ impl Shared {
                 }
                 return Ok(existing.value(&self.profile_id, &sid, self.authority_epoch, false));
             }
-            if self.shutdown.is_cancelled() {
-                return Err(RpcError::new(4001, "shutdown", "Gateway is shutting down"));
-            }
+            self.require_admission()?;
             if let Some(fence) = &fence {
                 if fence.instance != self.instance_id {
                     return Err(RpcError::fenced("owner_changed", "The gateway restarted; reconnect before sending", &view));
@@ -671,17 +689,18 @@ impl Shared {
                 .map_err(RpcError::internal)?;
             view.authority = next;
             view.revision += 1;
-            if let Some(receipt) = &claim {
+            if let Some(receipt) = claim {
                 if receipt.id == candidate.id {
                     candidate = receipt.clone();
                 }
-                Self::begin(&mut view, receipt, self.shutdown.child_token());
+                Self::begin(&mut view, &receipt, self.shutdown.child_token());
+                self.register_worker(session.clone(), receipt);
+                true
+            } else {
+                false
             }
-            claim
         };
-        if let Some(receipt) = first {
-            self.spawn_worker(session.clone(), receipt).await;
-        } else {
+        if !started {
             self.emit(&session, "session.info", self.info(&session));
         }
         Ok(candidate.value(&self.profile_id, &sid, self.authority_epoch, false))
@@ -697,7 +716,7 @@ impl Shared {
         view.correction_receipts.clear();
     }
 
-    pub(super) fn claim_next(&self, session: &LiveSession) -> Result<Option<Receipt>> {
+    fn claim_next(&self, session: &LiveSession) -> Result<Option<Receipt>> {
         let connector_owned = {
             let settings = lock(&session.settings);
             settings.channel_route.is_some() || settings.is_telegram_session()
@@ -705,12 +724,20 @@ impl Shared {
         if connector_owned {
             return Ok(None);
         }
-        self.claim_pending(session, None)
+        self.claim_pending_locked(session, None)
     }
 
-    fn claim_pending(&self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>) -> Result<Option<Receipt>> {
+    pub(super) fn start_next(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
+        let _admissions = lock(&self.admissions);
+        if let Some(first) = self.claim_next(&session)? {
+            self.register_worker(session, first);
+        }
+        Ok(())
+    }
+
+    fn claim_pending_locked(&self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>) -> Result<Option<Receipt>> {
         let mut view = lock(&session.view);
-        if view.running || self.shutdown.is_cancelled() {
+        if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
         let mut next = view.authority.clone();
@@ -736,8 +763,13 @@ impl Shared {
         Ok(Some(claim))
     }
 
+    #[cfg(test)]
     pub(super) async fn spawn_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Receipt) {
-        let mut tasks = self.turns.lock().await;
+        self.register_worker(session, first);
+    }
+
+    fn register_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Receipt) {
+        let mut tasks = lock(&self.turns);
         tasks.retain(|t| !t.is_finished());
         let owner = self.clone();
         tasks.push(tokio::spawn(async move {
@@ -755,7 +787,11 @@ impl Shared {
                 {
                     break;
                 }
-                match owner.claim_next(&session) {
+                let claimed = {
+                    let _admissions = lock(&owner.admissions);
+                    owner.claim_next(&session)
+                };
+                match claimed {
                     Ok(Some(next)) => admission = next,
                     Ok(None) => break,
                     Err(error) => {
@@ -775,6 +811,11 @@ impl Shared {
         for summary in self.library.authority_sessions()? {
             // A chat that cannot be read keeps its queue until it is repaired; the others still run.
             if let Err(error) = self.recover_session_queue(&summary).await {
+                self.readiness.record_degradation(
+                    "storage",
+                    "session_recovery_failed",
+                    "Review the saved sessions that could not be recovered.",
+                );
                 eprintln!("Skipped the queue of conversation {}: {error:#}", summary.id);
             }
         }
@@ -801,10 +842,7 @@ impl Shared {
             .session(&summary.id)
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
-        if let Some(first) = self.claim_next(&session)? {
-            self.spawn_worker(session, first).await;
-        }
-        Ok(())
+        self.start_next(session)
     }
 
     pub(super) async fn resume_parked(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
@@ -829,6 +867,7 @@ impl Shared {
         let sid = summary.id.clone();
         let id = required_string(params, "admission_id")?;
         let result = {
+            let _admissions = lock(&self.admissions);
             let mut view = lock(&session.view);
             let mut next = view.authority.clone();
             let index = next.receipts.iter().position(|receipt| receipt.id == id)
@@ -836,6 +875,7 @@ impl Shared {
             if next.receipts[index].status != "parked" {
                 return Ok(next.receipts[index].value(&self.profile_id, &sid, self.authority_epoch, false));
             }
+            self.require_admission()?;
             let mut root = next.receipts[index].clone();
             root.status = "queued".into();
             if root.model.is_empty() { root.model = self.provider.model.clone(); }
@@ -883,9 +923,7 @@ impl Shared {
             view.revision += 1;
             result
         };
-        if let Some(first) = self.claim_next(&session).map_err(RpcError::internal)? {
-            self.spawn_worker(session.clone(), first).await;
-        }
+        self.start_next(session.clone()).map_err(RpcError::internal)?;
         self.emit(&session, "session.info", self.info(&session));
         Ok(result)
     }
@@ -960,9 +998,7 @@ impl Shared {
             result
         };
         self.emit(&session, "session.info", self.info(&session));
-        if let Some(first) = self.claim_next(&session).map_err(RpcError::internal)? {
-            self.spawn_worker(session, first).await;
-        }
+        self.start_next(session).map_err(RpcError::internal)?;
         Ok(result)
     }
 }
@@ -1017,8 +1053,13 @@ mod publication_tests {
             while lock(&session.view).running { tokio::time::sleep(Duration::from_millis(10)).await; }
         }).await.unwrap();
         prompt["expected_instance_id"] = json!("previous-owner");
+        gateway.shared.admission_paused.cancel();
         let retry = gateway.shared.submit(&prompt, &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         assert_eq!(retry["admission_id"], receipt["admission_id"]);
+        prompt["submission_id"] = json!("new-during-drain");
+        let rejected = gateway.shared.submit(&prompt, &peer).await.err().unwrap();
+        assert_eq!(rejected.data["reason"], "owner_draining");
+        assert_eq!(lock(&session.view).authority.receipts.len(), 1);
         assert_eq!(lock(&session.view).history.turns.len(), 1);
         {
             let sent = lock(&requests);
