@@ -1383,9 +1383,9 @@ async fn scheduler_recovers_a_committed_script_notification_without_rerunning_th
     restarted.shutdown().await.unwrap();
 }
 
-fn saved_fixture_route(root: &Path, chat: &str) -> store::Route {
+fn saved_fixture_route(root: &Path, connection: &str, chat: &str) -> store::Route {
     let route = store::Route::new(
-        "fixture",
+        connection,
         Room {
             kind: RoomKind::Direct,
             chat: chat.into(),
@@ -1431,7 +1431,7 @@ async fn deleted_saved_routes_keep_script_and_agent_output_and_report_missing_ro
     let model = Model::new().await;
     let push = Driver::new(Transport::Push, "missing-route", false);
     let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
-    push.ready().await;
+    let ingress = push.ready().await;
     let view = Store::open_view(root.path()).unwrap();
     let scheduler = gateway.shared.scheduler.clone();
     let cases = [
@@ -1451,7 +1451,7 @@ async fn deleted_saved_routes_keep_script_and_agent_output_and_report_missing_ro
     ];
     let mut claimed = Vec::new();
     for (name, expected, mut draft) in cases {
-        let route = saved_fixture_route(root.path(), &format!("missing-{name}"));
+        let route = saved_fixture_route(root.path(), &ingress.connection, &format!("missing-{name}"));
         draft.deliver = format!("channel:{}", route.id);
         let job = scheduler.create(draft, chrono::Utc::now()).unwrap();
         // This route has no inbound/session/outbox dependents, so the deletion is a real
@@ -1524,8 +1524,9 @@ async fn failed_notification_insert_recovers_saved_script_output_once() {
     let push = Driver::new(Transport::Push, "script-before-outbox", false);
     let mut gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
     push.ready().await;
+    let route = push.push(dm("script-recovery-route", "script-recovery", "create route")).await.route.unwrap();
+    push.sent().await;
     let view = Store::open_view(root.path()).unwrap();
-    let route = saved_fixture_route(root.path(), "script-recovery");
     let job = gateway
         .shared
         .scheduler
@@ -1533,7 +1534,7 @@ async fn failed_notification_insert_recovers_saved_script_output_once() {
             Draft {
                 script: "append_once.py".into(),
                 no_agent: true,
-                deliver: format!("channel:{}", route.id),
+                deliver: format!("channel:{route}"),
                 paused: true,
                 ..Default::default()
             },
@@ -1564,11 +1565,13 @@ async fn failed_notification_insert_recovers_saved_script_output_once() {
     let wire = serde_json::to_value(&run).unwrap();
     assert_eq!(wire["output"].as_str(), Some("saved script output"));
     assert_eq!(wire["delivery"]["status"], "pending");
+    let intent = store::key("notification", &("cron", &claim.run.id)).unwrap();
+    assert!(store::Store::open(root.path()).unwrap().notification_text(&route, &intent).unwrap().is_none());
     let scheduler = gateway.scheduler_task.take().unwrap();
     scheduler.abort();
     let _ = scheduler.await;
-    set_notification_insert_failure(root.path(), false);
     gateway.shutdown().await.unwrap();
+    set_notification_insert_failure(root.path(), false);
 
     let restarted = model.gateway(root.path(), vec![push.config(policy())]).await;
     push.ready().await;
@@ -1577,12 +1580,13 @@ async fn failed_notification_insert_recovers_saved_script_output_once() {
     timeout(LIMIT, async {
         loop {
             let run = view.runs(&job.id).unwrap().remove(0);
-            if !run.status.live() {
+            if !run.status.live() && !run.has_pending_delivery() {
                 assert_eq!(run.id, claim.run.id);
                 assert_eq!(run.status, RunStatus::Completed);
                 assert_eq!(run.output, "saved script output");
                 let wire = serde_json::to_value(&run).unwrap();
                 assert_eq!(wire["delivery"]["status"], "queued");
+                assert_eq!(wire["delivery"]["intent_id"], intent);
                 break;
             }
             sleep(Duration::from_millis(20)).await;
@@ -1590,6 +1594,7 @@ async fn failed_notification_insert_recovers_saved_script_output_once() {
     })
     .await
     .unwrap();
+    assert_eq!(sent.attempt.delivery_id, intent);
     assert_eq!(fs::read_to_string(root.path().join("scripts/starts")).unwrap(), "1");
     assert!(timeout(Duration::from_millis(300), push.sent.recv()).await.is_err());
     restarted.shutdown().await.unwrap();
@@ -1606,8 +1611,9 @@ async fn blocked_saved_route_keeps_one_held_notification_intent() {
     let push = Driver::new(Transport::Push, "held-route", false);
     let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
     push.ready().await;
-    let route = saved_fixture_route(root.path(), "held-route");
-    store::Store::open(root.path()).unwrap().block_route(&route.id).unwrap();
+    let route = push.push(dm("held-route-seed", "held-route", "create route")).await.route.unwrap();
+    push.sent().await;
+    store::Store::open(root.path()).unwrap().block_route(&route).unwrap();
     let view = Store::open_view(root.path()).unwrap();
     let job = gateway
         .shared
@@ -1616,7 +1622,7 @@ async fn blocked_saved_route_keeps_one_held_notification_intent() {
             Draft {
                 script: "held.py".into(),
                 no_agent: true,
-                deliver: format!("channel:{}", route.id),
+                deliver: format!("channel:{route}"),
                 paused: true,
                 ..Default::default()
             },
@@ -1646,7 +1652,7 @@ async fn blocked_saved_route_keeps_one_held_notification_intent() {
     assert_eq!(run.id, claim.run.id);
     assert_eq!(run.output, "held script output");
     let wire = serde_json::to_value(&run).unwrap();
-    assert_eq!(wire["delivery"]["route"], route.id);
+    assert_eq!(wire["delivery"]["route"], route);
     assert_eq!(wire["delivery"]["status"], "held");
     let intent = store::key("notification", &("cron", &run.id)).unwrap();
     let status = status(&gateway, |state| {
@@ -1665,6 +1671,10 @@ async fn blocked_saved_route_keeps_one_held_notification_intent() {
             .count(),
         1
     );
+    assert!(gateway.shared.messaging.restore_route(route).await.unwrap());
+    let sent = push.sent().await;
+    assert_eq!(sent.attempt.delivery_id, intent);
+    assert_eq!(reply(&sent.attempt), "held script output");
     gateway.shutdown().await.unwrap();
 }
 
