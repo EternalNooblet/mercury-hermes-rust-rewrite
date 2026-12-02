@@ -430,7 +430,11 @@ async fn delegating_model(State(requests): State<Requests>, Json(body): Json<Val
     let chunk = if child || messages.last().unwrap()["role"] == "tool" || !names.iter().any(|n| n == "delegate_task") {
         json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})
     } else {
-        let args = json!({"tasks":[{"goal":"build it"}]}).to_string();
+        let args = if messages.iter().any(|m| m["role"] == "user" && m["content"] == "Reject malformed delegation") {
+            json!({"tasks":[{"goal":"benign first task"},{"goal":17},{"goal":"benign last task"}]})
+        } else {
+            json!({"tasks":[{"goal":"build it"}]})
+        }.to_string();
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_task","arguments":args}}]},"finish_reason":"tool_calls"}]})
     };
     Sse::new(stream::iter([Ok(SseEvent::default().data(chunk.to_string())), Ok(SseEvent::default().data("[DONE]"))]))
@@ -443,6 +447,42 @@ async fn delegating_server() -> (Config, Requests) {
     let app = Router::new().route("/v1/chat/completions", post(delegating_model)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     (Config { base_url, api_key: String::new(), model: "m".into() }, seen)
+}
+
+#[tokio::test]
+async fn delegation_rejects_malformed_batch_before_dispatch() {
+    let (config, seen) = delegating_server().await;
+    let dir = tempdir().unwrap();
+    let mut session = Session::open(dir.path()).unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    let run = tokio::spawn(async move {
+        session.turn(config, "Reject malformed delegation".into(), tx, CancellationToken::new()).await.unwrap()
+    });
+    let mut subagent_events = Vec::new();
+    while let Ok(event) = rx.recv().await {
+        if let Event::Subagent(progress) = event { subagent_events.push(progress); }
+    }
+    let session = run.await.unwrap();
+
+    assert!(subagent_events.is_empty(), "invalid batches must not publish child progress");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2, "only the parent's tool request and follow-up inference should run");
+    assert!(requests.iter().all(|request| request["child"] == false), "no child inference should run: {requests:?}");
+    drop(requests);
+
+    let turn = session.history().turns.last().unwrap();
+    assert_eq!(turn.status, Status::Complete);
+    let tool_result = turn.entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+        _ => None,
+    }).expect("parent turn should contain the delegate_task result");
+    let payload: Value = serde_json::from_str(tool_result).unwrap();
+    assert!(payload["error"].is_string(), "the parent should receive an error: {payload}");
+    assert_eq!(payload["task_index"], 1, "the malformed goal is at zero-based index 1");
+    match std::fs::read_dir(dir.path().join("subagents")) {
+        Ok(mut children) => assert!(children.next().is_none(), "an invalid batch must not save child sessions"),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
 }
 
 #[tokio::test]
