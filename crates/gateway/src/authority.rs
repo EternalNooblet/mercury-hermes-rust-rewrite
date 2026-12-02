@@ -381,7 +381,14 @@ impl Shared {
                 "Queueing requires the native gateway protocol",
             ));
         }
-        peer.subscribe(&session, required_string(params, "session_id")?);
+        if !peer.canonical {
+            let sid = required_string(params, "session_id")?;
+            let sessions = self.sessions.lock().await;
+            if !sessions.get(sid).is_some_and(|live| Arc::ptr_eq(live, &session)) {
+                return Err(RpcError::new(4004, "not_found", "The live session was removed"));
+            }
+            peer.subscribe(&session, sid);
+        }
         let fence = if let Some(instance) = params.get("expected_instance_id") {
             Some(SubmissionFence {
                 instance: instance.as_str().filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("Invalid expected_instance_id"))?.into(),
