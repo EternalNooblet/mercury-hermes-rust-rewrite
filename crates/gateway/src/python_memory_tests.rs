@@ -95,7 +95,7 @@ fn peer() -> (Peer, mpsc::Receiver<Value>) {
             tx,
             stop: CancellationToken::new(),
             canonical: true,
-            local_native: true,
+            local_native: true, principal: None, allow_unattached: false,
         },
         rx,
     )

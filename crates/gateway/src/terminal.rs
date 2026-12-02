@@ -39,7 +39,7 @@ pub(super) async fn ticket(
         "host-terminal" => &shared.terminal.tickets,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    tickets.mint(access)
+    tickets.mint(access, &shared.profile_id)
 }
 #[derive(Deserialize)]
 pub(super) struct Request {

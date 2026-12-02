@@ -361,7 +361,7 @@ mod tests {
             tx,
             stop: crate::CancellationToken::new(),
             canonical: true,
-            local_native: true,
+            local_native: true, principal: None, allow_unattached: false,
         }
     }
 

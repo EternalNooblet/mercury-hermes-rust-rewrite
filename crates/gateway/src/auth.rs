@@ -1070,6 +1070,7 @@ pub(super) struct Ticket {
     issued: Instant,
     audience: Audience,
     local_native: bool,
+    principal: Option<Principal>,
     revoked: Option<CancellationToken>,
 }
 
@@ -1077,7 +1078,15 @@ pub(super) struct Ticket {
 pub(super) struct Tickets(StdMutex<HashMap<String, Ticket>>);
 impl Tickets {
     pub(super) fn issue_native(&self) -> Option<String> {
-        self.issue(Audience::Local, true, None)
+        self.issue(Audience::Local, true, None, None)
+    }
+
+    pub(super) fn issue_owner(&self, profile: &str) -> Option<String> {
+        self.issue(Audience::Local, true, None, Some(Principal::full(profile.to_owned(), "owner".into())))
+    }
+
+    pub(super) fn issue_scoped(&self, principal: Principal) -> Option<String> {
+        self.issue(Audience::Local, false, None, Some(principal))
     }
 
     fn issue(
@@ -1085,6 +1094,7 @@ impl Tickets {
         audience: Audience,
         local_native: bool,
         revoked: Option<CancellationToken>,
+        principal: Option<Principal>,
     ) -> Option<String> {
         let mut tickets = lock(&self.0);
         tickets.retain(|_, ticket| ticket.valid());
@@ -1098,6 +1108,7 @@ impl Tickets {
                 issued: Instant::now(),
                 audience,
                 local_native,
+                principal,
                 revoked,
             },
         );
@@ -1112,8 +1123,9 @@ impl Tickets {
         tickets.remove(token).filter(Ticket::valid)
     }
 
-    pub(super) fn mint(&self, access: Access) -> Response {
-        match self.issue(access.audience, false, access.revoked) {
+    pub(super) fn mint(&self, access: Access, profile: &str) -> Response {
+        let actor = format!("{}:{}", access.identity.provider, access.identity.user);
+        match self.issue(access.audience, false, access.revoked, Some(Principal::full(profile.to_owned(), actor))) {
             Some(ticket) => protected(json!({"ticket":ticket,"ttl_seconds":TICKET_TTL.as_secs()})),
             None => StatusCode::TOO_MANY_REQUESTS.into_response(),
         }
@@ -1128,6 +1140,9 @@ impl Ticket {
                 .as_ref()
                 .is_none_or(|token| !token.is_cancelled())
     }
+
+    pub(super) fn principal(&self) -> Option<Principal> { self.principal.clone() }
+    pub(super) fn is_scoped(&self) -> bool { self.principal.as_ref().is_some_and(|p| p.grant.is_some()) }
 
     pub(super) fn local_native(&self) -> bool {
         self.local_native
