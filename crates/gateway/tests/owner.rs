@@ -180,6 +180,23 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
         "Archived assistant confirms opal comet",
         "archived tool output",
     );
+    let bot = library.create_bot("Hidden Search Bot", "", "", "").unwrap();
+    let bot_chat = library.bot_chat(&bot.name).unwrap();
+    let mut bot_history = hermes_engine::History::default();
+    bot_history.turns.push(hermes_engine::Turn {
+        attachments: Vec::new(),
+        prompt: "moonstone finch hidden bot marker".into(),
+        context: String::new(),
+        model: "fixture".into(),
+        entries: Vec::new(),
+        status: hermes_engine::Status::Complete,
+    });
+    hermes_engine::restore_conversation(
+        &bot_chat.directory,
+        serde_json::to_value(&bot_history).unwrap(),
+    )
+    .unwrap();
+    library.touch_session(&bot_chat.id).unwrap();
 
     let other_library = hermes_library::Library::open(&profile_root).unwrap();
     let other_workspace_path = profile_root.join("workspace");
@@ -199,8 +216,8 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
 
     let mut primary_process = launch(root);
     let mut secondary_process = launch(&profile_root);
-    let mut primary_owner = ready(root).await;
-    let mut secondary_owner = ready(&profile_root).await;
+    let primary_owner = ready(root).await;
+    let secondary_owner = ready(&profile_root).await;
     let client = GatewayClient::new(ClientOptions::default());
     primary_owner.connect(&client).await.unwrap();
     let secondary = GatewayClient::new(ClientOptions::default());
@@ -243,6 +260,24 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
     assert!(scoped_hits.iter().all(|hit| hit["project_id"] == project_one.id));
     assert!(scoped_hits.iter().all(|hit| hit["session_id"] != archived));
     assert!(scoped_hits.iter().all(|hit| hit["session_id"] != second_active));
+    let scoped_second_page = viewer
+        .request(
+            "session.search",
+            json!({"query":"opal comet","project_id":project_one.id,"limit":1,"offset":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_second_page["hits"].as_array().unwrap().len(), 1);
+    assert!(scoped_second_page["next_offset"].is_null());
+    let first_hit = &scoped_hits[0];
+    let second_hit = &scoped_second_page["hits"][0];
+    assert_eq!(first_hit["session_id"], first_active);
+    assert_eq!(second_hit["session_id"], first_active);
+    assert_ne!(first_hit["role"], second_hit["role"]);
+    assert_ne!(
+        (first_hit["turn_index"].clone(), first_hit["message_index"].clone()),
+        (second_hit["turn_index"].clone(), second_hit["message_index"].clone()),
+    );
 
     let all_archives = viewer
         .request(
@@ -271,18 +306,25 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
     assert_eq!(tool_role["hits"].as_array().unwrap().len(), 1);
     assert_eq!(tool_role["hits"][0]["session_id"], first_active);
     assert_eq!(tool_role["hits"][0]["role"], "tool");
+    let hidden_bot = viewer
+        .request("session.search", json!({"query":"moonstone finch"}))
+        .await
+        .unwrap();
+    assert!(hidden_bot["hits"].as_array().unwrap().is_empty());
 
-    assert!(viewer
+    let denied_rebuild = viewer
         .request("session.search.rebuild", json!({}))
         .await
-        .is_err());
-    assert!(viewer
+        .unwrap_err();
+    assert_eq!(denied_rebuild.reason(), Some("permission_denied"));
+    let denied_profile = viewer
         .request(
             "session.search",
             json!({"query":"opal comet","profile_id":secondary_profile}),
         )
         .await
-        .is_err());
+        .unwrap_err();
+    assert_eq!(denied_profile.reason(), Some("unsupported_profile"));
     let rebuild = client
         .request("session.search.rebuild", json!({}))
         .await
