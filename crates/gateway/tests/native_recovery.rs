@@ -241,12 +241,10 @@ fn assert_checkpoint_approval(event: &Value, workspace: &Path) {
         json!(["edit.txt", "removed.txt"])
     );
 
-    // The current approval event exposes the exact tool arguments but no resolved workspace field.
-    for field in ["workspace", "workspace_root", "cwd"] {
-        if let Some(value) = event["payload"][field].as_str() {
-            assert_eq!(Path::new(value), workspace);
-        }
-    }
+    let cwd = arguments["workdir"]
+        .as_str()
+        .expect("checkpoint approval freezes the working directory");
+    assert_eq!(Path::new(cwd), workspace.canonicalize().unwrap());
 }
 
 async fn deny_terminal(
@@ -615,6 +613,23 @@ async fn terminal_checkpoints_survive_reopen_and_restore_only_reviewed_workspace
     let confirmation = review["confirmation"]
         .as_str()
         .expect("review returns a confirmation value");
+    assert!(
+        reopened
+            .request(
+                "rollback.restore",
+                json!({
+                    "session_id":session_id,"hash":hash,"confirmation":confirmation
+                })
+            )
+            .await
+            .is_err(),
+        "reviewing a checkpoint does not confirm a restore"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("edit.txt")).unwrap(),
+        "revised"
+    );
+    assert!(!workspace.join("removed.txt").exists());
     let restored = reopened
         .request(
             "rollback.restore",

@@ -99,11 +99,12 @@ impl Shared {
         let busy = || {
             RpcError::fenced(
                 "session_busy",
-                "Finish or cancel outstanding turns before restoring files",
+                "Finish or cancel outstanding work before restoring files",
                 &view,
             )
         };
         if view.running
+            || session.processes.has_running_jobs()
             || view
                 .authority
                 .receipts
