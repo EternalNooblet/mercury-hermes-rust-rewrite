@@ -118,17 +118,37 @@ async fn command(client: &GatewayClient, sid: &str, text: &str) -> Value {
     response["result"]["loop"].clone()
 }
 async fn wait_status(client: &GatewayClient, sid: &str, status: &str, runs: u64) -> Value {
+    let mut latest = Value::Null;
     timeout(Duration::from_secs(12), async {
         loop {
-            let state = command(client, sid, "/loop status").await;
-            if state["status"] == status && state["runs"] == runs {
-                break state;
+            latest = command(client, sid, "/loop status").await;
+            if latest["status"] == status && latest["runs"] == runs {
+                break latest.clone();
             }
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("loop did not reach expected status")
+    .unwrap_or_else(|_| panic!("loop did not reach {status} after {runs} runs: {latest}"))
+}
+
+async fn wait_queued_wakeup(client: &GatewayClient, sid: &str, loop_id: &Value) -> Value {
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let info = client
+                .request("session.info", json!({"session_id":sid}))
+                .await
+                .unwrap();
+            if let Some(row) = info["pending"].as_array().unwrap().iter().find(|row| {
+                row["status"] == "queued" && row["loop_occurrence"]["loop_id"] == *loop_id
+            }) {
+                break row.clone();
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("loop wakeup was never durably queued")
 }
 async fn start(root: &TempDir, config: &Config) -> (Process, OwnerConnection) {
     let process = launch(root.path(), config);
@@ -184,9 +204,17 @@ async fn interval_tick_waits_for_busy_turn_and_runs_exactly_once_in_session_hist
     .unwrap();
     let state = command(&client, &sid, "/loop 1s loop occurrence --times 1").await;
     assert_eq!(state["status"], "running");
-    assert!(state["id"].is_string());
-    assert!(state["active"].is_null() || state["active"].is_object());
-    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(state["interval_ms"], 1_000);
+    let queued = wait_queued_wakeup(&client, &sid, &state["id"]).await;
+    let edit = client
+        .request(
+            "prompt.replace_queued",
+            json!({"session_id":sid,
+        "admission_id":queued["admission_id"], "text":"must not replace a loop wakeup"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(edit.reason(), Some("loop_managed"));
     assert_eq!(
         model.requests.lock().unwrap().len(),
         1,
@@ -244,7 +272,7 @@ async fn stopped_or_replaced_queued_tick_cannot_run() {
         .await
         .unwrap();
         let old = command(&client, &sid, "/loop 1s stale occurrence --times 1").await;
-        sleep(Duration::from_millis(1200)).await;
+        let queued = wait_queued_wakeup(&client, &sid, &old["id"]).await;
         let changed = if replacement {
             command(&client, &sid, "/loop 1s replacement occurrence --times 1").await
         } else {
@@ -255,6 +283,16 @@ async fn stopped_or_replaced_queued_tick_cannot_run() {
         } else {
             assert_eq!(changed["status"], "stopped");
         }
+        let retired = client
+            .request(
+                "prompt.receipt",
+                json!({"session_id":sid,
+            "admission_id":queued["admission_id"], "include_result":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retired["status"], "terminal");
+        assert_eq!(retired["outcome"], "cancelled");
         model.release.notify_one();
         if replacement {
             wait_status(&client, &sid, "completed", 1).await;
@@ -296,13 +334,75 @@ async fn delayed_definition_survives_restart_and_marker_stops_repetition() {
         .await
         .unwrap();
     let replay = client.request("slash.exec", params).await.unwrap();
-    assert_eq!(before["id"], replay["result"]["loop"]["id"]);
+    assert_eq!(before, replay["result"]["loop"]);
     let after = command(&client, &sid, "/loop").await;
     assert_eq!(before["id"], after["id"]);
     let completed = wait_status(&client, &sid, "completed", 1).await;
     assert_eq!(completed["id"], before["id"]);
     sleep(Duration::from_millis(1200)).await;
     assert_eq!(command(&client, &sid, "/loop status").await["runs"], 1);
+    client.close();
+    owner.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_queued_wakeup_reuses_its_admission_after_owner_restart() {
+    let (model, config, server) = fixture().await;
+    let root = TempDir::new().unwrap();
+    let (gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
+    let created = client.request("session.create", json!({})).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    let user = client
+        .request(
+            "prompt.submit",
+            json!({"session_id":sid,"text":"hold user turn"}),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !model.holding.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = command(&client, sid, "/loop 1s restart occurrence --times 1").await;
+    let queued = wait_queued_wakeup(&client, sid, &state["id"]).await;
+    client.close();
+    owner.stop().await.unwrap();
+    drop(gateway);
+    model.release.notify_one();
+
+    let (_gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
+    client
+        .request("session.resume", json!({"session_id":sid}))
+        .await
+        .unwrap();
+    let user = client
+        .request(
+            "prompt.receipt",
+            json!({"session_id":sid,"admission_id":user["admission_id"]}),
+        )
+        .await
+        .unwrap();
+    if user["status"] == "unknown" {
+        client.request("prompt.resolve_unknown", json!({"session_id":sid,
+            "admission_id":user["admission_id"], "execution_generation":user["execution_generation"]})).await.unwrap();
+    }
+    wait_status(&client, sid, "completed", 1).await;
+    let settled = client
+        .request(
+            "prompt.receipt",
+            json!({"session_id":sid,"admission_id":queued["admission_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled["outcome"], "complete");
+    assert_eq!(settled["loop_occurrence"], queued["loop_occurrence"]);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
     client.close();
     owner.stop().await.unwrap();
     server.abort();
@@ -340,7 +440,14 @@ async fn an_until_verdict_completes_without_adding_a_judge_turn() {
             .to_string()
             .contains("Evaluate this session loop stop condition")
     );
-    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let judge = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(judge.contains("the fixture is ready"), "{judge}");
+    }
     client.close();
     owner.stop().await.unwrap();
     server.abort();

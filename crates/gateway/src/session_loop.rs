@@ -158,7 +158,7 @@ impl LoopState {
             .map(|text| format!("\nStop condition requested by the user: {text}"))
             .unwrap_or_default();
         format!(
-            "[/loop wakeup #{}]\nThis is the recurring task the user set for this session. Perform the task using current evidence. When it is finished, end the reply with LOOP_COMPLETE on its own line.{condition}\n\n{}",
+            "[/loop wakeup #{}]\nThis is the recurring task the user set for this session. Perform one iteration and report current evidence. End the reply with LOOP_COMPLETE on its own line only when the overall task or the user's stop condition is complete.{condition}\n\n{}",
             occurrence.ordinal, self.spec.prompt,
         )
     }
