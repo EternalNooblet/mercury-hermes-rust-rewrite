@@ -127,7 +127,7 @@ impl Shared {
                     }
                 };
                 let query = Query { text, roles, limit: number("limit", 20)?, offset: number("offset", 0)? };
-                query.validate().map_err(|error| RpcError::invalid(error.to_string()))?;
+                query.validate().map_err(|_| RpcError::invalid("Invalid history search query, roles, limit, or offset"))?;
                 let archive = match optional_string(params, "archive")? {
                     None | Some("active") => hermes_library::ArchiveFilter::Active,
                     Some("archived") => hermes_library::ArchiveFilter::Archived,
@@ -139,18 +139,26 @@ impl Shared {
                     archive,
                     ..Default::default()
                 };
-                let (page, sessions) = blocking(move || library.search_history(&filter, &query)).await?;
-                let metadata: HashMap<_, _> = sessions.into_iter().map(|s| (s.id.clone(), s)).collect();
-                let hits = page.hits.into_iter().filter_map(|hit| {
-                    let session = metadata.get(&hit.session_id)?;
-                    Some(json!({"session_id":hit.session_id, "turn_index":hit.turn_index,
-                        "message_index":hit.message_index, "role":hit.role, "snippet":hit.snippet,
-                        "title":session.title, "project_id":session.project_id, "archived":session.archived}))
-                }).collect::<Vec<_>>();
-                Ok(json!({"hits":hits, "next_offset":page.next_offset}))
+                let page = tokio::task::spawn_blocking(move || library.search_history(&filter, &query))
+                    .await
+                    .map_err(|_| RpcError::internal("History search failed"))?
+                    .map_err(|error| {
+                        if error.is::<hermes_library::UnknownSearchProject>() {
+                            RpcError::invalid("Project is not in this profile")
+                        } else {
+                            RpcError::internal("History search failed")
+                        }
+                    })?;
+                Ok(json!(page))
             }
             "session.search.rebuild" => {
-                let indexed_messages = blocking(move || library.rebuild_history_search()).await?;
+                if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "profile" | "profile_id" | "ref"))) {
+                    return Err(RpcError::invalid("Rebuild accepts only profile scope"));
+                }
+                let indexed_messages = tokio::task::spawn_blocking(move || library.rebuild_history_search())
+                    .await
+                    .map_err(|_| RpcError::internal("History search rebuild failed"))?
+                    .map_err(|_| RpcError::internal("History search rebuild failed"))?;
                 Ok(json!({"indexed_messages":indexed_messages}))
             }
             "session.archive" => {
