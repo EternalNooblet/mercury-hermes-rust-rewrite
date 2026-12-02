@@ -455,14 +455,14 @@ async fn delegation_rejects_malformed_batch_before_dispatch() {
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
     let (tx, rx) = async_channel::unbounded();
-    let run = tokio::spawn(async move {
-        session.turn(config, "Reject malformed delegation".into(), tx, CancellationToken::new()).await.unwrap()
-    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.turn(config, "Reject malformed delegation".into(), tx, CancellationToken::new()),
+    ).await.expect("parent turn should finish within five seconds").unwrap();
     let mut subagent_events = Vec::new();
-    while let Ok(event) = rx.recv().await {
+    while let Ok(event) = rx.try_recv() {
         if let Event::Subagent(progress) = event { subagent_events.push(progress); }
     }
-    let session = run.await.unwrap();
 
     assert!(subagent_events.is_empty(), "invalid batches must not publish child progress");
     let requests = seen.lock().unwrap();
