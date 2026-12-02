@@ -569,6 +569,28 @@ struct Peer {
     allow_unattached: bool,
 }
 
+impl Peer {
+    fn scoped(&self) -> bool {
+        self.principal.as_ref().is_some_and(|principal| principal.grant.is_some())
+    }
+}
+
+// Keep the sequence position so replay cursors and the live stream agree, but
+// never send the identity review payload to a session-scoped principal.
+fn project_event(event: &Value, scoped: bool) -> Value {
+    let payload = &event["payload"];
+    if scoped && event["type"] == "approval.request"
+        && (payload.get("identity_draft").is_some() || payload["tool_name"] == "ego_identity")
+    {
+        let mut projected = event.clone();
+        projected["type"] = json!("event.redacted");
+        projected["payload"] = Value::Null;
+        projected
+    } else {
+        event.clone()
+    }
+}
+
 const TELEGRAM_SOURCE: &str = "telegram";
 const TELEGRAM_ROUTE_PREFIX: &str = "telegram-route:";
 
@@ -987,10 +1009,10 @@ impl Shared {
                 view.evicted_through = view.evicted_through.max(event["seq"].as_u64().unwrap_or(0));
             }
         }
-        let frame = json!({"jsonrpc":"2.0","method":"event","params":params});
         // Keep the view lock until queued, preserving sequence order across concurrent controls.
         lock(&session.peers).retain(|_, peer| {
-            if peer.tx.try_send(frame.clone()).is_err() {
+            let frame = json!({"jsonrpc":"2.0","method":"event","params":project_event(&params, peer.scoped())});
+            if peer.tx.try_send(frame).is_err() {
                 peer.stop.cancel();
                 false
             } else {
@@ -1028,7 +1050,9 @@ impl Shared {
         let info = self.session_info(&summary, &settings, &config, &view);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
-        let prompts: Vec<_> = view.approvals.values().map(|p| p.payload.clone()).collect();
+        let prompts: Vec<_> = view.approvals.values()
+            .filter(|approval| !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. }))
+            .map(|approval| approval.payload.clone()).collect();
         let pending = live_tool_approvals(&view.approvals).next().map(|(_, approval)| &approval.payload);
         let mut result = json!({"session_id":id,"stored_session_id":id,"message_count":messages.len(),
             "messages":if omit {vec![]} else {messages},"info":info,"running":view.running,
@@ -1055,6 +1079,9 @@ impl Shared {
     }
 
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        if peer.principal.is_none() && !cfg!(test) {
+            return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
+        }
         if let Some(principal) = &peer.principal {
             if principal.profile != self.profile_id { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); }
             if let Some(grant) = &principal.grant {
@@ -1091,11 +1118,16 @@ impl Shared {
         match method {
             "ping" => Ok(json!({"pong":true})),
             "gateway.ping" => Ok(json!({"ok":true})),
-            "runtime.describe" => Ok(
-                json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"session_create":{"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]},"skin":{}}),
-            ),
+            "runtime.describe" => {
+                let scoped = peer.principal.as_ref().is_some_and(|p| p.grant.is_some());
+                let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                if !scoped {
+                    result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
+                }
+                Ok(result)
+            },
             "rpc.discover" => Ok(
-                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":["legacy",PROTOCOL],"methods":METHODS.iter().chain(methods::METHODS).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods()).filter(|method| peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| permissions::handshake(method) || permissions::operation(method).is_some_and(|op| g.operations.contains(&op)))).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
+                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":if peer.principal.as_ref().is_some_and(|p| p.grant.is_some()) { vec![PROTOCOL] } else { vec!["legacy",PROTOCOL] },"methods":METHODS.iter().chain(methods::METHODS).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods()).filter(|method| peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| permissions::handshake(method) || permissions::operation(method).is_some_and(|op| g.operations.contains(&op)))).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
             ),
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
             "client.capabilities" => Ok(
@@ -1255,6 +1287,7 @@ impl Shared {
                 let approvals: Vec<_> = lock(&session.view)
                     .approvals
                     .values()
+                    .filter(|approval| !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. }))
                     .map(|a| a.payload.clone())
                     .collect();
                 Ok(json!({"approvals":approvals}))
@@ -1262,7 +1295,10 @@ impl Shared {
             "approval.received" => {
                 let session = self.attached(params, peer).await?;
                 let id = required_string(params, "request_id")?;
-                Ok(json!({"acknowledged":lock(&session.view).approvals.contains_key(id)}))
+                let acknowledged = lock(&session.view).approvals.get(id).is_some_and(|approval| {
+                    !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. })
+                });
+                Ok(json!({"acknowledged":acknowledged}))
             }
             "approval.respond" => self.respond(params, peer).await,
             method if method.starts_with("messaging.") && !peer.local_native => {
@@ -1759,6 +1795,10 @@ impl Shared {
             {
                 continue;
             }
+            if filter.scoped_sessions.is_some() {
+                rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
+                continue;
+            }
             let (history, running) = if let Some(session) = sessions.get(&summary.id) {
                 let view = lock(&session.view);
                 (view.history.clone(), view.running)
@@ -1786,10 +1826,6 @@ impl Shared {
                     _ => None,
                 })
             });
-            if filter.scoped_sessions.is_some() {
-                rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
-                continue;
-            }
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
                     "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
@@ -1811,7 +1847,7 @@ impl Shared {
         Ok(rows)
     }
 
-    async fn replay(&self, params: &Value, _peer: &Peer) -> RpcResult {
+    async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;
         let cursor = params["last_sequence"]
@@ -1836,7 +1872,7 @@ impl Shared {
             view.replay
                 .iter()
                 .filter(|e| e["seq"].as_u64().unwrap_or(0) > cursor)
-                .cloned()
+                .map(|event| project_event(event, peer.scoped()))
                 .collect()
         };
         Ok(
@@ -2698,6 +2734,7 @@ struct WsQuery {
     token: Option<String>,
     ticket: Option<String>,
     native_dial: Option<String>,
+    profile: Option<String>,
 }
 async fn upgrade(
     State(shared): State<Arc<Shared>>,
@@ -2710,6 +2747,9 @@ async fn upgrade(
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
+    if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let offered = headers.get_all(header::SEC_WEBSOCKET_PROTOCOL);
     if offered.iter().any(|value| value.to_str().is_err()) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -2744,10 +2784,9 @@ async fn upgrade(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let (revoked, local_native, principal) = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
-        let Some(ticket) = shared.tickets.redeem(ticket, audience) else {
+        let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        if ticket.is_scoped() && (!canonical || query.native_dial.is_none()) { return StatusCode::UNAUTHORIZED.into_response(); }
         let principal = ticket.principal().unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "owner".into()));
         (ticket.revocation(), canonical && ticket.local_native(), principal)
     } else if audience == auth::Audience::Local && !canonical
@@ -2942,3 +2981,24 @@ async fn socket_reply(
 
 #[cfg(test)]
 mod socket_tests;
+
+#[cfg(test)]
+mod scoped_projection_tests {
+    use super::*;
+
+    #[test]
+    fn identity_event_is_opaque_for_scoped_readers_at_the_same_sequence() {
+        let identity = json!({"type":"approval.request", "seq":17, "session_id":"s",
+            "replay_epoch":"epoch", "payload":{"tool_name":"ego_identity", "identity_draft":{"text":"private"}}});
+        let projected = project_event(&identity, true);
+        assert_eq!(projected["type"], "event.redacted");
+        assert!(projected["payload"].is_null());
+        assert_eq!(projected["seq"], 17);
+        assert_eq!(projected["replay_epoch"], "epoch");
+        assert_eq!(project_event(&identity, false), identity);
+        let marker_only = json!({"type":"approval.request", "seq":18, "payload":{"identity_draft":"private"}});
+        assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
+        let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
+        assert_eq!(project_event(&ordinary, true), ordinary);
+    }
+}

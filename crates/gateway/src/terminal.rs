@@ -63,7 +63,10 @@ pub(super) async fn upgrade(
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
-    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience) else {
+    if !rest::profile_matches(&shared, req.profile.as_deref(), false) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience, &shared.profile_id, false) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let handler = shared.gateway_tasks.token();

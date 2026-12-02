@@ -1077,6 +1077,7 @@ pub(super) struct Ticket {
 #[derive(Default)]
 pub(super) struct Tickets(StdMutex<HashMap<String, Ticket>>);
 impl Tickets {
+    #[cfg(test)]
     pub(super) fn issue_native(&self) -> Option<String> {
         self.issue(Audience::Local, true, None, None)
     }
@@ -1115,12 +1116,19 @@ impl Tickets {
         Some(id)
     }
 
-    pub(super) fn redeem(&self, token: &str, audience: Audience) -> Option<Ticket> {
+    pub(super) fn redeem(&self, token: &str, audience: Audience, profile: &str, scoped_native: bool) -> Option<Ticket> {
         let mut tickets = lock(&self.0);
-        if tickets.get(token)?.audience != audience {
+        let ticket = tickets.get(token)?;
+        if ticket.audience != audience || !ticket.valid() {
             return None;
         }
-        tickets.remove(token).filter(Ticket::valid)
+        match &ticket.principal {
+            Some(principal) if principal.profile == profile && (principal.grant.is_none() || scoped_native) => {},
+            // Only old in-process fixtures issue a ticket without a principal.
+            None if cfg!(test) => {},
+            _ => return None,
+        }
+        tickets.remove(token)
     }
 
     pub(super) fn mint(&self, access: Access, profile: &str) -> Response {
@@ -1142,7 +1150,6 @@ impl Ticket {
     }
 
     pub(super) fn principal(&self) -> Option<Principal> { self.principal.clone() }
-    pub(super) fn is_scoped(&self) -> bool { self.principal.as_ref().is_some_and(|p| p.grant.is_some()) }
 
     pub(super) fn local_native(&self) -> bool {
         self.local_native
@@ -1150,5 +1157,27 @@ impl Ticket {
 
     pub(super) fn revocation(&self) -> CancellationToken {
         self.revoked.clone().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod scoped_ticket_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn scoped_ticket_checks_context_before_consuming() {
+        let tickets = Tickets::default();
+        let grant = SessionGrant {
+            actor: "fixture".into(),
+            sessions: BTreeSet::from(["session-a".into()]),
+            operations: BTreeSet::from([SessionOperation::Read]),
+        };
+        let id = tickets.issue_scoped(Principal::scoped("profile-a".into(), grant)).unwrap();
+        assert!(tickets.redeem(&id, Audience::Remote, "profile-a", true).is_none());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-b", true).is_none());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-a", false).is_none());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-a", true).is_some());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-a", true).is_none());
     }
 }
