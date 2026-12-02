@@ -124,7 +124,7 @@ where
             }
             let response = replies(connection, ingress, request, cancel).await;
             let (messages, root, advance) = match response {
-                Ok(response) => {
+                Ok(Replies { response, resume }) => {
                     let (messages, root) = bounded_history(
                         &response,
                         thread,
@@ -132,10 +132,12 @@ where
                         previous.as_deref(),
                         connection.settings.files,
                     )?;
+                    // A read that stopped early resumes after its last reply, not after the
+                    // mention, so the replies it never reached are read next time.
                     let advance = Advance {
                         stream,
                         previous,
-                        checkpoint: source.message_id,
+                        checkpoint: resume.unwrap_or(source.message_id),
                     };
                     (messages, root, Some(advance))
                 }
@@ -157,29 +159,61 @@ where
     Ok(())
 }
 
+/// The replies read before a mention. `resume` is the last one read when the read stopped
+/// before reaching the mention.
+struct Replies {
+    response: Value,
+    resume: Option<String>,
+}
+
 async fn replies(
     connection: &Connection,
     ingress: &Ingress,
     mut request: Value,
     cancel: &CancellationToken,
-) -> Result<Value, Failure> {
-    let mut messages = Vec::new();
-    for _ in 0..MAX_REPLY_PAGES {
-        let response = connection
+) -> Result<Replies, Failure> {
+    let mut messages: Vec<Value> = Vec::new();
+    let mut limit = REPLY_PAGE;
+    let mut pages = 0;
+    let stopped = loop {
+        if pages == MAX_REPLY_PAGES {
+            break None;
+        }
+        request["limit"] = json!(limit);
+        let response = match connection
             .api
             .scoped(ingress, "conversations.replies", request.clone(), cancel)
-            .await?;
-        // A malformed page is returned as is, so the caller rejects it as it always has.
+            .await
+        {
+            Ok(response) => response,
+            // Too much text in one page: ask again for fewer replies from the same place.
+            Err(Failure::Oversized) if limit > 1 => {
+                limit /= 2;
+                continue;
+            }
+            Err(failure @ (Failure::Credentials | Failure::Cancelled)) => return Err(failure),
+            Err(failure) => break Some(failure),
+        };
         let Some(page) = response["messages"].as_array() else {
-            return Ok(response);
+            // A malformed first page is returned as is, so the caller rejects it as before.
+            if messages.is_empty() {
+                return Ok(Replies { response, resume: None });
+            }
+            break None;
         };
         messages.extend(page.iter().cloned());
+        pages += 1;
         match response.pointer("/response_metadata/next_cursor").and_then(Value::as_str) {
             Some(next) if !next.is_empty() => request["cursor"] = json!(next),
-            _ => break,
+            _ => return Ok(Replies { response: json!({"messages":messages}), resume: None }),
         }
-    }
-    Ok(json!({"messages":messages}))
+    };
+    // Keep what was already read, and resume after it.
+    let Some(last) = messages.iter().rev().find_map(|message| ts(message, "ts")) else {
+        return Err(stopped.unwrap_or(Failure::Unknown));
+    };
+    let resume = Some(last.to_owned());
+    Ok(Replies { response: json!({"messages":messages}), resume })
 }
 
 /// The thread root (it frames the conversation) and then the replies nearest `before`, in order.

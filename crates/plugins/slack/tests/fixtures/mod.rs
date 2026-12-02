@@ -81,6 +81,8 @@ pub struct Service {
     pub downloaded: Vec<(String, String)>,
     pub transfers: BTreeMap<String, Vec<u8>>,
     pub history: Vec<Value>,
+    /// Fails the next `conversations.replies` request that carries a cursor.
+    pub cursor_failure: Option<StatusCode>,
     pub streamed: Vec<String>,
     serial: usize,
 }
@@ -341,7 +343,12 @@ async fn api(
             Some(StatusCode::TOO_MANY_REQUESTS)
         } else {
             state.failures.get_mut(&key).and_then(VecDeque::pop_front)
-        };
+        }
+        .or_else(|| {
+            (method == "conversations.replies" && body["cursor"].is_string())
+                .then(|| state.cursor_failure.take())
+                .flatten()
+        });
         if let Some(code) = failure {
             return (
                 code,
