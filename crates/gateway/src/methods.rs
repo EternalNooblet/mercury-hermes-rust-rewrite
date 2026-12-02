@@ -33,6 +33,8 @@ pub(super) const METHODS: &[&str] = &[
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
+    "session.search",
+    "session.search.rebuild",
     "session.usage",
     "setup.runtime_check",
     "setup.status",
@@ -45,7 +47,7 @@ pub(super) const METHODS: &[&str] = &[
 /// Methods that change the profile or the computer's files.
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.delete", "session.search.rebuild", "llm.oneshot", "complete.path", "rollback.diff",
 ];
 
 /// Languages with a translation in the desktop app.
@@ -104,6 +106,53 @@ impl Shared {
         }
         let library = self.library.clone();
         match method {
+            "session.search" => {
+                use hermes_engine::history_search::{Query, Role};
+                let text = required_string(params, "query")?.to_owned();
+                let roles = match params.get("roles") {
+                    None => vec![Role::User, Role::Assistant],
+                    Some(Value::Array(values)) => values.iter().map(|value| match value.as_str() {
+                        Some("user") => Ok(Role::User),
+                        Some("assistant") => Ok(Role::Assistant),
+                        Some("tool") => Ok(Role::Tool),
+                        _ => Err(RpcError::invalid("roles must contain user, assistant, or tool")),
+                    }).collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err(RpcError::invalid("roles must be an array")),
+                };
+                let number = |name: &str, default: usize| -> Result<usize, RpcError> {
+                    match params.get(name) {
+                        None => Ok(default),
+                        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| RpcError::invalid(format!("{name} must be a nonnegative integer"))),
+                    }
+                };
+                let query = Query { text, roles, limit: number("limit", 20)?, offset: number("offset", 0)? };
+                query.validate().map_err(|error| RpcError::invalid(error.to_string()))?;
+                let archive = match optional_string(params, "archive")? {
+                    None | Some("active") => hermes_library::ArchiveFilter::Active,
+                    Some("archived") => hermes_library::ArchiveFilter::Archived,
+                    Some("all") => hermes_library::ArchiveFilter::All,
+                    Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
+                };
+                let filter = hermes_library::SessionQuery {
+                    project_id: optional_string(params, "project_id")?.map(str::to_owned),
+                    archive,
+                    ..Default::default()
+                };
+                let (page, sessions) = blocking(move || library.search_history(&filter, &query)).await?;
+                let metadata: HashMap<_, _> = sessions.into_iter().map(|s| (s.id.clone(), s)).collect();
+                let hits = page.hits.into_iter().filter_map(|hit| {
+                    let session = metadata.get(&hit.session_id)?;
+                    Some(json!({"session_id":hit.session_id, "turn_index":hit.turn_index,
+                        "message_index":hit.message_index, "role":hit.role, "snippet":hit.snippet,
+                        "title":session.title, "project_id":session.project_id, "archived":session.archived}))
+                }).collect::<Vec<_>>();
+                Ok(json!({"hits":hits, "next_offset":page.next_offset}))
+            }
+            "session.search.rebuild" => {
+                let indexed_messages = blocking(move || library.rebuild_history_search()).await?;
+                Ok(json!({"indexed_messages":indexed_messages}))
+            }
             "session.archive" => {
                 let id = optional_string(params, "session_id")?.or(optional_string(params, "session_key")?).ok_or_else(|| RpcError::invalid("session_id is required"))?;
                 let archived = params["archived"].as_bool().unwrap_or(true);

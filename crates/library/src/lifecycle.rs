@@ -126,24 +126,45 @@ impl Library {
     }
 
     pub fn list_sessions(&self, query: &SessionQuery) -> Result<Vec<SessionSummary>> {
+        self.with_catalog(false, |catalog| self.filtered_sessions(catalog, query))
+    }
+
+    fn filtered_sessions(&self, catalog: &Catalog, query: &SessionQuery) -> Result<Vec<SessionSummary>> {
+        if let Some(id) = &query.project_id { ensure_project(catalog, id)?; }
+        let search = query.search.trim().to_lowercase();
+        let pin_order: HashMap<_, _> = catalog.pinned_order.iter().enumerate().map(|(index,id)|(id.as_str(),index)).collect();
+        let mut sessions: Vec<_> = catalog.sessions.iter().filter(|session| {
+            if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
+            if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
+            if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
+            if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
+            if session.bot.is_some() { return false; }
+            if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
+            search.is_empty() || session.title.to_lowercase().contains(&search) || session.id.to_lowercase().contains(&search)
+                || matches!(&session.source, SessionSource::Hermes {session_id,..} if session_id.to_lowercase().contains(&search))
+    }).map(|session| self.summary(session)).collect();
+    sessions.sort_by(|a,b| b.pinned.cmp(&a.pinned)
+        .then_with(|| if a.pinned && b.pinned { pin_order.get(a.id.as_str()).copied().unwrap_or(usize::MAX).cmp(&pin_order.get(b.id.as_str()).copied().unwrap_or(usize::MAX)) } else { std::cmp::Ordering::Equal })
+        .then_with(|| b.recency().cmp(a.recency())).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| a.id.cmp(&b.id)));
+    Ok(sessions)
+    }
+
+    /// Search only catalog-visible sessions while the catalog lock prevents scope changes.
+    pub fn search_history(&self, filter: &SessionQuery, query: &hermes_engine::history_search::Query) -> Result<(hermes_engine::history_search::Page, Vec<SessionSummary>)> {
         self.with_catalog(false, |catalog| {
-            if let Some(id) = &query.project_id { ensure_project(catalog, id)?; }
-            let search = query.search.trim().to_lowercase();
-            let pin_order: HashMap<_, _> = catalog.pinned_order.iter().enumerate().map(|(index,id)|(id.as_str(),index)).collect();
-            let mut sessions: Vec<_> = catalog.sessions.iter().filter(|session| {
-                if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
-                if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
-                if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
-                if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
-                if session.bot.is_some() { return false; }
-                if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
-                search.is_empty() || session.title.to_lowercase().contains(&search) || session.id.to_lowercase().contains(&search)
-                    || matches!(&session.source, SessionSource::Hermes {session_id,..} if session_id.to_lowercase().contains(&search))
-            }).map(|session| self.summary(session)).collect();
-            sessions.sort_by(|a,b| b.pinned.cmp(&a.pinned)
-                .then_with(|| if a.pinned && b.pinned { pin_order.get(a.id.as_str()).copied().unwrap_or(usize::MAX).cmp(&pin_order.get(b.id.as_str()).copied().unwrap_or(usize::MAX)) } else { std::cmp::Ordering::Equal })
-                .then_with(|| b.recency().cmp(a.recency())).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| a.id.cmp(&b.id)));
-            Ok(sessions)
+            let sessions = self.filtered_sessions(catalog, filter)?;
+            let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            let page = hermes_engine::history_search::search(self.root(), &ids, query)?;
+            Ok((page, sessions))
+        })
+    }
+
+    /// Rebuild the derived index for every currently visible catalog session.
+    pub fn rebuild_history_search(&self) -> Result<usize> {
+        self.with_catalog(false, |catalog| {
+            let sessions = self.filtered_sessions(catalog, &SessionQuery { archive: ArchiveFilter::All, ..Default::default() })?;
+            let ids = sessions.into_iter().map(|session| session.id).collect::<Vec<_>>();
+            hermes_engine::history_search::rebuild(self.root(), &ids)
         })
     }
 
