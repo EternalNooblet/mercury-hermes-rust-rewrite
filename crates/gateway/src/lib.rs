@@ -28,8 +28,10 @@ mod terminal;
 mod authority;
 mod scheduler;
 mod catalog;
+mod host;
 mod turn_control;
 use authority::{Authority, Receipt};
+pub use host::GatewayHost;
 mod telegram_host;
 use hermes_engine::{
     Attachment, ConversationWriter,
@@ -192,6 +194,7 @@ pub struct RunningGateway {
     shared: Arc<Shared>,
     task: Option<JoinHandle<Result<()>>>,
     scheduler_task: Option<JoinHandle<()>>,
+    services_task: Option<JoinHandle<()>>,
     profile_released: CancellationToken,
 }
 
@@ -273,16 +276,22 @@ impl RunningGateway {
     /// Stop the gateway and wait for its profile lock to be released.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.shutdown.cancel();
-        self.shared.stop_turns().await;
-        if let Some(task) = self.scheduler_task.take() { let _ = task.await; }
-        if let Some(task) = self.task.take() {
-            task.await.context("Gateway task stopped unexpectedly")??;
+        if let Some(task) = self.scheduler_task.take() {
+            let _ = task.await;
         }
+        let listener_result = match self.task.take() {
+            Some(task) => task.await.context("Gateway task stopped unexpectedly").and_then(|result| result),
+            None => Ok(()),
+        };
+        let services_result = match self.services_task.take() {
+            Some(task) => task.await.context("Profile services stopped unexpectedly"),
+            None => Ok(()),
+        };
         // Closing HTTP connections can still hold the router state after the listener finishes.
         let profile_released = self.profile_released.clone();
         drop(self);
         profile_released.cancelled().await;
-        Ok(())
+        listener_result.and(services_result)
     }
 }
 
@@ -300,15 +309,31 @@ impl Gateway {
         Self::start_profile(config, "default".into(), name, lock).await
     }
     async fn start_profile(
-        mut config: GatewayConfig,
+        config: GatewayConfig,
         profile_id: String,
         profile_name: String,
         owner_lock: owner::ProfileLock,
     ) -> Result<RunningGateway> {
-        ensure!(
-            config.bind.ip().is_loopback(),
-            "The Rust gateway only binds to a loopback address"
-        );
+        let listener = bind_listener(config.bind).await?;
+        let (mut runtime, router) = Self::build_profile(
+            config, profile_id, profile_name, owner_lock, listener.local_addr()?, String::new(),
+        ).await?;
+        let stop = runtime.shared.shutdown.clone();
+        runtime.task = Some(tokio::spawn(async move {
+            let _cancel_profile = stop.clone().drop_guard();
+            serve_listener(listener, router, stop).await
+        }));
+        Ok(runtime)
+    }
+
+    async fn build_profile(
+        mut config: GatewayConfig,
+        profile_id: String,
+        profile_name: String,
+        owner_lock: owner::ProfileLock,
+        address: SocketAddr,
+        mount: String,
+    ) -> Result<(RunningGateway, Router)> {
         if config.token.is_empty() {
             config.token = format!("{}{}", new_id(), new_id());
         }
@@ -326,10 +351,6 @@ impl Gateway {
         let library = Library::open(&config.library_root)?;
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
-        let listener = TcpListener::bind(config.bind)
-            .await
-            .context("Could not bind gateway")?;
-        let address = listener.local_addr()?;
         let auth = auth::Auth::load(library.root(), &config.token, address)?;
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
@@ -358,6 +379,7 @@ impl Gateway {
             provider: config.provider,
             token: config.token,
             address,
+            mount,
             epoch: new_id(),
             instance_id: new_id(),
             shutdown,
@@ -402,7 +424,38 @@ impl Gateway {
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
         }
-        let router = Router::new()
+        let router = profile_router(shared.clone());
+        let services = shared.clone();
+        let services_task = tokio::spawn(async move {
+            services.shutdown.cancelled().await;
+            services.stop_turns().await;
+            services.stop_services().await;
+        });
+        Ok((RunningGateway {
+            address,
+            shared,
+            task: None,
+            scheduler_task: Some(scheduler_task),
+            services_task: Some(services_task),
+            profile_released,
+        }, router))
+    }
+}
+
+async fn bind_listener(bind: SocketAddr) -> Result<TcpListener> {
+    ensure!(bind.ip().is_loopback(), "The Rust gateway only binds to a loopback address");
+    TcpListener::bind(bind).await.context("Could not bind gateway")
+}
+
+async fn serve_listener(listener: TcpListener, router: Router, stop: CancellationToken) -> Result<()> {
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(stop.cancelled_owned())
+        .await
+        .context("Gateway listener failed")
+}
+
+fn profile_router(shared: Arc<Shared>) -> Router {
+    Router::new()
             .route("/health", get(health))
             .route("/", get(auth::landing))
             .route("/api/status", get(auth::status))
@@ -427,28 +480,7 @@ impl Gateway {
             .route("/api/host-terminal", get(terminal::upgrade))
             .route("/webhooks/{name}", post(webhooks::receive))
             .route("/api/messaging/webhooks/{key}", get(messaging::webhook_receiver::challenge).post(messaging::webhook_receiver::receive))
-            .with_state(shared.clone());
-        let stop = shared.shutdown.clone();
-        let on_stop = shared.clone();
-        let task = tokio::spawn(async move {
-            let result = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
-            .context("Gateway listener failed");
-            on_stop.stop_services().await;
-            result
-        });
-        Ok(RunningGateway {
-            address,
-            shared,
-            task: Some(task),
-            scheduler_task: Some(scheduler_task),
-            profile_released,
-        })
-    }
+            .with_state(shared)
 }
 
 fn new_id() -> String {
@@ -498,6 +530,7 @@ struct Shared {
     provider: Config,
     token: String,
     address: SocketAddr,
+    mount: String,
     epoch: String,
     instance_id: String,
     shutdown: CancellationToken,
