@@ -1,8 +1,7 @@
 //! Fair, bounded event delivery lanes for one WebSocket.
 //!
-//! Control replies deliberately do not pass through this type.  A stalled
-//! session must lose only its own event tail, never the socket's other
-//! subscriptions or its JSON-RPC replies.
+//! The writer uses a separate queue for control replies. Each session has an
+//! independent backlog and can recover from overflow on the same socket.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -37,6 +36,7 @@ struct State {
     scheduled: VecDeque<String>,
     /// Insertion order makes the capacity policy explicit and deterministic.
     replay: VecDeque<(String, ReplayPosition)>,
+    replay_cutoff_evicted: bool,
     /// Increments for every new stream, including a remove/recreate of the
     /// same session ID.  It is deliberately socket-local.
     next_generation: u64,
@@ -81,23 +81,35 @@ impl SocketEvents {
         state.replay.retain(|(saved, _)| saved != sid);
         while state.replay.len() >= MAX_REPLAY_POSITIONS {
             state.replay.pop_front();
+            state.replay_cutoff_evicted = true;
         }
         state.replay.push_back((sid.to_owned(), position));
     }
 
-    pub(super) fn take_replay(&self, sid: &str) -> Option<ReplayPosition> {
+    /// Return a saved position and whether an absent position may have been evicted.
+    pub(super) fn take_replay(&self, sid: &str) -> (Option<ReplayPosition>, bool) {
         let mut state = lock(&self.state);
-        let index = state.replay.iter().position(|(saved, _)| saved == sid)?;
-        state.replay.remove(index).map(|(_, position)| position)
+        let position = state.replay.iter().position(|(saved, _)| saved == sid)
+            .and_then(|index| state.replay.remove(index))
+            .map(|(_, position)| position);
+        let missing_cutoff = position.is_none() && state.replay_cutoff_evicted;
+        (position, missing_cutoff)
     }
 
     /// A paused subscription is live: it has already reserved its stream but
-    /// must not publish tail events until its RPC reply has been queued.
+    /// begins publishing after the writer sends its RPC reply.
     pub(super) fn is_live(&self, sid: &str) -> bool {
         lock(&self.state)
             .streams
             .get(sid)
             .is_some_and(|stream| !stream.overflowed)
+    }
+
+    pub(super) fn has_gap(&self, sid: &str) -> bool {
+        lock(&self.state)
+            .streams
+            .get(sid)
+            .is_some_and(|stream| stream.overflowed)
     }
 
     /// Install a fresh session stream.  Reattaching replaces unsent frames;
@@ -369,9 +381,11 @@ mod tests {
                 },
             );
         }
-        assert!(events.take_replay("s0").is_none());
-        assert_eq!(events.take_replay("s1").unwrap().sequence, 1);
-        assert!(events.take_replay("s1").is_none());
+        assert_eq!(events.take_replay("s0"), (None, true));
+        let (position, missing_cutoff) = events.take_replay("s1");
+        assert_eq!(position.unwrap().sequence, 1);
+        assert!(!missing_cutoff);
+        assert_eq!(events.take_replay("s1"), (None, true));
     }
 
     #[test]

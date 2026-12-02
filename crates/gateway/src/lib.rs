@@ -640,6 +640,21 @@ struct View {
     mutations: VecDeque<(String, String, Value)>,
 }
 
+impl View {
+    fn replay_requires_snapshot(&self, cursor: u64, epoch: Option<&str>) -> bool {
+        epoch.is_some_and(|epoch| epoch != self.replay_epoch)
+            || (cursor != 0 && epoch.is_none())
+            || cursor > self.sequence
+            || cursor < self.evicted_through
+    }
+
+    fn replay_after(&self, cursor: u64) -> impl Iterator<Item = &Value> {
+        self.replay.iter().filter(move |event| {
+            event["seq"].as_u64().is_some_and(|seq| seq > cursor)
+        })
+    }
+}
+
 struct Clarification {
     payload: Value,
     expires_ms: i64,
@@ -828,16 +843,8 @@ impl Shared {
     }
 
     async fn session(&self, id: &str) -> std::result::Result<Arc<LiveSession>, RpcError> {
-        self.open_session(id, None).await.map(|(session, _)| session)
-    }
-
-    async fn open_session(
-        &self,
-        id: &str,
-        staged_peer: Option<&Peer>,
-    ) -> std::result::Result<(Arc<LiveSession>, Option<String>), RpcError> {
         let mut sessions = self.sessions.lock().await;
-        self.open_session_locked(&mut sessions, id, staged_peer).await
+        self.open_session_locked(&mut sessions, id, None).await.map(|(session, _)| session)
     }
 
     async fn open_session_locked(
@@ -1048,14 +1055,13 @@ impl Shared {
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        self.snapshot_locked(session, peer, omit, &summary, &settings, &config, &view)
+        self.snapshot_locked(peer, omit, &summary, &settings, &config, &view)
     }
 
     /// The resume path already owns the locks through `view`; do not reacquire
     /// them between choosing a replay cut and registering the subscription.
     fn snapshot_locked(
         &self,
-        _session: &LiveSession,
         peer: &Peer,
         omit: bool,
         summary: &SessionSummary,
@@ -1063,7 +1069,7 @@ impl Shared {
         config: &Config,
         view: &View,
     ) -> Value {
-        let info = self.session_info(&summary, &settings, &config, &view);
+        let info = self.session_info(summary, settings, config, view);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
         let prompts: Vec<_> = view.approvals.values().map(|p| p.payload.clone()).collect();
@@ -1153,25 +1159,7 @@ impl Shared {
                 self.list(params, peer, method == "session.active_list")
                     .await
             }
-            "session.resume" | "session.activate" => {
-                let id = required_string(params, "session_id")?;
-                let detach_others = params["detach_others"] == true;
-                // Keep the table through opening, membership commit, and any
-                // staged-slot reclaim. No second peer can claim the old lane.
-                let mut sessions = self.sessions.lock().await;
-                let (session, staged_slot) = self
-                    .open_session_locked(&mut sessions, id, detach_others.then_some(peer))
-                    .await?;
-                self.attach_session(
-                    &session,
-                    id,
-                    peer,
-                    params,
-                    detach_others,
-                    staged_slot,
-                    &mut sessions,
-                )
-            }
+            "session.resume" | "session.activate" => self.resume(params, peer).await,
             "session.history" => {
                 let session = self.resolve(params).await?;
                 let sid = lock(&session.summary).id.clone();
@@ -1472,109 +1460,70 @@ impl Shared {
         self.session(id).await
     }
 
-    /// Atomically cut the session state, install its subscription, and stage
-    /// only the events the caller could not have seen before attachment.
-    fn attach_session(
-        &self,
-        session: &Arc<LiveSession>,
-        id: &str,
-        peer: &Peer,
-        params: &Value,
-        detach_others: bool,
-        staged_slot: Option<String>,
-        sessions: &mut HashMap<String, Arc<LiveSession>>,
-    ) -> RpcResult {
+    async fn resume(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let id = required_string(params, "session_id")?;
         let supplied_cursor = params["last_sequence"]
             .as_u64()
             .or_else(|| params["last_seen"].as_u64());
-        let supplied_epoch = optional_string(params, "replay_epoch")?.map(str::to_owned);
+        let supplied_epoch = optional_string(params, "replay_epoch")?;
         let omit = params["omit_messages"].as_bool().unwrap_or(false);
-        // Always consume the remembered read cut. An explicit cursor takes
-        // precedence, but a later refresh must not resurrect the old cut.
-        let remembered = peer.events.take_replay(id);
-
-        let summary = lock(&session.summary);
-        let settings = lock(&session.settings);
-        let config = lock(&session.config);
-        let view = lock(&session.view);
-        let already_live = peer.events.is_live(id);
-        let (cursor, cursor_epoch, remembered_gap): (u64, Option<String>, bool) = match (supplied_cursor, remembered) {
-            (Some(cursor), _) if already_live => (cursor, supplied_epoch, false),
-            (None, _) if already_live => (view.sequence, Some(view.replay_epoch.clone()), false),
-            (Some(cursor), _) => (cursor, supplied_epoch, false),
-            (None, Some(position)) => (
-                position.sequence,
-                Some(position.epoch),
-                position.snapshot_required,
-            ),
-            // A new subscription receives a complete snapshot at this cut, so
-            // it has no historical tail to enqueue.
-            (None, None) => (view.sequence, Some(view.replay_epoch.clone()), false),
-        };
-        let (mut snapshot_required, events) = self.replay_window(
-            &view,
-            cursor,
-            cursor_epoch.as_deref(),
-            remembered_gap,
-        );
-        let mut snapshot = self.snapshot_locked(
-            session,
-            peer,
-            omit,
-            &summary,
-            &settings,
-            &config,
-            &view,
-        );
-        let frames: Vec<Arc<str>> = if snapshot_required {
-            Vec::new()
-        } else {
-            events
-                .into_iter()
-                .map(|mut event| {
-                    event["replayed"] = json!(true);
-                    json!({"jsonrpc":"2.0","method":"event","params":event})
-                        .to_string()
-                        .into()
-                })
-                .collect()
-        };
-        // Keep the attachment and cut under the same view lock.  SocketEvents
-        // owns a bounded per-session queue, so this does not await the writer.
-        if !already_live {
-            peer.subscribe(session, id);
-            if !peer.events.attach(id, true, frames) {
-                snapshot_required = true;
+        let detach_others = params["detach_others"] == true;
+        // The table stays locked while the destination and any reclaimed slot
+        // change ownership. Request validation is complete before opening either.
+        let mut sessions = self.sessions.lock().await;
+        let (session, staged_slot) = self
+            .open_session_locked(&mut sessions, id, detach_others.then_some(peer))
+            .await?;
+        let snapshot = {
+            let summary = lock(&session.summary);
+            let settings = lock(&session.settings);
+            let config = lock(&session.config);
+            let view = lock(&session.view);
+            let already_live = peer.events.is_live(id);
+            let (remembered, missing_cutoff) = peer.events.take_replay(id);
+            let (cursor, epoch, gap) = match (supplied_cursor, remembered.as_ref()) {
+                (Some(cursor), _) => (Some(cursor), supplied_epoch, false),
+                (None, _) if already_live => (None, None, false),
+                (None, Some(position)) => (
+                    Some(position.sequence), Some(position.epoch.as_str()), position.snapshot_required,
+                ),
+                (None, None) => (None, None, missing_cutoff || peer.events.has_gap(id)),
+            };
+            let mut snapshot_required = gap
+                || cursor.is_some_and(|cursor| view.replay_requires_snapshot(cursor, epoch));
+            let mut snapshot = self.snapshot_locked(peer, omit, &summary, &settings, &config, &view);
+            if !already_live {
+                let frames = match cursor {
+                    Some(cursor) if !snapshot_required => view.replay_after(cursor).map(|event| {
+                        let mut event = event.clone();
+                        event["replayed"] = json!(true);
+                        json!({"jsonrpc":"2.0","method":"event","params":event}).to_string().into()
+                    }).collect::<Vec<Arc<str>>>(),
+                    _ => Vec::new(),
+                };
+                let has_tail = !frames.is_empty();
+                // Publication takes the same view lock. The writer releases
+                // the new lane only after it sends the snapshot response.
+                peer.subscribe(&session, id);
+                if !peer.events.attach(id, true, frames) {
+                    snapshot_required = true;
+                } else if has_tail {
+                    snapshot["replay_from_sequence"] = json!(cursor);
+                }
             }
-        }
-        if snapshot_required {
-            snapshot["snapshot_required"] = json!(true);
-            snapshot["truncated"] = json!(true);
-        }
-        drop(view);
-        drop(config);
-        drop(settings);
-        drop(summary);
+            if snapshot_required {
+                snapshot["snapshot_required"] = json!(true);
+                snapshot["truncated"] = json!(true);
+            }
+            snapshot
+        };
 
-        // Validate/open and attach before a foreground switch severs the old
-        // lane.  A missing or capacity-rejected target therefore leaves the
-        // caller's current subscriptions unchanged.
         if detach_others {
-            let others: Vec<_> = sessions
-                .iter()
-                .filter(|(previous, _)| previous.as_str() != id)
-                .map(|(previous, other)| (previous.clone(), other.clone()))
-                .collect();
-            for (previous, other) in others {
-                peer.unsubscribe(&other, &previous);
+            for (previous, other) in sessions.iter().filter(|(previous, _)| previous.as_str() != id) {
+                peer.unsubscribe(other, previous);
             }
             if let Some(staged) = staged_slot {
-                if sessions
-                    .get(&staged)
-                    .is_some_and(|other| Self::detached_idle(other))
-                {
-                    sessions.remove(&staged);
-                }
+                sessions.remove(&staged);
             }
         }
         Ok(snapshot)
@@ -1943,39 +1892,6 @@ impl Shared {
         Ok(rows)
     }
 
-    fn replay_window(
-        &self,
-        view: &View,
-        cursor: u64,
-        cursor_epoch: Option<&str>,
-        prior_gap: bool,
-    ) -> (bool, Vec<Value>) {
-        let first = view
-            .replay
-            .front()
-            .and_then(|event| event["seq"].as_u64())
-            .unwrap_or(view.sequence.saturating_add(1));
-        // A non-zero cursor is meaningful only in a particular live buffer.
-        // The epoch check makes a same-process eviction/reopen unambiguous even
-        // when the new sequence happens to reach the old number again.
-        let truncated = prior_gap
-            || cursor_epoch.is_some_and(|epoch| epoch != view.replay_epoch)
-            || (cursor != 0 && cursor_epoch.is_none())
-            || cursor > view.sequence
-            || cursor < view.evicted_through
-            || (cursor < view.sequence && cursor.saturating_add(1) < first);
-        let events = if truncated {
-            Vec::new()
-        } else {
-            view.replay
-                .iter()
-                .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq > cursor))
-                .cloned()
-                .collect()
-        };
-        (truncated, events)
-    }
-
     async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;
@@ -1986,9 +1902,9 @@ impl Shared {
             .unwrap_or(0);
         let cursor_epoch = optional_string(params, "replay_epoch")?;
         let view = lock(&session.view);
-        let (truncated, events) = self.replay_window(&view, cursor, cursor_epoch, false);
-        // events.since deliberately does not subscribe or grant control.  It
-        // does leave a cut for the later atomic resume to bridge.
+        let truncated = view.replay_requires_snapshot(cursor, cursor_epoch);
+        let events = if truncated { Vec::new() } else { view.replay_after(cursor).collect::<Vec<_>>() };
+        // A later resume can bridge events published beyond this reply's cutoff.
         if !peer.events.is_live(&id) {
             peer.events.remember_replay(
                 &id,
@@ -2965,7 +2881,6 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
     let writer = tokio::spawn(async move {
         loop {
             let (message, resume) = tokio::select! {
-                biased;
                 _ = writer_stop.cancelled() => break,
                 reply = rx.recv() => match reply {
                     Some(reply) => (Message::Text(reply.frame.to_string().into()), reply.resume),
@@ -3093,6 +3008,11 @@ async fn socket_reply(
                 )
             } else {
                 let method = frame["method"].as_str().unwrap_or("");
+                if frame.get("id").is_none()
+                    && matches!(method, "session.resume" | "session.activate" | "session.events.since")
+                {
+                    return None;
+                }
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
                 let result = shared.dispatch(method, &params, peer).await;
                 let resume = if result.is_ok() && matches!(method, "session.resume" | "session.activate") {
@@ -3102,12 +3022,7 @@ async fn socket_reply(
                 } else {
                     None
                 };
-                if frame.get("id").is_none() {
-                    if let Some((sid, generation)) = resume {
-                        peer.events.unpause(&sid, generation);
-                    }
-                    return None;
-                }
+                frame.get("id")?;
                 (id, result, resume)
             }
         }
