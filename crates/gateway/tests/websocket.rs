@@ -2614,29 +2614,6 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     let source = hermes_library::HermesHistory::open(&source_path).unwrap();
     let library = hermes_library::Library::open(root.path()).unwrap();
     let imported = library.import_hermes(&source, "rewound", None).unwrap();
-    let native = hermes_engine::Session::open(&imported.session.directory).unwrap();
-    let prompts: Vec<_> = native
-        .history()
-        .turns
-        .iter()
-        .map(|turn| turn.prompt.as_str())
-        .collect();
-    assert_eq!(
-        prompts,
-        [
-            "Later surviving copy",
-            "Compacted ancestor",
-            "Repeated equal text",
-            "Repeated equal text",
-            "Added after rewind",
-        ]
-    );
-    assert_eq!(imported.imported_messages, prompts.len());
-    assert!(native.history().turns.iter().all(|turn| {
-        turn.entries.iter().all(|entry| {
-            !matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "Rewound response")
-        })
-    }));
 
     let archive: Value =
         serde_json::from_slice(&std::fs::read(&imported.archive_path).unwrap()).unwrap();
@@ -2662,7 +2639,27 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     let gateway = provider.gateway(&root).await;
     let mut client = Client::native(&gateway).await;
     let sid = imported.session.id;
-    client.ok("session.resume", json!({"session_id":sid})).await;
+    let resumed = client.ok("session.resume", json!({"session_id":sid})).await;
+    let history: hermes_engine::History =
+        serde_json::from_value(resumed["native_history"].clone()).unwrap();
+    let prompts: Vec<_> = history.turns.iter().map(|turn| turn.prompt.as_str()).collect();
+    assert_eq!(
+        prompts,
+        [
+            "Later surviving copy",
+            "Compacted ancestor",
+            "Repeated equal text",
+            "Repeated equal text",
+            "Added after rewind",
+        ]
+    );
+    assert_eq!(imported.imported_messages, prompts.len());
+    assert!(history.turns.iter().all(|turn| {
+        turn.entries.iter().all(|entry| {
+            !matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "Rewound response")
+        })
+    }));
+
     client
         .ok(
             "prompt.submit",
@@ -2671,35 +2668,36 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
         .await;
     let complete = client.event_with_timeout("message.complete", 20).await;
     assert_eq!(complete["payload"]["status"], "complete", "{complete}");
-    let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    let conversation: Vec<_> = requests[0]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|message| message["role"] == "user" || message["role"] == "assistant")
-        .map(|message| {
-            (
-                message["role"].as_str().unwrap(),
-                message["content"].as_str().unwrap_or_default(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        conversation,
-        [
-            ("user", "Later surviving copy"),
-            ("user", "Compacted ancestor"),
-            ("user", "Repeated equal text"),
-            ("user", "Repeated equal text"),
-            ("user", "Added after rewind"),
-            ("user", "Continue after rewind"),
-        ]
-    );
-    assert!(!requests[0].to_string().contains("Rewound prompt"));
-    assert!(!requests[0].to_string().contains("Rewound response"));
-    assert!(!requests[0].to_string().contains("Cross-display UID copy"));
-    drop(requests);
+    {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let conversation: Vec<_> = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user" || message["role"] == "assistant")
+            .map(|message| {
+                (
+                    message["role"].as_str().unwrap(),
+                    message["content"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            conversation,
+            [
+                ("user", "Later surviving copy"),
+                ("user", "Compacted ancestor"),
+                ("user", "Repeated equal text"),
+                ("user", "Repeated equal text"),
+                ("user", "Added after rewind"),
+                ("user", "Continue after rewind"),
+            ]
+        );
+        assert!(!requests[0].to_string().contains("Rewound prompt"));
+        assert!(!requests[0].to_string().contains("Rewound response"));
+        assert!(!requests[0].to_string().contains("Cross-display UID copy"));
+    }
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
