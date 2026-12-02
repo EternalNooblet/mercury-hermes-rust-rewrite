@@ -1,17 +1,15 @@
 //! Execute Reliquary Switchboard routes through Hermes' authenticated inference.
 
-use super::switchboard::switchboard_config;
+use super::switchboard::general_decision_route;
 use anyhow::{Context, Result};
 use hermes_engine::{
     Config,
-    credentials::EndpointStore,
     inference::{CompletionInference, EmbeddingInference, InferenceTarget, StructuredTool},
-    settings::ProfileSettings,
 };
 use reliquary_memory::{
-    ConfiguredDecisionEndpoint, ConfiguredRuntime, ConfiguredRuntimeError, DecisionEndpoint,
-    DecisionEndpointError, EmbeddingEndpoint, EmbeddingEndpointError, EmbeddingNormalization,
-    GeneralEndpoint, GeneralEndpointError, GeneralTool, ModelSlot, SwitchboardEmbeddingMode,
+    ConfiguredRuntime, ConfiguredRuntimeError, EmbeddingEndpoint, EmbeddingEndpointError,
+    EmbeddingNormalization, GeneralEndpoint, GeneralEndpointError, GeneralTool, HostedModelRoute,
+    HostedSwitchboardConfig, ModelSlot, SwitchboardEmbeddingMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,6 +84,56 @@ impl GeneralEndpoint for Completion {
     }
 }
 
+pub(super) struct GeneralDecisionCompletion {
+    home: PathBuf,
+    route: HostedModelRoute,
+    endpoint: Arc<Completion>,
+}
+
+impl GeneralDecisionCompletion {
+    pub(super) fn is_current(&self) -> bool {
+        general_decision_route(&self.home).is_ok_and(|saved| saved.as_ref() == Some(&self.route))
+            && self
+                .route
+                .endpoint
+                .strip_prefix("endpoint:")
+                .is_none_or(|id| {
+                    self.endpoint
+                        .inference
+                        .matches_saved_endpoint(&self.home, id, self.route.model.as_deref())
+                        .unwrap_or(false)
+                })
+    }
+
+    fn check_route(&self) -> Result<(), GeneralEndpointError> {
+        if self.is_current() {
+            return Ok(());
+        }
+        Err(GeneralEndpointError::Failure(
+            "The saved General Decision route changed".into(),
+        ))
+    }
+}
+
+impl GeneralEndpoint for GeneralDecisionCompletion {
+    fn model(&self) -> &str {
+        self.endpoint.model()
+    }
+
+    fn complete_json(
+        &self,
+        system: &str,
+        user: &str,
+        name: &str,
+        schema: &Value,
+    ) -> Result<Value, GeneralEndpointError> {
+        self.check_route()?;
+        let result = self.endpoint.complete_json(system, user, name, schema)?;
+        self.check_route()?;
+        Ok(result)
+    }
+}
+
 struct Embedding {
     inference: EmbeddingInference,
     executor: Handle,
@@ -150,11 +198,17 @@ impl EmbeddingEndpoint for Embedding {
     }
 }
 
-pub(super) fn from_profile(
+pub(super) struct HostedRuntime {
+    pub(super) runtime: ConfiguredRuntime,
+    pub(super) embedding: EmbeddingIdentity,
+    pub(super) decision: Option<Arc<GeneralDecisionCompletion>>,
+}
+
+pub(super) fn from_switchboard(
     home: &Path,
     chat: &Config,
-) -> Result<Option<(ConfiguredRuntime, EmbeddingIdentity)>> {
-    let config = switchboard_config(home)?;
+    config: &HostedSwitchboardConfig,
+) -> Result<Option<HostedRuntime>> {
     let Some(route) = config.model(ModelSlot::Embedding) else {
         return Ok(None);
     };
@@ -187,7 +241,7 @@ pub(super) fn from_profile(
         executor: executor.clone(),
         normalization: settings.normalization,
     });
-    let mut completions = BTreeMap::<_, (String, Arc<dyn GeneralEndpoint>)>::new();
+    let mut completions = BTreeMap::new();
     for slot in ModelSlot::ALL {
         if slot == ModelSlot::Embedding {
             continue;
@@ -213,109 +267,41 @@ pub(super) fn from_profile(
                         slot.object_key()
                     )
                 })?;
-            let provider = inference.route().provider.clone();
-            binding.insert((
-                provider,
-                Arc::new(Completion {
-                    inference,
-                    executor: executor.clone(),
-                }),
-            ));
+            binding.insert(Arc::new(Completion {
+                inference,
+                executor: executor.clone(),
+            }));
         }
     }
+    let mut decision = None;
     let runtime = ConfiguredRuntime::hosted_switchboard(
-        &config,
+        config,
         |slot, route| {
-            completions
+            let endpoint = completions
                 .get(&(&route.endpoint, &route.model, &route.reasoning_effort))
                 .cloned()
                 .ok_or(ConfiguredRuntimeError::Setup {
                     route: slot.object_key(),
-                })
+                })?;
+            let provider = endpoint.inference.route().provider.clone();
+            let endpoint: Arc<dyn GeneralEndpoint> = if slot == ModelSlot::GeneralDecision {
+                let bound = Arc::new(GeneralDecisionCompletion {
+                    home: home.to_owned(),
+                    route: route.clone(),
+                    endpoint,
+                });
+                decision = Some(bound.clone());
+                bound
+            } else {
+                endpoint
+            };
+            Ok((provider, endpoint))
         },
         |_, _| Ok((metadata.provider.clone(), embedding.clone())),
     )?;
-    Ok(Some((runtime, metadata)))
-}
-
-pub(super) fn with_native_perception(
-    home: &Path,
-    endpoint_id: &str,
-    runtime: ConfiguredRuntime,
-) -> Result<ConfiguredRuntime> {
-    let config = EndpointStore::open(&home.join("providers"))?
-        .config(endpoint_id)
-        .context("The saved Perception endpoint is unavailable")?;
-    config.validate()?;
-    let endpoint =
-        ConfiguredDecisionEndpoint::native(&config.base_url, &config.model, &config.api_key)?;
-    let route = format!("mercury-native-jev-v1\0{endpoint_id}\0{}", config.base_url);
-    let identity = blake3::hash(route.as_bytes()).to_hex();
-    let decision = ProfileDecision {
-        home: home.to_owned(),
-        endpoint_id: endpoint_id.to_owned(),
-        binding: endpoint_binding(&config),
-        endpoint,
-    };
-    Ok(runtime.with_native_perception_decision(Arc::new(decision), identity.as_str())?)
-}
-
-struct ProfileDecision {
-    home: PathBuf,
-    endpoint_id: String,
-    binding: blake3::Hash,
-    endpoint: ConfiguredDecisionEndpoint,
-}
-
-fn endpoint_binding(config: &Config) -> blake3::Hash {
-    let mut digest = blake3::Hasher::new();
-    for part in [&config.base_url, &config.model, &config.api_key] {
-        digest.update(&(part.len() as u64).to_le_bytes());
-        digest.update(part.as_bytes());
-    }
-    digest.finalize()
-}
-
-impl ProfileDecision {
-    fn check_current(&self) -> Result<(), DecisionEndpointError> {
-        let changed = || DecisionEndpointError::InvalidConfiguration("Perception endpoint changed");
-        let settings = ProfileSettings::load(&self.home).map_err(|_| changed())?;
-        if settings.memory_perception_endpoint.as_deref() != Some(self.endpoint_id.as_str()) {
-            return Err(changed());
-        }
-        let current = EndpointStore::open(&self.home.join("providers"))
-            .and_then(|store| store.config(&self.endpoint_id))
-            .map_err(|_| changed())?;
-        if endpoint_binding(&current) != self.binding {
-            return Err(changed());
-        }
-        Ok(())
-    }
-}
-
-impl DecisionEndpoint for ProfileDecision {
-    fn model(&self) -> &str {
-        self.endpoint.model()
-    }
-
-    fn evaluate(&self, state: &Value, questions: &Value) -> Result<Value, DecisionEndpointError> {
-        self.check_current()?;
-        let reply = self.endpoint.evaluate(state, questions)?;
-        self.check_current()?;
-        Ok(reply)
-    }
-
-    fn evaluate_bounded(
-        &self,
-        state: &Value,
-        questions: &Value,
-        max_response_bytes: usize,
-    ) -> Result<Value, DecisionEndpointError> {
-        self.check_current()?;
-        let reply = self
-            .endpoint
-            .evaluate_bounded(state, questions, max_response_bytes)?;
-        self.check_current()?;
-        Ok(reply)
-    }
+    Ok(Some(HostedRuntime {
+        runtime,
+        embedding: metadata,
+        decision,
+    }))
 }

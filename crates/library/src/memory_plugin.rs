@@ -34,6 +34,11 @@ pub trait MemoryStore: Send + Sync {
         Ok(())
     }
 
+    /// Reconcile saved model routes during the profile's normal maintenance pass.
+    fn refresh_profile_runtime(&self, _config: &Config) -> Result<()> {
+        Ok(())
+    }
+
     /// Does a change in the profile's native admission require new owner mounts?
     fn needs_profile_remount(&self) -> Result<bool> {
         Ok(false)

@@ -316,11 +316,11 @@ impl Hermes {
         )
     }
     fn refresh_perception_runtime(&self) -> Task<Message> {
-        let Some(library) = self.library.as_ref() else {
-            return Task::none();
-        };
-        if hermes_engine::settings::ProfileSettings::load(library.root())
-            .is_ok_and(|settings| settings.memory_perception_endpoint.is_some())
+        #[cfg(feature = "reliquary")]
+        if let Some(library) = self.library.as_ref()
+            && hermes_reliquary_plugin::switchboard_config(library.root()).is_ok_and(|config| {
+                config.model(hermes_reliquary_plugin::ModelSlot::GeneralDecision).is_some()
+            })
         {
             return self.sync_workspace_memory(library.root().to_owned());
         }

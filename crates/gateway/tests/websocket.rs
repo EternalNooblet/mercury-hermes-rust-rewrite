@@ -166,13 +166,15 @@ impl Client {
 struct Provider {
     address: SocketAddr,
     memory_requests: Arc<AtomicUsize>,
-    observation_verifications: Arc<AtomicUsize>,
     observation_review: Arc<ObservationReview>,
     task: JoinHandle<()>,
 }
 
 #[derive(Default)]
 struct ObservationReview {
+    verifications: AtomicUsize,
+    original_decision_calls: AtomicUsize,
+    updated_decision_verified: Notify,
     challenged: AtomicBool,
     held: AtomicBool,
     started: Notify,
@@ -189,25 +191,22 @@ impl Provider {
         let address = listener.local_addr().unwrap();
         let memory_requests = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&memory_requests);
-        let observation_verifications = Arc::new(AtomicUsize::new(0));
-        let verified = Arc::clone(&observation_verifications);
         let observation_review = Arc::new(ObservationReview::default());
         let review = Arc::clone(&observation_review);
         let task = tokio::spawn(async move {
             axum::serve(
                 listener,
                 Router::new()
-                    .route("/v1/chat/completions", post(model))
-                    .route("/v1/embeddings", post(embed_memory_fixture))
-                    .route("/v1/decisions", post(move |headers, request| {
-                        native_decision_fixture(verified.clone(), review.clone(), headers, request)
+                    .route("/v1/chat/completions", post(move |state, headers, request| {
+                        model(state, headers, Arc::clone(&review), request)
                     }))
+                    .route("/v1/embeddings", post(embed_memory_fixture))
                     .with_state(observed),
             )
             .await
             .unwrap();
         });
-        Self { address, memory_requests, observation_verifications, observation_review, task }
+        Self { address, memory_requests, observation_review, task }
     }
     fn config(&self) -> Config {
         Config {
@@ -238,18 +237,41 @@ const RETENTION_FACT: &str = "Lantern uses the amber checklist.";
 async fn model(
     State(memory_requests): State<Arc<AtomicUsize>>,
     headers: HeaderMap,
+    review: Arc<ObservationReview>,
     Json(request): Json<Value>,
 ) -> Response {
     if let Some(schema) = request["response_format"].get("json_schema") {
         assert_hermes_inference(&headers);
+        let updated_decision = schema["name"] == "decision_answers"
+            && request["model"] == "fixture-updated-decision";
         let route = match schema["name"].as_str().unwrap() {
             "insomnia_authority_disposition_ledger" | "insomnia_memory_wording" => "insomnia",
             "insomnia_memory_ownership" => "metadata",
             "decision_response" => "recall",
+            "decision_answers" if request["model"] == "fixture-replacement-decision" || updated_decision => {
+                "replacement-decision"
+            }
+            "decision_answers" => "decision",
             _ => "general",
         };
-        assert_memory_route(&headers, &request, route);
+        if updated_decision {
+            assert!(headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+                == Some("Bearer fixture-replacement-decision-key"));
+        } else {
+            assert_memory_route(&headers, &request, route);
+        }
         memory_requests.fetch_add(1, Ordering::Relaxed);
+        if schema["name"] == "decision_answers" {
+            if route == "decision" {
+                review.original_decision_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            let payload = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let value = perception_decision_fixture(&payload, &review).await;
+            if updated_decision && payload["questions"].get("verify").is_some() {
+                review.updated_decision_verified.notify_one();
+            }
+            return Json(json!({"choices":[{"message":{"content":value.to_string()}}]})).into_response();
+        }
         return Json(structured_memory_fixture(&request, schema)).into_response();
     }
     let messages = request["messages"].as_array().unwrap();
@@ -491,15 +513,8 @@ async fn embed_memory_fixture(
     Json(json!({"model": request["model"], "data": data}))
 }
 
-async fn native_decision_fixture(
-    verified: Arc<AtomicUsize>,
-    review: Arc<ObservationReview>,
-    headers: HeaderMap,
-    Json(request): Json<Value>,
-) -> Json<Value> {
-    assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-jev-key");
-    assert_eq!(request["model"], "typesafe/jev-1.13");
-    assert_eq!(request.as_object().unwrap().len(), 3);
+async fn perception_decision_fixture(request: &Value, review: &ObservationReview) -> Value {
+    assert_eq!(request.as_object().unwrap().len(), 2);
     let questions = request["questions"].as_object().unwrap();
     let state = &request["state"];
     let mut answers = serde_json::Map::new();
@@ -530,9 +545,9 @@ async fn native_decision_fixture(
                 review.finish.notified().await;
             }
         }
-        verified.fetch_add(1, Ordering::Relaxed);
+        review.verifications.fetch_add(1, Ordering::Relaxed);
     }
-    Json(json!({"answers":answers}))
+    json!({"answers":answers})
 }
 
 fn perception_draft(proposition: &str, slots: Value) -> Value {
@@ -1004,6 +1019,8 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
         })
     };
     let general = route("general", None);
+    let decision = route("decision", None);
+    let replacement_decision = route("replacement-decision", None);
     save_switchboard_config(
         library.root(),
         &[
@@ -1163,20 +1180,19 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert!(!record.to_string().contains(PROJECT_FACT));
     assert_eq!(record["authority"]["receipts"][0]["capture"]["binding"]["rel_id"], general_id);
 
-    let jev = EndpointStore::open(&library.root().join("providers")).unwrap()
-        .save(Some("jev"), "Native Jev", &Config {
-            base_url: format!("http://{}/v1/decisions", memory_provider.address),
-            model: "typesafe/jev-1.13".into(),
-            api_key: "fixture-jev-key".into(),
-        }).unwrap();
-    let selection = json!({"memory_perception_endpoint":jev.id});
-    ProfileSettings::update(library.root(), selection.as_object().unwrap()).unwrap();
+    // Older profiles still load, and the retired setting cannot enable Perception.
+    let settings_file = library.root().join("agent-settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&settings_file).unwrap()).unwrap();
+    settings["memory_perception_endpoint"] = json!("retired-perception-override");
+    fs::write(&settings_file, serde_json::to_vec(&settings).unwrap()).unwrap();
     assert_eq!(restarted.reconcile_memory().await["enrolled"], true);
+    assert_eq!(memory_provider.observation_review.verifications.load(Ordering::Relaxed), 0);
+    save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, decision)]).unwrap();
     tokio::time::timeout(Duration::from_secs(25), async {
-        while memory_provider.observation_verifications.load(Ordering::Relaxed) == 0 {
+        while memory_provider.observation_review.verifications.load(Ordering::Relaxed) == 0 {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-    }).await.expect("Perception did not verify the project Observation through native Jev");
+    }).await.expect("Perception did not verify the project Observation through General Decision");
     let recall = next.ok("session.create",
         json!({"project_id":project.id,"title":"Observation recall"})).await;
     let recall_id = recall["session_id"].as_str().unwrap();
@@ -1225,6 +1241,10 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert_eq!(paraphrase["observations"], lexical["observations"]);
     assert!(paraphrase["memories"].as_array().unwrap().contains(control), "{paraphrase}");
 
+    // Save edits directly while the gateway is running, as a gateway-only profile does.
+    save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, None)]).unwrap();
+    let review = &memory_provider.observation_review;
+    let original_calls = review.original_decision_calls.load(Ordering::Relaxed);
     let challenge = next.ok("session.create",
         json!({"project_id":project.id,"title":"New evidence"})).await;
     let challenge_id = challenge["session_id"].as_str().unwrap();
@@ -1232,8 +1252,20 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
         "session_id":challenge_id, "submission_id":"challenge", "text":PROJECT_CHALLENGE
     })).await;
     assert_eq!(next.event("message.complete").await["payload"]["status"], "complete");
-    timeout(Duration::from_secs(40), memory_provider.observation_review.started.notified())
-        .await.expect("material challenge never reached native Verify for the pending claim");
+    let challenge_record = library.session(challenge_id).unwrap().directory.clone();
+    memory_capture_receipt(&challenge_record, 0).await;
+    assert_eq!(review.original_decision_calls.load(Ordering::Relaxed), original_calls);
+
+    let vault = EndpointStore::open(&library.root().join("providers")).unwrap();
+    let mut replacement = vault.config("replacement-decision").unwrap();
+    replacement.model = "fixture-replacement-decision".into();
+    vault.save(Some("replacement-decision"), "replacement-decision", &replacement).unwrap();
+    let mut replacement_decision = replacement_decision.unwrap();
+    replacement_decision.model = None;
+    save_switchboard_config(library.root(), &[(ModelSlot::GeneralDecision, Some(replacement_decision))]).unwrap();
+    timeout(Duration::from_secs(40), review.started.notified())
+        .await.expect("material challenge never reached Verify for the pending claim");
+    assert_eq!(review.original_decision_calls.load(Ordering::Relaxed), original_calls);
 
     let pending = next.ok("session.create",
         json!({"project_id":project.id,"title":"Observation pending review"})).await;
@@ -1245,13 +1277,17 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert_ne!(withheld["search_id"], paraphrase["search_id"]);
     assert_eq!(withheld.get("observations"), None, "{withheld}");
     assert!(withheld["memories"].as_array().unwrap().contains(control), "{withheld}");
-    memory_provider.observation_review.finish.notify_one();
+
+    // The Switchboard slot stays unchanged while the endpoint it inherits is edited.
+    replacement.model = "fixture-updated-decision".into();
+    vault.save(Some("replacement-decision"), "replacement-decision", &replacement).unwrap();
+    review.finish.notify_one();
+    timeout(Duration::from_secs(30), review.updated_decision_verified.notified())
+        .await.expect("Perception did not verify through the edited endpoint's default model");
 
     let restored = wait_for_observation(&mut next, pending_id, REQUEST_OBSERVATION).await;
     assert_eq!(restored["observations"], lexical["observations"]);
 
-    let challenge_record = library.session(challenge_id).unwrap().directory.clone();
-    memory_capture_receipt(&challenge_record, 0).await;
     let before_rewind = restarted.private_request("plugins.memory.archive_search", json!({
         "session_id":pending_id, "query":"Copper Finch 862"
     })).await;
