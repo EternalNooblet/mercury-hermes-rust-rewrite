@@ -598,7 +598,9 @@ impl Shared {
     ) -> Result<bool> {
         let Ok(mut engine) = session.engine.try_lock() else { return Ok(false); };
         let mut view = lock(&session.view);
-        ensure!(view.authority.allows_background(), "The background producer no longer owns this session route");
+        if !view.authority.allows_background() {
+            return Err(crate::peer_routes::BackgroundRouteChanged.into());
+        }
         let source = format!("producer-result:{source}");
         let payload = serde_json::to_value(turn)?;
         if let Some(existing) = view.authority.receipts.iter().find(|r| r.input_id.as_deref() == Some(&source)) {
