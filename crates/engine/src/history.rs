@@ -466,14 +466,14 @@ mod storage_tests {
         }
         save();
         let saved = store.saved.lock().unwrap();
-        let count: u64 = saved.db.query_row("SELECT count(*) FROM write_audit", [], |row| row.get(0)).unwrap();
+        let count: i64 = saved.db.query_row("SELECT count(*) FROM write_audit", [], |row| row.get(0)).unwrap();
         for table in ["conversations", "turns", "receipts"] {
             for action in ["INSERT", "UPDATE", "DELETE"] {
                 saved.db.execute_batch(&format!("DROP TRIGGER audit_{table}_{action};")).unwrap();
             }
         }
         saved.db.execute_batch("DROP TABLE write_audit;").unwrap();
-        count
+        u64::try_from(count).unwrap()
     }
 
     #[test]
