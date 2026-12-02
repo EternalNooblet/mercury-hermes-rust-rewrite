@@ -317,16 +317,23 @@ pub fn set_enabled(root: &Path, name: &str, on: bool) -> Result<()> {
     let _lock = lock_installation(root)?;
     let mut list = installed(root)?;
     let plugin = list.iter_mut().find(|p| p.name == name).context("That plugin is not installed")?;
-    if plugin.enabled != on {
-        crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
+    let changed = plugin.enabled != on;
+    if changed {
         plugin.revision = plugin.revision.saturating_add(1);
         plugin.enabled = on;
     }
     let ids: Vec<String> = plugin.skills.iter().map(|s| format!("plugin/{name}/{s}")).collect();
+    let commit = || -> Result<()> {
+        if changed {
+            crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
+            save(root, &list)?;
+        }
+        Ok(())
+    };
     if on {
-        crate::skill_catalog::commit_plugin_enable(root, &ids, || save(root, &list))
+        crate::skill_catalog::commit_plugin_enable(root, &ids, commit)
     } else {
-        save(root, &list)
+        commit()
     }
 }
 
