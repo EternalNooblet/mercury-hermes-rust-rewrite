@@ -98,6 +98,12 @@ impl NativeSlot {
             self.unmount(&mut mounted);
             self.open_selected(&mut mounted, false)?;
         }
+        if !sync_inactive
+            && let Some(store) = mounted.as_ref()
+            && let Err(error) = store.refresh_profile_runtime(&self.provider)
+        {
+            eprintln!("Could not refresh the profile's managed memory runtime: {error:#}");
+        }
         if sync_inactive
             && mounted.is_none()
             && let Some(plugin) = stock_plugins::memory_plugin()

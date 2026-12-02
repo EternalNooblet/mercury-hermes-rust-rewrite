@@ -27,7 +27,7 @@ mod responses_reasoning;
 
 pub(crate) use responses_reasoning::Part as ResponsePart;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub base_url: String,
     pub model: String,
