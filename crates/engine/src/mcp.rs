@@ -347,11 +347,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
 
     #[tokio::test]
     async fn failed_handshake_closes_an_allocated_session_but_not_a_stateless_one() {
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-        let deletes = Arc::new(AtomicUsize::new(0));
-        let count = deletes.clone();
-        let deleted = Arc::new(tokio::sync::Notify::new());
-        let signal = deleted.clone();
+        let (deleted, mut requests) = tokio::sync::mpsc::unbounded_channel::<HeaderMap>();
         // Return headers with the session before the invalid response body is parsed.
         let route = post(|headers: HeaderMap| async move {
             if headers.contains_key("x-stateless") { "invalid json".into_response() }
@@ -359,25 +355,31 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
                 ([("Mcp-Session-Id", "session-a")], Json(json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}))).into_response()
             }
             else { ([("Mcp-Session-Id", "session-a")], "invalid json").into_response() }
-        }).delete(move |headers: HeaderMap| async move {
-            assert_eq!(headers["mcp-session-id"], "session-a");
-            assert_eq!(headers["mcp-protocol-version"], if headers.contains_key("x-old") { "2024-11-05" } else { VERSION });
-            assert_eq!(headers["authorization"], "Bearer fixture-token");
-            assert_eq!(headers["x-session-key"], "fixture");
-            count.fetch_add(1, Ordering::SeqCst);
-            signal.notify_one();
-            StatusCode::NO_CONTENT
+        }).delete(move |headers: HeaderMap| {
+            let deleted = deleted.clone();
+            async move {
+                let _ = deleted.send(headers);
+                StatusCode::NO_CONTENT
+            }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
         assert!(Mcp::connect_http(&url, Some("fixture-token".into()), vec![("x-session-key".into(), "fixture".into())], "mcp").await.is_err());
-        tokio::time::timeout(Duration::from_secs(2), deleted.notified()).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), requests.recv()).await.unwrap().unwrap();
+        for (name, value) in [("mcp-session-id", "session-a"), ("mcp-protocol-version", VERSION),
+            ("authorization", "Bearer fixture-token"), ("x-session-key", "fixture")] {
+            assert_eq!(first[name], value);
+        }
         assert!(Mcp::connect_http(&url, None, vec![("x-stateless".into(), "yes".into())], "mcp").await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), requests.recv()).await.is_err(), "stateless connection sent DELETE");
         assert!(Mcp::connect_http(&url, Some("fixture-token".into()), vec![("x-session-key".into(), "fixture".into()), ("x-old".into(), "yes".into())], "mcp").await.is_err());
-        tokio::time::timeout(Duration::from_secs(2), deleted.notified()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(deletes.load(Ordering::SeqCst), 2);
+        let old = tokio::time::timeout(Duration::from_secs(2), requests.recv()).await.unwrap().unwrap();
+        for (name, value) in [("mcp-session-id", "session-a"), ("mcp-protocol-version", "2024-11-05"),
+            ("authorization", "Bearer fixture-token"), ("x-session-key", "fixture"), ("x-old", "yes")] {
+            assert_eq!(old[name], value);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), requests.recv()).await.is_err(), "unexpected additional DELETE");
         server.abort();
     }
 
