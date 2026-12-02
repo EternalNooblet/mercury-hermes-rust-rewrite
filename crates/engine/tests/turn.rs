@@ -274,6 +274,9 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert!(approved);
     let session=task.await.unwrap();
     assert_eq!(session.history().turns[0].status,Status::Complete);
+    let mut changes = serde_json::Map::new();
+    changes.insert("skill_tools".into(), serde_json::json!(false));
+    hermes_engine::settings::ProfileSettings::update(profile.path(), &changes).unwrap();
     let mut reopened=Session::open_for_profile(second.path(),None,profile.path()).unwrap();
     let (tx,_rx)=async_channel::unbounded();
     reopened.turn(config,"Recall my preference".into(),tx,CancellationToken::new()).await.unwrap();
@@ -281,6 +284,31 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert_eq!(req.len(),3);
     assert!(!req[1]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
     assert!(req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
+    let memory_description = |request: &Value| {
+        request["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["function"]["name"] == "memory")
+            .expect("memory remains available") ["function"]["description"]
+            .as_str().expect("memory has a description").to_owned()
+    };
+    let enabled_description = memory_description(&req[0]);
+    let enabled_names: Vec<_> = req[0]["tools"].as_array().unwrap().iter()
+        .filter_map(|tool| tool["function"]["name"].as_str()).collect();
+    assert!(enabled_names.contains(&"skills_list"));
+    assert!(enabled_names.contains(&"skill_view"));
+    assert!(enabled_description.contains("skills_list"));
+    assert!(enabled_description.contains("skill_view"));
+    assert!(!enabled_description.contains("skill_manage"));
+    assert!(!enabled_description.contains("session_search"));
+
+    let filtered_description = memory_description(&req[2]);
+    let filtered_names: Vec<_> = req[2]["tools"].as_array().unwrap().iter()
+        .filter_map(|tool| tool["function"]["name"].as_str()).collect();
+    assert!(!filtered_names.contains(&"skills_list"));
+    assert!(!filtered_names.contains(&"skill_view"));
+    assert!(!filtered_description.contains("skills_list"));
+    assert!(!filtered_description.contains("skill_view"));
+    assert!(!filtered_description.contains("skill_manage"));
+    assert!(!filtered_description.contains("session_search"));
 }
 
 /// These tests exercise the approval prompt, so they pin the Manual mode.
