@@ -85,6 +85,8 @@ pub struct TurnControls {
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
     pub clarify: bool,
     pub channel_tools: bool,
+    /// Keep intermediate snapshots in memory until the caller commits the turn.
+    pub volatile_history: bool,
     pub channel_policy: ChannelTurnPolicy,
 }
 
@@ -280,8 +282,10 @@ impl Session {
     pub fn accept_committed_history(&mut self, history: History) { self.history = history; }
     pub fn writer(&self) -> Arc<ConversationWriter> { self.store.clone() }
 
-    fn publish(&self, events: &Sender<Event>) -> Result<()> {
-        self.store.save(&self.history).context("Could not save conversation")?;
+    fn publish(&self, events: &Sender<Event>, volatile_history: bool) -> Result<()> {
+        if !volatile_history {
+            self.store.save(&self.history).context("Could not save conversation")?;
+        }
         events.try_send(Event::Snapshot(self.history.clone())).context("Conversation window closed")
     }
 
@@ -343,10 +347,10 @@ impl Session {
         };
         let stopped = context.is_none();
         self.history.turns.push(Turn { context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
-        self.publish(&events)?;
+        self.publish(&events, controls.volatile_history)?;
         if stopped {
             self.history.turns[index].status = Status::Interrupted;
-            if save_terminal { self.publish(&events)?; }
+            if save_terminal { self.publish(&events, controls.volatile_history)?; }
             return Ok(());
         }
         let status = tokio::select! {
@@ -364,7 +368,7 @@ impl Session {
             },
         };
         self.history.turns[index].status = status;
-        if save_terminal { self.publish(&events)?; }
+        if save_terminal { self.publish(&events, controls.volatile_history)?; }
         Ok(())
     }
 
@@ -485,7 +489,7 @@ impl Session {
             let size = context::conversation_size(&self.history, &specs);
             let budget = context::budget(provider.config(), size).await;
             if size > budget && context::compress(&mut self.history, index, provider, budget, self.settings.redact_secrets, &self.directory).await? {
-                self.publish(events)?;
+                self.publish(events, controls.volatile_history)?;
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, provider.continuation_route().as_deref())?;
             let mut prompt = if text_only {
@@ -552,7 +556,7 @@ impl Session {
             let current_entries = self.history.turns[index].entries.len();
             let disclosures = std::mem::take(&mut attachment_reads);
             self.history.turns[index].entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
-            self.publish(events)?;
+            self.publish(events, controls.volatile_history)?;
             let mut saved = Instant::now();
             let host_prompt = if ego.is_some() {
                 messages[0]["content"].as_str().context("Missing system prompt")?.to_owned()
@@ -608,7 +612,7 @@ impl Session {
                         text.push_str(delta);
                     }
                     events.try_send(Event::Text(delta.to_owned())).context("Conversation window closed")?;
-                    if saved.elapsed() >= Duration::from_secs(1) {
+                    if !controls.volatile_history && saved.elapsed() >= Duration::from_secs(1) {
                         self.store.save(&self.history)?;
                         saved = Instant::now();
                     }
@@ -696,7 +700,7 @@ impl Session {
             if let Some(Entry::Assistant { calls: dest, .. }) = self.history.turns[index].entries.last_mut() {
                 dest.clone_from(&calls);
             }
-            self.publish(events)?;
+            self.publish(events, controls.volatile_history)?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let mut memory_called = false;
             for call in calls {
@@ -810,7 +814,7 @@ impl Session {
                 } else { result };
                 let result=if call.name=="read_file" {result}else{self.settings.bound_tool_result(result)};
                 self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
-                self.publish(events)?;
+                self.publish(events, controls.volatile_history)?;
             }
         }
         bail!("Tool round limit reached")
@@ -830,7 +834,7 @@ impl Session {
             self.history.turns[index].entries.push(Entry::User { text: text.clone() });
             events.try_send(Event::Correction { text }).context("Conversation window closed")?;
         }
-        self.publish(events)?;
+        self.publish(events, controls.volatile_history)?;
         Ok(true)
     }
 }

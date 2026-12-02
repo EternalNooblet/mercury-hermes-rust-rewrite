@@ -990,7 +990,7 @@ impl Shared {
         }
         let history = engine.history().clone();
         let writer = engine.writer();
-        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len()).map_err(RpcError::internal)?;
+        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len(), self.hosted_rooms).map_err(RpcError::internal)?;
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
         let mut config = self.provider.clone();
         if let Some(model) = &settings.model {
@@ -2295,6 +2295,35 @@ impl Shared {
         Ok(receipt)
     }
 
+    fn expire_hosted_turn(&self, session: &LiveSession, id: &str, view: &mut View, admission: &Receipt) {
+        let Some(claim) = peer_routes::active_claim(view, admission) else {
+            return;
+        };
+        let mut authority = view.authority.clone();
+        let receipt = &mut authority.receipts[claim];
+        receipt.status = "unknown".into();
+        receipt.turn_index = None;
+        receipt.result = Some(json!({"status":"unknown","reason":"room_lease_expired","unknown_execution":true}));
+        authority.cancel_unavailable_hosted_queue(self.hosted_rooms);
+        let failed = authority.persist(&session.writer, None).err();
+        // A failed write leaves the started claim on disk. Recovery also marks it unknown.
+        view.authority = authority;
+        view.revision += 1;
+        view.running = false;
+        view.started = None;
+        view.cancel = None;
+        view.current_admission = None;
+        view.corrections = None;
+        view.correction_receipts.clear();
+        if let Some(error) = failed {
+            self.emit_locked(session, id, view, "error", json!({"message":format!("Could not save expired room execution: {error:#}")}));
+        }
+        self.emit_locked(
+            session, id, view, "message.complete",
+            json!({"text":"","status":"unknown","error":"The hosted room execution lease ended","partial":true}),
+        );
+    }
+
     async fn run_turn(
         self: Arc<Self>,
         session: Arc<LiveSession>,
@@ -2304,13 +2333,38 @@ impl Shared {
     ) -> bool {
         config.model.clone_from(&admission.model);
         let id = lock(&session.summary).id.clone();
-        if peer_routes::active_claim(&lock(&session.view), &admission).is_none() {
-            eprintln!("Cannot start stale turn {}", admission.id);
-            return false;
+        let deadline = {
+            let mut view = lock(&session.view);
+            if peer_routes::active_claim(&view, &admission).is_none() {
+                eprintln!("Cannot start stale turn {}", admission.id);
+                return false;
+            }
+            if view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
+                self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                return false;
+            }
+            view.authority.route.hosted_room.as_ref().map(|lease| {
+                let millis = lease.expires_at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
+                tokio::time::Instant::now() + Duration::from_millis(millis.max(0) as u64)
+            })
+        };
+        let hosted = deadline.is_some();
+        let deadline_elapsed = || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+        let timer_lifetime = CancellationToken::new();
+        let _stop_timer = timer_lifetime.clone().drop_guard();
+        if let Some(deadline) = deadline {
+            let cancel = cancel.clone();
+            self.gateway_tasks.spawn(async move {
+                tokio::select! {
+                    _ = timer_lifetime.cancelled() => {},
+                    _ = tokio::time::sleep_until(deadline) => cancel.cancel(),
+                }
+            });
         }
         let controls = hermes_engine::TurnControls {
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
+            volatile_history: hosted,
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
         };
@@ -2362,11 +2416,11 @@ impl Shared {
         }
         let prior = engine.history().clone();
         let (result, history, reasoning_summaries) = if let Err(error) = preparation {
-            (Err(error), prior, Vec::new())
+            (Err(error), prior.clone(), Vec::new())
         } else {
             let target = if let Some(member) = &admission.group {
                 let target = members.get_mut(&member.name).expect("prepared member");
-                target.accept_committed_history(prior);
+                target.accept_committed_history(prior.clone());
                 target
             } else { &mut *engine };
             let prompt = match &admission.group {
@@ -2378,19 +2432,35 @@ impl Shared {
                 self.selected_memory().await.configure_turn(target, &self.library, &session, &mut admission);
                 target.set_python_memory(python.clone());
             }
+            if hosted {
+                let mut view = lock(&session.view);
+                if peer_routes::active_claim(&view, &admission).is_none() {
+                    return false;
+                }
+                if deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
+                    target.clear_native_query();
+                    target.set_python_memory(None);
+                    self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                    return false;
+                }
+            }
             let result = {
                 let future = target.run_controlled_turn(config, admission.options.clone(), prompt, admission.attachments.clone(), tx, cancel.clone(), controls);
                 tokio::pin!(future);
                 loop {
                     tokio::select! {
                         result=&mut future => break result,
-                        event=rx.recv() => if let Ok(event)=event {self.handle_event(&session,event,&mut stream,&cancel);},
+                        event=rx.recv() => if let Ok(event)=event {
+                            self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
+                        },
                     }
                 }
             };
             target.clear_native_query();
             target.set_python_memory(None);
-            let abandoned = result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
+            let lease_ended = hosted && (deadline_elapsed()
+                || lock(&session.view).authority.route.check_hosted_execution(self.hosted_rooms).is_err());
+            let abandoned = lease_ended || result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
                 matches!(turn.status, Status::Interrupted | Status::Failed(_)));
             if abandoned && !self.shutdown.is_cancelled() && let Err(error) = target.release_abandoned_turn(initial_count).await {
                 self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
@@ -2399,11 +2469,11 @@ impl Shared {
         };
         feedback_stop.cancel();
         while let Ok(event) = rx.try_recv() {
-            self.handle_event(&session, event, &mut stream, &cancel);
+            self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
         }
         if admission.group.is_some() { engine.accept_committed_history(history.clone()); }
         drop(members);
-        drop(engine);
+        let mut hosted_engine = hosted.then_some(engine);
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
             Ok(()) => match history.turns.get(initial_count).map(|t| &t.status) {
@@ -2448,9 +2518,19 @@ impl Shared {
         {
             let mut view = lock(&session.view);
             let Some(claim) = peer_routes::active_claim(&view, &admission) else {
+                if let Some(engine) = hosted_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
                 eprintln!("Discarded completion for stale turn {}", admission.id);
                 return false;
             };
+            if hosted && (deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err()) {
+                if let Some(engine) = hosted_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
+                self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                return false;
+            }
             let mut authority = view.authority.clone();
             view.revision += 1;
             let receipt = &mut authority.receipts[claim];
@@ -2465,6 +2545,9 @@ impl Shared {
             receipt.python_delivery = python_capture;
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
             if let Err(error) = authority.persist(&session.writer, Some(&history)) {
+                if let Some(engine) = hosted_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
                 // A failed commit leaves the on-disk claim uncertain. Fence this
                 // session until the owner reopens and reconciles it.
                 view.running = false;
@@ -2500,6 +2583,7 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
+        drop(hosted_engine);
         if has_capture { self.memory.wake.notify_one(); }
         if has_python_capture { self.schedule_python_delivery(&id); }
         match self.library.touch_session(&id) {
@@ -2508,6 +2592,25 @@ impl Shared {
         }
         self.emit(&session, "session.info", self.info(&session));
         true
+    }
+
+    fn handle_worker_event(
+        self: &Arc<Self>,
+        session: &Arc<LiveSession>,
+        event: Event,
+        stream: &mut TurnStream,
+        cancel: &CancellationToken,
+        hosted: bool,
+    ) {
+        // A hosted result becomes visible when the current lease commits it.
+        // Hosted work runs unattended, so tool approval is still declined.
+        if hosted {
+            if let Event::Approval { answer, .. } = event {
+                let _ = answer.try_send(false);
+            }
+        } else {
+            self.handle_event(session, event, stream, cancel);
+        }
     }
 
     fn handle_event(
