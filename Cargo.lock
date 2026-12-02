@@ -3272,6 +3272,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "fs2",
  "futures-util",
  "hermes-engine",
  "hermes-library",
