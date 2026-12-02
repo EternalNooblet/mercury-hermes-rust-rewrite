@@ -19,6 +19,12 @@ pub(super) struct CommittedRewind {
     request_id: String,
     event_id: String,
     kept_turns: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority_epoch: Option<u64>,
     generation: u64,
     revision: u64,
     preceding_head: Option<[u8; 32]>,
@@ -30,6 +36,72 @@ pub(super) struct CommittedRewind {
     acknowledged: bool,
     #[serde(default)]
     resulting_head: Option<[u8; 32]>,
+}
+
+enum RewindTarget<'a> {
+    Keep(usize),
+    Through(&'a str),
+}
+
+impl<'a> RewindTarget<'a> {
+    fn read(params: &'a Value) -> Result<Self, RpcError> {
+        match (params.get("keep_turns"), params.get("through_turn_id")) {
+            (Some(count), None) => count.as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .map(Self::Keep)
+                .ok_or_else(|| RpcError::invalid("keep_turns must be a non-negative integer")),
+            (None, Some(id)) => id.as_str().filter(|id| !id.is_empty() && id.len() <= 256)
+                .map(Self::Through)
+                .ok_or_else(|| RpcError::invalid("through_turn_id must contain 1-256 bytes")),
+            _ => Err(RpcError::invalid("Specify exactly one of keep_turns or through_turn_id")),
+        }
+    }
+
+    fn matches(&self, receipt: &CommittedRewind) -> bool {
+        match self {
+            Self::Keep(count) => receipt.through_turn_id.is_none() && *count == receipt.kept_turns,
+            Self::Through(id) => receipt.through_turn_id.as_deref() == Some(*id),
+        }
+    }
+
+    fn resolve(&self, session_id: &str, view: &View) -> Result<usize, RpcError> {
+        let total = view.history.turns.len();
+        let kept = match self {
+            Self::Keep(count) => *count,
+            Self::Through(id) => {
+                let receipts: HashMap<_, _> = view.authority.receipts.iter()
+                    .filter_map(|receipt| receipt.turn_index.map(|index| (index, receipt)))
+                    .collect();
+                (0..total)
+                    .find(|index| transcript_turn_id(session_id, *index, receipts.get(index).copied()) == *id)
+                    .map(|index| index + 1)
+                    .ok_or_else(|| RpcError::fenced(
+                        "turn_not_found", "Turn is unavailable; resume before rewinding", view,
+                    ))?
+            }
+        };
+        if kept >= total {
+            return Err(RpcError::invalid("Rewind must remove at least one committed turn"));
+        }
+        Ok(kept)
+    }
+}
+
+impl CommittedRewind {
+    fn response(&self, session_id: &str) -> Value {
+        let mut response = json!({
+            "session_id":session_id, "operation":"rewind", "revision":self.revision,
+            "execution_generation":self.generation, "kept_turns":self.kept_turns,
+            "memory_synced":self.acknowledged, "ok":true,
+        });
+        if let Some(epoch) = self.authority_epoch {
+            response["authority_epoch"] = json!(epoch);
+        }
+        if let Some(removed) = self.removed_turns {
+            response["removed_turns"] = json!(removed);
+        }
+        response
+    }
 }
 
 pub(super) fn retention_handler(
@@ -72,105 +144,133 @@ pub(super) fn retention_handler(
 }
 
 impl Shared {
+    pub(super) async fn rewind_preview(
+        &self,
+        session: &LiveSession,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        Self::require_rewind_peer(peer)?;
+        let target = RewindTarget::read(params)?;
+        let _order = self.catalog_edits.lock().await;
+        let (id, _) = Self::rewind_source(session)?;
+        let view = lock(&session.view);
+        self.check_rewind_idle(session, &view)?;
+        let _engine = session.engine.try_lock().map_err(|_| {
+            RpcError::fenced("session_busy", "Owner is still using the engine", &view)
+        })?;
+        let kept = target.resolve(&id, &view)?;
+        Ok(json!({
+            "session_id":id, "kept_turns":kept, "removed_turns":view.history.turns.len() - kept,
+            "revision":view.revision, "execution_generation":view.generation, "authority_epoch":self.authority_epoch,
+        }))
+    }
+
+    fn require_rewind_peer(peer: &Peer) -> Result<(), RpcError> {
+        if !peer.local_native || !peer.canonical {
+            return Err(RpcError::new(
+                4403, "permission_denied", "Rewind requires the private profile client",
+            ));
+        }
+        Ok(())
+    }
+
+    fn rewind_source(session: &LiveSession) -> Result<(String, bool), RpcError> {
+        let summary = lock(&session.summary);
+        let settings = lock(&session.settings);
+        if !operator_conversation(&summary, &settings) {
+            return Err(RpcError::unsupported("Rewind requires an unarchived native conversation owned by this profile"));
+        }
+        Ok((summary.id.clone(), settings.memory_binding.is_some()))
+    }
+
+    fn check_rewind_idle(&self, session: &LiveSession, view: &View) -> Result<(), RpcError> {
+        if self.shutdown.is_cancelled() {
+            return Err(RpcError::fenced("shutdown", "Gateway is shutting down", view));
+        }
+        if view.running
+            || view.authority.receipts.iter().any(|row| row.status != "terminal")
+            || view.history.turns.iter().any(|turn| turn.status == Status::Running)
+            || !view.approvals.is_empty()
+            || !view.clarifications.is_empty()
+            || session.processes.has_running_jobs()
+        {
+            return Err(RpcError::fenced(
+                "session_busy", "Finish or cancel outstanding work before rewinding", view,
+            ));
+        }
+        if view.authority.receipts.iter().any(|row| {
+            row.capture.as_ref().is_some_and(|marker| marker.staging && marker.receipt.is_none())
+        }) {
+            self.memory.wake.notify_one();
+            return Err(RpcError::fenced(
+                "memory_capture_pending",
+                "Memory is staging a copied turn. Retry the rewind after it is recorded.",
+                view,
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn rewind_committed(
         &self,
         session: &LiveSession,
         params: &Value,
         peer: &Peer,
     ) -> RpcResult {
-        if !peer.local_native {
-            return Err(RpcError::new(
-                4403,
-                "permission_denied",
-                "Rewind requires the private profile client",
-            ));
-        }
+        Self::require_rewind_peer(peer)?;
         let request = required_string(params, "request_id")?;
         if request.is_empty() || request.len() > 256 {
             return Err(RpcError::invalid("request_id must contain 1-256 bytes"));
         }
-        let kept = params["payload"]["keep_turns"]
-            .as_u64()
-            .and_then(|count| usize::try_from(count).ok())
-            .ok_or_else(|| RpcError::invalid("keep_turns is required"))?;
+        let target = RewindTarget::read(&params["payload"])?;
         let _order = self.catalog_edits.lock().await;
-        let id = {
-            let summary = lock(&session.summary);
-            if !matches!(summary.source, SessionSource::Native) {
-                return Err(RpcError::unsupported(
-                    "Rewind requires a native conversation",
-                ));
-            }
-            summary.id.clone()
-        };
-        let bound_source = lock(&session.settings).memory_binding.is_some();
+        let (id, bound_source) = Self::rewind_source(session)?;
         let response = {
             let mut view = lock(&session.view);
-            let describe = |change: &CommittedRewind| {
-                json!({
-                    "session_id":id, "operation":"rewind", "revision":change.revision,
-                    "execution_generation":change.generation, "kept_turns":change.kept_turns,
-                    "memory_synced":change.acknowledged, "ok":true,
-                })
-            };
             if let Some(old) = view
                 .authority
                 .source_rewinds
                 .iter()
                 .find(|old| old.request_id == request)
             {
-                if old.kept_turns != kept {
+                if !target.matches(old) {
                     return Err(RpcError::new(
                         4001,
                         "request_conflict",
                         "Rewind request identity was reused",
                     ));
                 }
-                return Ok(describe(old));
+                return Ok(old.response(&id));
+            }
+            let expected_epoch = params.get("expected_authority_epoch");
+            if expected_epoch.is_some() || matches!(target, RewindTarget::Through(_)) {
+                let epoch = expected_epoch.and_then(Value::as_u64).ok_or_else(|| {
+                    RpcError::invalid("expected_authority_epoch must be a non-negative integer")
+                })?;
+                if epoch != self.authority_epoch {
+                    let mut error = RpcError::fenced("owner_changed", "The gateway restarted; preview before rewinding", &view);
+                    error.data["authority_epoch"] = json!(self.authority_epoch);
+                    return Err(error);
+                }
             }
             if params["expected_revision"].as_u64() != Some(view.revision)
                 || params["expected_generation"].as_u64() != Some(view.generation)
             {
-                return Err(RpcError::fenced(
+                let mut error = RpcError::fenced(
                     "revision_conflict",
                     "Session changed; resume before rewinding",
                     &view,
-                ));
+                );
+                error.data["authority_epoch"] = json!(self.authority_epoch);
+                return Err(error);
             }
-            if view.running
-                || view
-                    .authority
-                    .receipts
-                    .iter()
-                    .any(|row| row.status != "terminal")
-            {
-                return Err(RpcError::fenced(
-                    "session_busy",
-                    "Finish or cancel outstanding turns before rewinding",
-                    &view,
-                ));
-            }
-            if view.authority.receipts.iter().any(|row| {
-                row.capture
-                    .as_ref()
-                    .is_some_and(|marker| marker.staging && marker.receipt.is_none())
-            }) {
-                self.memory.wake.notify_one();
-                return Err(RpcError::fenced(
-                    "memory_capture_pending",
-                    "Memory is staging a copied turn. Retry the rewind after it is recorded.",
-                    &view,
-                ));
-            }
+            self.check_rewind_idle(session, &view)?;
             // The open conversation has its own copy of the transcript.
             let mut engine = session.engine.try_lock().map_err(|_| {
                 RpcError::fenced("session_busy", "Owner is still using the engine", &view)
             })?;
-            if kept >= view.history.turns.len() {
-                return Err(RpcError::invalid(
-                    "Rewind must remove at least one committed turn",
-                ));
-            }
+            let kept = target.resolve(&id, &view)?;
             let generation = view
                 .generation
                 .checked_add(1)
@@ -188,6 +288,12 @@ impl Shared {
                 request_id: request.to_owned(),
                 event_id: format!("rewind-{}", new_id()),
                 kept_turns: kept,
+                through_turn_id: match target {
+                    RewindTarget::Keep(_) => None,
+                    RewindTarget::Through(id) => Some(id.to_owned()),
+                },
+                removed_turns: Some(view.history.turns.len() - kept),
+                authority_epoch: Some(self.authority_epoch),
                 generation,
                 revision,
                 preceding_head: None,
@@ -235,8 +341,9 @@ impl Shared {
                     admission.result = Some(json!({"status":"rewound"}));
                 }
             }
+            authority.restored_times.retain(|index, _| *index < kept);
             authority.generation = generation;
-            let response = describe(&change);
+            let response = change.response(&id);
             authority.source_rewinds.push(change);
             let mut history = view.history.clone();
             history.rewind(kept);
@@ -250,11 +357,11 @@ impl Shared {
             view.revision = revision;
             view.replay.clear();
             view.replay_bytes = 0;
+            self.emit_locked(session, &id, &mut view, "session.updated", response.clone());
             view.evicted_through = view.sequence;
             response
         };
         self.memory.wake.notify_one();
-        self.emit(session, "session.updated", response.clone());
         self.emit(session, "session.info", self.info(session));
         Ok(response)
     }
