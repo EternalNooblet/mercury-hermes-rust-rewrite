@@ -381,7 +381,7 @@ impl Shared {
                 "Queueing requires the native gateway protocol",
             ));
         }
-        if peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| g.operations.contains(&SessionOperation::Read)) {
+        if peer.grant().is_none_or(|grant| grant.operations.contains(&SessionOperation::Read)) {
             lock(&session.peers).insert(peer.id.clone(), peer.clone());
         }
         let fence = if let Some(instance) = params.get("expected_instance_id") {

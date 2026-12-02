@@ -570,8 +570,12 @@ struct Peer {
 }
 
 impl Peer {
+    fn grant(&self) -> Option<&SessionGrant> {
+        self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
+    }
+
     fn scoped(&self) -> bool {
-        self.principal.as_ref().is_some_and(|principal| principal.grant.is_some())
+        self.grant().is_some()
     }
 }
 
@@ -1078,35 +1082,32 @@ impl Shared {
         result
     }
 
+    fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        (self.mount.is_empty() || method != "profiles.create")
+            && peer.grant().is_none_or(|grant| {
+                permissions::handshake(method) || permissions::operation(method)
+                    .is_some_and(|op| grant.operations.contains(&op))
+            })
+    }
+
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
-        if peer.principal.is_none() && !cfg!(test) {
-            return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
-        }
-        if let Some(principal) = &peer.principal {
-            if principal.profile != self.profile_id { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); }
-            if let Some(grant) = &principal.grant {
-                if !permissions::handshake(method) {
-                    let Some(op) = permissions::operation(method) else { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); };
-                    if !grant.operations.contains(&op) { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); }
-                    if !matches!(method, "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list") {
-                        let id = required_string(params, "session_id")?;
-                        if !grant.sessions.contains(id) || params["ref"]["session_id"].as_str().is_some_and(|nested| nested != id) {
-                            return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
-                        }
-                    }
-                }
-            }
-        }
-        let mut request_peer = peer.clone();
-        request_peer.allow_unattached = peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_some()
-            && matches!(permissions::operation(method), Some(SessionOperation::Submit | SessionOperation::Control));
-        let peer = &request_peer;
-        if method == "shell.exec" {
-            return shell_exec::exec(self, params, peer).await;
+        let denied = || RpcError::new(4403, "permission_denied", "Permission denied");
+        let bound_profile = peer.principal.as_ref()
+            .map_or(cfg!(test), |principal| principal.profile == self.profile_id);
+        if !bound_profile || !self.allows_method(peer, method) {
+            return Err(denied());
         }
         params
             .as_object()
             .ok_or_else(|| RpcError::invalid("params must be an object"))?;
+        let operation = permissions::operation(method);
+        if let Some(grant) = peer.grant() && operation.is_some_and(|op| op != SessionOperation::Discover) {
+            let id = required_string(params, "session_id")?;
+            let nested = optional_string(&params["ref"], "session_id")?;
+            if !grant.sessions.contains(id) || nested.is_some_and(|session| session != id) {
+                return Err(denied());
+            }
+        }
         let label = optional_string(params, "profile")?;
         let explicit = optional_string(params, "profile_id")?;
         let nested = optional_string(&params["ref"], "profile_id")?;
@@ -1115,20 +1116,31 @@ impl Shared {
         {
             return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
         }
+        let scoped_action = peer.scoped()
+            && matches!(operation, Some(SessionOperation::Submit | SessionOperation::Control));
+        let scoped_peer = scoped_action.then(|| Peer { allow_unattached: true, ..peer.clone() });
+        let peer = scoped_peer.as_ref().unwrap_or(peer);
+        if method == "shell.exec" {
+            return shell_exec::exec(self, params, peer).await;
+        }
         match method {
             "ping" => Ok(json!({"pong":true})),
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
-                let scoped = peer.principal.as_ref().is_some_and(|p| p.grant.is_some());
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
-                if !scoped {
+                if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
                 }
                 Ok(result)
             },
-            "rpc.discover" => Ok(
-                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":if peer.principal.as_ref().is_some_and(|p| p.grant.is_some()) { vec![PROTOCOL] } else { vec!["legacy",PROTOCOL] },"methods":METHODS.iter().chain(methods::METHODS).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods()).filter(|method| peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| permissions::handshake(method) || permissions::operation(method).is_some_and(|op| g.operations.contains(&op)))).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
-            ),
+            "rpc.discover" => {
+                let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
+                let methods: Vec<_> = METHODS.iter().chain(methods::METHODS)
+                    .map(|method| (*method).to_owned()).chain(self.messaging.stock_methods())
+                    .filter(|method| self.allows_method(peer, method)).collect();
+                Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
+                    "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
+            }
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
@@ -2846,7 +2858,8 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
     };
     let ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
         "skin":{},"change_events":false,"heartbeat":true,"replay_epoch":shared.epoch,"session_authority":canonical,
-        "instance_id":shared.instance_id,"profile_id":shared.profile_id,"authority_epoch":shared.authority_epoch}}});
+        "instance_id":shared.instance_id,"profile_id":shared.profile_id,"authority_epoch":shared.authority_epoch,
+        "actor_id":peer.principal.as_ref().map(|principal| &principal.actor)}}});
     let _ = peer.tx.try_send(ready);
     let writer_stop = stop.clone();
     let writer = tokio::spawn(async move {

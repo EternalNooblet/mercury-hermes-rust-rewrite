@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A server-issued, attenuated grant for existing sessions in one profile.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionGrant {
     pub actor: String,
     pub sessions: BTreeSet<String>,
@@ -29,13 +30,13 @@ impl SessionGrant {
 pub(crate) struct Principal {
     pub profile: String,
     pub actor: String,
-    pub grant: Option<SessionGrant>,
+    pub grant: Option<Arc<SessionGrant>>,
 }
 
 impl Principal {
     pub fn full(profile: String, actor: String) -> Self { Self { profile, actor, grant: None } }
     pub fn scoped(profile: String, grant: SessionGrant) -> Self {
-        Self { profile, actor: grant.actor.clone(), grant: Some(grant) }
+        Self { profile, actor: grant.actor.clone(), grant: Some(Arc::new(grant)) }
     }
 }
 
@@ -44,7 +45,7 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
     use SessionOperation::*;
     Some(match method {
         "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list" => Discover,
-        "session.resume" | "session.activate" | "session.history" | "session.info" | "session.status" |
+        "session.resume" | "session.activate" | "session.close" | "session.history" | "session.info" | "session.status" |
         "session.events.since" | "prompt.receipt" | "approval.pending" | "approval.received" => Read,
         "prompt.submit" => Submit,
         "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "session.steer" |

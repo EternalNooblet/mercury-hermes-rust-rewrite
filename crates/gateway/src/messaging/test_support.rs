@@ -1,7 +1,7 @@
 //! Loopback model and owner fixtures for gateway and stock adapter tests.
 
 use super::{AdapterConfig, AudioService, StockAdapter};
-use crate::{Gateway, GatewayConfig, Peer, RunningGateway, lock};
+use crate::{Gateway, GatewayConfig, Peer, Principal, RunningGateway, lock};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -184,7 +184,8 @@ pub async fn dispatch(
         stop: CancellationToken::new(),
         canonical: true,
         local_native,
-        principal: None, allow_unattached: false,
+        principal: Some(Principal::full(gateway.shared.profile_id.clone(), "fixture".into())),
+        allow_unattached: false,
     };
     gateway
         .shared
