@@ -27,9 +27,27 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    })
+}
+
+fn local_gateway_url(origin: &str) -> Result<reqwest::Url, ClientError> {
+    let url = reqwest::Url::parse(origin)
+        .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
+    if url.scheme() != "http" || !loopback(&url) || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err(ClientError::Transport("expected an HTTP loopback origin"));
+    }
+    Ok(url)
+}
+
 pub(crate) fn local_origin(origin: &str) -> Result<reqwest::Url, ClientError> {
-    let url = reqwest::Url::parse(origin).map_err(|_| ClientError::Transport("invalid gateway origin"))?;
-    if url.scheme() != "http" || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() || url.path() != "/" {
+    let url = local_gateway_url(origin)?;
+    if url.path() != "/" {
         return Err(ClientError::Transport("expected an HTTP loopback origin"));
     }
     Ok(url)
@@ -295,14 +313,14 @@ impl GatewayClient {
         }
         let base = reqwest::Url::parse(origin)
             .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
-        let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        let loopback = loopback(&base);
         let scheme_ok = if remote { base.scheme() == "https" || (base.scheme() == "http" && loopback) } else { base.scheme() == "http" && loopback };
         if !scheme_ok
             || !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()
             || base.fragment().is_some()
-            || (!remote && !matches!(base.path(), "" | "/"))
+            || (!remote && !crate::host::valid_mount(base.path().trim_end_matches('/')))
         {
             return Err(ClientError::Transport(if remote {
                 "remote gateway URL must be HTTPS (or HTTP on this computer)"
@@ -311,9 +329,10 @@ impl GatewayClient {
             }));
         }
         let prefix = base.path().trim_end_matches('/').to_owned();
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(self.inner.options.connect_timeout)
+            .timeout(self.inner.options.connect_timeout);
+        let http = if remote { builder } else { builder.no_proxy() }
             .build()
             .map_err(|_| ClientError::Transport("could not create native ticket client"))?;
         let response = http
@@ -338,8 +357,13 @@ impl GatewayClient {
             .ok_or(ClientError::Transport("native gateway returned no ticket"))?;
         self.open_ticket(base, &prefix, ticket).await
     }
-    pub(crate) async fn connect_local_grant(&self, origin: &str, ticket: &str) -> Result<(), ClientError> {
-        self.open_ticket(local_origin(origin)?, "", ticket).await
+    pub(crate) async fn connect_local_grant(&self, api_base: &str, ticket: &str) -> Result<(), ClientError> {
+        let base = local_gateway_url(api_base)?;
+        let mount = base.path().trim_end_matches('/').to_owned();
+        if !crate::host::valid_mount(&mount) {
+            return Err(ClientError::Transport("invalid local profile mount"));
+        }
+        self.open_ticket(base, &mount, ticket).await
     }
     async fn open_ticket(&self, mut base: reqwest::Url, prefix: &str, ticket: &str) -> Result<(), ClientError> {
         base.set_scheme(if base.scheme() == "https" { "wss" } else { "ws" })

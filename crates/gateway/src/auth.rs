@@ -361,7 +361,8 @@ impl Auth {
         } else {
             None
         };
-        if let Some(published) = &self.published
+        if shared.mount.is_empty()
+            && let Some(published) = &self.published
             && host.host().eq_ignore_ascii_case(published.host.host())
             && host.port_u16().unwrap_or(443) == published.host.port_u16().unwrap_or(443)
         {
