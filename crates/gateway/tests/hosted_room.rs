@@ -119,8 +119,7 @@ fn install_stdio_mcp_that_closes_without_reply(home: &Path) {
         r#"{"name":"fixture-mcp","version":"1.0.0"}"#,
     )
     .unwrap();
-    let python = std::env::var("PYO3_PYTHON")
-        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
+    let python = if cfg!(windows) { "python" } else { "python3" };
     std::fs::write(
         package.join("mcp.json"),
         json!({"mcpServers":{"drop":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/server.py"]}}}).to_string(),
