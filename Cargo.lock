@@ -3256,6 +3256,7 @@ dependencies = [
  "hermes-whatsapp-plugin",
  "reqwest",
  "ring",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
