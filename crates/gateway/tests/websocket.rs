@@ -2576,7 +2576,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
             role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT,
             tool_name TEXT, timestamp REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1,
             compacted INTEGER NOT NULL DEFAULT 0, display_metadata TEXT,
-            display_identity BLOB, message_uid TEXT
+            display_identity BLOB, message_uid TEXT, absorbed_message_uids TEXT
         );
         INSERT INTO sessions VALUES ('ancestor', 'cli', 'fixture-model', NULL, NULL, 1.0, 2.0, 'compression', 'Rewound import', NULL);
         INSERT INTO sessions VALUES ('compressed', 'cli', 'fixture-model', NULL, 'ancestor', 2.0, 3.0, 'compression', 'Rewound import', NULL);
@@ -2584,7 +2584,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     "#).unwrap();
 
     connection.execute_batch(r#"
-        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, message_uid, display_metadata) VALUES
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, message_uid, absorbed_message_uids) VALUES
         ('ancestor','user','Rewound prompt',1.0,1,0,'prompt-display','prompt-uid',NULL),
         ('ancestor','assistant','Rewound response',2.0,1,0,'response-display','response-uid',NULL),
         ('ancestor','user','Shared display copy',3.0,1,0,'shared-display','shared-uid',NULL),
@@ -2602,7 +2602,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
         ('compressed','user','Cross-display UID copy',4.0,0,0,'uid-new-display','cross-display-uid',NULL),
         ('compressed','user','Legacy copy',5.0,0,0,NULL,NULL,NULL),
         ('compressed','user','Later surviving copy',6.0,0,0,'later-display','later-uid',NULL),
-        ('compressed','user','Absorbed merge marker',10.0,0,0,'absorbed-marker','merge-marker-uid','{"absorbed_message_uids":["absorbed-uid"]}'),
+        ('compressed','user','Absorbed merge marker',10.0,0,0,'absorbed-marker','merge-marker-uid','["absorbed-uid"]'),
         ('compressed','user','Mixed migrated copy',12.0,1,0,NULL,'backfilled-copy-one',NULL),
         ('rewound','user','Later surviving copy',6.0,1,0,'later-display','later-uid',NULL),
         ('rewound','user','Added after rewind',11.0,1,0,'after-rewind','after-rewind-uid',NULL),
@@ -2614,8 +2614,6 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     let source = hermes_library::HermesHistory::open(&source_path).unwrap();
     let library = hermes_library::Library::open(root.path()).unwrap();
     let imported = library.import_hermes(&source, "rewound", None).unwrap();
-    assert_eq!(imported.imported_messages, 5);
-
     let native = hermes_engine::Session::open(&imported.session.directory).unwrap();
     let prompts: Vec<_> = native
         .history()
@@ -2633,14 +2631,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
             "Added after rewind",
         ]
     );
-    assert!(native.history().turns.iter().all(|turn| {
-        turn.prompt != "Rewound prompt"
-            && turn.prompt != "Shared display copy"
-            && turn.prompt != "Cross-display UID copy"
-            && turn.prompt != "Legacy copy"
-            && turn.prompt != "Absorbed source copy"
-            && turn.prompt != "Mixed migrated copy"
-    }));
+    assert_eq!(imported.imported_messages, prompts.len());
     assert!(native.history().turns.iter().all(|turn| {
         turn.entries.iter().all(|entry| {
             !matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "Rewound response")
