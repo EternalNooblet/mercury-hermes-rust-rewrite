@@ -52,7 +52,7 @@ pub use quotes::{QuoteHydration, QuoteLookup, QuoteReference, ScrollbackQuote, S
 pub use receiver::ReceiverItem;
 pub use repair::*;
 pub use media::{ArtifactFetch, AttachmentManifest, AudioService, MediaPurpose, MediaRead, MediaSource};
-pub(super) use runtime::Host;
+pub(crate) use runtime::{Host, RouteNotification};
 pub use effects::*;
 pub use runtime::Ingress;
 pub use stock::{StockAdapter, StockConfiguration};
