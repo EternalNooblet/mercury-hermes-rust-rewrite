@@ -77,65 +77,117 @@ impl Readiness {
         }
     }
 
-    /// The worker owns only a weak reference between samples and stops on shutdown.
-    pub(super) fn start(shared: &Arc<Shared>) {
+    /// Sample before publishing discovery, then refresh without holding the owner alive.
+    pub(super) async fn start(shared: &Arc<Shared>) {
+        Self::sample(shared).await;
         let weak = Arc::downgrade(shared);
         let shutdown = shared.shutdown.clone();
         shared.gateway_tasks.spawn(async move {
             loop {
-                let Some(shared) = weak.upgrade() else { break };
-                let sample = async {
-                    let mut reasons = Vec::new();
-                    if shared.provider.validate().is_err() {
-                        reasons.push(Reason::new("configuration", "invalid_provider", "Review the provider configuration."));
-                    }
-                    let library = shared.library.clone();
-                    let scheduler = shared.scheduler.clone();
-                    let disk_path = library.root().to_owned();
-                    let running = shared.readiness.local_running.clone();
-                    let local = if running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                        Some(tokio::task::spawn_blocking(move || {
-                            struct Clear(Arc<AtomicBool>);
-                            impl Drop for Clear { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
-                            let _clear = Clear(running);
-                            let stores_ok = library.projects().is_ok() && scheduler.jobs().is_ok();
-                            (stores_ok, fs2::available_space(disk_path))
-                        }))
-                    } else { None };
-                    let observed = match local { Some(task) => timeout(DEADLINE, task).await.ok().and_then(Result::ok), None => None };
-                    match observed {
-                        Some((store_ok, disk)) => {
-                            if !store_ok { reasons.push(Reason::new("storage", "unavailable", "Check profile storage access and integrity.")); }
-                            match disk {
-                                Ok(bytes) if bytes < MIN_FREE_BYTES => reasons.push(Reason::new("disk", "low_space", "Free disk space on the profile volume.")),
-                                Ok(_) => {},
-                                Err(_) => reasons.push(Reason::new("disk", "unavailable", "Check free space on the profile volume.")),
-                            }
-                        },
-                        _ => {
-                            reasons.push(Reason::new("storage", "observation_unavailable", "Profile storage could not be checked in time."));
-                            reasons.push(Reason::new("disk", "observation_unavailable", "Free disk space could not be checked in time."));
-                        }
-                    }
-                    match timeout(DEADLINE, shared.messaging.status(&shared.profile_id)).await {
-                        Ok(Ok(status)) => adapter_reasons(&status, &mut reasons),
-                        _ => reasons.push(Reason::new("messaging", "observation_unavailable", "Messaging connections could not be checked in time.")),
-                    }
-                    match timeout(DEADLINE, shared.telegram.status()).await {
-                        Ok(Ok(status)) if status["enabled"] == true && status["connected"] != true => {
-                            reasons.push(Reason::new("telegram", "disconnected", "Check the enabled Telegram connection."));
-                        }
-                        Ok(Ok(_)) => {},
-                        _ => reasons.push(Reason::new("telegram", "observation_unavailable", "Telegram status could not be checked in time.")),
-                    }
-                    let mut observation = shared.readiness.observation.lock().unwrap_or_else(|p| p.into_inner());
-                    *observation = Observation { sampled: Some(Instant::now()), reasons };
-                };
-                tokio::select! { _ = shutdown.cancelled() => break, _ = sample => {} }
-                drop(shared);
                 tokio::select! { _ = shutdown.cancelled() => break, _ = tokio::time::sleep(INTERVAL) => {} }
+                let Some(shared) = weak.upgrade() else { break };
+                tokio::select! { _ = shutdown.cancelled() => break, _ = Self::sample(&shared) => {} }
             }
         });
+    }
+
+    async fn sample(shared: &Shared) {
+        let (local, messaging, telegram) = tokio::join!(
+            Self::local_probe(shared),
+            timeout(DEADLINE, shared.messaging.status(&shared.profile_id)),
+            timeout(DEADLINE, shared.telegram.status()),
+        );
+        let mut reasons = Vec::new();
+        if shared.provider.validate().is_err() {
+            reasons.push(Reason::new(
+                "configuration",
+                "invalid_provider",
+                "Review the provider configuration.",
+            ));
+        }
+        if let Some((store_ok, disk)) = local {
+            if !store_ok {
+                reasons.push(Reason::new(
+                    "storage",
+                    "unavailable",
+                    "Check profile storage access and integrity.",
+                ));
+            }
+            match disk {
+                Ok(bytes) if bytes < MIN_FREE_BYTES => reasons.push(Reason::new(
+                    "disk",
+                    "low_space",
+                    "Free disk space on the profile volume.",
+                )),
+                Ok(_) => {}
+                Err(_) => reasons.push(Reason::new(
+                    "disk",
+                    "unavailable",
+                    "Check free space on the profile volume.",
+                )),
+            }
+        } else {
+            reasons.push(Reason::new(
+                "storage",
+                "observation_unavailable",
+                "Profile storage could not be checked in time.",
+            ));
+            reasons.push(Reason::new(
+                "disk",
+                "observation_unavailable",
+                "Free disk space could not be checked in time.",
+            ));
+        }
+        match messaging {
+            Ok(Ok(status)) => adapter_reasons(&status, &mut reasons),
+            _ => reasons.push(Reason::new(
+                "messaging",
+                "observation_unavailable",
+                "Messaging connections could not be checked in time.",
+            )),
+        }
+        match telegram {
+            Ok(Ok(status)) if status["enabled"] == true && status["connected"] != true => {
+                reasons.push(Reason::new(
+                    "telegram",
+                    "disconnected",
+                    "Check the enabled Telegram connection.",
+                ));
+            }
+            Ok(Ok(_)) => {}
+            _ => reasons.push(Reason::new(
+                "telegram",
+                "observation_unavailable",
+                "Telegram status could not be checked in time.",
+            )),
+        }
+        *crate::lock(&shared.readiness.observation) = Observation {
+            sampled: Some(Instant::now()),
+            reasons,
+        };
+    }
+
+    async fn local_probe(shared: &Shared) -> Option<(bool, std::io::Result<u64>)> {
+        let running = shared.readiness.local_running.clone();
+        running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let library = shared.library.clone();
+        // A timed-out local read can finish after shutdown. The clone has no owner lock.
+        let task = tokio::task::spawn_blocking(move || {
+            struct Clear(Arc<AtomicBool>);
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _clear = Clear(running);
+            (
+                library.projects().is_ok(),
+                fs2::available_space(library.root()),
+            )
+        });
+        timeout(DEADLINE, task).await.ok()?.ok()
     }
 
     pub(super) fn snapshot(&self, draining: bool) -> Snapshot {

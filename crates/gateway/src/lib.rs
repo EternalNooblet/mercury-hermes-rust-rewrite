@@ -432,7 +432,7 @@ impl Gateway {
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
         }
-        readiness::Readiness::start(&shared);
+        readiness::Readiness::start(&shared).await;
         let router = profile_router(shared.clone());
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
