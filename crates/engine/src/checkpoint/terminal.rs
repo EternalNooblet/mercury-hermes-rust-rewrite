@@ -53,7 +53,24 @@ pub struct TerminalRestore {
 #[derive(Debug)]
 pub struct TerminalToken {
     pub id: String,
-    _lease: File,
+    lease: Option<File>,
+    store: Store,
+}
+impl Drop for TerminalToken {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        if let Ok(_lock) = self.store.terminal_lock() {
+            if let Ok(index) = self.store.terminal_index() {
+                if !index
+                    .groups
+                    .iter()
+                    .any(|g| g.id == self.id && g.state == "pending")
+                {
+                    let _ = fs::remove_file(self.store.root.join(format!("{}.lock", self.id)));
+                }
+            }
+        }
+    }
 }
 impl Group {
     fn summary(&self) -> TerminalSummary {
@@ -68,36 +85,66 @@ impl Group {
         }
     }
 }
-fn workspace_identity(path: &Path) -> Result<String> {
-    #[cfg(unix)]
-    let meta = fs::metadata(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(format!("{}:{}", meta.dev(), meta.ino()))
-    }
+fn workspace_identity(dir: &Dir) -> Result<String> {
+    let (volume, file) = identity(dir)?.context("Workspace identity unavailable")?;
+    Ok(format!("{volume}:{file}"))
+}
+fn open_identified(path: &Path, expected: &str) -> Result<Dir> {
+    let dir = Dir::open_ambient_dir(path, ambient_authority())?;
+    ensure!(
+        workspace_identity(&dir)? == expected,
+        "Workspace was replaced"
+    );
+    Ok(dir)
+}
+fn check_target(dir: &Dir, path: &Path) -> Result<()> {
+    check_links(dir, path)?;
     #[cfg(windows)]
     {
+        use cap_std::fs::MetadataExt;
+        let mut prefix = PathBuf::new();
+        for component in path.components() {
+            prefix.push(component.as_os_str());
+            match dir.symlink_metadata(&prefix) {
+                Ok(meta) => ensure!(
+                    meta.file_attributes() & 0x400 == 0,
+                    "Reparse points are not supported"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = dir.symlink_metadata(path) {
+        use cap_std::fs::MetadataExt;
+        ensure!(meta.nlink() == 1, "Hard-linked files are not supported");
+    }
+    #[cfg(windows)]
+    if let Ok(file) = dir.open(path) {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::{
             Foundation::HANDLE,
             Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
         };
-        let dir = Dir::open_ambient_dir(path, ambient_authority())?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe {
-            GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info)?;
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
         }
-        Ok(format!(
-            "{}:{}:{}",
-            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
-        ))
+        ensure!(
+            info.nNumberOfLinks == 1,
+            "Hard-linked files are not supported"
+        );
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        bail!("Workspace identity unavailable")
-    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure!(
+        dir.metadata(parent)?.is_dir(),
+        "Checkpoint parent must already exist"
+    );
+    Ok(())
 }
 impl Store {
     fn terminal_lock(&self) -> Result<File> {
@@ -169,7 +216,11 @@ impl Store {
             if g.state == "pending" {
                 let lease = self.terminal_lease(&g.id, false)?;
                 match lease.try_lock_exclusive() {
-                    Ok(()) => g.state = "uncertain".into(),
+                    Ok(()) => {
+                        g.state = "uncertain".into();
+                        drop(lease);
+                        let _ = fs::remove_file(self.root.join(format!("{}.lock", g.id)));
+                    }
                     Err(e) if e.kind() == fs2::lock_contended_error().kind() => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -188,8 +239,8 @@ impl Store {
         );
         let root = workspace.canonicalize()?;
         ensure!(root.is_dir(), "Workspace unavailable");
-        let _ = workspace_identity(&root)?;
         let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
+        let _ = workspace_identity(&dir)?;
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut total = 0usize;
@@ -294,7 +345,7 @@ impl Store {
         );
         let workspace = workspace.canonicalize()?;
         let paths = self.validate_terminal_paths(&workspace, paths)?;
-        let identity = workspace_identity(&workspace)?;
+
         let _lock = self.terminal_lock()?;
         let mut index = self.terminal_index()?;
         self.reconcile_terminal(&mut index)?;
@@ -305,8 +356,10 @@ impl Store {
             "A checkpoint for this file is already in progress"
         );
         let dir = Dir::open_ambient_dir(&workspace, ambient_authority())?;
+        let identity = workspace_identity(&dir)?;
         let mut items = Vec::new();
         for path in paths {
+            check_target(&dir, &path)?;
             let before = read_current(&dir, &path)?;
             #[cfg(unix)]
             let mode = {
@@ -322,13 +375,22 @@ impl Store {
                 mode,
             });
         }
-        let id = format!("terminal-{}", identifier());
-        let lease = self.terminal_lease(&id, true)?;
-        lease.lock_exclusive()?;
+        ensure!(
+            index
+                .groups
+                .iter()
+                .filter(|g| matches!(g.state.as_str(), "uncertain" | "partial"))
+                .count()
+                < self.max,
+            "Checkpoint retention is full of uncertain recovery records"
+        );
         ensure!(
             index.groups.iter().filter(|g| g.state == "pending").count() < self.max,
             "Checkpoint retention is full of pending writes"
         );
+        let id = format!("terminal-{}", identifier());
+        let lease = self.terminal_lease(&id, true)?;
+        lease.lock_exclusive()?;
         index.groups.push(Group {
             id: id.clone(),
             created_at: stamp(),
@@ -341,10 +403,18 @@ impl Store {
             items,
             restored_files: Vec::new(),
         });
-        self.save_terminal(&index)?;
-        Ok(TerminalToken { id, _lease: lease })
+        if let Err(error) = self.save_terminal(&index) {
+            drop(lease);
+            let _ = fs::remove_file(self.root.join(format!("{id}.lock")));
+            return Err(error);
+        }
+        Ok(TerminalToken {
+            id,
+            lease: Some(lease),
+            store: self.clone(),
+        })
     }
-    pub fn finish_terminal(&self, token: TerminalToken) -> Result<Option<TerminalSummary>> {
+    pub fn finish_terminal(&self, token: &TerminalToken) -> Result<Option<TerminalSummary>> {
         let _lock = self.terminal_lock()?;
         let mut index = self.terminal_index()?;
         let pos = index
@@ -354,13 +424,10 @@ impl Store {
             .context("Checkpoint not found")?;
         let g = &mut index.groups[pos];
         ensure!(g.state == "pending", "Checkpoint is not pending");
-        ensure!(
-            workspace_identity(&g.workspace)? == g.identity,
-            "Workspace was replaced"
-        );
-        let dir = Dir::open_ambient_dir(&g.workspace, ambient_authority())?;
+        let dir = open_identified(&g.workspace, &g.identity)?;
         let mut total = 0;
         for item in &mut g.items {
+            check_target(&dir, &item.path)?;
             let after = read_current(&dir, &item.path)?;
             total += after.as_ref().map_or(0, String::len);
             ensure!(total <= MAX_TOTAL, "Checkpoint result is too large");
@@ -370,7 +437,6 @@ impl Store {
         if g.items.is_empty() {
             index.groups.remove(pos);
             self.save_terminal(&index)?;
-            drop(token);
             return Ok(None);
         }
         g.state = "ready".into();
@@ -393,7 +459,6 @@ impl Store {
             }
         }
         self.save_terminal(&index)?;
-        drop(token);
         Ok(Some(result))
     }
     pub fn terminal_list(
@@ -431,16 +496,13 @@ impl Store {
             .find(|g| g.id == id && g.workspace == workspace && g.session_id == session_id)
             .context("Checkpoint not found")?;
         let confirmation = if g.state == "ready" {
-            ensure!(
-                workspace_identity(&workspace)? == g.identity,
-                "Workspace was replaced"
-            );
             self.validate_terminal_paths(
                 &workspace,
                 &g.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
             )?;
-            let dir = Dir::open_ambient_dir(&workspace, ambient_authority())?;
+            let dir = open_identified(&workspace, &g.identity)?;
             for item in &g.items {
+                check_target(&dir, &item.path)?;
                 ensure!(
                     read_current(&dir, &item.path)? == item.after,
                     "File changed after checkpoint"
@@ -521,21 +583,49 @@ impl Store {
             g.state == "ready" && hash(&serde_json::to_vec(&g)?) == confirmation,
             "Checkpoint changed; review again"
         );
-        ensure!(
-            workspace_identity(&workspace)? == g.identity,
-            "Workspace was replaced"
-        );
+
         self.validate_terminal_paths(
             &workspace,
             &g.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
         )?;
-        let dir = Dir::open_ambient_dir(&workspace, ambient_authority())?;
+        let dir = open_identified(&workspace, &g.identity)?;
         for item in &g.items {
+            check_target(&dir, &item.path)?;
             ensure!(
                 read_current(&dir, &item.path)? == item.after,
                 "File changed after checkpoint"
             );
         }
+        ensure!(
+            index
+                .groups
+                .iter()
+                .filter(|g| matches!(g.state.as_str(), "uncertain" | "partial"))
+                .count()
+                < self.max,
+            "Checkpoint retention is full of uncertain recovery records"
+        );
+        while index
+            .groups
+            .iter()
+            .filter(|g| matches!(g.state.as_str(), "ready" | "restored"))
+            .count()
+            > self.max
+        {
+            if let Some(i) = index.groups.iter().position(|item| {
+                item.id != id && matches!(item.state.as_str(), "ready" | "restored")
+            }) {
+                index.groups.remove(i);
+            } else {
+                break;
+            }
+        }
+        // Re-find after pruning, as earlier entries may have shifted.
+        let pos = index
+            .groups
+            .iter()
+            .position(|item| item.id == id)
+            .context("Checkpoint not found")?;
         let undo_id = format!("terminal-{}", identifier());
         let mut undo = g.clone();
         undo.id = undo_id.clone();
@@ -555,7 +645,18 @@ impl Store {
             let result = (|| -> Result<()> {
                 match &item.before {
                     Some(before) => {
-                        atomic_write(&dir, &item.path, before, item.mode, expected.as_deref())?
+                        // Preserve a later chmod when replacing an existing file.
+                        #[cfg(unix)]
+                        let mode = {
+                            use cap_std::fs::MetadataExt;
+                            dir.symlink_metadata(&item.path)
+                                .ok()
+                                .map(|m| m.mode())
+                                .or(item.mode)
+                        };
+                        #[cfg(not(unix))]
+                        let mode = item.mode;
+                        atomic_write(&dir, &item.path, before, mode, expected.as_deref())?
                     }
                     None => {
                         let parent = open_parent(&dir, &item.path)?;
@@ -581,10 +682,46 @@ impl Store {
                 }
             }
         }
+        if error.is_some() && !restored.is_empty() {
+            let verified = g
+                .items
+                .iter()
+                .filter(|item| restored.contains(&item.path))
+                .all(|item| {
+                    read_current(&dir, &item.path).is_ok_and(|current| current == item.before)
+                });
+            if verified {
+                if let Some(undo) = index.groups.iter_mut().find(|u| u.id == undo_id) {
+                    undo.items.retain(|item| restored.contains(&item.path));
+                    undo.state = "ready".into();
+                }
+                if let Err(e) = self.save_terminal(&index) {
+                    error = Some(format!(
+                        "{}; could not record partial undo: {e:#}",
+                        error.unwrap_or_default()
+                    ));
+                }
+            }
+        }
         if error.is_none() {
             index.groups[pos].state = "restored".into();
             if let Some(undo) = index.groups.iter_mut().find(|u| u.id == undo_id) {
                 undo.state = "ready".into();
+            }
+            while index
+                .groups
+                .iter()
+                .filter(|g| matches!(g.state.as_str(), "ready" | "restored"))
+                .count()
+                > self.max
+            {
+                if let Some(i) = index.groups.iter().position(|g| {
+                    g.id != undo_id && matches!(g.state.as_str(), "ready" | "restored")
+                }) {
+                    index.groups.remove(i);
+                } else {
+                    break;
+                }
             }
             if let Err(e) = self.save_terminal(&index) {
                 error = Some(format!("Could not finalize restore: {e:#}"));
@@ -615,7 +752,7 @@ mod tests {
         let token = store.begin_terminal(&workspace, "session", 2, "call", &paths)?;
         fs::write(workspace.join("one"), "new")?;
         fs::remove_file(workspace.join("two"))?;
-        let summary = store.finish_terminal(token)?.unwrap();
+        let summary = store.finish_terminal(&token)?.unwrap();
         assert_eq!(summary.paths.len(), 2);
         let plan = store.prepare_terminal_restore(&workspace, "session", &summary.id)?;
         assert!(plan.preview.contains("old") && plan.preview.contains("new"));
