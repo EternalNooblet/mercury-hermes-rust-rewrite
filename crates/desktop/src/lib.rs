@@ -814,7 +814,7 @@ impl Hermes {
         if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return vault::update(self, vault::Message::Cancel); }
         if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.voice_update(voice::Action::CancelRecord); }
         if let Some(task)=reasoning::keyboard(self,&event){return task;}
-        if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { self.models.picker = false; return Task::none(); }
+        if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
         let action = self.shortcuts.bindings().action_for_event(&event, status == iced::event::Status::Captured);
         if self.commands.is_open() {
             if action == Some(shortcuts::Action::Palette) { return self.update(Message::OpenCommands); }
@@ -1000,7 +1000,7 @@ impl Hermes {
             Message::Vault(message) => return vault::update(self, message),
             Message::OpenCommands => {
                 if self.commands.is_open() { self.commands.close(); return widget::operation::focus(COMPOSER_ID); }
-                self.models.picker = false;
+                self.models.picker = false; self.models.return_focus = None;
                 self.layout_menu = false; self.attach_menu = false; self.session_menu = None; self.session_filter_menu = false;
                 self.refresh_palette_context();
                 return self.commands.open().map(Message::Commands);

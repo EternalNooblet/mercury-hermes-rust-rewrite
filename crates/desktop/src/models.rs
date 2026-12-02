@@ -20,6 +20,7 @@ pub(super) mod fallbacks;
 #[derive(Clone)]
 pub(super) enum Action {
     Open,
+    CapturedFocus(&'static str, bool),
     Close,
     Query(String),
     Refresh,
@@ -97,6 +98,7 @@ struct OptionEntry {
 
 pub(super) struct State {
     pub picker: bool,
+    pub return_focus: Option<&'static str>,
     pub query: String,
     pub catalog: Vec<Model>,
     pub loading: bool,
@@ -122,6 +124,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             picker: false,
+            return_focus: None,
             query: String::new(),
             catalog: Vec::new(),
             loading: false,
@@ -385,16 +388,57 @@ impl Hermes {
         Task::none()
     }
 
+    pub(super) fn close_model_picker(&mut self) -> Task<Message> {
+        self.models.picker = false;
+        match self.models.return_focus.take() {
+            Some(id) => iced::widget::operation::focus(id),
+            None => Task::none(),
+        }
+    }
+
     pub(super) fn models_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open => {
+                if self.models.picker {
+                    return iced::widget::operation::focus(SEARCH_INPUT);
+                }
                 self.models.picker = true;
                 self.models.query.clear();
-                if !self.models.loading && (self.models.catalog.is_empty() || self.config.kind == ProviderKind::CliProxyApi) {
-                    return self.load_model_catalog(false);
+                // Fallback target when a button click already cleared input focus; a live
+                // `is_focused` match from `FOCUS_TARGETS` overrides this before dismissal.
+                self.models.return_focus = if self.screen == Screen::Chat || self.hud.on {
+                    Some(super::COMPOSER_ID)
+                } else if self.screen == Screen::Provider
+                    && self.settings_view == settings::View::Models
+                {
+                    Some(MODEL_ID_INPUT)
+                } else if self.screen == Screen::Provider
+                    && matches!(
+                        self.settings_view,
+                        settings::View::ApiKeys | settings::View::CustomEndpoints
+                    )
+                {
+                    Some(settings::PROVIDER_MODEL_INPUT)
+                } else {
+                    None
+                };
+                let probe = Task::batch(FOCUS_TARGETS.into_iter().map(|id| {
+                    iced::widget::operation::is_focused(id)
+                        .map(move |focused| Message::Models(Action::CapturedFocus(id, focused)))
+                }));
+                let capture_then_focus = probe.chain(iced::widget::operation::focus(SEARCH_INPUT));
+                if !self.models.loading
+                    && (self.models.catalog.is_empty() || self.config.kind == ProviderKind::CliProxyApi)
+                {
+                    return Task::batch([self.load_model_catalog(false), capture_then_focus]);
                 }
+                return capture_then_focus;
             }
-            Action::Close => self.models.picker = false,
+            Action::CapturedFocus(id, true) if self.models.picker => {
+                self.models.return_focus = Some(id);
+            }
+            Action::CapturedFocus(_, _) => {}
+            Action::Close => return self.close_model_picker(),
             Action::Query(value) => self.models.query = value,
             Action::Refresh => return self.discover_models(),
             Action::Loaded(generation, source, result) => {
@@ -428,7 +472,7 @@ impl Hermes {
                     self.config.model = id;
                     self.models.load_options(&self.config);
                     self.models.options.provider_group = group;
-                    self.models.picker = false;
+                    let restore = self.close_model_picker();
                     let result = self.persist_provider(false).and_then(|()| {
                         if self.config.kind == ProviderKind::CliProxyApi {
                             self.models.save_options(&self.config)?;
@@ -440,6 +484,7 @@ impl Hermes {
                     } else {
                         self.note("Model selected");
                     }
+                    return restore;
                 }
             }
             Action::CliproxyApi(action) if !self.running && self.config.kind == ProviderKind::CliProxyApi => {
@@ -710,6 +755,7 @@ pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
     ]
     .align_y(Alignment::Center);
     let search = text_input("Search models…", &app.models.query)
+        .id(SEARCH_INPUT)
         .on_input(|value| Message::Models(Action::Query(value)))
         .size(13)
         .padding(9);
@@ -783,6 +829,8 @@ pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
 }
 
 pub(super) const MODEL_ID_INPUT: &str = "settings-model-id";
+const TEMPERATURE_INPUT: &str = "settings-model-temperature";
+const MAX_OUTPUT_INPUT: &str = "settings-model-max-output";
 
 pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
@@ -820,56 +868,42 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
             },
             ..Default::default()
         });
-        // Until the catalog loads, the picker shows the current model and offers a refresh.
-        let options: Vec<ModelOption> = catalog_groups(app)
-            .into_iter()
-            .flat_map(|(group, models)| {
-                models.into_iter().map(move |model| {
-                    let name = if model.name.is_empty() { &model.id } else { &model.name };
-                    let label = match group {
-                        Some(group) => format!("{} · {name}", group_label(&app.config, group)),
-                        None if app.config.kind == ProviderKind::CliProxyApi => {
-                            format!("Default route · {name}")
-                        }
-                        None => name.clone(),
-                    };
-                    ModelOption { id: model.id.clone(), label, group: group.map(str::to_owned) }
-                })
-            })
-            .collect();
-        let picker: Element<'_, Message> = if options.is_empty() {
-            let label = if app.models.loading {
-                "Loading models…".to_owned()
-            } else {
-                format!("{} · Load models", app.models.model_label(&app.config))
-            };
-            button(text(label).size(13))
-                .on_press_maybe(
-                    (!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh)),
-                )
-                .padding([7, 10])
-                .width(control_width)
-                .style(button::secondary)
-                .into()
+        // Open the searchable model picker so large provider catalogs can be filtered.
+        let model_label = if app.models.loading && app.models.catalog.is_empty() {
+            "Loading models…".to_owned()
+        } else if app.config.kind == ProviderKind::CliProxyApi {
+            let route = app.models.options.provider_group.as_deref().map_or(
+                "Default route",
+                |group| group_label(&app.config, group),
+            );
+            format!("{route} · {}", app.models.model_label(&app.config))
         } else {
-            let selected = options
-                .iter()
-                .find(|o| o.id == app.config.model && o.group == app.models.options.provider_group)
-                .cloned()
-                .unwrap_or_else(|| ModelOption {
-                    id: app.config.model.clone(),
-                    label: app.models.model_label(&app.config).to_owned(),
-                    group: app.models.options.provider_group.clone(),
-                });
-            iced::widget::pick_list(options, Some(selected), |o: ModelOption| {
-                Message::Models(Action::Select(o.id, o.group))
-            })
-            .placeholder("Choose a model")
-            .text_size(13)
-            .padding([7, 10])
-            .width(control_width)
-            .into()
+            app.models.model_label(&app.config).to_owned()
         };
+        let picker: Element<'_, Message> = button(
+            row![
+                text(model_label).size(13).width(Fill),
+                ui::icon("chevron-down", 11, p.muted),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .on_press_maybe((!app.running).then_some(Message::Models(Action::Open)))
+        .padding([7, 10])
+        .width(control_width)
+        .style(move |_, status| button::Style {
+            background: Some(iced::Color {
+                a: if status == button::Status::Hovered { 0.07 } else { 0.04 },
+                ..p.foreground
+            }.into()),
+            text_color: p.foreground,
+            border: Border {
+                color: iced::Color { a: 0.1, ..p.foreground },
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        })
+        .into();
         let label = column![
             text("Model ID").size(13),
             text("The exact ID sent to the provider.").size(11).color(p.muted),
@@ -931,6 +965,7 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         }
         if model.supports("temperature") {
             content = content.push(setting_input(
+                TEMPERATURE_INPUT,
                 "Temperature",
                 "Default",
                 &app.models.temperature,
@@ -940,6 +975,7 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         }
         if model.supports("max_tokens") || model.supports("max_completion_tokens") {
             content = content.push(setting_input(
+                MAX_OUTPUT_INPUT,
                 "Maximum output tokens",
                 "Default",
                 &app.models.max_output,
@@ -1119,6 +1155,7 @@ fn model_button<'a>(
         .into()
 }
 fn setting_input<'a>(
+    id: &'static str,
     label: &'static str,
     placeholder: &'static str,
     value: &'a str,
@@ -1126,6 +1163,7 @@ fn setting_input<'a>(
     running: bool,
 ) -> Element<'a, Message> {
     let mut field = text_input(placeholder, value)
+        .id(id)
         .size(12)
         .padding(7)
         .width(150);
@@ -1176,11 +1214,20 @@ fn catalog_groups(app: &Hermes) -> Vec<(Option<&str>, Vec<&Model>)> {
     sections
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ModelOption { id: String, label: String, group: Option<String> }
-impl std::fmt::Display for ModelOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.label) }
-}
+const SEARCH_INPUT: &str = "models-search";
+const FOCUS_TARGETS: [&str; 11] = [
+    super::COMPOSER_ID,
+    "hermes-session-search",
+    MODEL_ID_INPUT,
+    TEMPERATURE_INPUT,
+    MAX_OUTPUT_INPUT,
+    settings::SEARCH_INPUT,
+    settings::PROVIDER_MODEL_INPUT,
+    settings::PROVIDER_API_KEY_INPUT,
+    settings::PROVIDER_ENDPOINT_NAME_INPUT,
+    settings::PROVIDER_BASE_URL_INPUT,
+    "hermes-terminal-surface",
+];
 
 #[cfg(test)]
 mod tests {
