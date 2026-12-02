@@ -16,7 +16,9 @@ mod slash_commands;
 mod ego_commands;
 mod methods;
 mod permissions;
+mod peer_routes;
 pub use permissions::{SessionGrant, SessionOperation};
+pub use peer_routes::{PeerIdentity, SessionRoute};
 use permissions::Principal;
 
 mod auth;
@@ -2242,6 +2244,10 @@ impl Shared {
     ) -> bool {
         config.model.clone_from(&admission.model);
         let id = lock(&session.summary).id.clone();
+        if peer_routes::active_claim(&lock(&session.view), &admission).is_none() {
+            eprintln!("Cannot start stale turn {}", admission.id);
+            return false;
+        }
         let controls = hermes_engine::TurnControls {
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
@@ -2380,24 +2386,22 @@ impl Shared {
         let has_python_capture = python_capture.is_some();
         {
             let mut view = lock(&session.view);
+            let Some(claim) = peer_routes::active_claim(&view, &admission) else {
+                eprintln!("Discarded completion for stale turn {}", admission.id);
+                return false;
+            };
             let mut authority = view.authority.clone();
             view.revision += 1;
-            let current = view.current_admission.clone();
-            if let Some(receipt) = authority
-                .receipts
-                .iter_mut()
-                .find(|r| Some(&r.id) == current.as_ref())
-            {
-                if let Some(channel) = &mut receipt.channel {
-                    channel.first_tool_feedback = None;
-                }
-                receipt.status = "terminal".into();
-                receipt.outcome = Some(status.into());
-                receipt.result = Some(payload.clone());
-                receipt.capture = capture;
-                receipt.committed_ns = committed_ns;
-                receipt.python_delivery = python_capture;
+            let receipt = &mut authority.receipts[claim];
+            if let Some(channel) = &mut receipt.channel {
+                channel.first_tool_feedback = None;
             }
+            receipt.status = "terminal".into();
+            receipt.outcome = Some(status.into());
+            receipt.result = Some(payload.clone());
+            receipt.capture = capture;
+            receipt.committed_ns = committed_ns;
+            receipt.python_delivery = python_capture;
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
             if let Err(error) = authority.persist(&session.writer, Some(&history)) {
                 // A failed commit leaves the on-disk claim uncertain. Fence this

@@ -129,6 +129,9 @@ impl Shared {
         }
         let mut view = lock(&session.view);
         Self::check_generation(&view, generation)?;
+        if view.authority.route.peer.is_some() {
+            return Err(RpcError::new(4001, "stale_route", "Chat corrections require the native route"));
+        }
         let result = json!({"status":"accepted","execution_generation":generation});
         let receipt = if let Some(id) = id {
             if id.is_empty() || id.len() > 256 {
@@ -197,6 +200,9 @@ impl Shared {
                 .iter_mut()
                 .find(|receipt| receipt.id == admission)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if receipt.peer_admission.is_some() {
+                return Err(RpcError::new(4001, "stale_route", "Peer request text is fixed by its admission"));
+            }
             if !matches!(receipt.status.as_str(), "queued" | "parked") || receipt.group.is_some() {
                 return Err(RpcError::fenced(
                     "already_claimed",
