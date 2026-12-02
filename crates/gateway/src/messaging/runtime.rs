@@ -226,7 +226,9 @@ impl Ingress {
             };
             let clarification = matches!(response, Response::Clarify(_));
             if !db(self.store.action(&route, action_id))?.is_some_and(|action| {
-                action.recipient == event.sender.id && clarification == (action.kind == "clarification")
+                action.recipient == event.sender.id
+                    && clarification == (action.kind == "clarification")
+                    && action.expires > now()
             }) || (!clarification && !self.authorize_operator(&state.policy, &event.room, &event.sender)?)
             {
                 return Err(GatewayError::Forbidden);
