@@ -512,6 +512,15 @@ mod storage_tests {
 
     #[test]
     fn rejected_checked_commit_rolls_back_history_and_authority() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static BLOCKED: AtomicBool = AtomicBool::new(false);
+        fn busy(_: i32) -> bool {
+            BLOCKED.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            true
+        }
+
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("sessions/chat");
         let (store, mut history) = Store::open(&dir).unwrap();
@@ -521,7 +530,26 @@ mod storage_tests {
         let original = history.clone();
         history.turns[0] = running("rejected");
         let rejected = json!({"version":1,"generation":2});
-        let error = store.commit_checked(Some(&history), &rejected, || anyhow::bail!("lease expired")).unwrap_err();
+        let mut other = db::open(root.path()).unwrap();
+        let held = db::writing(&mut other).unwrap();
+        BLOCKED.store(false, Ordering::SeqCst);
+        store.saved.lock().unwrap().db.busy_handler(Some(busy)).unwrap();
+        let live = AtomicBool::new(true);
+        let error = std::thread::scope(|scope| {
+            let attempt = scope.spawn(|| store.commit_checked(Some(&history), &rejected, || {
+                anyhow::ensure!(live.load(Ordering::SeqCst), "lease expired");
+                Ok(())
+            }));
+            // SQLite's busy handler confirms the commit has reached the held write lock.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !BLOCKED.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "commit did not reach the held write lock");
+                std::thread::yield_now();
+            }
+            live.store(false, Ordering::SeqCst);
+            held.commit().unwrap();
+            attempt.join().unwrap().unwrap_err()
+        });
         assert!(error.to_string().contains("lease expired"));
         assert_eq!(store.authority(), Some(initial.clone()));
         assert_eq!(read_conversation(&dir).unwrap(), (original.clone(), Some(initial.clone())));
