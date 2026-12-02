@@ -183,7 +183,11 @@ impl Library {
             if filter.project_id.as_ref().is_some_and(|id| ensure_project(catalog, id).is_err()) {
                 return Err(UnknownSearchProject.into());
             }
-            let sessions = self.matching_sessions(catalog, filter)?;
+            let mut sessions = self.matching_sessions(catalog, filter)?;
+            fn recency(session: &SessionRecord) -> &str {
+                session.last_active.as_deref().unwrap_or(&session.created_at).max(&session.created_at)
+            }
+            sessions.sort_by(|a, b| recency(b).cmp(recency(a)).then_with(|| a.id.cmp(&b.id)));
             let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
             let metadata: HashMap<_, _> = sessions.into_iter().map(|session| (session.id.as_str(), session)).collect();
             let page = hermes_engine::history_search::search(self.root(), &ids, query)?;
