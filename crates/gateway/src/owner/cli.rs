@@ -9,6 +9,7 @@ use std::{
     io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Handle shared command-line roles before starting the desktop or gateway.
@@ -38,6 +39,10 @@ pub async fn serve(
     if args.peek().is_some_and(|argument| argument == "host") {
         args.next();
         return serve_host(args, stock_adapters).await;
+    }
+    if args.peek().is_some_and(|argument| matches!(argument.as_str(), "status" | "drain")) {
+        let command = args.next().expect("matched a command");
+        return control(&command, args).await;
     }
     if args.peek().is_some_and(|argument| argument == "run") { args.next(); }
     while let Some(arg) = args.next() {
@@ -69,7 +74,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust loopback gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
+                    "Hermes Rust loopback gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
                 );
                 return Ok(());
             }
@@ -120,14 +125,48 @@ pub async fn serve(
 
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
+    let shutdown = shared.shutdown.clone();
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
         result = service => result,
         _ = ctrl.cancelled() => Ok(()),
+        _ = shutdown.cancelled() => Ok(()),
         result = shutdown_signal() => result,
     };
     gateway.shutdown().await?;
     cause
+}
+
+async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let drain = command == "drain";
+    let mut root = None;
+    let mut grace = crate::drain::DEFAULT_GRACE;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => root = Some(PathBuf::from(args.next().context("--data-dir requires a path")?)),
+            "--grace-seconds" if drain => {
+                let seconds = args.next().context("--grace-seconds requires a duration")?
+                    .parse().context("Invalid grace period")?;
+                grace = Duration::from_secs(seconds);
+                crate::drain::validate_grace(grace)?;
+            }
+            "--help" | "-h" => {
+                let options = if drain { " [--grace-seconds 0-60]" } else { "" };
+                println!("hermes-gateway gateway {command} [--data-dir PATH]{options}");
+                return Ok(());
+            }
+            _ => bail!("Unknown {command} option {arg}. Use --help"),
+        }
+    }
+    let root = match root { Some(root) => root, None => Session::default_dir()? };
+    let owner = discover(&root).await?.context("No gateway owns this profile")?;
+    if drain {
+        owner.drain(grace).await?;
+        println!("Gateway stopped and released the profile");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&owner.readiness().await?)?);
+    }
+    Ok(())
 }
 
 async fn serve_host(

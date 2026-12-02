@@ -30,6 +30,17 @@ Use `owner::discover(home)` and `OwnerConnection::connect` for the native connec
 
 The private owner can mint a one-use native ticket with `OwnerConnection::mint_scoped`. Supply a `SessionGrant` with an actor, existing session IDs and explicit `Discover`, `Read`, `Submit` or `Control` permissions. `rpc.discover` reports the methods granted to that client. `Read` grants a session subscription. A client can submit or control work with those permissions alone, without subscribing to the transcript or events.
 
+### Readiness and orderly restart
+
+```sh
+hermes-gateway gateway status --data-dir /existing/first-home
+hermes-gateway gateway drain --data-dir /existing/first-home --grace-seconds 15
+```
+
+Status reports private readiness and any storage, configuration, disk or messaging conditions that need attention. The profile's `/health` reports `ready`, `draining` or `degraded`. A ready profile returns HTTP 200. Draining and degraded profiles return HTTP 503.
+
+Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
@@ -110,7 +121,7 @@ Conversation content and the gateway's turn records are saved together in the pr
 
 Replay is at most 512 events and 512 KiB per loaded session; admissions and mutation receipts retain the last 256 entries. Those caches reset on process restart. Clients must refetch history after a replay gap/restart and must not blindly resend an old ambiguous tool-producing turn outside the retained admission window. Unfinished saved turns recover as interrupted through the engine. This crate does not claim upstream's durable admission ledger or exactly-once semantics across process death.
 
-At most 64 sessions are loaded and 32 sockets connected. WebSocket frames/messages are capped at 1 MiB and prompts at 256 KiB; a slow client is disconnected when its bounded outgoing queue fills and can reconcile from history/replay. Closing a socket leaves its active turn running, so a short transport failure does not abandon an approval. The approval deadline and explicit interruption still apply. Stop the gateway gracefully to persist shutdown interruption.
+At most 64 sessions are loaded and 32 sockets connected. WebSocket frames/messages are capped at 1 MiB and prompts at 256 KiB. A slow client is disconnected when its bounded outgoing queue fills and can reconcile from history and replay. Closing a socket leaves its active turn running, so a short transport failure does not abandon an approval. The approval deadline and explicit interruption still apply. Drain gives active work time to finish before the gateway persists interruption or recoverable state for work still in progress.
 
 Unsupported: queued/steered/redirected inputs, multimodal attachments, edit/regenerate/rewind/branch/reset mutations, cross-profile routing, legacy server-to-client request RPCs, tool and plugin management, process/control-socket discovery, bot/room transports, billing, voice, screen/browser control, dashboard settings REST and automatic handoff to a Python gateway. Any optional MCP server is external to Rust; it is connected through the engine, not a fallback to Python.
 

@@ -36,9 +36,17 @@ pub(super) async fn receive(
     if !profile_matches(&shared, query.profile.as_deref(), false) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let operation = match shared.admit_operation() {
+        Ok(operation) => operation,
+        Err(error) => return super::auth::error(StatusCode::SERVICE_UNAVAILABLE, &error.message),
+    };
     let mut upload = None;
     loop {
-        let field = match multipart.next_field().await {
+        let field = tokio::select! {
+            _ = shared.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            field = multipart.next_field() => field,
+        };
+        let field = match field {
             Ok(Some(field)) => field,
             Ok(None) => break,
             Err(e) => return e.into_response(),
@@ -47,7 +55,11 @@ pub(super) async fn receive(
             return StatusCode::BAD_REQUEST.into_response();
         }
         let name = safe_filename(field.file_name().unwrap_or("attachment"));
-        let bytes = match field.bytes().await {
+        let bytes = tokio::select! {
+            _ = shared.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            bytes = field.bytes() => bytes,
+        };
+        let bytes = match bytes {
             Ok(b) if b.len() <= MAX_BYTES => b,
             Ok(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(e) => return e.into_response(),
@@ -57,7 +69,11 @@ pub(super) async fn receive(
     let Some((name, bytes)) = upload else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    match tokio::task::spawn_blocking(move || publish(&root, &name, &bytes)).await {
+    let publish = tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        publish(&root, &name, &bytes)
+    });
+    match publish.await {
         Ok(Ok(reply)) => Json(reply).into_response(),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,

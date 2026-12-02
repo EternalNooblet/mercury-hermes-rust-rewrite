@@ -28,7 +28,9 @@ mod terminal;
 mod authority;
 mod scheduler;
 mod catalog;
+mod drain;
 mod host;
+mod readiness;
 mod turn_control;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
@@ -61,7 +63,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -264,18 +266,20 @@ impl RunningGateway {
         self.shared.messaging.set_wake_target(connection,target).await
     }
     pub fn send_messaging_notification(&self, route: &str, request: &str, text: String) -> Result<String> {
+        let _operation = self.shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
         self.shared.messaging.manual_notification(route,request,text)
     }
     /// Publish a committed native reply with its source and audience retained.
     pub fn publish_messaging_result(&self, source: &str, route: &str, request: &str) -> Result<String> {
+        let _operation = self.shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
         self.shared.messaging.attributed_result(source, route, request)
     }
     pub async fn restore_messaging_route(&self, route: String) -> Result<bool> {
         self.shared.messaging.restore_route(route).await
     }
-    /// Stop the gateway and wait for its profile lock to be released.
+    /// Stop the gateway immediately and wait for its profile lock to be released.
     pub async fn shutdown(mut self) -> Result<()> {
-        self.shared.shutdown.cancel();
+        self.shared.stop_now();
         if let Some(task) = self.scheduler_task.take() {
             let _ = task.await;
         }
@@ -297,7 +301,7 @@ impl RunningGateway {
 
 impl Drop for RunningGateway {
     fn drop(&mut self) {
-        self.shared.shutdown.cancel();
+        self.shared.stop_now();
     }
 }
 
@@ -383,6 +387,10 @@ impl Gateway {
             epoch: new_id(),
             instance_id: new_id(),
             shutdown,
+            admission_paused: CancellationToken::new(),
+            drain_deadline: OnceLock::new(),
+            admitted_operations: tokio_util::task::TaskTracker::new(),
+            readiness: readiness::Readiness::new(),
             sessions: Mutex::new(HashMap::new()),
             bot_lifecycle_locks: Mutex::new(HashMap::new()),
             tickets: auth::Tickets::default(),
@@ -393,7 +401,7 @@ impl Gateway {
             creates: Mutex::new(HashMap::new()),
             catalog_edits: Mutex::new(()),
             admissions: StdMutex::new(()),
-            turns: Mutex::new(Vec::new()),
+            turns: StdMutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
             gateway_tasks: tokio_util::task::TaskTracker::new(),
             scheduler: scheduler_store.clone(),
@@ -412,7 +420,7 @@ impl Gateway {
         }.await;
         if let Err(error) = restored {
             // Restoration can already have started workers which own the profile lock.
-            shared.shutdown.cancel();
+            shared.stop_now();
             shared.stop_services().await;
             drop(shared);
             profile_released.cancelled().await;
@@ -424,6 +432,7 @@ impl Gateway {
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
         }
+        readiness::Readiness::start(&shared);
         let router = profile_router(shared.clone());
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
@@ -534,6 +543,10 @@ struct Shared {
     epoch: String,
     instance_id: String,
     shutdown: CancellationToken,
+    admission_paused: CancellationToken,
+    drain_deadline: OnceLock<tokio::time::Instant>,
+    admitted_operations: tokio_util::task::TaskTracker,
+    readiness: readiness::Readiness,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     bot_lifecycle_locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     tickets: auth::Tickets,
@@ -543,9 +556,9 @@ struct Shared {
     messaging: messaging::Host,
     creates: Mutex<HashMap<String, (String, String)>>,
     catalog_edits: Mutex<()>,
-    // Serialize the final admission commit with an idle provider restart.
+    // Serialize final admission with the start of drain and provider restart.
     admissions: StdMutex<()>,
-    turns: Mutex<Vec<JoinHandle<()>>>,
+    turns: StdMutex<Vec<JoinHandle<()>>>,
     connections: AtomicUsize,
     gateway_tasks: tokio_util::task::TaskTracker,
     scheduler: hermes_engine::cron::Store,
@@ -794,6 +807,8 @@ impl Shared {
         self.stop_turns().await;
         self.gateway_tasks.close();
         self.gateway_tasks.wait().await;
+        self.admitted_operations.close();
+        self.admitted_operations.wait().await;
     }
 
     async fn stop_turns(&self) {
@@ -805,7 +820,7 @@ impl Shared {
                 peer.stop.cancel();
             }
         }
-        let tasks = std::mem::take(&mut *self.turns.lock().await);
+        let tasks = std::mem::take(&mut *lock(&self.turns));
         for task in tasks {
             let _ = task.await;
         }
@@ -1120,6 +1135,8 @@ impl Shared {
             && matches!(operation, Some(SessionOperation::Submit | SessionOperation::Control));
         let scoped_peer = scoped_action.then(|| Peer { allow_unattached: true, ..peer.clone() });
         let peer = scoped_peer.as_ref().unwrap_or(peer);
+        let _operation = drain::starts_operation(method, params["action"].as_str())
+            .then(|| self.admit_operation()).transpose()?;
         if method == "shell.exec" {
             return shell_exec::exec(self, params, peer).await;
         }
@@ -1160,7 +1177,7 @@ impl Shared {
                 let request_id = required_string(params, "request_id")?;
                 let claim = {
                     let _admissions = lock(&self.admissions);
-                    if self.shutdown.is_cancelled() { return Err(RpcError::new(4001, "shutdown", "Gateway is shutting down")); }
+                    self.require_admission()?;
                     self.scheduler.claim_gateway_now(id, request_id, chrono::Utc::now()).map_err(RpcError::internal)?
                 };
                 self.scheduler_notify.notify_one();
@@ -1473,6 +1490,7 @@ impl Shared {
                     let connections = self.messaging.stock_connections(adapter).await.map_err(RpcError::internal)?;
                     return Ok(json!({"connections":connections}));
                 }
+                let _operation = self.admit_operation()?;
                 let name = required_string(params, "name")?;
                 let configuration = (adapter.configure)(self.library.root(), params["settings"].clone())
                     .map_err(|_| RpcError::invalid("Invalid messaging adapter settings"))?;
@@ -1920,14 +1938,9 @@ impl Shared {
                 view.revision += 1;
                 drop(view);
                 self.emit(&session,"session.info",self.info(&session));
-                let owner = self.clone();
-                self.gateway_tasks.spawn(async move {
-                    match owner.claim_next(&session) {
-                        Ok(Some(first)) => owner.spawn_worker(session, first).await,
-                        Ok(None) => {},
-                        Err(error) => owner.emit(&session,"error",json!({"message":error.to_string()})),
-                    }
-                });
+                if let Err(error) = self.start_next(session.clone()) {
+                    self.emit(&session,"error",json!({"message":error.to_string()}));
+                }
                 return Ok(result);
             }
             if view.current_admission.as_deref() != Some(admission_id) {
@@ -1973,6 +1986,7 @@ impl Shared {
 
     async fn respond(&self, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
+        let _settlement = self.admitted_operations.token();
         let choice = optional_string(params, "choice")?.unwrap_or("deny");
         if !matches!(choice, "once" | "deny") {
             return Err(RpcError::invalid(
@@ -2042,7 +2056,12 @@ impl Shared {
         }
         let mut identity_failed = false;
         for (id, apply) in identity {
-            if tokio::task::spawn_blocking(apply).await.is_ok_and(|result| result.is_ok()) {
+            let settlement = self.admitted_operations.token();
+            let apply = tokio::task::spawn_blocking(move || {
+                let _settlement = settlement;
+                apply()
+            });
+            if apply.await.is_ok_and(|result| result.is_ok()) {
                 resolved.push(id);
             } else {
                 identity_failed = true;
@@ -2107,7 +2126,7 @@ impl Shared {
         }
         let fingerprint=json!({"operation":operation,"payload":payload,"expected_revision":params["expected_revision"],"expected_generation":params["expected_generation"]}).to_string();
         let _admissions = lock(&self.admissions);
-        if self.shutdown.is_cancelled() { return Err(RpcError::new(4001, "shutdown", "Gateway is shutting down")); }
+        self.require_admission()?;
         // The lock order is shared with info(): summary, settings, config, view.
         let mut summary = lock(&session.summary);
         let mut settings = lock(&session.settings);
@@ -2711,8 +2730,14 @@ async fn health(
     if let Err(status) = boundary(&shared, &headers, remote) {
         return status.into_response();
     }
-    Json(json!({"status":"ok","implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION")}))
-        .into_response()
+    let state = shared.readiness_snapshot().state;
+    let (code, status) = if state == readiness::State::Ready {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, state.as_str())
+    };
+    let accepting_work = state != readiness::State::Draining;
+    (code, Json(json!({"state":state,"status":status,"accepting_work":accepting_work,"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION")}))).into_response()
 }
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {

@@ -459,7 +459,7 @@ impl Shared {
                 "run" => {
                     let id = find()?;
                     let _admissions = lock(&shared.admissions);
-                    ensure!(!shared.shutdown.is_cancelled(), "Gateway is shutting down");
+                    shared.require_admission().map_err(|error| anyhow::Error::msg(error.message))?;
                     store.claim_gateway_now(&id, &new_id(), now)?;
                     Some(id)
                 }

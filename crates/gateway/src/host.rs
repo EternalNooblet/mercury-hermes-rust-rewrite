@@ -324,7 +324,7 @@ async fn run_profile(
         }
     }
     .await;
-    shutdown.cancel();
+    runtime.shared.stop_now();
     registration.unpublish();
     let drained = runtime.shutdown().await;
     serving.and(drained)
