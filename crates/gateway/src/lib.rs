@@ -2333,6 +2333,7 @@ impl Shared {
             } else { &mut *engine };
             let prompt = match &admission.group {
                 Some(member) if member.first => format!("{}\u{2063}{}\u{2063}\n\n(Group chat \"{}\": you are {}. Reply in your own voice; the other members answer after you.)", admission.text, member.display, member.title, member.display),
+                _ if admission.peer_admission.is_some() => hermes_engine::references::inert(&admission.text),
                 _ => admission.text.clone(),
             };
             if !lock(&session.settings).is_telegram_session() {
