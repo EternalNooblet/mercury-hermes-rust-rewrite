@@ -1,7 +1,8 @@
 //! The gateway executable and native clients bundle the stock messaging adapters.
 
 pub use hermes_gateway_core::{
-    GatewayConfig, METHODS, RunningGateway, client, messaging, replay, stock_plugins,
+    GatewayConfig, METHODS, RunningGateway, SessionGrant, SessionOperation, client, messaging,
+    replay, stock_plugins,
 };
 use std::{net::SocketAddr, path::Path};
 
@@ -50,7 +51,8 @@ impl GatewayHost {
 
 pub mod owner {
     pub use hermes_gateway_core::owner::{
-        OwnerConnection, discover, dispatch_role, ensure_configured, ensure_local, profile_id,
+        OwnerConnection, ScopedSessionTicket, discover, dispatch_role, ensure_configured,
+        ensure_local, profile_id,
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
