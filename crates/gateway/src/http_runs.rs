@@ -2,7 +2,7 @@
 use super::*;
 use axum::extract::{
     DefaultBodyLimit, FromRequestParts, Path,
-    rejection::{JsonRejection, QueryRejection},
+    rejection::{JsonRejection, PathRejection, QueryRejection},
 };
 use axum::http::request::Parts;
 
@@ -161,6 +161,10 @@ fn query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, Response> {
         .map(|Query(value)| value)
         .map_err(|_| invalid("Invalid query parameters"))
 }
+fn route_path<T>(path: Result<Path<T>, PathRejection>) -> Result<T, Response> {
+    path.map(|Path(value)| value)
+        .map_err(|_| invalid("Invalid run path"))
+}
 fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
     body.map(|Json(value)| value)
         .map_err(|error| match error.status() {
@@ -183,11 +187,12 @@ fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
 async fn submit(
     RunAccess(access): RunAccess,
     State(shared): State<Arc<Shared>>,
-    Path(session_id): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     q: Result<Query<ProfileQuery>, QueryRejection>,
     input: Result<Json<Submit>, JsonRejection>,
 ) -> Result<Response, Response> {
     check_profile(&shared, query(q)?.profile.as_deref())?;
+    let session_id = route_path(path)?;
     let input = body(input)?;
     if input.submission_id.is_empty() || input.submission_id.len() > 256 {
         return Err(invalid("submission_id must contain 1-256 bytes"));
@@ -219,11 +224,12 @@ async fn submit(
 async fn snapshot(
     RunAccess(access): RunAccess,
     State(shared): State<Arc<Shared>>,
-    Path((session_id, admission_id)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
     q: Result<Query<SnapshotQuery>, QueryRejection>,
 ) -> Result<Response, Response> {
     let q = query(q)?;
     check_profile(&shared, q.profile.as_deref())?;
+    let (session_id, admission_id) = route_path(path)?;
     let response = shared
         .http_run_snapshot(
             &session_id,
@@ -238,11 +244,12 @@ async fn snapshot(
 async fn approval(
     RunAccess(access): RunAccess,
     State(shared): State<Arc<Shared>>,
-    Path((session_id, admission_id, prompt_id)): Path<(String, String, String)>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
     q: Result<Query<ProfileQuery>, QueryRejection>,
     input: Result<Json<Approval>, JsonRejection>,
 ) -> Result<Response, Response> {
     check_profile(&shared, query(q)?.profile.as_deref())?;
+    let (session_id, admission_id, prompt_id) = route_path(path)?;
     let input = body(input)?;
     let response = match input.choice.as_str() {
         "once" => messaging::Response::Approve,
@@ -264,11 +271,12 @@ async fn approval(
 async fn clarification(
     RunAccess(access): RunAccess,
     State(shared): State<Arc<Shared>>,
-    Path((session_id, admission_id, prompt_id)): Path<(String, String, String)>,
+    path: Result<Path<(String, String, String)>, PathRejection>,
     q: Result<Query<ProfileQuery>, QueryRejection>,
     input: Result<Json<Clarification>, JsonRejection>,
 ) -> Result<Response, Response> {
     check_profile(&shared, query(q)?.profile.as_deref())?;
+    let (session_id, admission_id, prompt_id) = route_path(path)?;
     let input = body(input)?;
     let response = messaging::Response::Clarify(input.answer);
     let response = shared

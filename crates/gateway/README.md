@@ -86,7 +86,7 @@ Use the profile's authenticated HTTP base and an existing session ID. A run uses
 | `POST /api/sessions/{session_id}/runs/{admission_id}/approvals/{prompt_id}` | `choice` (`once` or `deny`) and `execution_generation` | Settles the pending tool approval for that run. |
 | `POST /api/sessions/{session_id}/runs/{admission_id}/clarifications/{prompt_id}` | `answer` and `execution_generation` | Answers the pending clarification for that run. |
 
-Follow a run by polling with the returned `latest_seq` as the next `last_sequence` and carrying forward `replay_epoch`. Other turns can leave gaps in the session sequence. If `snapshot_required` is true, replace the local view with the returned receipt and open requests, then resume from the returned cursor. The terminal receipt includes the committed result and survives an owner restart.
+Follow a run by polling with the returned `latest_seq` as the next `last_sequence` and carrying forward `replay_epoch`. Other turns can leave gaps in the session sequence. If `snapshot_required` is true, rebuild the local view from the returned receipt, open requests, and active transcript in `messages`, then resume from the returned cursor. The terminal receipt includes the committed result and survives an owner restart within the native ledger's retention window.
 
 The mounted listener selects the profile. Each request uses the existing full-profile HTTP credentials for that listener. Replaying a submission against the same session preserves its admission ID. A stale approval or clarification returns HTTP 409 and the native error reason. During drain, new work receives HTTP 503 and pending decisions remain available through their original run addresses.
 

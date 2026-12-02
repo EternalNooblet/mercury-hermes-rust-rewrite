@@ -2672,36 +2672,51 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
     let mut messages = Vec::new();
     let receipts: HashMap<usize, &Receipt> = authority.into_iter().flat_map(|a| a.receipts.iter())
         .filter_map(|r| r.turn_index.map(|n| (n,r))).collect();
-    for (turn_index, turn) in history.turns.iter().enumerate() {
-        let receipt = receipts.get(&turn_index);
+    for turn_index in 0..history.turns.len() {
+        let receipt = receipts.get(&turn_index).copied();
         let turn_id = receipt.map(|r| r.id.clone()).unwrap_or_else(||format!("{sid}-turn-{turn_index}"));
-        let first = messages.len();
-        messages.push(json!({"role":"user","text":turn.prompt,"content":turn.prompt,"row_id":messages.len()+1,
-            "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}));
-        for entry in &turn.entries {
-            match entry {
-                Entry::User { text } => messages.push(json!({"role":"user","text":text,"content":text,"row_id":messages.len()+1})),
-                Entry::Assistant{text,calls, .. }=>{
-                    let mut message=json!({"role":"assistant","text":text,"content":text,"row_id":messages.len()+1});
-                    if !calls.is_empty() {message["tool_calls"]=json!(calls.iter().map(|call|json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());}
-                    messages.push(message);
+        let restored_at = authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
+        messages.extend(turn_transcript(history, turn_index, &turn_id, receipt, restored_at, messages.len()));
+    }
+    messages
+}
+
+fn turn_transcript(
+    history: &History, turn_index: usize, turn_id: &str, receipt: Option<&Receipt>, restored_at: Option<i64>, row_offset: usize,
+) -> Vec<Value> {
+    let turn = &history.turns[turn_index];
+    let mut messages = vec![json!({"role":"user","text":turn.prompt,"content":turn.prompt,
+        "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status})];
+    for entry in &turn.entries {
+        let message = match entry {
+            Entry::User { text } => json!({"role":"user","text":text,"content":text}),
+            Entry::Assistant { text, calls, .. } => {
+                let mut message = json!({"role":"assistant","text":text,"content":text});
+                if !calls.is_empty() {
+                    message["tool_calls"] = json!(calls.iter().map(|call|json!({"id":call.id,"type":"function",
+                        "function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());
                 }
-                Entry::Tool{id,name,result,approved, .. }=>messages.push(json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved,"row_id":messages.len()+1})),
+                message
             }
-        }
-        for (ordinal, message) in messages[first..].iter_mut().enumerate() {
-            message["turn_id"] = json!(turn_id);
-            message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
-            message["model"] = json!(turn.model);
-            let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0)
-                .or_else(|| authority.and_then(|authority| authority.restored_times.get(&turn_index).copied()));
-            if let Some(ns) = sent {
-                message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
+            Entry::Tool { id, name, result, approved, .. } => {
+                json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved})
             }
-            message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
-            // A summary stands in for this turn in model requests.
-            message["compacted"] = json!(u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through)));
+        };
+        messages.push(message);
+    }
+    let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0).or(restored_at);
+    // A summary stands in for this turn in model requests.
+    let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
+    for (ordinal, message) in messages.iter_mut().enumerate() {
+        message["row_id"] = json!(row_offset + ordinal + 1);
+        message["turn_id"] = json!(turn_id);
+        message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
+        message["model"] = json!(turn.model);
+        if let Some(ns) = sent {
+            message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
         }
+        message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
+        message["compacted"] = json!(compacted);
     }
     messages
 }

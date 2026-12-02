@@ -1,4 +1,6 @@
-use super::{RpcError, RpcResult, Shared, View, live_tool_approvals, lock, project_event};
+use super::{
+    RpcError, RpcResult, Shared, View, live_tool_approvals, lock, project_event, turn_transcript,
+};
 use serde_json::{Value, json};
 
 impl Shared {
@@ -23,6 +25,7 @@ impl Shared {
             self.replay_from_view(&view, last_sequence, replay_epoch, true, Some(admission_id));
         snapshot["receipt"] =
             receipt.value(&self.profile_id, session_id, self.authority_epoch, true);
+        snapshot["messages"] = json!([]);
         if view.running && view.current_admission.as_deref() == Some(admission_id) {
             let now = chrono::Utc::now().timestamp_millis();
             let approvals =
@@ -33,6 +36,23 @@ impl Shared {
                 .filter(|prompt| prompt.expires_ms > now && !prompt.answer.is_closed())
                 .map(|prompt| &prompt.payload);
             snapshot["open_requests"] = json!(approvals.chain(clarifications).collect::<Vec<_>>());
+            if snapshot["snapshot_required"] == true
+                && let Some(index) = receipt.turn_index
+                && index < view.history.turns.len()
+            {
+                let preceding_rows = view.history.turns[..index]
+                    .iter()
+                    .map(|turn| 1 + turn.entries.len())
+                    .sum();
+                snapshot["messages"] = json!(turn_transcript(
+                    &view.history,
+                    index,
+                    admission_id,
+                    Some(receipt),
+                    None,
+                    preceding_rows
+                ));
+            }
         }
         Ok(snapshot)
     }
