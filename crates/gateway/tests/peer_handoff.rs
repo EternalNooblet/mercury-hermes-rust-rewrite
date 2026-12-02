@@ -6,17 +6,18 @@
 use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
 use hermes_engine::Config;
 use hermes_gateway::{
-    GatewayConfig, GatewayHost,
+    GatewayConfig, GatewayHost, SessionGrant, SessionOperation,
     client::{ClientOptions, GatewayClient},
     owner::OwnerConnection,
 };
 use hermes_library::Library;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     net::SocketAddr,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -32,6 +33,7 @@ use tokio::{
 #[derive(Default)]
 struct ModelState {
     requests: AtomicUsize,
+    captured_prompts: Mutex<Vec<String>>,
     held_started: Notify,
     release_held: Notify,
 }
@@ -59,6 +61,11 @@ impl LocalModel {
                     .and_then(|messages| messages.last())
                     .and_then(|message| message["content"].as_str())
                     .unwrap_or_default();
+                state
+                    .captured_prompts
+                    .lock()
+                    .unwrap()
+                    .push(prompt.to_owned());
                 if prompt.contains("hold-peer-turn") {
                     state.held_started.notify_one();
                     state.release_held.notified().await;
@@ -117,6 +124,14 @@ fn peer(agent: &str, actor: &str) -> Value {
     json!({"agent":agent,"tenant":"fixture-team","actor":actor,"context_id":"same-context"})
 }
 
+fn native_submit_grant(session_id: &str) -> SessionGrant {
+    SessionGrant {
+        actor: "scoped-native-submit".into(),
+        sessions: BTreeSet::from([session_id.to_owned()]),
+        operations: BTreeSet::from([SessionOperation::Submit]),
+    }
+}
+
 async fn handoff(
     native: &GatewayClient,
     session_id: &str,
@@ -124,6 +139,24 @@ async fn handoff(
     request_id: &str,
     identity: Option<Value>,
 ) -> Value {
+    try_handoff(
+        native,
+        session_id,
+        expected_route_generation,
+        request_id,
+        identity,
+    )
+    .await
+    .unwrap()
+}
+
+async fn try_handoff(
+    native: &GatewayClient,
+    session_id: &str,
+    expected_route_generation: u64,
+    request_id: &str,
+    identity: Option<Value>,
+) -> Result<Value, hermes_gateway::client::ClientError> {
     native
         .request(
             "session.handoff",
@@ -135,7 +168,6 @@ async fn handoff(
             }),
         )
         .await
-        .unwrap()
 }
 
 async fn mint_peer(owner: &OwnerConnection, session_id: &str, generation: u64) -> GatewayClient {
@@ -289,6 +321,15 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
         .unwrap();
     assert_eq!(route, json!({"generation":1,"peer":null}));
 
+    let sentinel_dir = TempDir::new().unwrap();
+    let sentinel_content = "PEER_REFERENCE_SENTINEL_MUST_NOT_REACH_MODEL";
+    let sentinel_path = sentinel_dir.path().join("peer-sentinel.txt");
+    std::fs::write(&sentinel_path, sentinel_content).unwrap();
+    let a_text = format!(
+        "A turn; inspect @file:\"{}\" and tell me the result",
+        sentinel_path.display()
+    );
+
     let a = peer("agent-a", "alice");
     let to_a = handoff(&native, &session_id, 1, "handoff-a-1", Some(a.clone())).await;
     assert_eq!(to_a["generation"], 2);
@@ -336,7 +377,7 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
     timeout(Duration::from_secs(5), model.state.held_started.notified())
         .await
         .expect("fixture model did not receive the held peer turn");
-    let busy = handoff(
+    let busy = try_handoff(
         &native,
         &session_id,
         2,
@@ -359,11 +400,28 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
     assert_eq!(held_result["status"], "terminal");
 
     // Retry is the same admission and result; a changed payload conflicts without another effect.
-    let first = peer_submit(&peer_a, &session_id, 2, "shared-request", &a, "A turn")
+    let first = peer_submit(&peer_a, &session_id, 2, "shared-request", &a, &a_text)
         .await
         .unwrap();
     let first_result = wait_for_result(&peer_a, &session_id, 2, "shared-request").await;
-    let duplicate = peer_submit(&peer_a, &session_id, 2, "shared-request", &a, "A turn")
+    let captured = model
+        .state
+        .captured_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    let readable = captured.replace('\u{200b}', "").replace('\u{2060}', "");
+    assert!(
+        readable.contains(&format!("@file:\"{}\"", sentinel_path.display())),
+        "{captured}"
+    );
+    assert!(
+        !captured.contains(sentinel_content),
+        "peer-authored reference inlined the sentinel file"
+    );
+    let duplicate = peer_submit(&peer_a, &session_id, 2, "shared-request", &a, &a_text)
         .await
         .unwrap();
     assert_eq!(duplicate["admission_id"], first["admission_id"]);
@@ -415,7 +473,7 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
 
     // A newly minted A grant cannot resurrect the old generation's request, but a fresh ID can run.
     let current_a = mint_peer(&alpha, &session_id, 4).await;
-    let retired_retry = peer_submit(&current_a, &session_id, 4, "shared-request", &a, "A turn")
+    let retired_retry = peer_submit(&current_a, &session_id, 4, "shared-request", &a, &a_text)
         .await
         .unwrap_err();
     assert_reason(retired_retry, &["stale_route", "admission_conflict"]);
@@ -549,6 +607,85 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
     drop(beta_native);
     assert!(host.stop_profile(&alpha_home).await.unwrap());
     assert!(host.stop_profile(&beta_home).await.unwrap());
+}
+
+#[tokio::test]
+async fn native_scoped_submit_grant_is_bound_to_the_route_generation() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let alpha_home = sandbox.path().join("alpha");
+    std::fs::create_dir_all(&alpha_home).unwrap();
+    let alpha = host.start_profile(model.config(&alpha_home)).await.unwrap();
+    let (native, session_id) = create_session(&alpha, "scoped route grant fixture").await;
+    assert_eq!(
+        native
+            .request("session.route", json!({"session_id":session_id}))
+            .await
+            .unwrap(),
+        json!({"generation":1,"peer":null})
+    );
+
+    let grant = native_submit_grant(&session_id);
+    let route_one = alpha.mint_scoped_at_route(grant.clone(), 1).await.unwrap();
+    let stale_submitter = GatewayClient::new(ClientOptions::default());
+    route_one.connect(&stale_submitter).await.unwrap();
+
+    let a = peer("agent-a", "alice");
+    let b = peer("agent-b", "bob");
+    assert_eq!(
+        handoff(&native, &session_id, 1, "route-a", Some(a.clone())).await["generation"],
+        2
+    );
+    assert_eq!(
+        handoff(&native, &session_id, 2, "route-b", Some(b)).await["generation"],
+        3
+    );
+    assert_eq!(
+        handoff(&native, &session_id, 3, "route-a-again", Some(a)).await["generation"],
+        4
+    );
+    let handed_back = handoff(&native, &session_id, 4, "route-native", None).await;
+    assert_eq!(handed_back["generation"], 5);
+    assert_eq!(handed_back["peer"], Value::Null);
+
+    // The old generic submit grant cannot spoof the current fence in its request payload.
+    let stale = stale_submitter
+        .request(
+            "prompt.submit",
+            json!({"session_id":session_id,"submission_id":"old-grant","expected_route_generation":5,"text":"must be fenced"}),
+        )
+        .await
+        .unwrap_err();
+    assert_reason(stale, &["stale_route"]);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 0);
+
+    // A fresh grant minted against the current native route is still a usable Submit-only grant.
+    let route_five = alpha.mint_scoped_at_route(grant, 5).await.unwrap();
+    let current_submitter = GatewayClient::new(ClientOptions::default());
+    route_five.connect(&current_submitter).await.unwrap();
+    let accepted = current_submitter
+        .request(
+            "prompt.submit",
+            json!({"session_id":session_id,"submission_id":"current-grant","expected_route_generation":5,"text":"authorized route-five submit"}),
+        )
+        .await
+        .unwrap();
+    let settled = wait_for_native_receipt(
+        &current_submitter,
+        &session_id,
+        accepted["admission_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(settled["status"], "terminal");
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+
+    drop(stale_submitter);
+    drop(current_submitter);
+    drop(native);
+    assert!(host.stop_profile(&alpha_home).await.unwrap());
 }
 
 #[tokio::test]
