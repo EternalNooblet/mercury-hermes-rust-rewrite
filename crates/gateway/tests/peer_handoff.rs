@@ -1,0 +1,442 @@
+//! End-to-end peer ownership transfer over the profile owner's native WebSocket.
+//!
+//! These cases use only local profile owners and a deterministic loopback model. They exercise
+//! route generations, attenuated peer tickets, durable admission identity, and result recovery.
+
+use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
+use hermes_engine::Config;
+use hermes_gateway::{
+    GatewayConfig, GatewayHost,
+    client::{ClientOptions, GatewayClient},
+    owner::{self, OwnerConnection},
+};
+use serde_json::{Value, json};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    net::TcpListener,
+    sync::Notify,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+#[derive(Default)]
+struct ModelState {
+    requests: AtomicUsize,
+    held_started: Notify,
+    release_held: Notify,
+}
+
+struct LocalModel {
+    address: SocketAddr,
+    state: Arc<ModelState>,
+    task: JoinHandle<()>,
+}
+
+impl LocalModel {
+    async fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(ModelState::default());
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            async fn complete(
+                State(state): State<Arc<ModelState>>,
+                Json(request): Json<Value>,
+            ) -> impl IntoResponse {
+                let number = state.requests.fetch_add(1, Ordering::Relaxed) + 1;
+                let prompt = request["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .and_then(|message| message["content"].as_str())
+                    .unwrap_or_default();
+                if prompt.contains("hold-peer-turn") {
+                    state.held_started.notify_one();
+                    state.release_held.notified().await;
+                }
+                let body = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":format!("fixture-result-{number}")},"finish_reason":"stop"}]})
+                );
+                ([(header::CONTENT_TYPE, "text/event-stream")], body)
+            }
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(complete))
+                    .with_state(task_state),
+            )
+            .await
+            .unwrap();
+        });
+        Self {
+            address,
+            state,
+            task,
+        }
+    }
+
+    fn config(&self, home: &Path) -> GatewayConfig {
+        GatewayConfig::new(
+            home,
+            Config {
+                base_url: format!("http://{}/v1", self.address),
+                model: "peer-handoff-fixture".into(),
+                api_key: String::new(),
+            },
+        )
+    }
+}
+
+impl Drop for LocalModel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn create_session(owner: &OwnerConnection, title: &str) -> (GatewayClient, String) {
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    let created = client
+        .request("session.create", json!({"title":title,"source":"gui"}))
+        .await
+        .unwrap();
+    (client, created["session_id"].as_str().unwrap().to_owned())
+}
+
+fn peer(agent: &str, actor: &str) -> Value {
+    json!({"agent":agent,"tenant":"fixture-team","actor":actor,"context_id":"same-context"})
+}
+
+async fn handoff(
+    native: &GatewayClient,
+    session_id: &str,
+    expected_route_generation: u64,
+    request_id: &str,
+    identity: Option<Value>,
+) -> Value {
+    native
+        .request(
+            "session.handoff",
+            json!({
+                "session_id":session_id,
+                "expected_route_generation":expected_route_generation,
+                "request_id":request_id,
+                "peer":identity,
+            }),
+        )
+        .await
+        .unwrap()
+}
+
+async fn mint_peer(owner: &OwnerConnection, session_id: &str, generation: u64) -> GatewayClient {
+    let ticket = owner.mint_peer(session_id, generation).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    ticket.connect(&client).await.unwrap();
+    client
+}
+
+async fn peer_submit(
+    client: &GatewayClient,
+    session_id: &str,
+    route_generation: u64,
+    request_id: &str,
+    identity: &Value,
+    text: &str,
+) -> Result<Value, hermes_gateway::client::ClientError> {
+    client
+        .request(
+            "peer.submit",
+            json!({
+                "session_id":session_id,
+                "route_generation":route_generation,
+                "request_id":request_id,
+                "peer":identity,
+                "text":text,
+            }),
+        )
+        .await
+}
+
+async fn peer_result(
+    client: &GatewayClient,
+    session_id: &str,
+    route_generation: u64,
+    request_id: &str,
+) -> Result<Value, hermes_gateway::client::ClientError> {
+    client
+        .request(
+            "peer.result",
+            json!({
+                "session_id":session_id,
+                "route_generation":route_generation,
+                "request_id":request_id,
+            }),
+        )
+        .await
+}
+
+async fn wait_for_result(
+    client: &GatewayClient,
+    session_id: &str,
+    route_generation: u64,
+    request_id: &str,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let receipt = peer_result(client, session_id, route_generation, request_id)
+                .await
+                .unwrap();
+            if receipt["status"] == "terminal" {
+                return receipt;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("peer admission did not settle")
+}
+
+fn assert_reason(error: hermes_gateway::client::ClientError, expected: &[&str]) {
+    let reason = error.reason().unwrap_or_default();
+    assert!(
+        expected.contains(&reason),
+        "expected one of {expected:?}, received {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn peer_route_generations_fence_admissions_and_recover_committed_results() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let alpha_home = sandbox.path().join("alpha");
+    let beta_home = sandbox.path().join("beta");
+    std::fs::create_dir_all(&alpha_home).unwrap();
+    std::fs::create_dir_all(&beta_home).unwrap();
+    let mut alpha = host.start_profile(model.config(&alpha_home)).await.unwrap();
+    let beta = host.start_profile(model.config(&beta_home)).await.unwrap();
+    let (native, session_id) = create_session(&alpha, "peer route fixture").await;
+    let (beta_native, beta_session) = create_session(&beta, "other profile fixture").await;
+
+    let route = native
+        .request("session.route", json!({"session_id":session_id}))
+        .await
+        .unwrap();
+    assert_eq!(route, json!({"generation":1,"peer":null}));
+
+    let a = peer("agent-a", "alice");
+    let to_a = handoff(&native, &session_id, 1, "handoff-a-1", Some(a.clone())).await;
+    assert_eq!(to_a["generation"], 2);
+    assert_eq!(to_a["previous_generation"], 1);
+    assert_eq!(to_a["peer"], a);
+    assert_eq!(to_a["request_id"], "handoff-a-1");
+    assert_eq!(
+        handoff(&native, &session_id, 1, "handoff-a-1", Some(a.clone())).await,
+        to_a
+    );
+
+    // Native work is fenced while this route belongs to a peer.
+    let native_submit = native
+        .request(
+            "prompt.submit",
+            json!({"session_id":session_id,"submission_id":"native-while-peer","text":"must not run"}),
+        )
+        .await;
+    assert!(
+        native_submit.is_err(),
+        "native submit crossed a peer-owned route"
+    );
+
+    let peer_a = mint_peer(&alpha, &session_id, 2).await;
+    // Peer tickets expose only the peer protocol, not native session CRUD or controls.
+    for (method, params) in [
+        ("session.create", json!({"title":"forbidden"})),
+        (
+            "prompt.submit",
+            json!({"session_id":session_id,"text":"forbidden"}),
+        ),
+        ("session.interrupt", json!({"session_id":session_id})),
+    ] {
+        assert!(
+            peer_a.request(method, params).await.is_err(),
+            "peer ticket exposed {method}"
+        );
+    }
+
+    // An active admission owns the route and makes handoff refuse atomically.
+    let held = peer_submit(&peer_a, &session_id, 2, "held", &a, "hold-peer-turn")
+        .await
+        .unwrap();
+    assert!(held["admission_id"].as_str().is_some());
+    timeout(Duration::from_secs(5), model.state.held_started.notified())
+        .await
+        .expect("fixture model did not receive the held peer turn");
+    let busy = handoff(
+        &native,
+        &session_id,
+        2,
+        "handoff-busy",
+        Some(peer("agent-b", "bob")),
+    )
+    .await
+    .unwrap_err();
+    assert_reason(busy, &["session_busy"]);
+    assert_eq!(
+        native
+            .request("session.route", json!({"session_id":session_id}))
+            .await
+            .unwrap(),
+        json!({"generation":2,"peer":a}),
+        "refused handoff changed the route"
+    );
+    model.state.release_held.notify_one();
+    let held_result = wait_for_result(&peer_a, &session_id, 2, "held").await;
+    assert_eq!(held_result["status"], "terminal");
+
+    // Retry is the same admission and result; a changed payload conflicts without another effect.
+    let first = peer_submit(&peer_a, &session_id, 2, "shared-request", &a, "A turn")
+        .await
+        .unwrap();
+    let first_result = wait_for_result(&peer_a, &session_id, 2, "shared-request").await;
+    let duplicate = peer_submit(&peer_a, &session_id, 2, "shared-request", &a, "A turn")
+        .await
+        .unwrap();
+    assert_eq!(duplicate["admission_id"], first["admission_id"]);
+    assert_eq!(duplicate["result"], first_result["result"]);
+    assert_eq!(duplicate["route_generation"], 2);
+    assert_eq!(duplicate["request_id"], "shared-request");
+    assert_eq!(duplicate["peer"], a);
+    let conflict = peer_submit(
+        &peer_a,
+        &session_id,
+        2,
+        "shared-request",
+        &a,
+        "changed A turn",
+    )
+    .await
+    .unwrap_err();
+    assert_reason(conflict, &["admission_conflict"]);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 2);
+
+    let b = peer("agent-b", "bob");
+    let to_b = handoff(&native, &session_id, 2, "handoff-b-1", Some(b.clone())).await;
+    assert_eq!(to_b["generation"], 3);
+    assert_eq!(to_b["previous_generation"], 2);
+    let peer_b = mint_peer(&alpha, &session_id, 3).await;
+
+    // Different peer identities have independent idempotency namespaces, even with the same raw ID.
+    let b_first = peer_submit(&peer_b, &session_id, 3, "shared-request", &b, "B turn")
+        .await
+        .unwrap();
+    let b_result = wait_for_result(&peer_b, &session_id, 3, "shared-request").await;
+    assert_ne!(b_first["admission_id"], first["admission_id"]);
+    assert_ne!(b_result["result"], first_result["result"]);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 3);
+
+    let back_to_a = handoff(&native, &session_id, 3, "handoff-a-2", Some(a.clone())).await;
+    assert_eq!(back_to_a["generation"], 4);
+    assert_eq!(back_to_a["previous_generation"], 3);
+
+    // A live ticket from A's earlier route is revoked by the ABA handoff, for both writes and reads.
+    let old_submit = peer_submit(&peer_a, &session_id, 2, "stale-write", &a, "must not run")
+        .await
+        .unwrap_err();
+    assert_reason(old_submit, &["stale_route"]);
+    let old_read = peer_result(&peer_a, &session_id, 2, "shared-request")
+        .await
+        .unwrap_err();
+    assert_reason(old_read, &["stale_route"]);
+
+    // A newly minted A grant cannot resurrect the old generation's request, but a fresh ID can run.
+    let current_a = mint_peer(&alpha, &session_id, 4).await;
+    let retired_retry = peer_submit(&current_a, &session_id, 4, "shared-request", &a, "A turn")
+        .await
+        .unwrap_err();
+    assert_reason(retired_retry, &["stale_route", "admission_conflict"]);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 3);
+    let fresh_a = peer_submit(
+        &current_a,
+        &session_id,
+        4,
+        "fresh-a-request",
+        &a,
+        "A fresh turn",
+    )
+    .await
+    .unwrap();
+    let fresh_result = wait_for_result(&current_a, &session_id, 4, "fresh-a-request").await;
+    assert_eq!(fresh_result["admission_id"], fresh_a["admission_id"]);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 4);
+
+    // Committed peer results survive owner restart and remain addressable through a new scoped ticket.
+    drop(peer_a);
+    drop(peer_b);
+    drop(current_a);
+    drop(native);
+    assert!(host.stop_profile(&alpha_home).await.unwrap());
+    alpha = host.start_profile(model.config(&alpha_home)).await.unwrap();
+    let restarted_peer = mint_peer(&alpha, &session_id, 4).await;
+    let recovered = peer_result(&restarted_peer, &session_id, 4, "fresh-a-request")
+        .await
+        .unwrap();
+    assert_eq!(recovered["status"], "terminal");
+    assert_eq!(recovered["result"], fresh_result["result"]);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 4);
+
+    // A profile-scoped ticket cannot read or submit another profile's session.
+    let cross_profile = peer_result(&restarted_peer, &beta_session, 1, "shared-request")
+        .await
+        .unwrap_err();
+    assert_reason(
+        cross_profile,
+        &["permission_denied", "not_found", "profile_mismatch"],
+    );
+
+    // Hand the route back to the native owner; the subsequent native admission is generation-fenced.
+    let native_after_restart = GatewayClient::new(ClientOptions::default());
+    alpha.connect(&native_after_restart).await.unwrap();
+    let hand_back = handoff(
+        &native_after_restart,
+        &session_id,
+        4,
+        "handoff-native",
+        None,
+    )
+    .await;
+    assert_eq!(hand_back["generation"], 5);
+    assert_eq!(hand_back["previous_generation"], 4);
+    let missing_fence = native_after_restart
+        .request(
+            "prompt.submit",
+            json!({"session_id":session_id,"submission_id":"native-missing-route","text":"missing fence"}),
+        )
+        .await
+        .unwrap_err();
+    assert_reason(missing_fence, &["invalid_params", "stale_route"]);
+    let native_again = native_after_restart
+        .request(
+            "prompt.submit",
+            json!({"session_id":session_id,"submission_id":"native-after-handoff","expected_route_generation":5,"text":"native again"}),
+        )
+        .await
+        .unwrap();
+    assert!(native_again["admission_id"].as_str().is_some());
+
+    drop(restarted_peer);
+    drop(native_after_restart);
+    drop(beta_native);
+    assert!(host.stop_profile(&alpha_home).await.unwrap());
+    assert!(host.stop_profile(&beta_home).await.unwrap());
+}
