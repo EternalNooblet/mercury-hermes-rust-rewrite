@@ -18,7 +18,7 @@ use hermes_engine::{
     settings::ProfileSettings,
 };
 use hermes_gateway::{
-    client::{ClientMessage, ClientOptions, GatewayClient},
+    client::{ClientError, ClientMessage, ClientOptions, GatewayClient},
     owner,
 };
 use hermes_library::Library;
@@ -27,6 +27,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{
@@ -34,7 +35,10 @@ use tokio::{
     net::TcpListener,
     process::{Child, Command},
     task::JoinHandle,
+    time::timeout,
 };
+
+const FIXTURE_TOKEN: &str = "managed-skills-fixture-token-local-only";
 
 struct Client {
     client: GatewayClient,
@@ -46,20 +50,13 @@ impl Client {
         let client = GatewayClient::new(ClientOptions::default());
         let events = client.subscribe();
         client
-            .connect_native(&gateway.http_url(), gateway.token())
+            .connect_native(&gateway.http_url(), FIXTURE_TOKEN)
             .await
             .unwrap();
         let mut this = Self { client, events };
         let ready = this.event("gateway.ready").await;
         assert_eq!(ready["payload"]["session_authority"], true);
         this
-    }
-
-    async fn call(&self, method: &str, params: Value) -> Value {
-        match self.client.request(method, params).await {
-            Ok(result) => json!({"result":result}),
-            Err(error) => json!({"error":{"data":{"reason":error.reason()}}}),
-        }
     }
 
     async fn ok(&self, method: &str, params: Value) -> Value {
@@ -70,13 +67,17 @@ impl Client {
     }
 
     async fn event(&mut self, name: &str) -> Value {
-        loop {
-            match self.events.recv().await.unwrap() {
-                ClientMessage::Event(event) if event["type"] == name => return event,
-                ClientMessage::Event(_) | ClientMessage::State(_) => {}
-                ClientMessage::ServerRequest { .. } => {}
+        timeout(Duration::from_secs(30), async {
+            loop {
+                if let ClientMessage::Event(event) = self.events.recv().await.unwrap()
+                    && event["type"] == name
+                {
+                    return event;
+                }
             }
-        }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("gateway did not send {name}"))
     }
 }
 
@@ -94,7 +95,7 @@ impl ProcessGateway {
             .env("HERMES_RUST_BASE_URL", &provider.config().base_url)
             .env("HERMES_RUST_MODEL", &provider.config().model)
             .env("HERMES_RUST_API_KEY", &provider.config().api_key)
-            .env("HERMES_RUST_GATEWAY_TOKEN", "managed-skills-fixture-token")
+            .env("HERMES_RUST_GATEWAY_TOKEN", FIXTURE_TOKEN)
             .env_remove("APPIMAGE")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -102,9 +103,10 @@ impl ProcessGateway {
             .spawn()
             .unwrap();
         let mut line = String::new();
-        BufReader::new(process.stdout.take().unwrap())
-            .read_line(&mut line)
+        let mut stdout = BufReader::new(process.stdout.take().unwrap());
+        timeout(Duration::from_secs(30), stdout.read_line(&mut line))
             .await
+            .expect("gateway did not publish its listener")
             .unwrap();
         Self {
             process,
@@ -117,10 +119,6 @@ impl ProcessGateway {
         self.endpoint["http_url"].as_str().unwrap().to_owned()
     }
 
-    fn token(&self) -> &'static str {
-        "managed-skills-fixture-token"
-    }
-
     async fn shutdown(mut self) {
         owner::discover(&self.home)
             .await
@@ -129,7 +127,11 @@ impl ProcessGateway {
             .stop()
             .await
             .unwrap();
-        assert!(self.process.wait().await.unwrap().success());
+        let exit = timeout(Duration::from_secs(30), self.process.wait())
+            .await
+            .expect("gateway did not exit")
+            .unwrap();
+        assert!(exit.success());
     }
 }
 
@@ -385,11 +387,12 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
     let sid = session["session_id"].as_str().unwrap().to_owned();
 
     // A canonical public/native ticket is still not the private owner grant.
-    let forwarded = public.call("skill.review.list", json!({})).await;
-    assert_eq!(
-        forwarded["error"]["data"]["reason"], "permission_denied",
-        "{forwarded}"
-    );
+    let forwarded = public
+        .client
+        .request("skill.review.list", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(forwarded.reason(), Some("permission_denied"));
 
     run_tool_turn(
         &mut public,
@@ -664,9 +667,11 @@ async fn managed_skill_reviews_are_scoped_to_the_owned_bot_profile() {
     )
     .await
     .expect_err("a competing edit must become stale");
-    assert!(
-        stale.to_string().contains("stale_skill_revision"),
-        "{stale}"
+    assert_eq!(
+        stale
+            .downcast_ref::<ClientError>()
+            .and_then(ClientError::reason),
+        Some("stale_skill_revision")
     );
     assert!(
         private_request(home.path(), "skill.review.list", json!({}))
