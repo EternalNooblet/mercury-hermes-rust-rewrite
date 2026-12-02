@@ -114,8 +114,13 @@ fn install_stdio_mcp_that_closes_without_reply(home: &Path) {
     let data = home.join("plugin-data/fixture-mcp");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(package.join("plugin.json"), r#"{"name":"fixture-mcp","version":"1.0.0"}"#).unwrap();
-    let python = if cfg!(windows) { "python" } else { "python3" };
+    std::fs::write(
+        package.join("plugin.json"),
+        r#"{"name":"fixture-mcp","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let python = std::env::var("PYO3_PYTHON")
+        .unwrap_or_else(|_| if cfg!(windows) { "python" } else { "python3" }.into());
     std::fs::write(
         package.join("mcp.json"),
         json!({"mcpServers":{"drop":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/server.py"]}}}).to_string(),
@@ -148,7 +153,7 @@ for line in sys.stdin:
         home.join("plugins/installed.json"),
         json!([{"name":"fixture-mcp","title":"Fixture MCP","version":"1.0.0","description":"",
             "sha":"fixture","enabled":true,"servers":["drop"],"skills":[]}])
-            .to_string(),
+        .to_string(),
     )
     .unwrap();
 }
@@ -612,7 +617,7 @@ async fn unacknowledged_hosted_mcp_effect_stays_unknown_until_operator_resolutio
     let unknown = wait_for_native_receipt_state(
         &native,
         &session,
-        &accepted["admission_id"],
+        accepted["admission_id"].as_str().unwrap(),
         "unknown",
         None,
     )
@@ -626,11 +631,21 @@ async fn unacknowledged_hosted_mcp_effect_stays_unknown_until_operator_resolutio
         .request("session.history", json!({"session_id":session}))
         .await
         .unwrap();
-    assert_eq!(history_after, history_before, "uncertain hosted tool output changed history");
+    assert_eq!(
+        history_after, history_before,
+        "uncertain hosted tool output changed history"
+    );
 
-    let blocked = hosted_handoff(&native, &session, 2, "before-resolution", &peer("agent-b", "bob"), 300)
-        .await
-        .unwrap_err();
+    let blocked = hosted_handoff(
+        &native,
+        &session,
+        2,
+        "before-resolution",
+        &peer("agent-b", "bob"),
+        300,
+    )
+    .await
+    .unwrap_err();
     assert_reason(blocked, &["unknown_execution"]);
     let resolved = native
         .request(
