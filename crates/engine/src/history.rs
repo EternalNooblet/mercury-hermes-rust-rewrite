@@ -732,3 +732,22 @@ mod tests {
         assert_eq!(fs::read(denied.file.path()).unwrap(), b"next");
     }
 }
+
+/// Migrate eligible legacy transcripts through the existing locked open path. Unreadable
+/// or busy legacy files do not hide matches in other conversations.
+pub(crate) fn migrate_search_legacy(root: &Path, ids: &[String]) -> Result<()> {
+    let sessions = root.join("sessions");
+    if !fs::symlink_metadata(&sessions).is_ok_and(|m| m.file_type().is_dir()) { return Ok(()); }
+    for id in ids {
+        let dir = sessions.join(id);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) { continue; }
+        let regular_or_absent = |name: &str| match fs::symlink_metadata(dir.join(name)) {
+            Ok(metadata) => metadata.file_type().is_file(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !fs::symlink_metadata(dir.join(LEGACY)).is_ok_and(|m| m.file_type().is_file())
+            || !regular_or_absent(LEGACY_CHECKPOINT) || !regular_or_absent("session.lock") { continue; }
+        let _ = Store::open(&dir);
+    }
+    Ok(())
+}
