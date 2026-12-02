@@ -1259,7 +1259,7 @@ mod route_notification_tests {
             store.enqueue_route_notification("missing", "notification-run", "output".into()).unwrap(),
             RouteNotificationState::Missing,
         );
-        let deliveries: u64 = crate::lock(&store.0)
+        let deliveries: i64 = crate::lock(&store.0)
             .query_row("SELECT COUNT(*) FROM messaging_deliveries", [], |row| row.get(0)).unwrap();
         assert_eq!(deliveries, 0);
     }
@@ -1288,7 +1288,7 @@ mod route_notification_tests {
             "SELECT intent FROM messaging_deliveries WHERE id='notification-run'", [],
             |row| decode(row, 0),
         ).unwrap();
-        assert_eq!(intent.body, DeliveryBody::Reply(Message::text("original output".into())));
+        assert_eq!(intent.body, DeliveryBody::Reply(Message::text("original output")));
     }
 
     #[test]
