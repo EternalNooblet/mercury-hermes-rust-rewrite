@@ -38,6 +38,12 @@ pub(super) struct CommittedRewind {
     resulting_head: Option<[u8; 32]>,
 }
 
+impl CommittedRewind {
+    pub(super) fn process_epoch(&self) -> Option<u64> {
+        self.authority_epoch.map(|_| self.generation)
+    }
+}
+
 enum RewindTarget<'a> {
     Keep(usize),
     Through(&'a str),
@@ -351,6 +357,7 @@ impl Shared {
                 .persist(&session.writer, Some(&history))
                 .map_err(RpcError::internal)?;
             engine.accept_committed_history(history.clone());
+            engine.set_process_rewind_epoch(generation);
             view.history = history;
             view.authority = authority;
             view.generation = generation;

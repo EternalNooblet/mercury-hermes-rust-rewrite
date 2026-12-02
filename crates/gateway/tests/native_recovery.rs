@@ -411,7 +411,6 @@ async fn native_rewind_preview_fences_reconnects_and_replays_after_restart() {
     process.0.wait().unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn terminal_checkpoints_survive_reopen_and_restore_only_reviewed_workspace_state() {
     let provider = Provider::start().await;

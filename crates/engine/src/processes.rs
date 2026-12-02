@@ -1,6 +1,6 @@
 //! Pipe-backed commands owned by a single gateway session. Only the gateway
 //! grants a session this registry. Dropping it stops pipe jobs and detaches PTY readers.
-use crate::settings::ProfileSettings;
+use crate::{checkpoint, settings::ProfileSettings, tools};
 use anyhow::{Context, Result, bail, ensure};
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 mod controls;
@@ -43,6 +43,8 @@ pub(crate) fn specs() -> [Value; 2] {
             "Run a local Bash command. Foreground commands return their output, exit code and working directory. Background commands return a process session_id for process_manage.",
             json!({"command":{"type":"string"},"background":{"type":"boolean","default":false},
                 "timeout":{"type":"integer","minimum":1,"maximum":MAX_SECONDS},"workdir":{"type":"string"},
+                "checkpoint_paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,
+                    "description":"With workspace checkpoints enabled, select workspace-relative UTF-8 files for a foreground command's rollback."},
                 "pty":{"type":"boolean","default":false},
                 "persist_on_release":{"type":"boolean","default":false,"description":"Keep a background job when its agent turn is abandoned; pipe jobs do not survive gateway exit."}}),
             json!(["command"]),
@@ -68,6 +70,8 @@ pub(crate) struct Launch {
     pty: bool,
     timeout: Option<u64>,
     workdir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_paths: Option<Vec<PathBuf>>,
     #[serde(default, skip_serializing_if = "is_false")]
     persist_on_release: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -129,6 +133,7 @@ impl Request {
                     "Invalid timeout"
                 );
                 ensure!(!a.pty || a.background, "PTY requires background=true");
+                ensure!(a.checkpoint_paths.is_none() || !a.background, "Workspace checkpoints require a foreground command");
                 ensure!(!a.persist_on_release || a.background, "persist_on_release requires a background job");
                 ensure!(!a.notify_on_complete && !a.notify.unwrap_or(false) && a.watch_patterns.as_ref().is_none_or(Vec::is_empty) && a.heartbeat_seconds.is_none() && a.completion_output_chars.is_none(), "Background process notifications are not supported");
                 ensure!(
@@ -442,11 +447,26 @@ impl Job {
 /// Owned by the gateway's engine session, scoped before a model can select a job.
 pub(crate) type Terminals = Option<(crate::herdr::Core, String)>;
 
+pub(crate) struct CheckpointLaunch {
+    cwd: PathBuf,
+    paths: Vec<PathBuf>,
+}
+
+impl CheckpointLaunch {
+    pub(crate) fn approval_arguments(&self, mut args: Value) -> Value {
+        args["workdir"] = json!(self.cwd);
+        args["checkpoint_paths"] = json!(self.paths);
+        args
+    }
+}
+
 pub(crate) struct Registry {
     jobs: VecDeque<Job>,
     controls: ProcessControls,
     directory: PathBuf,
     pty_owner: Option<(crate::herdr::Core, String)>,
+    checkpoint_owner: Option<String>,
+    rewind_epoch: u64,
     restored_polls: VecDeque<(String, OutputTail)>,
     output_limits: OutputLimits,
     cwd: PathBuf,
@@ -491,6 +511,8 @@ impl Registry {
             controls: ProcessControls::default(),
             directory: directory.into(),
             pty_owner: None,
+            checkpoint_owner: None,
+            rewind_epoch: 0,
             restored_polls: VecDeque::new(),
             output_limits: OutputLimits::from(&ProfileSettings::default()),
             cwd: workspace.into(),
@@ -515,25 +537,56 @@ impl Registry {
 
     pub fn controls(&self) -> ProcessControls { self.controls.clone() }
 
+    pub(crate) fn allow_checkpoints(&mut self, session_id: &str) {
+        self.checkpoint_owner = Some(session_id.into());
+    }
+
+    pub(crate) fn set_rewind_epoch(&mut self, epoch: u64) {
+        self.rewind_epoch = epoch;
+    }
+
+    fn launch_directory(&self, launch: &Launch) -> Result<PathBuf> {
+        let cwd = launch.workdir.as_deref().unwrap_or(&self.cwd)
+            .canonicalize().context("Invalid working directory")?;
+        ensure!(cwd.is_dir(), "Working directory is not a directory");
+        Ok(cwd)
+    }
+
+    pub(crate) fn prepare_checkpoint(&self, request: &mut Request, context: &tools::Context) -> Result<Option<CheckpointLaunch>> {
+        let Request::Launch(launch) = request else { return Ok(None) };
+        let Some(paths) = &launch.checkpoint_paths else { return Ok(None) };
+        ensure!(self.checkpoint_owner.is_some(), "Workspace checkpoints require an owned native conversation");
+        let store = context.terminal_checkpoint_store()?;
+        let cwd = self.launch_directory(launch)?;
+        ensure!(cwd.starts_with(context.workspace_root()), "Checkpointed terminal commands must start inside the workspace");
+        let paths = store.validate_terminal_paths(context.workspace_root(), paths)?;
+        launch.checkpoint_paths = Some(paths.clone());
+        Ok(Some(CheckpointLaunch { cwd, paths }))
+    }
+
     pub fn configure_output(&mut self, profile: &ProfileSettings) {
         self.output_limits = OutputLimits::from(profile);
     }
 
-    pub async fn invoke(&mut self, request: Request, turn: usize, call: &str) -> Result<Value> {
+    pub async fn invoke(
+        &mut self, request: Request, turn: usize, call: &str,
+        checkpoint: Option<(CheckpointLaunch, &tools::Context)>,
+    ) -> Result<Value> {
         match request {
-            Request::Launch(a) => self.launch(a, turn, call).await,
+            Request::Launch(a) => self.launch(a, turn, call, checkpoint).await,
             Request::Manage(a) => self.manage(a).await,
         }
     }
 
-    async fn launch(&mut self, a: Launch, turn: usize, call: &str) -> Result<Value> {
-        let cwd = a
-            .workdir
-            .as_deref()
-            .unwrap_or(&self.cwd)
-            .canonicalize()
-            .context("Invalid working directory")?;
-        ensure!(cwd.is_dir(), "Working directory is not a directory");
+    async fn launch(
+        &mut self, a: Launch, turn: usize, call: &str,
+        checkpoint: Option<(CheckpointLaunch, &tools::Context)>,
+    ) -> Result<Value> {
+        let cwd = self.launch_directory(&a)?;
+        ensure!(a.checkpoint_paths.is_some() == checkpoint.is_some(), "A checkpointed launch needs workspace approval");
+        if let Some((plan, _)) = &checkpoint {
+            ensure!(cwd == plan.cwd, "Working directory changed after approval");
+        }
         if a.background && self.jobs.len() >= MAX_JOBS {
             let i = self
                 .jobs
@@ -548,7 +601,11 @@ impl Registry {
                 .pty_owner
                 .as_ref()
                 .context("Interactive terminal service unavailable")?;
-            let key = format!("{turn}:{call}");
+            let key = if self.rewind_epoch == 0 {
+                format!("{turn}:{call}")
+            } else {
+                format!("rewind:{}:{turn}:{call}", self.rewind_epoch)
+            };
             let args = vec![
                 shell.to_string_lossy().into_owned(),
                 "--noprofile".into(),
@@ -595,13 +652,30 @@ impl Registry {
             }
         });
         wrap_process_group(&mut command);
-        let (receipt, fresh) = Receipt::claim(&self.directory, turn, call, &a)?;
+        let (receipt, fresh) = Receipt::claim(&self.directory, self.rewind_epoch, turn, call, &a)?;
         if !fresh {
             if let Some(job) = self.jobs.iter_mut().find(|j| j.id == receipt.id) {
                 return Ok(job.result(false));
             }
             return Ok(receipt.read()?.unwrap_or_else(|| receipt.unknown()));
         }
+        let checkpoint = if let Some((plan, context)) = checkpoint {
+            let captured = (|| -> Result<(&checkpoint::Store, checkpoint::TerminalToken)> {
+                let store = context.terminal_checkpoint_store()?;
+                let owner = self.checkpoint_owner.as_deref().context("Checkpoint owner is unavailable")?;
+                let token = store.begin_terminal(context.workspace_root(), owner, turn, call, &plan.paths)?;
+                Ok((store, token))
+            })();
+            match captured {
+                Ok(checkpoint) => Some(checkpoint),
+                Err(error) => {
+                    receipt.save(&json!({"session_id":receipt.id,"status":"failed","error":format!("{error:#}")}))?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let mut job = match Job::spawn(command, &receipt, a.background, turn, a.persist_on_release) {
             Ok(job) => job,
             Err(error) => {
@@ -636,6 +710,21 @@ impl Registry {
             }
         }
         result["cwd"] = json!(if a.workdir.is_some() { &cwd } else { &self.cwd });
+        if let Some((store, token)) = checkpoint {
+            let id = token.id.clone();
+            match store.finish_terminal(token) {
+                Ok(Some(saved)) => {
+                    result["checkpoint_id"] = json!(saved.id);
+                    result["checkpoint_ready"] = json!(saved.state == "ready");
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    result["checkpoint_id"] = json!(id);
+                    result["checkpoint_ready"] = json!(false);
+                    result["checkpoint_error"] = json!(format!("{error:#}"));
+                }
+            }
+        }
         receipt.save(&result)?;
         Ok(result)
     }
@@ -990,7 +1079,7 @@ mod tests {
         let id = CALL
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .to_string();
-        r.invoke(Request::parse(name, args)?, 0, &id).await
+        r.invoke(Request::parse(name, args)?, 0, &id, None).await
     }
 
     #[test]
@@ -1006,9 +1095,9 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let mut registry = Registry::new(workspace.path(), workspace.path());
         let launch = || Request::parse("terminal", json!({"command":"read -r forever","background":true}));
-        let earlier = registry.invoke(launch()?, 1, "earlier").await?["session_id"].as_str().unwrap().to_owned();
-        let abandoned = registry.invoke(launch()?, 2, "abandoned").await?["session_id"].as_str().unwrap().to_owned();
-        let persistent = registry.invoke(Request::parse("terminal", json!({"command":"read -r forever","background":true,"persist_on_release":true}))?, 2, "persistent").await?["session_id"].as_str().unwrap().to_owned();
+        let earlier = registry.invoke(launch()?, 1, "earlier", None).await?["session_id"].as_str().unwrap().to_owned();
+        let abandoned = registry.invoke(launch()?, 2, "abandoned", None).await?["session_id"].as_str().unwrap().to_owned();
+        let persistent = registry.invoke(Request::parse("terminal", json!({"command":"read -r forever","background":true,"persist_on_release":true}))?, 2, "persistent", None).await?["session_id"].as_str().unwrap().to_owned();
         let controls = registry.controls();
         drop(controls.clone()); // Releasing a viewer/control handle is not agent release.
         assert_eq!(controls.release_turn(2).await?, 1);
@@ -1223,7 +1312,7 @@ mod tests {
         let args = json!({"command":"printf once >> effect; printf job-output","background":true});
         let mut owner = Registry::new(dir.path(), dir.path());
         let started = owner
-            .invoke(Request::parse("terminal", args.clone())?, 3, "call-A")
+            .invoke(Request::parse("terminal", args.clone())?, 3, "call-A", None)
             .await?;
         let id = started["session_id"].as_str().unwrap();
         let done = call(
@@ -1236,7 +1325,7 @@ mod tests {
         drop(owner);
         let mut restarted = Registry::new(dir.path(), dir.path());
         let replay = restarted
-            .invoke(Request::parse("terminal", args.clone())?, 3, "call-A")
+            .invoke(Request::parse("terminal", args.clone())?, 3, "call-A", None)
             .await?;
         assert_eq!(replay["session_id"], id);
         assert_eq!(replay["output"], "job-output");
@@ -1245,14 +1334,14 @@ mod tests {
             "terminal",
             json!({"command":"echo other","background":true}),
         )?;
-        assert!(restarted.invoke(conflict, 3, "call-A").await.is_err());
+        assert!(restarted.invoke(conflict, 3, "call-A", None).await.is_err());
         std::fs::remove_file(
             dir.path()
                 .join("process-results")
                 .join(format!("{id}.json")),
         )?;
         let unknown = restarted
-            .invoke(Request::parse("terminal", args)?, 3, "call-A")
+            .invoke(Request::parse("terminal", args)?, 3, "call-A", None)
             .await?;
         assert_eq!(unknown["status"], "unknown");
         assert_eq!(std::fs::read(dir.path().join("effect"))?, b"once");
