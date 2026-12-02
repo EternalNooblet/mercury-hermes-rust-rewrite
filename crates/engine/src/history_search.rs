@@ -149,10 +149,15 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
             |r| {
                 let id: String = r.get(0)?;
                 let role: String = r.get(3)?;
+                let index = |column| -> rusqlite::Result<usize> {
+                    let value: i64 = r.get(column)?;
+                    usize::try_from(value)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+                };
                 Ok(Match {
                     session_id: id.strip_prefix("sessions/").unwrap_or(&id).to_owned(),
-                    turn_index: r.get(1)?,
-                    message_index: r.get(2)?,
+                    turn_index: index(1)?,
+                    message_index: index(2)?,
                     role: match role.as_str() {
                         "user" => Role::User,
                         "assistant" => Role::Assistant,
@@ -190,9 +195,9 @@ pub fn rebuild(root: &Path, session_ids: &[String]) -> Result<usize> {
           INSERT INTO search_fts(search_fts, rowid, body) VALUES ('delete', old.id, old.body);
         END;",
     )?;
-    let count: usize = tx.query_row("SELECT count(*) FROM search_messages WHERE conversation IN (SELECT value FROM json_each(?1))", [allowed], |r| r.get(0))?;
+    let count: i64 = tx.query_row("SELECT count(*) FROM search_messages WHERE conversation IN (SELECT value FROM json_each(?1))", [allowed], |r| r.get(0))?;
     tx.commit()?;
-    Ok(count)
+    Ok(usize::try_from(count)?)
 }
 
 #[cfg(test)]
