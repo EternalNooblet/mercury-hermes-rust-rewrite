@@ -720,6 +720,11 @@ enum ApprovalAction {
     Identity { peer: String, apply: Box<dyn FnOnce() -> Result<()> + Send> },
 }
 
+enum EventScope {
+    ActiveAdmission,
+    Session,
+}
+
 fn live_tool_approvals(approvals: &BTreeMap<String, Approval>) -> impl Iterator<Item = (&String, &Approval)> {
     approvals.iter().filter(|(_, approval)| approval.tool_is_live())
 }
@@ -1004,6 +1009,18 @@ impl Shared {
     }
 
     fn emit_locked(&self, session: &LiveSession, id: &str, view: &mut View, kind: &str, payload: Value) {
+        self.emit_scoped_locked(session, id, view, kind, payload, EventScope::ActiveAdmission);
+    }
+
+    fn emit_scoped_locked(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        view: &mut View,
+        kind: &str,
+        payload: Value,
+        scope: EventScope,
+    ) {
         // Every way a native request ends is announced here; a remote prompt for it must end too.
         let ended: Vec<String> = match kind {
             "approval.settled" | "clarify.settled" => payload["request_id"].as_str().map(str::to_owned).into_iter().collect(),
@@ -1015,7 +1032,9 @@ impl Shared {
         view.sequence += 1;
         let mut params = json!({"type":kind,"session_id":id,"payload":payload,
             "seq":view.sequence,"replay_epoch":self.epoch,"authority_epoch":self.authority_epoch,"execution_generation":view.generation});
-        if let Some(admission) = &view.current_admission {
+        if matches!(scope, EventScope::ActiveAdmission)
+            && let Some(admission) = &view.current_admission
+        {
             params["admission_id"] = json!(admission);
         }
         let size = params.to_string().len();
@@ -1980,7 +1999,8 @@ impl Shared {
             return Err(RpcError::invalid("prompt_id is required"));
         }
         let all = params["all"].as_bool() == Some(true);
-        let mut resolved = Vec::new();
+        let session_id = lock(&session.summary).id.clone();
+        let mut resolved = 0;
         let mut identity = Vec::new();
         {
             let mut view = lock(&session.view);
@@ -2013,8 +2033,8 @@ impl Shared {
                 live_tool_approvals(&view.approvals).take(1).map(|(id, _)| id.clone()).collect()
             };
             for id in ids {
-                if Self::answer_approval(&mut view, &id, choice == "once") {
-                    resolved.push(id);
+                if self.answer_tool_approval(&session, &session_id, &mut view, &id, choice == "once") {
+                    resolved += 1;
                     continue;
                 }
                 let can_review = view.approvals.get(&id).is_some_and(|approval| {
@@ -2030,7 +2050,12 @@ impl Shared {
                     if choice == "once" {
                         identity.push((id, apply));
                     } else {
-                        resolved.push(id);
+                        resolved += 1;
+                        self.emit_scoped_locked(
+                            &session, &session_id, &mut view, "approval.settled",
+                            json!({"prompt_id":id,"request_id":id,"status":"resolved"}),
+                            EventScope::Session,
+                        );
                     }
                 }
             }
@@ -2042,35 +2067,33 @@ impl Shared {
                 let _settlement = settlement;
                 apply()
             });
-            if apply.await.is_ok_and(|result| result.is_ok()) {
-                resolved.push(id);
+            let status = if apply.await.is_ok_and(|result| result.is_ok()) {
+                resolved += 1;
+                "resolved"
             } else {
                 identity_failed = true;
-                self.emit(&session, "approval.settled",
-                    json!({"prompt_id":id,"request_id":id,"status":"failed"}));
-            }
+                "failed"
+            };
+            self.emit_scoped_locked(
+                &session, &session_id, &mut lock(&session.view), "approval.settled",
+                json!({"prompt_id":id,"request_id":id,"status":status}),
+                EventScope::Session,
+            );
         }
         if identity_failed {
             return Err(RpcError::new(4001, "ego_identity_stale", "The Identity draft could not be saved. Review it again."));
         }
-        if peer.canonical && resolved.is_empty() {
+        if peer.canonical && resolved == 0 {
             return Err(RpcError::new(
                 4001,
                 "prompt_stale",
                 "Approval is no longer waiting; resume to refresh",
             ));
         }
-        for id in &resolved {
-            self.emit(
-                &session,
-                "approval.settled",
-                json!({"prompt_id":id,"request_id":id,"status":"resolved"}),
-            );
-        }
         if peer.canonical {
             Ok(json!({"status":"resolved"}))
         } else {
-            Ok(json!({"resolved":resolved.len()}))
+            Ok(json!({"resolved":resolved}))
         }
     }
 
@@ -2438,14 +2461,14 @@ impl Shared {
                     return;
                 }
                 let request = new_id();
+                let id = lock(&session.summary).id.clone();
                 let mut view = lock(&session.view);
                 let payload = json!({"kind":"clarification","request_id":request,"execution_generation":view.generation,
                     "question":question,"choices":choices});
                 view.clarifications.insert(request, Clarification {
                     payload:payload.clone(), expires_ms:chrono::Utc::now().timestamp_millis() + 300_000, answer,
                 });
-                drop(view);
-                self.emit(session, "clarify.request", payload);
+                self.emit_locked(session, &id, &mut view, "clarify.request", payload);
             }
             Event::Correction { text } => {
                 self.emit(session,"message.correction",json!({"text":text,"turn_id":stream.id,"segment":stream.segment}));
@@ -2516,21 +2539,24 @@ impl Shared {
                 if !key.is_empty() {
                     command = command.replace(&key, "[redacted]");
                 }
-                let generation = lock(&session.view).generation;
-                let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":generation,
-                    "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
-                    "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
-                lock(&session.view).approvals.insert(
-                    id.clone(),
-                    Approval {
-                        payload: payload.clone(),
-                        action: ApprovalAction::Tool(answer),
-                        tool,
-                        expires_ms,
-                        timeout: timeout.clone(),
-                    },
-                );
-                self.emit(session, "approval.request", payload);
+                let session_id = lock(&session.summary).id.clone();
+                {
+                    let mut view = lock(&session.view);
+                    let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":view.generation,
+                        "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
+                        "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
+                    view.approvals.insert(
+                        id.clone(),
+                        Approval {
+                            payload: payload.clone(),
+                            action: ApprovalAction::Tool(answer),
+                            tool,
+                            expires_ms,
+                            timeout: timeout.clone(),
+                        },
+                    );
+                    self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
+                }
                 let shared = self.clone();
                 let session = session.clone();
                 let cancel = cancel.clone();
@@ -2540,11 +2566,13 @@ impl Shared {
                         _=cancel.cancelled()=>return,
                         _=tokio::time::sleep(Duration::from_secs(300))=>{},
                     }
-                    let approval = lock(&session.view).approvals.remove(&id);
-                    if let Some(approval) = approval {
+                    let mut view = lock(&session.view);
+                    if let Some(approval) = view.approvals.remove(&id) {
                         approval.decline();
-                        shared.emit(
+                        shared.emit_locked(
                             &session,
+                            &session_id,
+                            &mut view,
                             "approval.settled",
                             json!({"prompt_id":id,"request_id":id,"status":"expired"}),
                         );

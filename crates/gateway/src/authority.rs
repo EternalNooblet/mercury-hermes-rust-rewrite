@@ -325,6 +325,15 @@ impl Shared {
     }
 
     pub(super) async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        self.submit_chat(params, Some(peer)).await
+    }
+
+    pub(super) async fn submit_http(self: &Arc<Self>, params: &Value) -> RpcResult {
+        required_string(params, "submission_id")?;
+        self.submit_chat(params, None).await
+    }
+
+    async fn submit_chat(self: &Arc<Self>, params: &Value, peer: Option<&Peer>) -> RpcResult {
         reject_options(
             params,
             &[
@@ -341,7 +350,10 @@ impl Shared {
             ],
         )?;
         let text = required_string(params, "text")?.trim().to_owned();
-        let session = self.attached(params,peer).await?;
+        let session = match peer {
+            Some(peer) => self.attached(params, peer).await?,
+            None => self.resolve(params).await?,
+        };
         let mut attachments = Vec::new();
         {
             let view = lock(&session.view);
@@ -378,12 +390,15 @@ impl Shared {
             ));
         }
         let queue = params["queued"].as_bool().unwrap_or(false);
-        if queue && !peer.canonical {
+        let canonical = peer.is_none_or(|peer| peer.canonical);
+        if queue && !canonical {
             return Err(RpcError::unsupported(
                 "Queueing requires the native gateway protocol",
             ));
         }
-        if peer.grant().is_none_or(|grant| grant.operations.contains(&SessionOperation::Read)) {
+        if let Some(peer) = peer
+            && peer.grant().is_none_or(|grant| grant.operations.contains(&SessionOperation::Read))
+        {
             lock(&session.peers).insert(peer.id.clone(), peer.clone());
         }
         let fence = if let Some(instance) = params.get("expected_instance_id") {
@@ -394,7 +409,7 @@ impl Shared {
             })
         } else { None };
         let receipt = self.admit(session, text, attachments, input, queue, AdmissionOrigin::Chat, fence).await?;
-        if peer.canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
+        if canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
     }
 
     pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool) -> RpcResult {

@@ -60,7 +60,8 @@ impl Shared {
             .map_err(RpcError::internal)?;
         let id = new_id();
         let timeout = CancellationToken::new();
-        let payload = {
+        let session_id = lock(&session.summary).id.clone();
+        {
             let mut view = lock(&session.view);
             if view.running || !view.approvals.is_empty() {
                 return Err(RpcError::new(
@@ -97,9 +98,10 @@ impl Shared {
                     },
                 },
             );
-            payload
-        };
-        self.emit(&session, "approval.request", payload);
+            self.emit_scoped_locked(
+                &session, &session_id, &mut view, "approval.request", payload, EventScope::Session,
+            );
+        }
         let shared = self.clone();
         let disconnect = peer.stop.clone();
         self.gateway_tasks.spawn(async move {
@@ -109,11 +111,15 @@ impl Shared {
                 _ = shared.shutdown.cancelled() => {},
                 _ = tokio::time::sleep(Duration::from_secs(300)) => {},
             }
-            if lock(&session.view).approvals.remove(&id).is_some() {
-                shared.emit(
+            let mut view = lock(&session.view);
+            if view.approvals.remove(&id).is_some() {
+                shared.emit_scoped_locked(
                     &session,
+                    &session_id,
+                    &mut view,
                     "approval.settled",
                     json!({"prompt_id":id,"request_id":id,"status":"expired"}),
+                    EventScope::Session,
                 );
             }
         });
