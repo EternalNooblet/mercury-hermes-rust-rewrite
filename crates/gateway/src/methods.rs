@@ -721,6 +721,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_advertised_method_answers_in_its_published_shape() {
+        use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("Design");
         fs::create_dir(&folder).unwrap();
@@ -761,9 +763,46 @@ mod tests {
         assert_eq!(call("session.archive", of()).await.unwrap()["archived"], true);
         assert_eq!(call("session.delete", of()).await.unwrap()["deleted"], session);
 
+        let store = Store::new(shared.library.root());
+        let propose = |name: &str| {
+            store
+                .propose(vec![Operation {
+                    name: name.into(),
+                    action: SkillAction::Create,
+                    expected_revision: None,
+                    files: vec![FileEdit::Put {
+                        path: "SKILL.md".into(),
+                        content: format!(
+                            "---\nname: {name}\ndescription: Method fixture\n---\nReview this procedure.\n"
+                        ),
+                    }],
+                }])
+                .unwrap()
+        };
+        let review = propose("method-fixture");
+        assert_eq!(
+            call("skill.review.list", json!({})).await.unwrap()["reviews"][0]["id"],
+            review.id
+        );
+        assert_eq!(
+            call("skill.review.get", json!({"proposal_id":review.id})).await.unwrap()["revision"],
+            review.revision
+        );
+        let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
+        assert_eq!(call("skill.review.approve", decision).await.unwrap()["status"], "approved");
+        let protection = json!({"name":"method-fixture","expected_revision":1,"protected":true});
+        assert_eq!(call("skill.protect", protection).await.unwrap()["protected"], true);
+        let review = propose("rejection-fixture");
+        let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
+        assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
+
         let unanswered = ["llm.oneshot", "command.resolve"];
+        let exercised_with_arguments = [
+            "profiles.create", "projects.create", "projects.update", "projects.get",
+            "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
+        ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
-            && !["profiles.create", "projects.create", "projects.update", "projects.get"].contains(name))
+            && !exercised_with_arguments.contains(name))
         {
             call(method, json!({})).await.unwrap_or_else(|error| panic!("{method}: {}", error.message));
         }
