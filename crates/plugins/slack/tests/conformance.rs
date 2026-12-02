@@ -947,6 +947,38 @@ async fn membership_is_rechecked_after_ack_before_native_claim() {
 }
 
 #[tokio::test]
+async fn a_long_thread_gives_the_root_and_the_replies_just_before_the_mention() {
+    let (_root, model, fixture, gateway) = setup().await;
+    let mut settings = fixture.settings(FIRST, true);
+    settings["thread_history"] = json!(true);
+    let thread = "1730000000.000050";
+    {
+        let mut slack = fixture.service.lock().unwrap();
+        slack.history = vec![json!({"ts":thread,"user":"UPEER","text":"Thread topic"})];
+        // More than one page of replies, so the newest ones sit behind a cursor.
+        for reply in 1..=250 {
+            slack.history.push(json!({"ts":format!("1730000000.{:06}", 50 + reply),"thread_ts":thread,
+                "user":"UPEER","text":format!("Reply {reply:03}")}));
+        }
+    }
+    let mut peer = receiver(&fixture, &gateway, settings).await;
+    let mut mention = event(FIRST, "thread-long", "EvLong", "CPUBLIC", 400, "<@UBOT1> catch me up");
+    mention["payload"]["event"]["thread_ts"] = json!(thread);
+    peer.ack(mention).await;
+    until(|| !fixture.calls("chat.postMessage").is_empty()).await;
+    let request = model.requests()[0].to_string();
+    assert!(request.contains("Thread topic"), "the thread root stays in context");
+    for reply in 240..=250 {
+        assert!(request.contains(&format!("Reply {reply:03}")), "reply {reply} precedes the mention");
+    }
+    for reply in [1, 11, 200, 239] {
+        assert!(!request.contains(&format!("Reply {reply:03}")), "reply {reply} is outside the window");
+    }
+    assert!(fixture.calls("conversations.replies").iter().any(|call| call.body["cursor"].is_string()));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn thread_history_is_attributed_and_uses_a_durable_delta_after_restart() {
     let (root, model, fixture, gateway) = setup().await;
     let mut settings = fixture.settings(FIRST, true);

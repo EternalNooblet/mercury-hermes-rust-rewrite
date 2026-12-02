@@ -13,10 +13,14 @@ use hermes_gateway_core::messaging::{
     storage,
 };
 use serde_json::{Value, json};
-use std::{cmp::Ordering, future::Future};
+use std::{cell::Cell, cmp::Ordering, future::Future};
 use tokio_util::sync::CancellationToken;
 
 const HISTORY_LIMIT: u8 = 12;
+/// Slack returns a thread earliest first, so reaching the replies just before a mention means
+/// paging through the ones ahead of them; this bounds how far.
+const REPLY_PAGE: u64 = 200;
+const MAX_REPLY_PAGES: usize = 10;
 
 pub(crate) fn observe_view(connection: &Connection, event: &Value, field: &str) {
     let Some(actor) = string(event, "user", b"UW") else {
@@ -103,7 +107,7 @@ where
             intake::conversation(connection, ingress, room, Some(actor), cancel).await?;
             let mut request = json!({
                 "channel":source.room.chat,"team_id":connection.id.team,"ts":thread,
-                "latest":source.message_id,"inclusive":false,"limit":HISTORY_LIMIT,
+                "latest":source.message_id,"inclusive":false,"limit":REPLY_PAGE,
             });
             if let Some(previous) = previous.as_deref() {
                 if !timestamp(previous) || compare(previous, &source.message_id) != Ordering::Less {
@@ -118,10 +122,7 @@ where
                 }
                 request["oldest"] = json!(previous);
             }
-            let response = connection
-                .api
-                .scoped(ingress, "conversations.replies", request, cancel)
-                .await;
+            let response = replies(connection, ingress, request, cancel).await;
             let (messages, root, advance) = match response {
                 Ok(response) => {
                     let (messages, root) = bounded_history(
@@ -156,6 +157,32 @@ where
     Ok(())
 }
 
+async fn replies(
+    connection: &Connection,
+    ingress: &Ingress,
+    mut request: Value,
+    cancel: &CancellationToken,
+) -> Result<Value, Failure> {
+    let mut messages = Vec::new();
+    for _ in 0..MAX_REPLY_PAGES {
+        let response = connection
+            .api
+            .scoped(ingress, "conversations.replies", request.clone(), cancel)
+            .await?;
+        // A malformed page is returned as is, so the caller rejects it as it always has.
+        let Some(page) = response["messages"].as_array() else {
+            return Ok(response);
+        };
+        messages.extend(page.iter().cloned());
+        match response.pointer("/response_metadata/next_cursor").and_then(Value::as_str) {
+            Some(next) if !next.is_empty() => request["cursor"] = json!(next),
+            _ => break,
+        }
+    }
+    Ok(json!({"messages":messages}))
+}
+
+/// The thread root (it frames the conversation) and then the replies nearest `before`, in order.
 fn bounded_history(
     response: &Value,
     thread: &str,
@@ -166,9 +193,9 @@ fn bounded_history(
     let messages = response["messages"]
         .as_array()
         .ok_or(GatewayError::Invalid)?;
-    let mut budget = MAX_SCROLLBACK_BYTES;
-    let mut out = Vec::new();
     let mut root = Vec::new();
+    let mut opener = None;
+    let mut replies = Vec::new();
     for message in messages {
         let Some(time) = ts(message, "ts") else {
             continue;
@@ -181,30 +208,44 @@ fn bounded_history(
         if time != thread && ts(message, "thread_ts") != Some(thread) {
             return Err(GatewayError::Forbidden);
         }
-        if include_media && time == thread {
-            root.extend(attached_files(message));
+        if time == thread {
+            if include_media {
+                root.extend(attached_files(message));
+            }
+            opener = Some(message);
+        } else {
+            replies.push(message);
         }
+    }
+    let budget = Cell::new(MAX_SCROLLBACK_BYTES);
+    let take = |message: &Value| {
+        let time = ts(message, "ts")?;
         let author = message["user"]
             .as_str()
             .filter(|actor| id(actor, b"UW"))
-            .or_else(|| message["bot_id"].as_str().filter(|actor| id(actor, b"B")));
-        let (Some(author), Some(text)) = (author, message["text"].as_str()) else {
-            continue;
-        };
-        let limit = budget.min(MAX_SCROLLBACK_MESSAGE_BYTES).min(text.len());
+            .or_else(|| message["bot_id"].as_str().filter(|actor| id(actor, b"B")))?;
+        let text = message["text"].as_str()?;
+        let limit = budget.get().min(MAX_SCROLLBACK_MESSAGE_BYTES).min(text.len());
         let text = &text[..text.floor_char_boundary(limit)];
         if text.is_empty() || text.contains('\0') {
-            continue;
+            return None;
         }
-        budget -= text.len();
-        out.push(ChannelHistoryMessage {
+        budget.set(budget.get() - text.len());
+        Some(ChannelHistoryMessage {
             message_id: time.into(),
             author_id: author.into(),
             text: text.into(),
-        });
-        if out.len() == usize::from(HISTORY_LIMIT) || budget == 0 {
+        })
+    };
+    let opener = opener.and_then(take);
+    let room = usize::from(HISTORY_LIMIT) - usize::from(opener.is_some());
+    let mut recent = Vec::new();
+    for message in replies.into_iter().rev() {
+        if recent.len() == room || budget.get() == 0 {
             break;
         }
+        recent.extend(take(message));
     }
-    Ok((out, root))
+    recent.reverse();
+    Ok((opener.into_iter().chain(recent).collect(), root))
 }
