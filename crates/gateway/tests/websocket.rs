@@ -2312,8 +2312,8 @@ async fn queued_submission_retry_keeps_original_identity_after_edits_and_restart
 
     client
         .ok(
-            "session.interrupt",
-            json!({"session_id":sid,"execution_generation":head["execution_generation"]}),
+            "prompt.cancel",
+            json!({"session_id":sid,"admission_id":head["admission_id"]}),
         )
         .await;
     assert_eq!(
