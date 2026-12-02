@@ -111,6 +111,11 @@ pub struct RestorePlan {
     pub preview: String,
     fingerprint: String,
 }
+impl RestorePlan {
+    pub fn confirmation(&self) -> &str {
+        &self.fingerprint
+    }
+}
 impl Store {
     pub fn open(profile_root: &Path, max_snapshots: usize) -> Result<Self> {
         ensure!(
@@ -586,14 +591,27 @@ fn read_current(directory: &Dir, path: &Path) -> Result<Option<String>> {
         String::from_utf8(bytes).context("Current file is not UTF-8 text")?,
     ))
 }
-fn identity(directory: &Dir) -> Result<Option<(u64, u64)>> {
+pub(crate) fn identity(directory: &Dir) -> Result<Option<(u64, u64)>> {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt;
         let metadata = directory.metadata(".")?;
         Ok(Some((metadata.dev(), metadata.ino())))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The borrowed directory handle remains open throughout the call.
+        unsafe { GetFileInformationByHandle(HANDLE(directory.as_raw_handle()), &mut info)?; }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok(Some((u64::from(info.dwVolumeSerialNumber), index)))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = directory;
         Ok(None)
@@ -695,6 +713,21 @@ mod tests {
         fs::write(workspace.join("note.txt"), "before").unwrap();
         let store = Store::open(directory.path(), 1).unwrap();
         (directory, workspace, store)
+    }
+
+    #[test]
+    fn a_replacement_workspace_cannot_use_the_previous_checkpoint() {
+        let (directory, workspace, store) = fixture();
+        let token = store.capture(&workspace, Path::new("note.txt"), Some("before"), Some("after")).unwrap();
+        fs::write(workspace.join("note.txt"), "after").unwrap();
+        token.mark_applied();
+        store.commit(&token).unwrap();
+        let id = token.id.clone();
+        drop(token);
+        fs::rename(&workspace, directory.path().join("previous-workspace")).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join("note.txt"), "after").unwrap();
+        assert!(store.prepare_restore(&id).is_err());
     }
 
     #[test]

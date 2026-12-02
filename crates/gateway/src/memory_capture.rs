@@ -341,8 +341,7 @@ impl Shared {
                     if admission.python_delivery == Some(python_memory::PythonDelivery::Pending) {
                         admission.python_delivery = Some(python_memory::PythonDelivery::Ineligible);
                     }
-                    admission.text.clear();
-                    admission.attachments.clear();
+                    admission.redact_rewound_payload().map_err(RpcError::internal)?;
                     admission.outcome = Some("rewound".into());
                     admission.result = Some(json!({"status":"rewound"}));
                 }

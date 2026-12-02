@@ -141,27 +141,8 @@ impl Context {
     }
 }
 
-#[cfg(windows)]
 fn same_directory(a: &Dir, b: &Dir) -> Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
-    };
-    fn identity(dir: &Dir) -> Result<(u32, u32, u32)> {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // The borrowed handle remains valid for the duration of the call.
-        unsafe { GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info)?; }
-        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
-    }
-    Ok(identity(a)? == identity(b)?)
-}
-
-#[cfg(unix)]
-fn same_directory(a: &Dir, b: &Dir) -> Result<bool> {
-    use cap_std::fs::MetadataExt;
-    let (a, b) = (a.metadata(".")?, b.metadata(".")?);
-    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    Ok(crate::checkpoint::identity(a)? == crate::checkpoint::identity(b)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

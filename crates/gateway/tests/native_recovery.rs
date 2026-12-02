@@ -384,6 +384,19 @@ async fn native_rewind_preview_fences_reconnects_and_replays_after_restart() {
         .unwrap();
     assert_eq!(repeated["admission_id"], second["admission_id"]);
     assert_eq!(
+        restarted
+            .request(
+                "prompt.submit",
+                json!({
+                    "session_id":session_id,"submission_id":"rewind-drop","text":"Different input"
+                })
+            )
+            .await
+            .unwrap_err()
+            .reason(),
+        Some("admission_conflict")
+    );
+    assert_eq!(
         provider.requests().len(),
         calls_before_retry,
         "rewound submission retry does not execute again"

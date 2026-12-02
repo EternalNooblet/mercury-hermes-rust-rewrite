@@ -310,7 +310,10 @@ impl Drop for Job {
 }
 
 impl Job {
-    fn spawn(mut command: CommandWrap, receipt: &Receipt, background: bool, turn: usize, persist_on_release: bool) -> Result<Self> {
+    fn spawn(
+        mut command: CommandWrap, receipt: &Receipt, background: bool, turn: usize,
+        persist_on_release: bool, checkpoint: Option<Arc<checkpoint::TerminalToken>>,
+    ) -> Result<Self> {
         let id = receipt.id.clone();
         let mut child = command
             .spawn()
@@ -326,6 +329,9 @@ impl Job {
         let signal = stop.clone();
         let receipt = receipt.clone();
         tokio::spawn(async move {
+            // Closing the tool future may still leave the process group terminating.
+            // Keep its checkpoint lease with the worker until that outcome is observed.
+            let _checkpoint = checkpoint;
             let stdout = drain(stdout, reader_log.clone(), false);
             let stderr = drain(stderr, reader_log.clone(), true);
             let drains = async { tokio::try_join!(stdout, stderr) };
@@ -449,6 +455,7 @@ pub(crate) type Terminals = Option<(crate::herdr::Core, String)>;
 
 pub(crate) struct CheckpointLaunch {
     cwd: PathBuf,
+    cwd_identity: (u64, u64),
     paths: Vec<PathBuf>,
 }
 
@@ -458,6 +465,11 @@ impl CheckpointLaunch {
         args["checkpoint_paths"] = json!(self.paths);
         args
     }
+}
+
+fn checkpoint_directory_identity(path: &Path) -> Result<(u64, u64)> {
+    let directory = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())?;
+    checkpoint::identity(&directory)?.context("The terminal working directory has no stable identity")
 }
 
 pub(crate) struct Registry {
@@ -561,7 +573,8 @@ impl Registry {
         ensure!(cwd.starts_with(context.workspace_root()), "Checkpointed terminal commands must start inside the workspace");
         let paths = store.validate_terminal_paths(context.workspace_root(), paths)?;
         launch.checkpoint_paths = Some(paths.clone());
-        Ok(Some(CheckpointLaunch { cwd, paths }))
+        let cwd_identity = checkpoint_directory_identity(&cwd)?;
+        Ok(Some(CheckpointLaunch { cwd, cwd_identity, paths }))
     }
 
     pub fn configure_output(&mut self, profile: &ProfileSettings) {
@@ -585,7 +598,10 @@ impl Registry {
         let cwd = self.launch_directory(&a)?;
         ensure!(a.checkpoint_paths.is_some() == checkpoint.is_some(), "A checkpointed launch needs workspace approval");
         if let Some((plan, _)) = &checkpoint {
-            ensure!(cwd == plan.cwd, "Working directory changed after approval");
+            ensure!(
+                cwd == plan.cwd && checkpoint_directory_identity(&cwd)? == plan.cwd_identity,
+                "Working directory changed after approval"
+            );
         }
         if a.background && self.jobs.len() >= MAX_JOBS {
             let i = self
@@ -667,7 +683,7 @@ impl Registry {
                 Ok((store, token))
             })();
             match captured {
-                Ok(checkpoint) => Some(checkpoint),
+                Ok((store, token)) => Some((store, Arc::new(token))),
                 Err(error) => {
                     receipt.save(&json!({"session_id":receipt.id,"status":"failed","error":format!("{error:#}")}))?;
                     return Err(error);
@@ -676,7 +692,8 @@ impl Registry {
         } else {
             None
         };
-        let mut job = match Job::spawn(command, &receipt, a.background, turn, a.persist_on_release) {
+        let lease = checkpoint.as_ref().map(|(_, lease)| lease.clone());
+        let mut job = match Job::spawn(command, &receipt, a.background, turn, a.persist_on_release, lease) {
             Ok(job) => job,
             Err(error) => {
                 receipt.save(&json!({"session_id":receipt.id,"status":"failed","error":format!("{error:#}")}))?;
@@ -701,30 +718,36 @@ impl Registry {
         if !finished {
             result["timed_out"] = json!(true);
         }
-        if finished && let Some(file) = state {
-            if let Some((cwd_after, env)) = load_state(file)? {
-                self.env = env;
-                if a.workdir.is_none() {
-                    self.cwd = cwd_after;
+        if let Some((store, token)) = checkpoint {
+            result["checkpoint_id"] = json!(token.id);
+            result["checkpoint_ready"] = json!(false);
+            if finished && result["exit_code"].is_number() && result["error"].is_null() {
+                match store.finish_terminal(&token) {
+                    Ok(Some(saved)) => result["checkpoint_ready"] = json!(saved.state == "ready"),
+                    Ok(None) => {
+                        if let Some(object) = result.as_object_mut() {
+                            object.remove("checkpoint_id");
+                            object.remove("checkpoint_ready");
+                        }
+                    }
+                    Err(error) => result["checkpoint_error"] = json!(format!("{error:#}")),
                 }
+            }
+        }
+        if finished && let Some(file) = state {
+            match load_state(file) {
+                Ok(Some((cwd_after, env))) => {
+                    self.env = env;
+                    if a.workdir.is_none() {
+                        self.cwd = cwd_after;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) if a.checkpoint_paths.is_some() => result["shell_state_error"] = json!(format!("{error:#}")),
+                Err(error) => return Err(error),
             }
         }
         result["cwd"] = json!(if a.workdir.is_some() { &cwd } else { &self.cwd });
-        if let Some((store, token)) = checkpoint {
-            let id = token.id.clone();
-            match store.finish_terminal(token) {
-                Ok(Some(saved)) => {
-                    result["checkpoint_id"] = json!(saved.id);
-                    result["checkpoint_ready"] = json!(saved.state == "ready");
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    result["checkpoint_id"] = json!(id);
-                    result["checkpoint_ready"] = json!(false);
-                    result["checkpoint_error"] = json!(format!("{error:#}"));
-                }
-            }
-        }
         receipt.save(&result)?;
         Ok(result)
     }
@@ -1345,6 +1368,18 @@ mod tests {
             .await?;
         assert_eq!(unknown["status"], "unknown");
         assert_eq!(std::fs::read(dir.path().join("effect"))?, b"once");
+
+        restarted.set_rewind_epoch(4);
+        let next = json!({"command":"printf next >> effect"});
+        let applied = restarted.invoke(Request::parse("terminal", next.clone())?, 3, "call-A", None).await?;
+        assert_eq!(applied["exit_code"], 0, "{applied}");
+        assert_ne!(applied["session_id"], id);
+
+        let mut reopened = Registry::new(dir.path(), dir.path());
+        reopened.set_rewind_epoch(4);
+        let retry = reopened.invoke(Request::parse("terminal", next)?, 3, "call-A", None).await?;
+        assert_eq!(retry["session_id"], applied["session_id"]);
+        assert_eq!(std::fs::read(dir.path().join("effect"))?, b"oncenext");
         Ok(())
     }
 }
