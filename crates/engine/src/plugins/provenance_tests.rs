@@ -1,0 +1,214 @@
+//! Hermetic tests for plugin source provenance, dependency approval, and revocation.
+//! All repositories are local temporary Git repositories and all URLs are inert example.test
+//! identities. No provider or network is contacted.
+
+use super::*;
+use serde_json::{Value, json};
+use std::{fs, path::{Path, PathBuf}, process::Command};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git").args(args).current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0").output().expect("git is installed");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn local_repository(base: &Path, package: &str, body: &str) -> (PathBuf, String, String) {
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join(package)).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Mercury fixture"]);
+    git(&repo, &["config", "user.email", "fixture@example.test"]);
+    fs::write(repo.join(package).join("plugin.yaml"), "name: tiny\nversion: 1.0.0\n").unwrap();
+    fs::write(repo.join(package).join("__init__.py"), body).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "fixture A"]);
+    let a = git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join(package).join("__init__.py"), "def register(ctx):\n    pass\n# commit B\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "fixture B"]);
+    let b = git(&repo, &["rev-parse", "HEAD"]);
+    (repo, a, b)
+}
+
+fn entry(commit: &str, subdir: &str) -> CatalogEntry {
+    CatalogEntry {
+        name: "tiny".into(),
+        title: "Tiny fixture".into(),
+        repo: "https://example.test/owner/repo".into(),
+        sha: commit.into(),
+        subdir: subdir.into(),
+    }
+}
+
+fn policy(root: &Path, value: &Value) {
+    fs::create_dir_all(root.join("plugins")).unwrap();
+    fs::write(root.join("plugins/policy.json"), serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+fn repo_approval(source: &PluginSource, requirements: &[&str]) -> Value {
+    json!({
+        "dependency_approvals": [{
+            "name": "tiny",
+            "source": {"repository": source.repository, "commit": source.commit, "subdir": source.subdir},
+            "requirements": requirements,
+        }],
+        "revocations": []
+    })
+}
+
+fn checkout(repo: &Path, commit: &str, base: &Path) -> (PathBuf, PathBuf) {
+    let staging = base.join("checkout");
+    fs::create_dir_all(&staging).unwrap();
+    checkout_pinned(&staging, repo.to_str().unwrap(), commit).unwrap();
+    (staging.clone(), staging)
+}
+
+#[test]
+fn local_git_checkout_uses_the_exact_pin_and_records_that_source() {
+    let fixture = tempfile::tempdir().unwrap();
+    let (repo, a, b) = local_repository(fixture.path(), "plugin", "def register(ctx):\n    pass\n# commit A\n");
+    assert_ne!(a, b);
+    let (root, source) = checkout(&repo, &a, &fixture.path().join("pin"));
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), a);
+    assert_eq!(fs::read_to_string(source.join("plugin/__init__.py")).unwrap(), "def register(ctx):\n    pass\n# commit A\n");
+
+    let profile = fixture.path().join("profile");
+    fs::create_dir_all(profile.join("plugins")).unwrap();
+    let installed = install_checkout(&profile, &entry(&a, "plugin"), &source.join("plugin"), |_, _| {
+        panic!("a dependency-free fixture must not invoke dependency installation")
+    }).unwrap();
+    assert_eq!(installed.sha, a);
+    assert_eq!(installed.provenance.as_ref().unwrap().source, PluginSource::from_catalog(&entry(&a, "plugin")));
+    assert_eq!(provenance_status(&profile, &installed).state, ProvenanceState::Trusted);
+
+    // The repository's later commit and a same-name local edit cannot change the installed tree.
+    fs::write(source.join("plugin/__init__.py"), "diverged\n").unwrap();
+    assert_eq!(fs::read_to_string(profile.join("plugins/tiny/__init__.py")).unwrap(), "def register(ctx):\n    pass\n# commit A\n");
+}
+
+#[test]
+fn unapproved_dependency_update_is_refused_before_installer_and_keeps_old_runtime_files() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("profile");
+    fs::create_dir_all(root.join("plugins")).unwrap();
+    let old_source = fixture.path().join("old");
+    fs::create_dir_all(&old_source).unwrap();
+    fs::write(old_source.join("plugin.yaml"), "name: tiny\nversion: 1.0.0\n").unwrap();
+    fs::write(old_source.join("__init__.py"), "OLD_MARKER = 'old'\n").unwrap();
+    let old_entry = entry(&"1".repeat(40), "");
+    let old = install_checkout(&root, &old_entry, &old_source, |_, _| panic!("no requirements")).unwrap();
+    let before_index = fs::read(root.join("plugins/installed.json")).unwrap();
+    let before_tree = fs::read(root.join("plugins/tiny/__init__.py")).unwrap();
+
+    let update = fixture.path().join("update");
+    fs::create_dir_all(&update).unwrap();
+    fs::write(update.join("plugin.yaml"), "name: tiny\nversion: 2.0.0\npython_dependencies: [tiny==1.0]\n").unwrap();
+    fs::write(update.join("__init__.py"), "NEW_MARKER = 'new'\n").unwrap();
+    let mut installer_called = false;
+    let result = install_checkout(&root, &entry(&"2".repeat(40), ""), &update, |_, _| {
+        installer_called = true;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!installer_called, "refusal must precede package staging/install action");
+    assert_eq!(fs::read(root.join("plugins/installed.json")).unwrap(), before_index);
+    assert_eq!(fs::read(root.join("plugins/tiny/__init__.py")).unwrap(), before_tree);
+    assert_eq!(installed(&root).unwrap(), vec![old]);
+    assert_eq!(fs::read_dir(root.join("plugin-data/tiny")).map(|items| items.count()).unwrap_or(0), 0,
+        "rejection leaves no package generation behind");
+}
+
+#[test]
+fn dependency_policy_is_rechecked_after_staging_before_update_publication() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("profile");
+    fs::create_dir_all(root.join("plugins")).unwrap();
+    let source = fixture.path().join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("plugin.yaml"), "name: tiny\npython_dependencies: [tiny==1.0]\n").unwrap();
+    fs::write(source.join("__init__.py"), "VALUE = 'candidate'\n").unwrap();
+    let catalog = entry(&"3".repeat(40), "");
+    let identity = PluginSource::from_catalog(&catalog);
+    policy(&root, &repo_approval(&identity, &["tiny==1.0"]));
+
+    let (staged_tx, staged_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let root_thread = root.clone();
+    let source_thread = source.clone();
+    let result = std::thread::spawn(move || install_checkout(&root_thread, &catalog, &source_thread, |stage, _| {
+        fs::write(stage.join("fixture.marker"), "staged")?;
+        staged_tx.send(()).unwrap();
+        resume_rx.recv().unwrap();
+        Ok(())
+    }));
+    staged_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    policy(&root, &json!({"dependency_approvals": [], "revocations": []}));
+    resume_tx.send(()).unwrap();
+    assert!(result.join().unwrap().is_err(), "the staged approval must be checked again at publication");
+    assert!(installed(&root).unwrap().is_empty());
+    assert!(!root.join("plugins/tiny").exists());
+    assert_eq!(fs::read_dir(root.join("plugin-data/tiny")).map(|items| items.count()).unwrap_or(0), 0);
+}
+
+#[test]
+fn missing_evidence_and_changed_files_are_review_states_and_plugin_revocation_wins() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let mut legacy = Installed { name: "tiny".into(), enabled: true, ..Default::default() };
+    save(root, std::slice::from_ref(&legacy)).unwrap();
+    assert_eq!(provenance_status(root, &legacy).state, ProvenanceState::NeedsReview);
+    policy(root, &json!({"dependency_approvals": [], "revocations": [{"kind":"plugin", "name":"tiny"}]}));
+    assert_eq!(provenance_status(root, &legacy).state, ProvenanceState::Revoked);
+    assert!(set_enabled(root, "tiny", true).is_err(), "a revoked legacy record cannot be enabled");
+
+    policy(root, &json!({"dependency_approvals": [], "revocations": []}));
+    fs::create_dir_all(root.join("plugins/tiny")).unwrap();
+    fs::write(root.join("plugins/tiny/plugin.yaml"), "name: tiny\n").unwrap();
+    legacy.provenance = Some(PluginProvenance {
+        source: PluginSource { repository: "https://example.test/owner/repo".into(), commit: "4".repeat(40), subdir: "".into() },
+        version: String::new(), checkout_sha256: "0".repeat(64), python_requirements: vec![], python_packages_sha256: None,
+    });
+    save(root, std::slice::from_ref(&legacy)).unwrap();
+    assert_eq!(provenance_status(root, &legacy).state, ProvenanceState::Drift);
+    assert!(set_enabled(root, "tiny", true).is_err());
+}
+
+#[tokio::test]
+async fn revocation_blocks_resident_python_handle_and_does_not_restart_registration() {
+    if python_host().is_none() {
+        eprintln!("skipping embedded Python provenance test: build hermes-python-host first");
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("profile");
+    fs::create_dir_all(root.join("plugins")).unwrap();
+    let package = fixture.path().join("plugin-source");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("plugin.yaml"), "name: tiny\nversion: 1.0.0\n").unwrap();
+    fs::write(package.join("__init__.py"), r#"
+import os
+from pathlib import Path
+def register(ctx):
+    marker = Path(os.environ["PLUGIN_DATA"]) / "registration-count"
+    count = int(marker.read_text()) if marker.exists() else 0
+    marker.write_text(str(count + 1))
+    ctx.register_command("hello", lambda raw: "hello")
+"#).unwrap();
+    let marker = root.join("plugin-data/tiny/registration-count");
+    let record = install_checkout(&root, &entry(&"5".repeat(40), ""), &package, |_, _| panic!("no requirements")).unwrap();
+    assert_eq!(record.provenance.as_ref().unwrap().python_requirements, Vec::<String>::new());
+    let runtime = PluginRuntime::new(root.clone(), None);
+    let statuses = runtime.inventory().await;
+    let handle = statuses.iter().find(|status| status.id == "tiny").unwrap().handle.clone().unwrap();
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "1");
+    assert_eq!(handle.request("hermes/command", json!({"name":"hello", "arguments":""})).await.unwrap(), "hello");
+
+    policy(&root, &json!({"dependency_approvals": [], "revocations": [{"kind":"plugin", "name":"tiny"}]}));
+    assert!(handle.request("hermes/command", json!({"name":"hello", "arguments":""})).await.is_err());
+    assert!(set_enabled(&root, "tiny", true).is_err());
+    let after = runtime.inventory().await;
+    assert!(after.iter().find(|status| status.id == "tiny").unwrap().handle.is_none());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "1", "revocation cannot trigger another worker startup");
+    runtime.close().await.unwrap();
+}
