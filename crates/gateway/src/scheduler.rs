@@ -11,16 +11,14 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
         let (done_tx, mut done_rx) = mpsc::unbounded_channel();
         let mut active = HashSet::new();
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let mut loop_checked_through = i64::MIN;
         loop {
             // A schedule can be due sooner than the next poll (one every few seconds): wake for it.
             let now = chrono::Utc::now();
             let cron_due = store.next_due_after(now).ok().flatten();
-            let loop_due = loop_deadlines(&shared).unwrap_or_default().into_iter()
-                .filter_map(|(_, at)| chrono::DateTime::from_timestamp_millis(at?))
-                .filter(|at| *at > now)
-                .min();
+            let loop_due = next_loop_deadline(loop_deadlines(&shared).unwrap_or_default(), loop_checked_through);
             let soonest = cron_due.into_iter().chain(loop_due).min()
-                .and_then(|at| (at - now).to_std().ok()).filter(|wait| *wait < Duration::from_secs(15));
+                .map(|at| (at - now).to_std().unwrap_or_default()).filter(|wait| *wait < Duration::from_secs(15));
             let due = async { match soonest { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } };
             let claims = tokio::select! {
                 _ = shared.shutdown.cancelled() => break,
@@ -30,7 +28,10 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
                 _ = shared.scheduler_notify.notified() => Vec::new(),
                 _ = async { tokio::select! { _ = interval.tick() => {}, _ = due => {} } } => claim_due(&shared, &store),
             };
-            if let Err(error) = service_session_loops(&shared).await {
+            // Keep the scan's cutoff. A wakeup that comes due between this scan and the next
+            // timer calculation is still eligible for an immediate wake.
+            loop_checked_through = chrono::Utc::now().timestamp_millis();
+            if let Err(error) = service_session_loops(&shared, loop_checked_through).await {
                 eprintln!("scheduler session loops: {error:#}");
             }
             let mut claims = claims;
@@ -50,6 +51,11 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
     })
 }
 
+fn next_loop_deadline(deadlines: Vec<(String, Option<i64>)>, checked_through: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    deadlines.into_iter().filter_map(|(_, at)| at).filter(|at| *at > checked_through)
+        .min().and_then(chrono::DateTime::from_timestamp_millis)
+}
+
 fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
     let mut deadlines = ConversationWriter::session_loop_deadlines(shared.library.root())?;
     if !deadlines.is_empty() {
@@ -62,9 +68,9 @@ fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
     Ok(deadlines)
 }
 
-async fn service_session_loops(shared: &Arc<Shared>) -> Result<()> {
+async fn service_session_loops(shared: &Arc<Shared>, checked_through: i64) -> Result<()> {
     for (id, deadline) in loop_deadlines(shared)? {
-        if deadline.is_some_and(|at| at > chrono::Utc::now().timestamp_millis()) {
+        if deadline.is_some_and(|at| at > checked_through) {
             continue;
         }
         let _catalog = tokio::select! {
@@ -83,7 +89,7 @@ async fn service_session_loops(shared: &Arc<Shared>) -> Result<()> {
                 view.authority.receipts.iter().find(|receipt| receipt.status != "terminal")
                     .is_some_and(|head| head.status == "queued" && head.loop_occurrence.as_ref() == Some(active))
             });
-            (state.due(chrono::Utc::now().timestamp_millis()), queued)
+            (state.due(checked_through), queued)
         };
         if let Some(occurrence) = occurrence {
             // Capacity and provider errors leave the occurrence due for the next poll.
@@ -403,6 +409,13 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loop_deadline_crossed_after_a_scan_remains_visible() {
+        let deadlines = vec![("inspected".to_owned(), Some(100)), ("newly due".to_owned(), Some(101))];
+        assert_eq!(next_loop_deadline(deadlines.clone(), 100).unwrap().timestamp_millis(), 101);
+        assert!(next_loop_deadline(deadlines, 101).is_none());
+    }
     use axum::{Json, Router, body::{Body, Bytes}, http::header, response::{IntoResponse, Response}, routing::post};
     use futures_util::{stream, StreamExt};
     use std::convert::Infallible;

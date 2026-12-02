@@ -161,6 +161,13 @@ impl Shared {
                 .iter_mut()
                 .find(|receipt| receipt.id == admission)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if receipt.loop_occurrence.is_some() {
+                return Err(RpcError::new(
+                    4001,
+                    "loop_managed",
+                    "Replace the loop definition to change a scheduled wakeup",
+                ));
+            }
             if !matches!(receipt.status.as_str(), "queued" | "parked") || receipt.group.is_some() {
                 return Err(RpcError::fenced(
                     "already_claimed",

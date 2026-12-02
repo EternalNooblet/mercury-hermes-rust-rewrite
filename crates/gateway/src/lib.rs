@@ -2296,7 +2296,7 @@ impl Shared {
         }
         if admission.group.is_some() { engine.accept_committed_history(history.clone()); }
         drop(members);
-        drop(engine);
+        let loop_engine = admission.loop_occurrence.is_some().then_some(engine);
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
             Ok(()) => match history.turns.get(initial_count).map(|t| &t.status) {
@@ -2349,6 +2349,13 @@ impl Shared {
         let has_python_capture = python_capture.is_some();
         {
             let mut view = lock(&session.view);
+            if admission.loop_occurrence.is_some()
+                && (!view.running || view.current_admission.as_deref() != Some(admission.id.as_str())
+                    || !view.authority.receipts.iter().any(|receipt| receipt.id == admission.id
+                        && receipt.generation == admission.generation && receipt.status == "started"))
+            {
+                return false;
+            }
             let mut authority = view.authority.clone();
             view.revision += 1;
             let current = view.current_admission.clone();
@@ -2371,7 +2378,8 @@ impl Shared {
             if let Some(occurrence) = &admission.loop_occurrence
                 && let Some(state) = authority.session_loop.as_mut()
             {
-                state.settle(occurrence, status, &text, verdict, chrono::Utc::now().timestamp_millis());
+                let outcome = if cancel.is_cancelled() { "interrupted" } else { status };
+                state.settle(occurrence, outcome, &text, verdict, chrono::Utc::now().timestamp_millis());
             }
             if let Err(error) = authority.persist(&session.writer, Some(&history)) {
                 // A failed commit leaves the on-disk claim uncertain. Fence this
@@ -2409,6 +2417,7 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
+        drop(loop_engine);
         if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }
         if has_capture { self.memory.wake.notify_one(); }
         if has_python_capture { self.schedule_python_delivery(&id); }

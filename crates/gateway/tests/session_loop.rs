@@ -41,7 +41,9 @@ async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> 
         model.holding.store(true, Ordering::SeqCst);
         model.release.notified().await;
     }
-    let content = if text.contains("marker fixture") {
+    let content = if text.starts_with("Evaluate this session loop stop condition.") {
+        r#"{"verdict":"complete","reason":"The fixture condition was met"}"#
+    } else if text.contains("marker fixture") {
         "Finished.\nLOOP_COMPLETE"
     } else {
         "Fixture reply"
@@ -301,6 +303,44 @@ async fn delayed_definition_survives_restart_and_marker_stops_repetition() {
     assert_eq!(completed["id"], before["id"]);
     sleep(Duration::from_millis(1200)).await;
     assert_eq!(command(&client, &sid, "/loop status").await["runs"], 1);
+    client.close();
+    owner.stop().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_until_verdict_completes_without_adding_a_judge_turn() {
+    let (model, config, server) = fixture().await;
+    let root = TempDir::new().unwrap();
+    let (_gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
+    let created = client.request("session.create", json!({})).await.unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+
+    command(
+        &client,
+        sid,
+        "/loop 1s inspect the fixture --until the fixture is ready",
+    )
+    .await;
+    let done = wait_status(&client, sid, "completed", 1).await;
+    assert_eq!(done["reason"], "The fixture condition was met");
+    assert!(done["next_due_ms"].is_null());
+    let history = client
+        .request("session.history", json!({"session_id":sid}))
+        .await
+        .unwrap();
+    assert!(
+        history["messages"]
+            .to_string()
+            .contains("inspect the fixture")
+    );
+    assert!(
+        !history["messages"]
+            .to_string()
+            .contains("Evaluate this session loop stop condition")
+    );
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
     client.close();
     owner.stop().await.unwrap();
     server.abort();
