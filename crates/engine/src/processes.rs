@@ -615,7 +615,16 @@ impl Registry {
             self.jobs.push_back(job);
             return Ok(result);
         }
-        let finished = job.wait(a.timeout.unwrap_or(180)).await?;
+        let finished = tokio::select! {
+            biased;
+            _ = crate::hosted_effects::cancelled() => {
+                job.stop.cancel();
+                // The job's waiter reports completion after the process has been reaped.
+                drop(job.done.wait_for(|status| status.is_some()).await?);
+                return Ok(job.result(false));
+            }
+            finished = job.wait(a.timeout.unwrap_or(180)) => finished?,
+        };
         if !finished {
             job.stop.cancel();
             ensure!(
@@ -713,7 +722,11 @@ impl Registry {
             Action::Poll => Ok(job.poll_page(limits, None)),
             Action::Log => Ok(log_page(&job.result(false), &a, limits)),
             Action::Wait => {
-                let finished = job.wait(a.timeout.unwrap_or(30)).await?;
+                let finished = tokio::select! {
+                    biased;
+                    _ = crate::hosted_effects::cancelled() => false,
+                    result = job.wait(a.timeout.unwrap_or(30)) => result?,
+                };
                 Ok(job.poll_page(limits, Some(!finished)))
             }
             Action::Kill => {

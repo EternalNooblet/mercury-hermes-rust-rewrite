@@ -6,6 +6,7 @@ mod channel_attachments;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod herdr;
 mod history;
+mod hosted_effects;
 pub mod db;
 mod file_lock;
 mod mcp;
@@ -87,6 +88,8 @@ pub struct TurnControls {
     pub channel_tools: bool,
     /// Keep intermediate snapshots in memory until the caller commits the turn.
     pub volatile_history: bool,
+    /// Absolute hosted-room deadline, if the gateway owns this turn under a lease.
+    pub hosted_lease_expires_at_ms: Option<i64>,
     pub channel_policy: ChannelTurnPolicy,
 }
 
@@ -353,19 +356,19 @@ impl Session {
             if save_terminal { self.publish(&events, controls.volatile_history)?; }
             return Ok(());
         }
-        let status = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Status::Interrupted,
-            result = async {
-                let original = config.clone();
-                let config = Provider::resolve_config(config).await?;
-                self.history.turns[index].model = config.model.clone();
-                let provider = Provider::new_with_options(config,options)?.renewing(&original);
-                plugin_worker::CHAT_ROUTE.scope(original, self.run_model(index, &provider, python_memory, &events, &cancel, &controls)).await
-            } => match result {
-                Ok(()) => Status::Complete,
-                Err(err) => Status::Failed(format!("{err:#}")),
-            },
+        let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
+            hosted_effects::check()?;
+            let original = config.clone();
+            let config = Provider::resolve_config(config).await?;
+            hosted_effects::check()?;
+            self.history.turns[index].model = config.model.clone();
+            let provider = Provider::new_with_options(config, options)?.renewing(&original);
+            plugin_worker::CHAT_ROUTE.scope(original, self.run_model(index, &provider, python_memory, &events, &cancel, &controls)).await
+        }).await;
+        let status = match result {
+            None => Status::Interrupted,
+            Some(Ok(())) => Status::Complete,
+            Some(Err(err)) => Status::Failed(format!("{err:#}")),
         };
         self.history.turns[index].status = status;
         if save_terminal { self.publish(&events, controls.volatile_history)?; }
@@ -488,6 +491,7 @@ impl Session {
             self.apply_corrections(index, controls, &mut pending, events)?;
             let size = context::conversation_size(&self.history, &specs);
             let budget = context::budget(provider.config(), size).await;
+            hosted_effects::check()?;
             if size > budget && context::compress(&mut self.history, index, provider, budget, self.settings.redact_secrets, &self.directory).await? {
                 self.publish(events, controls.volatile_history)?;
             }
@@ -606,6 +610,7 @@ impl Session {
                 } else { None };
                 let request_size = context::estimate(&request, &attempt_tools);
                 let mut streamed = false;
+                hosted_effects::check()?;
                 let reply = provider.stream_with_evidence(request, &attempt_tools, |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
@@ -655,6 +660,7 @@ impl Session {
                 match reply {
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
+                        hosted_effects::check()?;
                         let budget = context::note_overflow(provider.config(), request_size);
                         context::compress(&mut self.history, index, provider, budget, self.settings.redact_secrets, &self.directory).await?;
                         let running = self.history.turns[index].entries.len();
@@ -704,6 +710,7 @@ impl Session {
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let mut memory_called = false;
             for call in calls {
+                hosted_effects::check()?;
                 let mut media_result = None;
                 let (approved, result) = if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
@@ -743,6 +750,7 @@ impl Session {
                         (false, json!({"status":"unavailable","code":"invalid_arguments"}).to_string())
                     } else {
                         let retain = retention.as_ref().expect("advertised retention").clone();
+                        let _effect = hosted_effects::enter()?;
                         match tokio::task::spawn_blocking(move || retain()).await? {
                             Ok(request) => (true, json!({"status":"pending_source","request_id":request}).to_string()),
                             Err(_) => (false, json!({"status":"unavailable","code":"source_capture_unavailable"}).to_string()),
@@ -781,6 +789,7 @@ impl Session {
                     (approved, summary)
                 } else if call.name == "delegate_task" && self.delegates() {
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    let _effect = hosted_effects::enter()?;
                     let value = subagents::delegate(&args, provider.turn_config(), provider.options().clone(), &self.profile_root, self.tools.workspace_root(), self.native_enrolled, self.processes.as_ref().map(processes::Registry::terminals), runtime.as_ref().expect("tool execution has a plugin runtime").clone(), events, cancel.clone()).await;
                     (true, value.to_string())
                 } else {
@@ -792,8 +801,10 @@ impl Session {
                         (approved, output.to_string())
                     }
                 };
+                hosted_effects::check()?;
                 let (result, content) = if let Some(raw) = media_result {
                     let transformed = plugin_hooks::after_tool_value(&mut mcp, &call, raw).await;
+                    hosted_effects::check()?;
                     if tool_media::has_media(&transformed) {
                         match ToolContent::capture(&transformed, &self.directory, &self.settings) {
                             Ok((summary, content)) => (summary, Some(content)),
@@ -852,6 +863,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         };
         if settings.needs_approval(&call.name,request.mutates(),false)
             && !request_approval(call.clone(),events,settings.approval_timeout).await? { return Ok((false, denial_result())); }
+        let _effect = hosted_effects::enter()?;
         registry.configure_output(settings);
         let result=registry.invoke(request,index,&call.id).await.unwrap_or_else(|e|json!({"error":format!("{e:#}")}));
         return Ok((true,result));
@@ -863,6 +875,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         };
         let review = ToolCall { arguments: serde_json::to_string(prepared.review_payload())?, ..call.clone() };
         if !request_approval(review, events, settings.approval_timeout).await? { return Ok((false, denial_result())); }
+        let _effect = hosted_effects::enter()?;
         let value = memory.apply_approved(prepared).unwrap_or_else(|error| memory::error_result(&error));
         return Ok((true, value));
     }
@@ -877,8 +890,12 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     // Local operations are bounded and have one atomic commit. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.
     let mut value = match external {
-        Some(mcp) => mcp.call(&call.name, &args).await,
+        Some(mcp) => {
+            let _effect = hosted_effects::enter()?;
+            mcp.call(&call.name, &args).await
+        }
         None => {
+            hosted_effects::check()?;
             let local=tools::invoke(&call.name,&args,&context.with_write_approval(mutates));
             if matches!(call.name.as_str(),"skills_list"|"skill_view"){skill_catalog::merge(profile,&call.name,&args,local)}else{local}
         },
