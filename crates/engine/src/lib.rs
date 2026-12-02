@@ -432,13 +432,14 @@ impl Session {
                 eprintln!("plugin server unavailable: {error}");
             }
         }
+        let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
         let mut specs = Vec::new();
         if allow_tools {
             specs = tools::tool_specs();
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
             if self.delegates() { specs.push(subagents::spec()); }
-            if let Some(spec) = self.memory.as_ref().and_then(|memory| memory.tool_spec()) { specs.push(spec); }
+            if let Some(spec) = &memory_spec { specs.push(spec.clone()); }
             for server in &mcp {
                 specs.extend(server.specs().into_iter().filter(|spec| {
                     self.processes.is_none() || !matches!(spec["function"]["name"].as_str(), Some("terminal"|"process_manage"))
@@ -600,6 +601,7 @@ impl Session {
                     }
                     native_memory::attach_context(query, &mut request, &mut attempt_tools, provider.config(), &self.settings).await
                 } else { None };
+                memory::add_tool_guidance(&mut attempt_tools, memory_spec.as_ref());
                 let request_size = context::estimate(&request, &attempt_tools);
                 let mut streamed = false;
                 let reply = provider.stream_with_evidence(request, &attempt_tools, |delta| {
