@@ -732,3 +732,28 @@ mod tests {
         assert_eq!(fs::read(denied.file.path()).unwrap(), b"next");
     }
 }
+
+/// Move eligible old transcripts through the same lock and write path as an opened chat.
+/// Busy chats remain owned by their writer and will be indexed when that writer saves.
+pub(crate) fn migrate_search_legacy(root: &Path, ids: &[String]) -> Result<()> {
+    use fs2::FileExt;
+    let sessions = root.join("sessions");
+    if !fs::symlink_metadata(&sessions).is_ok_and(|m| m.file_type().is_dir()) { return Ok(()); }
+    for id in ids {
+        let dir = sessions.join(id);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) || !dir.join(LEGACY).is_file() { continue; }
+        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("session.lock"))?;
+        if lock.try_lock_exclusive().is_err() { continue; }
+        let (profile, key) = db::place(&dir);
+        let mut connection = db::open(&profile)?;
+        if stored(&connection, &key)? { continue; }
+        let Some(legacy) = read_legacy(&dir)? else { continue };
+        ensure!(legacy.history.version == 1, "Unsupported conversation format {}", legacy.history.version);
+        let change = db::writing(&mut connection)?;
+        if !stored(&change, &key)? { write_changes(&change, &key, None, &legacy)?; }
+        change.commit()?;
+        db::retire(&dir.join(LEGACY));
+        db::retire(&dir.join(LEGACY_CHECKPOINT));
+    }
+    Ok(())
+}
