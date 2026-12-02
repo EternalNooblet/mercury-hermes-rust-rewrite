@@ -1022,6 +1022,9 @@ impl Shared {
     }
 
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        if peer.principal.is_none() && !cfg!(test) {
+            return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
+        }
         if let Some(principal) = &peer.principal {
             if principal.profile != self.profile_id { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); }
             if let Some(grant) = &principal.grant {
@@ -1058,11 +1061,16 @@ impl Shared {
         match method {
             "ping" => Ok(json!({"pong":true})),
             "gateway.ping" => Ok(json!({"ok":true})),
-            "runtime.describe" => Ok(
-                json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"session_create":{"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]},"skin":{}}),
-            ),
+            "runtime.describe" => {
+                let scoped = peer.principal.as_ref().is_some_and(|p| p.grant.is_some());
+                let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                if !scoped {
+                    result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
+                }
+                Ok(result)
+            },
             "rpc.discover" => Ok(
-                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":["legacy",PROTOCOL],"methods":METHODS.iter().chain(methods::METHODS).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods()).filter(|method| peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| permissions::handshake(method) || permissions::operation(method).is_some_and(|op| g.operations.contains(&op)))).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
+                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":if peer.principal.as_ref().is_some_and(|p| p.grant.is_some()) { vec![PROTOCOL] } else { vec!["legacy",PROTOCOL] },"methods":METHODS.iter().chain(methods::METHODS).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods()).filter(|method| peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| permissions::handshake(method) || permissions::operation(method).is_some_and(|op| g.operations.contains(&op)))).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
             ),
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
             "client.capabilities" => Ok(
@@ -1726,6 +1734,10 @@ impl Shared {
             {
                 continue;
             }
+            if filter.scoped_sessions.is_some() {
+                rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
+                continue;
+            }
             let (history, running) = if let Some(session) = sessions.get(&summary.id) {
                 let view = lock(&session.view);
                 (view.history.clone(), view.running)
@@ -1753,10 +1765,6 @@ impl Shared {
                     _ => None,
                 })
             });
-            if filter.scoped_sessions.is_some() {
-                rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
-                continue;
-            }
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
                     "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
@@ -2665,6 +2673,7 @@ struct WsQuery {
     token: Option<String>,
     ticket: Option<String>,
     native_dial: Option<String>,
+    profile: Option<String>,
 }
 async fn upgrade(
     State(shared): State<Arc<Shared>>,
@@ -2677,6 +2686,9 @@ async fn upgrade(
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
+    if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let offered = headers.get_all(header::SEC_WEBSOCKET_PROTOCOL);
     if offered.iter().any(|value| value.to_str().is_err()) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -2711,10 +2723,9 @@ async fn upgrade(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let (revoked, local_native, principal) = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
-        let Some(ticket) = shared.tickets.redeem(ticket, audience) else {
+        let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        if ticket.is_scoped() && (!canonical || query.native_dial.is_none()) { return StatusCode::UNAUTHORIZED.into_response(); }
         let principal = ticket.principal().unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "owner".into()));
         (ticket.revocation(), canonical && ticket.local_native(), principal)
     } else if audience == auth::Audience::Local && !canonical
