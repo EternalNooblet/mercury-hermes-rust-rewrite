@@ -381,7 +381,9 @@ impl Shared {
                 "Queueing requires the native gateway protocol",
             ));
         }
-        lock(&session.peers).insert(peer.id.clone(), peer.clone());
+        if peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| g.operations.contains(&SessionOperation::Read)) {
+            lock(&session.peers).insert(peer.id.clone(), peer.clone());
+        }
         let fence = if let Some(instance) = params.get("expected_instance_id") {
             Some(SubmissionFence {
                 instance: instance.as_str().filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("Invalid expected_instance_id"))?.into(),
@@ -989,7 +991,7 @@ mod publication_tests {
             base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
         })).await.unwrap();
         let (tx, _rx) = mpsc::channel(64);
-        let peer = Peer { id: "settings-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "settings-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true , principal: None, allow_unattached: false };
         let created = gateway.shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap();
         let session = gateway.shared.session(sid).await.unwrap_or_else(|e| panic!("{}", e.message));
@@ -1041,7 +1043,7 @@ mod publication_tests {
         let session = gateway.shared.session(&chat.id).await.unwrap();
         let id = lock(&session.view).authority.receipts[1].id.clone();
         let (tx, _rx) = mpsc::channel(4);
-        let peer = Peer { id: "legacy-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "legacy-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true , principal: None, allow_unattached: false };
         lock(&session.peers).insert(peer.id.clone(), peer.clone());
         library.delete_bot("grace").unwrap();
         // A group saved by an earlier version can still name a bot that is gone.

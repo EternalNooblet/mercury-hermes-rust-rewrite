@@ -15,6 +15,9 @@ mod python_memory;
 mod slash_commands;
 mod ego_commands;
 mod methods;
+mod permissions;
+pub use permissions::{SessionGrant, SessionOperation};
+use permissions::Principal;
 
 mod auth;
 mod rest;
@@ -479,6 +482,7 @@ struct ListFilter {
     live_only: bool,
     canonical: bool,
     compact: bool,
+    scoped_sessions: Option<std::collections::BTreeSet<String>>,
 }
 
 struct Shared {
@@ -528,6 +532,8 @@ struct Peer {
     canonical: bool,
     // A private local control-socket grant establishes native caller provenance.
     pub(crate) local_native: bool,
+    principal: Option<Principal>,
+    allow_unattached: bool,
 }
 
 const TELEGRAM_SOURCE: &str = "telegram";
@@ -1016,6 +1022,25 @@ impl Shared {
     }
 
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        if let Some(principal) = &peer.principal {
+            if principal.profile != self.profile_id { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); }
+            if let Some(grant) = &principal.grant {
+                if !permissions::handshake(method) {
+                    let Some(op) = permissions::operation(method) else { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); };
+                    if !grant.operations.contains(&op) { return Err(RpcError::new(4403, "permission_denied", "Permission denied")); }
+                    if !matches!(method, "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list") {
+                        let id = required_string(params, "session_id")?;
+                        if !grant.sessions.contains(id) || params["ref"]["session_id"].as_str().is_some_and(|nested| nested != id) {
+                            return Err(RpcError::new(4403, "permission_denied", "Permission denied"));
+                        }
+                    }
+                }
+            }
+        }
+        let mut request_peer = peer.clone();
+        request_peer.allow_unattached = peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_some()
+            && matches!(permissions::operation(method), Some(SessionOperation::Submit | SessionOperation::Control));
+        let peer = &request_peer;
         if method == "shell.exec" {
             return shell_exec::exec(self, params, peer).await;
         }
@@ -1037,7 +1062,7 @@ impl Shared {
                 json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"session_create":{"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]},"skin":{}}),
             ),
             "rpc.discover" => Ok(
-                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":["legacy",PROTOCOL],"methods":METHODS.iter().chain(methods::METHODS).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods()).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
+                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":["legacy",PROTOCOL],"methods":METHODS.iter().chain(methods::METHODS).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods()).filter(|method| peer.principal.as_ref().and_then(|p| p.grant.as_ref()).is_none_or(|g| permissions::handshake(method) || permissions::operation(method).is_some_and(|op| g.operations.contains(&op)))).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
             ),
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
             "client.capabilities" => Ok(
@@ -1398,7 +1423,7 @@ impl Shared {
         peer: &Peer,
     ) -> std::result::Result<Arc<LiveSession>, RpcError> {
         let session = self.resolve(params).await?;
-        if peer.canonical && !lock(&session.peers).contains_key(&peer.id) {
+        if peer.canonical && !peer.allow_unattached && !lock(&session.peers).contains_key(&peer.id) {
             return Err(RpcError::new(
                 4001,
                 "not_attached",
@@ -1640,6 +1665,7 @@ impl Shared {
             live_only: active || (peer.canonical && scope == "live"),
             canonical: peer.canonical,
             compact: active && !peer.canonical,
+            scoped_sessions: peer.principal.as_ref().and_then(|p| p.grant.as_ref()).map(|g| g.sessions.clone()),
         };
         // Snapshot the live table so disk reads never hold the gateway-wide session lock.
         let sessions: HashMap<String, Arc<LiveSession>> = self.sessions.lock().await.clone();
@@ -1669,6 +1695,7 @@ impl Shared {
             })
             .map_err(RpcError::internal)?
         {
+            if filter.scoped_sessions.as_ref().is_some_and(|ids| !ids.contains(&summary.id)) { continue; }
             if rows.len() >= filter.limit {
                 break;
             }
@@ -1726,6 +1753,10 @@ impl Shared {
                     _ => None,
                 })
             });
+            if filter.scoped_sessions.is_some() {
+                rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
+                continue;
+            }
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
                     "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
@@ -2604,7 +2635,12 @@ async fn health(
 }
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {
-        self.tickets.issue_native()
+        self.tickets.issue_owner(&self.profile_id)
+    }
+
+    pub(crate) fn issue_scoped_ticket(&self, grant: SessionGrant) -> Option<String> {
+        if grant.validate().is_err() { return None; }
+        self.tickets.issue_scoped(Principal::scoped(self.profile_id.clone(), grant))
     }
 }
 
@@ -2621,7 +2657,7 @@ async fn mint_ticket(
     if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
         return auth::error(StatusCode::FORBIDDEN, "This gateway serves a different profile");
     }
-    shared.tickets.mint(access)
+    shared.tickets.mint(access, &shared.profile_id)
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2674,16 +2710,18 @@ async fn upgrade(
     if sources != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let (revoked, local_native) = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
+    let (revoked, local_native, principal) = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
         let Some(ticket) = shared.tickets.redeem(ticket, audience) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        (ticket.revocation(), canonical && ticket.local_native())
+        if ticket.is_scoped() && (!canonical || query.native_dial.is_none()) { return StatusCode::UNAUTHORIZED.into_response(); }
+        let principal = ticket.principal().unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "owner".into()));
+        (ticket.revocation(), canonical && ticket.local_native(), principal)
     } else if audience == auth::Audience::Local && !canonical
         && query.token.as_deref().or_else(|| header_token(&headers))
             .is_some_and(|token| same_secret(token, &shared.token))
     {
-        (CancellationToken::new(), false)
+        (CancellationToken::new(), false, Principal::full(shared.profile_id.clone(), "legacy".into()))
     } else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -2704,7 +2742,7 @@ async fn upgrade(
             if let Some(shared) = failed.upgrade() { shared.connections.fetch_sub(1, Ordering::AcqRel); }
         })
         .on_upgrade(move |socket| async move {
-            serve_socket(shared, socket, canonical, local_native, revoked).await;
+            serve_socket(shared, socket, canonical, local_native, revoked, principal).await;
             drop(handler);
         })
         .into_response()
@@ -2721,7 +2759,7 @@ where
     let _ = tokio::time::timeout(SOCKET_CLOSE_TIMEOUT, sink.close()).await;
 }
 
-async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, local_native: bool, revoked: CancellationToken) {
+async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, local_native: bool, revoked: CancellationToken, principal: Principal) {
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Value>(256);
     let stop = shared.shutdown.child_token();
@@ -2731,6 +2769,8 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
         stop: stop.clone(),
         canonical,
         local_native,
+        principal: Some(principal),
+        allow_unattached: false,
     };
     let ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
         "skin":{},"change_events":false,"heartbeat":true,"replay_epoch":shared.epoch,"session_authority":canonical,

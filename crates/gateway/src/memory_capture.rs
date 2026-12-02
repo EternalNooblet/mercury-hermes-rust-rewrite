@@ -798,7 +798,7 @@ mod tests {
         })).await.unwrap();
         let shared = &gateway.shared;
         let (tx, _rx) = mpsc::channel(256);
-        let peer = Peer { id: "rewinder".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "rewinder".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true , principal: None, allow_unattached: false };
         let created = shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));
