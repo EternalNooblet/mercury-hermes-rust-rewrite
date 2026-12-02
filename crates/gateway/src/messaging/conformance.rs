@@ -1307,7 +1307,7 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
 
 #[tokio::test]
 async fn scheduler_recovers_a_committed_script_notification_without_rerunning_the_script() {
-    use hermes_engine::cron::{Draft, RunStatus};
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
     let push = Driver::new(Transport::Push, "script-recovery", false);
@@ -1363,9 +1363,10 @@ async fn scheduler_recovers_a_committed_script_notification_without_rerunning_th
     timeout(LIMIT, async {
         loop {
             let run = restarted.shared.scheduler.runs(&job.id).unwrap().remove(0);
-            if !run.status.live() {
+            if !run.status.live() && !run.has_pending_delivery() {
                 assert_eq!(run.status, RunStatus::Completed);
                 assert_eq!(run.output, "saved script output");
+                assert_eq!(run.delivery.unwrap().status, DeliveryStatus::Queued);
                 break;
             }
             sleep(Duration::from_millis(20)).await;
