@@ -36,16 +36,22 @@ pub(super) const METHODS: &[&str] = &[
     "session.usage",
     "setup.runtime_check",
     "setup.status",
+    "skill.protect",
+    "skill.review.approve",
+    "skill.review.get",
+    "skill.review.list",
+    "skill.review.reject",
     "skills.reload",
     "system.battery",
     "tools.list",
     "toolsets.list",
 ];
 
-/// Methods that change the profile or the computer's files.
+/// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
 
 /// Languages with a translation in the desktop app.
@@ -327,6 +333,9 @@ impl Shared {
                 if found.is_null() { return Err(RpcError::new(4004, "unknown_command", "No such command")); }
                 Ok(json!({"canonical":path,"description":found["description"],"category":"Plugin commands"}))
             }
+            "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject" => {
+                self.skill_review(method, params).await
+            }
             "skills.reload" => {
                 let status = blocking(move || skill_catalog::status(library.root())).await?;
                 // Skills are read for every turn, so there is nothing cached to drop.
@@ -468,7 +477,7 @@ fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
     let groups: [(&str, &str, &[&str]); 4] = [
         ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "search_files"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
-        ("skills", "Use installed skills", &["skills_list", "skill_view"]),
+        ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
     ];
     groups.iter().map(|(name, description, names)| json!({"name":name,"description":description,"tool_count":names.len(),

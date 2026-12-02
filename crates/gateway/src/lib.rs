@@ -15,6 +15,7 @@ mod python_memory;
 mod slash_commands;
 mod ego_commands;
 mod methods;
+mod skill_reviews;
 
 mod auth;
 mod rest;
@@ -2108,6 +2109,7 @@ impl Shared {
         config.model.clone_from(&admission.model);
         let id = lock(&session.summary).id.clone();
         let controls = hermes_engine::TurnControls {
+            unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
