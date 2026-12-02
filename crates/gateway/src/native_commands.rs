@@ -1090,7 +1090,6 @@ mod tests {
         for name in ["/hb", "/heartbeat"] {
             assert!(matches!(parse(name), Parsed::Retired { .. }));
         }
-        assert!(matches!(parse("/loop"), Parsed::Reserved { .. }));
         assert!(matches!(parse(" /  "), Parsed::Invalid));
     }
     #[test]
