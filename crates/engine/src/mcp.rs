@@ -81,7 +81,7 @@ impl Mcp {
         command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         if let Some(admission) = &admission {
-            admission.check()?;
+            admission.verify_for_dispatch().await?;
         }
         let mut child = command.spawn().with_context(|| format!("Could not start {}", spec.command))?;
         let stdin = child.stdin.take().context("No stdin")?;
@@ -175,6 +175,9 @@ impl Mcp {
     /// Bounded like a request: a server that accepts the connection and then stalls must not hold
     /// the turn before inference.
     async fn notify(&mut self, body: Value) -> Result<()> {
+        if let Some(admission) = &self.admission {
+            admission.verify_for_dispatch().await?;
+        }
         tokio::time::timeout(REQUEST_TIMEOUT, self.notify_unbounded(body)).await
             .map_err(|_| anyhow::anyhow!("MCP server did not accept its initialization notification in time"))?
     }
@@ -206,7 +209,7 @@ impl Mcp {
     }
 
     async fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
-        if let Err(error) = self.check_admission() {
+        if let Err(error) = self.verify_admission().await {
             if let Transport::Stdio { child, .. } = &mut self.transport {
                 let _ = child.kill().await;
             }
@@ -285,7 +288,8 @@ impl Mcp {
     }
 
     pub async fn close(&mut self) {
-        let admitted = self.check_admission().is_ok();
+        let admitted = !matches!(self.transport, Transport::Http { session: Some(_), .. })
+            || self.verify_admission().await.is_ok();
         match &mut self.transport {
             Transport::Http { session: Some(_), .. } if admitted => {
                 if let Some(req) = self.http_request(reqwest::Method::DELETE, true) {
@@ -305,6 +309,13 @@ impl Mcp {
             worker.check_admission()?;
         }
         Ok(())
+    }
+
+    async fn verify_admission(&self) -> Result<()> {
+        if let Some(admission) = &self.admission {
+            return admission.verify_for_dispatch().await;
+        }
+        self.check_admission()
     }
 }
 

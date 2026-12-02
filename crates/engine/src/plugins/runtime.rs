@@ -26,6 +26,16 @@ use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use tokio::sync::Notify;
 
+impl PluginAdmission {
+    pub(crate) async fn verify_for_dispatch(&self) -> Result<()> {
+        self.check()?;
+        let admission = self.clone();
+        tokio::task::spawn_blocking(move || admission.verify())
+            .await.context("Could not verify plugin artifacts")??;
+        self.check()
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct PluginCommand {
     pub name: String,
@@ -114,9 +124,21 @@ struct Revision {
     env: Vec<(String, String)>,
 }
 
+impl Revision {
+    fn read(root: &Path, installed: &Installed) -> Self {
+        Self {
+            sha: installed.sha.clone(),
+            revision: installed.revision,
+            python_package_generation: installed.python_package_generation.clone(),
+            env: python_env(root, &installed.name),
+        }
+    }
+}
+
 struct Activation {
     id: String,
     key: Revision,
+    exclusive: bool,
     admission: PluginAdmission,
     active: AtomicBool,
     allow_unload: AtomicBool,
@@ -199,12 +221,20 @@ impl PluginRuntime {
         let mut blocked = BTreeSet::new();
         let mut retired = Vec::new();
         let mut candidates = Vec::new();
-        for installed in listed {
-            if !valid_name(&installed.name) {
-                continue;
-            }
+        let root = self.root.clone();
+        let Ok(verified) = tokio::task::spawn_blocking(move || {
+            listed.into_iter().filter(|plugin| valid_name(&plugin.name)).map(|plugin| {
+                let provenance = provenance_status(&root, &plugin);
+                (plugin, provenance)
+            }).collect::<Vec<_>>()
+        }).await else {
+            return Vec::new();
+        };
+        if self.closed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        for (installed, provenance) in verified {
             let id = installed.name.clone();
-            let provenance = provenance_status(&self.root, &installed);
             let policy_issue = (!matches!(provenance.state, ProvenanceState::Trusted))
                 .then(|| provenance.reason.unwrap_or_else(|| "Plugin provenance could not be verified".into()));
             if policy_issue.is_some() {
@@ -217,12 +247,7 @@ impl PluginRuntime {
             }).is_some_and(|manifest| yaml_field(&manifest, "kind") == "exclusive");
             let activation = if python && policy_issue.is_none() && installed.enabled && (!exclusive || selected.as_ref() == Some(&id)) {
                 present.insert(id.clone());
-                let key = Revision {
-                    sha: installed.sha.clone(),
-                    revision: installed.revision,
-                    python_package_generation: installed.python_package_generation.clone(),
-                    env: python_env(&self.root, &id),
-                };
+                let key = Revision::read(&self.root, &installed);
                 let reusable = active.get(&id).filter(|slot| {
                     slot.key == key && slot.admission.check().is_ok() && slot.reusable()
                 }).cloned();
@@ -230,6 +255,7 @@ impl PluginRuntime {
                     let activation = Arc::new(Activation {
                         id: id.clone(),
                         key,
+                        exclusive,
                         admission: PluginAdmission::new(&self.root, &installed),
                         active: true.into(),
                         allow_unload: true.into(),
@@ -275,14 +301,42 @@ impl PluginRuntime {
 
     /// Stop the workers of plugins that were disabled, replaced or removed.
     pub async fn retire_stale(&self) {
-        if !self.activations.lock().await.active.is_empty() {
-            self.reconcile().await;
+        let mut registry = self.activations.lock().await;
+        if registry.active.is_empty() {
+            return;
         }
+        // A failed index or settings read cannot authorize work or establish an uninstall.
+        let (Ok(listed), Ok(settings)) = (installed(&self.root), ProfileSettings::load(&self.root)) else {
+            return;
+        };
+        let mut retired = Vec::new();
+        registry.active.retain(|id, slot| {
+            let configured = listed.iter().any(|plugin| {
+                plugin.name == *id
+                    && plugin.enabled
+                    && (!slot.exclusive || settings.memory_provider == MemoryProvider::Plugin(id.clone()))
+                    && slot.key == Revision::read(&self.root, plugin)
+            });
+            if configured {
+                if slot.admission.check().is_ok() {
+                    return true;
+                }
+                // Current configuration with unreadable or denied policy cannot run cleanup code.
+                slot.allow_unload.store(false, Ordering::Release);
+            }
+            slot.revoke();
+            retired.push(slot.clone());
+            false
+        });
+        registry.retired.extend(retired.iter().cloned());
+        drop(registry);
+        let _ = self.unload_slots(retired).await;
     }
 
     pub async fn is_current(&self, plugin: &PythonPlugin) -> bool {
-        self.reconcile().await.iter().any(|candidate| {
-            candidate.activation.as_ref().is_some_and(|slot| Arc::ptr_eq(slot, &plugin.0))
+        self.retire_stale().await;
+        self.activations.lock().await.active.get(plugin.id()).is_some_and(|slot| {
+            Arc::ptr_eq(slot, &plugin.0) && slot.admission.check().is_ok()
         })
     }
 
@@ -339,7 +393,7 @@ impl PluginRuntime {
                         live.push(connection);
                     }
                 }
-                Err(error) if !candidate.exclusive && slot.admission.verify().is_ok() => {
+                Err(error) if !candidate.exclusive && slot.admission.check().is_ok() => {
                     match slot.bridge(self).await {
                         Ok(bridge) => live.push(bridge),
                         Err(bridge) => errors.push(format!("{}: {error}; {bridge}", candidate.installed.title)),
@@ -421,14 +475,25 @@ impl Activation {
         result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))
     }
 
-    fn lock_packages(&self, root: &Path) -> Result<(InstallationLock, PathBuf)> {
+    async fn lock_packages(&self, root: &Path) -> Result<(InstallationLock, PathBuf)> {
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
-        let lock = lock_plugin_startup(root)?;
-        // The checkout is mutable across installs. Read the selected revision
-        // again under the publication lock before either Python host loads it.
-        self.admission.verify()?;
-        let data = root.join("plugin-data").join(&self.id);
-        let packages = python_packages::selected(&data, self.key.python_package_generation.as_deref())?;
+        let root = root.to_owned();
+        let id = self.id.clone();
+        let generation = self.key.python_package_generation.clone();
+        let admission = self.admission.clone();
+        let verify = tokio::task::spawn_blocking(move || -> Result<_> {
+            let lock = lock_plugin_startup(&root)?;
+            // Verify the exact checkout and packages while publication is fenced.
+            admission.verify()?;
+            let data = root.join("plugin-data").join(id);
+            let packages = python_packages::selected(&data, generation.as_deref())?;
+            Ok((lock, packages))
+        });
+        let (lock, packages) = tokio::select! {
+            _ = self.startup_cancel.cancelled() => anyhow::bail!("Plugin activation has ended"),
+            result = verify => result.context("Could not verify plugin startup artifacts")??,
+        };
+        ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
         Ok((lock, packages))
     }
 
@@ -445,7 +510,7 @@ impl Activation {
             previous.stop_and_wait().await.context("Could not join an abandoned Python plugin startup")?;
             *worker_slot = None;
         }
-        let (_installation, packages) = self.lock_packages(&runtime.root)?;
+        let (_installation, packages) = self.lock_packages(&runtime.root).await?;
         let path = python_host().context("The bundled Python host is unavailable")?;
         let plugin = dir(&runtime.root).join(&self.id);
         let data = runtime.root.join("plugin-data").join(&self.id);
@@ -501,7 +566,7 @@ impl Activation {
         let _lifecycle = self.lifecycle.lock().await;
         ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");
-        let (_installation, packages) = self.lock_packages(&runtime.root)?;
+        let (_installation, packages) = self.lock_packages(&runtime.root).await?;
         let data = runtime.root.join("plugin-data").join(&self.id);
         let bridge = connect_python_bridge(
             &dir(&runtime.root).join(&self.id),
@@ -551,6 +616,7 @@ mod tests {
     fn activation(id: &str) -> Arc<Activation> {
         Arc::new(Activation {
             id: id.into(),
+            exclusive: false,
             admission: PluginAdmission::new(Path::new(""), &Installed { name: id.into(), ..Default::default() }),
             key: Revision {
                 sha: "test".into(),

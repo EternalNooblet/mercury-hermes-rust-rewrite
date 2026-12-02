@@ -41,6 +41,13 @@ impl WorkerAdmission {
         ensure!(!self.retired.is_cancelled(), "Plugin activation has ended");
         self.plugin.check()
     }
+
+    async fn verify(&self) -> Result<()> {
+        ensure!(!self.retired.is_cancelled(), "Plugin activation has ended");
+        self.plugin.verify_for_dispatch().await?;
+        ensure!(!self.retired.is_cancelled(), "Plugin activation has ended");
+        Ok(())
+    }
 }
 
 struct Request {
@@ -203,10 +210,16 @@ async fn exchange(
             request = inbox.recv(), if pending.len() < MAX_REQUESTS => {
                 let Some(request) = request else { return Ok(()) };
                 if let Some(admission) = &admission {
-                    let permitted = if request.unloading {
-                        ensure_safe_unload(admission)
-                    } else {
-                        admission.check()
+                    let verify = async {
+                        if request.unloading {
+                            ensure_safe_unload(admission).await
+                        } else {
+                            admission.verify().await
+                        }
+                    };
+                    let permitted = tokio::select! {
+                        _ = stop.cancelled() => return Ok(()),
+                        result = verify => result,
                     };
                     if let Err(error) = permitted {
                         let _ = request.reply.send(Err(error));
@@ -249,7 +262,7 @@ async fn exchange(
                     services.spawn(async move {
                         let response = async {
                             if let Some(admission) = service_admission {
-                                admission.check()?;
+                                admission.verify().await?;
                             }
                             plugin_inference::serve(&profile, chat.as_ref(), &message["params"]).await
                         }.await;
@@ -281,8 +294,10 @@ async fn exchange(
     }
 }
 
-fn ensure_safe_unload(admission: &WorkerAdmission) -> Result<()> {
-    ensure!(admission.plugin.can_unload(), "Plugin is no longer trusted");
+async fn ensure_safe_unload(admission: &WorkerAdmission) -> Result<()> {
+    let plugin = admission.plugin.clone();
+    let allowed = tokio::task::spawn_blocking(move || plugin.can_unload()).await?;
+    ensure!(allowed, "Plugin is no longer trusted");
     Ok(())
 }
 
