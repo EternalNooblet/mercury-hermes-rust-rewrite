@@ -527,6 +527,8 @@ async fn unacknowledged_hosted_mcp_effect_stays_unknown_until_operator_resolutio
     let home = sandbox.path().join("owner");
     std::fs::create_dir_all(&home).unwrap();
     install_fixture_mcp(&home, model.address);
+    let settings = json!({"approval_mode":"off"});
+    hermes_engine::settings::ProfileSettings::update(&home, settings.as_object().unwrap()).unwrap();
     let mut config = model.config(&home);
     config.hosted_rooms = true;
     let owner = host.start_profile(config).await.unwrap();
