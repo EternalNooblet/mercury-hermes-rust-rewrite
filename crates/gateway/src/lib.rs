@@ -536,6 +536,28 @@ struct Peer {
     allow_unattached: bool,
 }
 
+impl Peer {
+    fn scoped(&self) -> bool {
+        self.principal.as_ref().is_some_and(|principal| principal.grant.is_some())
+    }
+}
+
+// Keep the sequence position so replay cursors and the live stream agree, but
+// never send the identity review payload to a session-scoped principal.
+fn project_event(event: &Value, scoped: bool) -> Value {
+    let payload = &event["payload"];
+    if scoped && event["type"] == "approval.request"
+        && (payload.get("identity_draft").is_some() || payload["tool_name"] == "ego_identity")
+    {
+        let mut projected = event.clone();
+        projected["type"] = json!("event.redacted");
+        projected["payload"] = Value::Null;
+        projected
+    } else {
+        event.clone()
+    }
+}
+
 const TELEGRAM_SOURCE: &str = "telegram";
 const TELEGRAM_ROUTE_PREFIX: &str = "telegram-route:";
 
@@ -954,10 +976,10 @@ impl Shared {
                 view.evicted_through = view.evicted_through.max(event["seq"].as_u64().unwrap_or(0));
             }
         }
-        let frame = json!({"jsonrpc":"2.0","method":"event","params":params});
         // Keep the view lock until queued, preserving sequence order across concurrent controls.
         lock(&session.peers).retain(|_, peer| {
-            if peer.tx.try_send(frame.clone()).is_err() {
+            let frame = json!({"jsonrpc":"2.0","method":"event","params":project_event(&params, peer.scoped())});
+            if peer.tx.try_send(frame).is_err() {
                 peer.stop.cancel();
                 false
             } else {
@@ -995,7 +1017,9 @@ impl Shared {
         let info = self.session_info(&summary, &settings, &config, &view);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
-        let prompts: Vec<_> = view.approvals.values().map(|p| p.payload.clone()).collect();
+        let prompts: Vec<_> = view.approvals.values()
+            .filter(|approval| !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. }))
+            .map(|approval| approval.payload.clone()).collect();
         let pending = live_tool_approvals(&view.approvals).next().map(|(_, approval)| &approval.payload);
         let mut result = json!({"session_id":id,"stored_session_id":id,"message_count":messages.len(),
             "messages":if omit {vec![]} else {messages},"info":info,"running":view.running,
@@ -1230,6 +1254,7 @@ impl Shared {
                 let approvals: Vec<_> = lock(&session.view)
                     .approvals
                     .values()
+                    .filter(|approval| !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. }))
                     .map(|a| a.payload.clone())
                     .collect();
                 Ok(json!({"approvals":approvals}))
@@ -1237,7 +1262,10 @@ impl Shared {
             "approval.received" => {
                 let session = self.attached(params, peer).await?;
                 let id = required_string(params, "request_id")?;
-                Ok(json!({"acknowledged":lock(&session.view).approvals.contains_key(id)}))
+                let acknowledged = lock(&session.view).approvals.get(id).is_some_and(|approval| {
+                    !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. })
+                });
+                Ok(json!({"acknowledged":acknowledged}))
             }
             "approval.respond" => self.respond(params, peer).await,
             method if method.starts_with("messaging.") && !peer.local_native => {
@@ -1786,7 +1814,7 @@ impl Shared {
         Ok(rows)
     }
 
-    async fn replay(&self, params: &Value, _peer: &Peer) -> RpcResult {
+    async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;
         let cursor = params["last_sequence"]
@@ -1811,7 +1839,7 @@ impl Shared {
             view.replay
                 .iter()
                 .filter(|e| e["seq"].as_u64().unwrap_or(0) > cursor)
-                .cloned()
+                .map(|event| project_event(event, peer.scoped()))
                 .collect()
         };
         Ok(
@@ -2920,3 +2948,24 @@ async fn socket_reply(
 
 #[cfg(test)]
 mod socket_tests;
+
+#[cfg(test)]
+mod scoped_projection_tests {
+    use super::*;
+
+    #[test]
+    fn identity_event_is_opaque_for_scoped_readers_at_the_same_sequence() {
+        let identity = json!({"type":"approval.request", "seq":17, "session_id":"s",
+            "replay_epoch":"epoch", "payload":{"tool_name":"ego_identity", "identity_draft":{"text":"private"}}});
+        let projected = project_event(&identity, true);
+        assert_eq!(projected["type"], "event.redacted");
+        assert!(projected["payload"].is_null());
+        assert_eq!(projected["seq"], 17);
+        assert_eq!(projected["replay_epoch"], "epoch");
+        assert_eq!(project_event(&identity, false), identity);
+        let marker_only = json!({"type":"approval.request", "seq":18, "payload":{"identity_draft":"private"}});
+        assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
+        let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
+        assert_eq!(project_event(&ordinary, true), ordinary);
+    }
+}
