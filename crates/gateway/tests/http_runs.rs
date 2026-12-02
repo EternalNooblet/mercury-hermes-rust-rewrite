@@ -172,7 +172,10 @@ async fn get_run(
         .await
         .unwrap();
     let status = response.status();
-    (status, response.json().await.unwrap())
+    let body = response.text().await.unwrap();
+    let json = serde_json::from_str(&body)
+        .unwrap_or_else(|error| panic!("Run returned {status}: {error}, body {body}"));
+    (status, json)
 }
 
 async fn wait_for_open_request(
@@ -617,7 +620,19 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
         approval.json::<Value>().await.unwrap()["status"],
         "resolved"
     );
-    let a_terminal = hosted_wait_for_terminal(&http, &owner, &token, &session, &admission_a).await;
+    // The drain fences admission before B is claimed. Its durable identity survives re-open;
+    // startup recovery may already have changed its queued status to started by observation time.
+    owner.drain(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+    native.close();
+    let reopened = host
+        .start_profile(GatewayConfig::new(&home, provider.config()))
+        .await
+        .unwrap();
+    assert_eq!(ready(&reopened).await["state"], "ready");
+    let reopened_token = reopened.local_token().await.unwrap();
+    let a_terminal =
+        hosted_wait_for_terminal(&http, &reopened, &reopened_token, &session, &admission_a).await;
     assert_eq!(a_terminal["receipt"]["outcome"], "complete");
     assert!(
         a_terminal["events"]
@@ -626,18 +641,6 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
             .iter()
             .all(|event| event["admission_id"] == admission_a)
     );
-    assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
-
-    // The drain fences admission before B is claimed. Its durable identity survives re-open;
-    // startup recovery may already have changed its queued status to started by observation time.
-    owner.drain(Duration::from_secs(5)).await.unwrap();
-    native.close();
-    let reopened = host
-        .start_profile(GatewayConfig::new(&home, provider.config()))
-        .await
-        .unwrap();
-    assert_eq!(ready(&reopened).await["state"], "ready");
-    let reopened_token = reopened.local_token().await.unwrap();
     let b_view =
         hosted_wait_for_open_request(&http, &reopened, &reopened_token, &session, &admission_b)
             .await;
