@@ -23,6 +23,7 @@ async-channel.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "io-util"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 axum = { version = "0.8", features = ["ws", "multipart"] }
+tower = { version = "0.5", features = ["util"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
 ogg = { version = "0.9.2", optional = true }
