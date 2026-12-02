@@ -630,6 +630,31 @@ mod tests {
     }
 
     #[test]
+    fn loop_catalog_entry_is_attached_chat_and_accepts_optional_arguments() {
+        let definition = DEFINITIONS
+            .iter()
+            .find(|definition| definition.action == Action::Loop)
+            .unwrap();
+        let mut catalog = CommandCatalog::default();
+        catalog.insert(
+            definition.path,
+            definition.aliases,
+            CommandDescription::builtin(definition),
+        );
+        let resolved = catalog.resolve("/loop").unwrap();
+        assert_eq!(resolved["canonical"], "/loop");
+        assert_eq!(resolved["argument_mode"], "optional");
+        assert_eq!(resolved["scope"], "chat");
+        assert_eq!(resolved["busy_policy"], "allow");
+        assert!(
+            resolved["args_hint"]
+                .as_str()
+                .unwrap()
+                .contains("--forever")
+        );
+    }
+
+    #[test]
     fn split_preserves_trailing_argument_whitespace() {
         let (name, arguments) = "tool  first arg\twith spacing"
             .split_once(char::is_whitespace)
