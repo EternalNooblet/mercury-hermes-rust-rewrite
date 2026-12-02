@@ -633,6 +633,14 @@ fn legacy_identity(message: &HermesMessage) -> String {
     )
 }
 
+fn message_uid(message: &HermesMessage) -> Option<&str> {
+    message
+        .raw
+        .get("message_uid")
+        .and_then(Value::as_str)
+        .filter(|uid| !uid.is_empty())
+}
+
 // A stored display identity and durable UIDs are independent aliases: a
 // rewritten copy can retain a UID while acquiring a new display identity.
 fn removal_aliases(message: &HermesMessage) -> Vec<String> {
@@ -644,12 +652,7 @@ fn removal_aliases(message: &HermesMessage) -> Vec<String> {
     {
         aliases.push(format!("display:{value}"));
     }
-    if let Some(uid) = message
-        .raw
-        .get("message_uid")
-        .and_then(Value::as_str)
-        .filter(|uid| !uid.is_empty())
-    {
+    if let Some(uid) = message_uid(message) {
         aliases.push(format!("uid:{uid}"));
     }
     if let Some(value) = message.raw.get("absorbed_message_uids") {
@@ -734,12 +737,7 @@ fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
             .filter(|value| !value.is_null())
         {
             format!("display:{value}")
-        } else if let Some(uid) = message
-            .raw
-            .get("message_uid")
-            .and_then(Value::as_str)
-            .filter(|uid| !uid.is_empty())
-        {
+        } else if let Some(uid) = message_uid(message) {
             format!("uid:{uid}")
         } else {
             legacy_identity(message)
@@ -763,10 +761,15 @@ fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
             let legacy_removed = legacy
                 .get(&legacy_identity(message))
                 .is_some_and(|removal| {
-                    if message
-                        .raw
-                        .get("display_identity")
-                        .is_none_or(Value::is_null)
+                    // A display-identified tombstone can bridge to an
+                    // identity-less row, but content alone cannot override a
+                    // live row's durable UID. Old copies without display IDs
+                    // can still receive different UIDs during backfill.
+                    if message_uid(message).is_none()
+                        && message
+                            .raw
+                            .get("display_identity")
+                            .is_none_or(Value::is_null)
                     {
                         removal.any.is_some()
                     } else {
@@ -1013,6 +1016,43 @@ mod removal_projection_tests {
                 false,
                 json!({"display_identity":"d2"}),
             ),
+            row(8, "same timestamp", true, false, json!({"message_uid":"live"})),
+            row(
+                9,
+                "same timestamp",
+                true,
+                false,
+                json!({"display_identity":"deleted", "message_uid":"removed"}),
+            ),
+            row(
+                10,
+                "same timestamp",
+                false,
+                false,
+                json!({"display_identity":"deleted", "message_uid":"removed"}),
+            ),
+            row(
+                11,
+                "display-only deletion",
+                true,
+                false,
+                json!({"message_uid":"other-live"}),
+            ),
+            row(
+                12,
+                "display-only deletion",
+                false,
+                false,
+                json!({"display_identity":"deleted-only"}),
+            ),
+            row(13, "no stored identity", true, false, json!({})),
+            row(
+                14,
+                "no stored identity",
+                false,
+                false,
+                json!({"display_identity":"backfilled-display"}),
+            ),
         ];
         for row in &mut rows {
             row.timestamp = 1.0;
@@ -1030,6 +1070,6 @@ mod removal_projection_tests {
             .iter()
             .map(|row| row.id)
             .collect();
-        assert_eq!(ids, vec![6]);
+        assert_eq!(ids, vec![6, 8, 11]);
     }
 }

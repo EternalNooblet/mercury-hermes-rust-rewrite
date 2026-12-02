@@ -2595,6 +2595,8 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
         ('ancestor','user','Repeated equal text',8.0,1,0,'repeat-a','repeat-uid-a',NULL),
         ('ancestor','user','Repeated equal text',9.0,1,0,'repeat-b','repeat-uid-b',NULL),
         ('ancestor','user','Absorbed source copy',10.0,1,0,'absorbed-source','absorbed-uid',NULL),
+        ('ancestor','user','Same timestamp',13.0,1,0,NULL,'same-time-live',NULL),
+        ('ancestor','user','Same timestamp',13.0,1,0,'same-time-removed','same-time-removed',NULL),
         ('ancestor','user','Mixed migrated copy',12.0,1,0,NULL,NULL,NULL),
         ('compressed','user','Rewound prompt',1.0,0,0,'prompt-display','prompt-uid',NULL),
         ('compressed','assistant','Rewound response',2.0,0,0,'response-display','response-uid',NULL),
@@ -2606,6 +2608,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
         ('compressed','user','Mixed migrated copy',12.0,1,0,NULL,'backfilled-copy-one',NULL),
         ('rewound','user','Later surviving copy',6.0,1,0,'later-display','later-uid',NULL),
         ('rewound','user','Added after rewind',11.0,1,0,'after-rewind','after-rewind-uid',NULL),
+        ('rewound','user','Same timestamp',13.0,0,0,'same-time-removed','same-time-removed',NULL),
         ('rewound','user','Mixed migrated copy',12.0,0,0,NULL,'backfilled-copy-two',NULL);
     "#).unwrap();
     drop(connection);
@@ -2618,7 +2621,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     let archive: Value =
         serde_json::from_slice(&std::fs::read(&imported.archive_path).unwrap()).unwrap();
     let archived_messages = archive["messages"].as_array().unwrap();
-    assert_eq!(archived_messages.len(), 22);
+    assert_eq!(archived_messages.len(), 25);
     assert!(
         archived_messages
             .iter()
@@ -2650,6 +2653,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
             "Compacted ancestor",
             "Repeated equal text",
             "Repeated equal text",
+            "Same timestamp",
             "Added after rewind",
         ]
     );
@@ -2685,6 +2689,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
                 "Compacted ancestor",
                 "Repeated equal text",
                 "Repeated equal text",
+                "Same timestamp",
                 "Added after rewind",
                 "Continue after rewind",
             ]
