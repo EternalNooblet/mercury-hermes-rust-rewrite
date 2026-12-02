@@ -36,6 +36,51 @@ fn launch(root: &Path) -> Process {
 async fn ready(home: &Path) -> owner::OwnerConnection {
     support::wait_for_owner(home, Duration::from_secs(10)).await
 }
+
+#[tokio::test]
+async fn managed_skill_cli_uses_the_private_owner_and_exact_review() {
+    use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let store = Store::new(dir.path());
+    let review = store.propose(vec![Operation {
+        name: "fixture".into(),
+        action: SkillAction::Create,
+        expected_revision: None,
+        files: vec![FileEdit::Put {
+            path: "SKILL.md".into(),
+            content: "---\nname: fixture\ndescription: Review fixture\n---\nRead this fixture.\n".into(),
+        }],
+    }]).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+            .args(["gateway", "skills"])
+            .args(args)
+            .arg("--data-dir")
+            .arg(dir.path())
+            .output()
+            .unwrap()
+    };
+    let show = invoke(&["show", &review.id]);
+    assert!(show.status.success(), "{}", String::from_utf8_lossy(&show.stderr));
+    let detail: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(detail["revision"], review.revision);
+    assert!(detail["changes"][0]["changed_files"][0]["after"]
+        .as_str().unwrap().contains("Read this fixture."));
+
+    assert!(!invoke(&["approve", &review.id, "stale"]).status.success());
+    assert!(store.list(false).unwrap().is_empty());
+    let revision = detail["revision"].as_str().unwrap();
+    let approve = invoke(&["approve", &review.id, revision]);
+    assert!(approve.status.success(), "{}", String::from_utf8_lossy(&approve.stderr));
+    assert_eq!(store.list(false).unwrap()[0].name, "fixture");
+
+    owner.stop().await.unwrap();
+    drop(gateway);
+}
+
 #[tokio::test]
 async fn bundled_gateway_registers_discord_for_the_profile_owner() {
     let dir = tempfile::tempdir().unwrap();
