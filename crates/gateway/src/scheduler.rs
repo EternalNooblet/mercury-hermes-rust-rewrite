@@ -360,10 +360,18 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
         finished
     };
     let turn = finished.turn;
-    if let Some(turn) = &turn
-        && !publish_routine_turn(&shared, &store, &claim, turn).await?
-    {
-        return Ok(());
+    if let Some(turn) = &turn {
+        match publish_routine_turn(&shared, &store, &claim, turn).await {
+            Ok(true) => {},
+            Ok(false) => return Ok(()),
+            Err(error) if error.is::<crate::peer_routes::BackgroundRouteChanged>() => {
+                store.finish(&claim, Outcome::Failed {
+                    error: "The routine conversation changed ownership before the result could be published".into(),
+                }, chrono::Utc::now())?;
+                return Ok(());
+            },
+            Err(error) => return Err(error),
+        }
     }
     let outcome = match turn {
         Some(turn) => match turn.status {

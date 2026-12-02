@@ -231,6 +231,8 @@ async fn recover_chat(shared: &Arc<Shared>, hook: &hermes_library::webhooks::Web
             if receipt.status != "terminal" {
                 pending.insert(delivery.to_owned());
             } else if receipt.outcome.as_deref() == Some("complete")
+                && !hook.deliveries.iter().any(|entry| entry.id.as_deref() == Some(delivery)
+                    && entry.status == "ran (route changed; delivery held)")
                 && let Some(route) = hook.deliver.strip_prefix("channel:")
                 && receipt.result.as_ref().and_then(|v| v["text"].as_str()).is_some_and(|text| !text.trim().is_empty())
                 && shared.messaging.notification_text(route, &("webhook", &hook.name, delivery))?.is_none()
@@ -262,22 +264,39 @@ async fn watch(shared: &Arc<Shared>, session: Arc<super::LiveSession>, name: Str
         let submission = format!("webhook:{name}:{id}");
         loop {
             if owner.shutdown.is_cancelled() { break; }
-            if let Some(receipt) = owner.submission_receipt(&session, &submission) {
-                let state = receipt["status"].as_str().unwrap_or("unknown");
-                if !owner.is_accepting_work() && !matches!(state, "started" | "terminal") { break; }
-                let status = if state == "terminal" {
-                    if receipt["outcome"] == "complete"
-                        && let Some(route) = &destination
-                        && let Some(text) = receipt["result"]["text"].as_str()
-                        && owner.messaging.notify_route(route, &("webhook", &name, &id), text.to_owned()).is_err()
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                        continue;
-                    }
-                    format!("ran ({})", receipt["outcome"].as_str().unwrap_or("unknown"))
-                } else { state.to_owned() };
-                let _ = owner.library.update_delivery_status(&name, &secret, &id, &status);
-                if state == "terminal" { break; }
+            // Route transfer and notification enqueue are serialized by the same view lock.
+            // An already durable notification keeps its original outbox semantics.
+            let observation = {
+                let view = lock(&session.view);
+                view.authority.receipts.iter().find(|receipt| receipt.input_id.as_deref() == Some(&submission)).map(|receipt| {
+                    let state = receipt.status.clone();
+                    let status = if state == "terminal" {
+                        if receipt.outcome.as_deref() == Some("complete")
+                            && let Some(route) = &destination
+                            && let Some(text) = receipt.result.as_ref().and_then(|result| result["text"].as_str())
+                        {
+                            let producer = ("webhook", &name, &id);
+                            match owner.messaging.notification_text(route, &producer) {
+                                Ok(Some(_)) => {},
+                                Ok(None) if !view.authority.allows_background()
+                                    || !view.authority.route.matches_receipt(receipt) => {
+                                    return (state, Some("ran (route changed; delivery held)".to_owned()));
+                                },
+                                Ok(None) if owner.messaging.notify_route(route, &producer, text.to_owned()).is_ok() => {},
+                                _ => return (state, None),
+                            }
+                        }
+                        format!("ran ({})", receipt.outcome.as_deref().unwrap_or("unknown"))
+                    } else { state.clone() };
+                    (state, Some(status))
+                })
+            };
+            if let Some((state, status)) = observation {
+                if !owner.is_accepting_work() && !matches!(state.as_str(), "started" | "terminal") { break; }
+                if let Some(status) = status {
+                    let _ = owner.library.update_delivery_status(&name, &secret, &id, &status);
+                    if state == "terminal" { break; }
+                }
             } else if !owner.is_accepting_work() {
                 break;
             }
