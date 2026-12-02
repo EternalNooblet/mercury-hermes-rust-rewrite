@@ -386,6 +386,22 @@ impl Store {
         Ok((store, history))
     }
 
+    /// Find session loop timing hints without reading transcript or receipt rows.
+    /// The gateway validates each hint against the session's current authority.
+    pub fn session_loop_deadlines(profile: &Path) -> Result<Vec<(String, Option<i64>)>> {
+        let Some(db) = db::open_existing(profile)? else { return Ok(Vec::new()); };
+        let mut query = db.prepare(
+            "SELECT substr(id, 10), json_extract(authority, '$.session_loop.next_due_ms')
+             FROM conversations
+             WHERE id LIKE 'sessions/%' AND (
+                 json_type(authority, '$.session_loop.next_due_ms') = 'integer'
+                 OR json_type(authority, '$.session_loop.active') = 'object'
+             )",
+        )?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn authority(&self) -> Option<Value> {
         self.saved.lock().expect("conversation writer poisoned").record.as_ref()?.authority.clone()
     }
@@ -480,6 +496,27 @@ mod storage_tests {
         store.save(&reopened).unwrap();
         assert_eq!(read_history(&dir).unwrap(), reopened);
         assert!(!dir.join(LEGACY).exists());
+    }
+
+    #[test]
+    fn loop_discovery_includes_pending_and_armed_sessions_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(Store::session_loop_deadlines(root.path()).unwrap().is_empty());
+
+        for (path, state) in [
+            ("sessions/armed", json!({"next_due_ms": 1000})),
+            ("sessions/pending", json!({"active": {"loop_id": "loop", "ordinal": 1}})),
+            ("sessions/paused", json!({"active": null, "next_due_ms": null})),
+            ("sessions/legacy", Value::Null),
+            ("subagents/hidden", json!({"next_due_ms": 1000})),
+        ] {
+            let (store, _) = Store::open(&root.path().join(path)).unwrap();
+            store.commit(None, &json!({"session_loop": state, "receipts": []})).unwrap();
+        }
+
+        let mut schedules = Store::session_loop_deadlines(root.path()).unwrap();
+        schedules.sort();
+        assert_eq!(schedules, vec![("armed".into(), Some(1000)), ("pending".into(), None)]);
     }
 
     #[test]

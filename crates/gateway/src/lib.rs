@@ -28,6 +28,7 @@ mod webhooks;
 mod terminal;
 mod authority;
 mod scheduler;
+mod session_loop;
 mod catalog;
 mod turn_control;
 use authority::{Authority, Receipt};
@@ -1850,11 +1851,18 @@ impl Shared {
                 pending.outcome = Some("cancelled".into());
                 let result = pending.value(&self.profile_id, &id, self.authority_epoch, false);
                 let round = pending.group.as_ref().map(|group| group.round.clone());
+                let occurrence = pending.loop_occurrence.clone();
                 if let Some(round) = round { next.cancel_group(&round); }
+                if let Some(occurrence) = occurrence
+                    && let Some(state) = next.session_loop.as_mut()
+                {
+                    state.settle(&occurrence, "cancelled", "", None, chrono::Utc::now().timestamp_millis());
+                }
                 next.persist(&session.writer,None).map_err(RpcError::internal)?;
                 view.authority = next;
                 view.revision += 1;
                 drop(view);
+                self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
                 let owner = self.clone();
                 self.gateway_tasks.spawn(async move {
@@ -2187,6 +2195,7 @@ impl Shared {
         cancel: CancellationToken,
     ) -> bool {
         config.model.clone_from(&admission.model);
+        let judge_config = admission.loop_occurrence.as_ref().map(|_| config.clone());
         let id = lock(&session.summary).id.clone();
         let controls = hermes_engine::TurnControls {
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
@@ -2311,6 +2320,15 @@ impl Shared {
                 })
             })
             .unwrap_or_default();
+        let verdict = if status == "complete" && let Some(config) = &judge_config {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                verdict = self.loop_until_verdict(&session, &admission, config, &text) => verdict,
+            }
+        } else {
+            None
+        };
         let payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
         let mut capture = if admission.ordinary_chat && self.selected_memory().await.native() {
@@ -2350,6 +2368,11 @@ impl Shared {
                 receipt.python_delivery = python_capture;
             }
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
+            if let Some(occurrence) = &admission.loop_occurrence
+                && let Some(state) = authority.session_loop.as_mut()
+            {
+                state.settle(occurrence, status, &text, verdict, chrono::Utc::now().timestamp_millis());
+            }
             if let Err(error) = authority.persist(&session.writer, Some(&history)) {
                 // A failed commit leaves the on-disk claim uncertain. Fence this
                 // session until the owner reopens and reconciles it.
@@ -2386,6 +2409,7 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
+        if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }
         if has_capture { self.memory.wake.notify_one(); }
         if has_python_capture { self.schedule_python_delivery(&id); }
         match self.library.touch_session(&id) {

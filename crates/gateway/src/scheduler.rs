@@ -14,7 +14,12 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
         loop {
             // A schedule can be due sooner than the next poll (one every few seconds): wake for it.
             let now = chrono::Utc::now();
-            let soonest = store.next_due_after(now).ok().flatten()
+            let cron_due = store.next_due_after(now).ok().flatten();
+            let loop_due = loop_deadlines(&shared).unwrap_or_default().into_iter()
+                .filter_map(|(_, at)| chrono::DateTime::from_timestamp_millis(at?))
+                .filter(|at| *at > now)
+                .min();
+            let soonest = cron_due.into_iter().chain(loop_due).min()
                 .and_then(|at| (at - now).to_std().ok()).filter(|wait| *wait < Duration::from_secs(15));
             let due = async { match soonest { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } };
             let claims = tokio::select! {
@@ -25,6 +30,9 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
                 _ = shared.scheduler_notify.notified() => Vec::new(),
                 _ = async { tokio::select! { _ = interval.tick() => {}, _ = due => {} } } => claim_due(&shared, &store),
             };
+            if let Err(error) = service_session_loops(&shared).await {
+                eprintln!("scheduler session loops: {error:#}");
+            }
             let mut claims = claims;
             if claims.is_empty() { claims = store.gateway_claims().unwrap_or_default(); }
             for claim in claims {
@@ -40,6 +48,54 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
         }
         for worker in workers { let _ = worker.await; }
     })
+}
+
+fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
+    let mut deadlines = ConversationWriter::session_loop_deadlines(shared.library.root())?;
+    if !deadlines.is_empty() {
+        let sessions = shared.library.authority_sessions()?;
+        let eligible: HashSet<_> = sessions.iter().filter(|summary| {
+            !summary.archived && !summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"))
+        }).map(|summary| summary.id.as_str()).collect();
+        deadlines.retain(|(id, _)| eligible.contains(id.as_str()));
+    }
+    Ok(deadlines)
+}
+
+async fn service_session_loops(shared: &Arc<Shared>) -> Result<()> {
+    for (id, deadline) in loop_deadlines(shared)? {
+        if deadline.is_some_and(|at| at > chrono::Utc::now().timestamp_millis()) {
+            continue;
+        }
+        let _catalog = tokio::select! {
+            biased;
+            _ = shared.shutdown.cancelled() => break,
+            guard = shared.catalog_edits.lock() => guard,
+        };
+        if !shared.library.session(&id).is_ok_and(|summary| !summary.archived) {
+            continue;
+        }
+        let Ok(session) = shared.session(&id).await else { continue; };
+        let (occurrence, queued) = {
+            let view = lock(&session.view);
+            let Some(state) = &view.authority.session_loop else { continue; };
+            let queued = !view.running && state.active.as_ref().is_some_and(|active| {
+                view.authority.receipts.iter().find(|receipt| receipt.status != "terminal")
+                    .is_some_and(|head| head.status == "queued" && head.loop_occurrence.as_ref() == Some(active))
+            });
+            (state.due(chrono::Utc::now().timestamp_millis()), queued)
+        };
+        if let Some(occurrence) = occurrence {
+            // Capacity and provider errors leave the occurrence due for the next poll.
+            let _ = shared.submit_loop(session, occurrence).await;
+        } else if queued {
+            drop(_catalog);
+            if let Some(first) = shared.claim_next(&session)? {
+                shared.spawn_worker(session, first).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn claim_due(shared: &Shared, store: &Store) -> Vec<Claim> {
