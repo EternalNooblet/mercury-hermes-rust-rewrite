@@ -134,7 +134,10 @@ struct McpTurnState {
 async fn lifecycle_model(State(state): State<McpTurnState>, Json(body): Json<Value>) -> Response {
     state.model_seen.notify_one();
     match state.mode {
-        McpTurnModel::Fail => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        McpTurnModel::Fail => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":{"message":"turn-fixture-provider-failure-marker"}})),
+        ).into_response(),
         McpTurnModel::Hold => {
             if let Some(release) = state.hold_model.lock().await.take() { let _ = release.await; }
             model_reply(json!({"content":"finished"}), "stop")
@@ -228,7 +231,10 @@ async fn http_mcp_session_is_closed_after_a_provider_failure() {
     let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
     let (events, _received) = async_channel::unbounded();
     tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Fail".into(), events, CancellationToken::new())).await.unwrap().unwrap();
-    assert!(matches!(session.history().turns.last().unwrap().status, Status::Failed(_)));
+    assert!(matches!(
+        &session.history().turns.last().unwrap().status,
+        Status::Failed(reason) if reason.contains("503") && reason.contains("turn-fixture-provider-failure-marker")
+    ));
     assert_one_delete(&state).await;
     server.abort();
 }
@@ -240,7 +246,10 @@ async fn http_mcp_session_is_closed_after_tool_round_limit() {
     let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
     let (events, _received) = async_channel::unbounded();
     tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Reach the limit".into(), events, CancellationToken::new())).await.unwrap().unwrap();
-    assert!(matches!(session.history().turns.last().unwrap().status, Status::Failed(_)));
+    assert!(matches!(
+        &session.history().turns.last().unwrap().status,
+        Status::Failed(reason) if reason.contains("Stopped after 1 rounds of tool calls")
+    ));
     assert_one_delete(&state).await;
     server.abort();
 }
@@ -258,10 +267,12 @@ async fn cancellation_settles_while_http_mcp_delete_is_pending() {
     let task = tokio::spawn(async move { session.turn(config, "Cancel after allocation".into(), events, cancel).await.unwrap(); session });
     tokio::time::timeout(Duration::from_secs(5), state.model_seen.notified()).await.unwrap();
     stop.cancel();
-    let session = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-    assert_eq!(session.history().turns.last().unwrap().status, Status::Interrupted);
     tokio::time::timeout(Duration::from_secs(2), state.delete_seen.notified()).await.unwrap();
     assert_eq!(state.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The DELETE handler is still waiting on release_delete here. Finishing within 500 ms
+    // proves cancellation does not wait for the transport's fixed two-second DELETE timeout.
+    let session = tokio::time::timeout(Duration::from_millis(500), task).await.unwrap().unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Interrupted);
     let _ = release_model.send(());
     let _ = release_delete.send(());
     server.abort();
