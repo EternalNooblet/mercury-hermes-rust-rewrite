@@ -39,7 +39,21 @@ fn repository(value: &str) -> Result<String> {
         !url.path().contains('%') && !url.path().contains('\\'),
         "Invalid plugin repository path"
     );
-    let path = url.path().trim_end_matches('/').to_owned();
+    let mut path = url.path().trim_end_matches('/').to_owned();
+    // GitHub treats owner/repository names case-insensitively and serves both
+    // the web URL and its .git form as the same repository.
+    if url.host_str() == Some("github.com") {
+        let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+        ensure!(
+            parts.len() == 2,
+            "GitHub repository URL must identify an owner and repository"
+        );
+        let owner = parts[0].to_ascii_lowercase();
+        let repo = parts[1].to_ascii_lowercase();
+        let repo = repo.strip_suffix(".git").unwrap_or(&repo);
+        ensure!(!repo.is_empty(), "GitHub repository name is required");
+        path = format!("/{owner}/{repo}");
+    }
     ensure!(
         !path.is_empty() && path != "/",
         "Plugin repository path is required"
@@ -194,15 +208,19 @@ fn hash_dir(hash: &mut Digest, root: &Path, relative: &str) -> Result<()> {
         metadata(&path)?.is_dir(),
         "Plugin tree directory is unavailable"
     );
-    let mut entries = fs::read_dir(&path)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    let mut names = std::collections::BTreeSet::new();
-    for entry in entries {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
         let name = entry
             .file_name()
             .into_string()
             .map_err(|_| anyhow::anyhow!("Plugin tree path is not UTF-8"))?;
         portable(&name)?;
+        entries.push((name, entry));
+    }
+    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut names = std::collections::BTreeSet::new();
+    for (name, entry) in entries {
         ensure!(
             names.insert(name.to_lowercase()),
             "Plugin tree has case-colliding paths"
@@ -283,18 +301,20 @@ impl PluginPolicy {
             Err(e) => return Err(e).context("Cannot read plugin policy"),
         };
         let policy: Self = serde_json::from_slice(&bytes).context("Invalid plugin policy")?;
-        policy.validate()?;
-        Ok(policy)
+        policy.normalized()
     }
-    fn validate(&self) -> Result<()> {
-        for approval in &self.dependency_approvals {
+    fn normalized(&self) -> Result<Self> {
+        let mut policy = self.clone();
+        for approval in &mut policy.dependency_approvals {
             ensure!(
                 super::valid_name(&approval.name),
                 "Invalid plugin name in dependency approval"
             );
-            approval.source.validate()?;
+            approval.source.repository = repository(&approval.source.repository)?;
+            approval.source.commit = commit(&approval.source.commit)?;
+            approval.source.subdir = subdir(&approval.source.subdir)?;
         }
-        for revocation in &self.revocations {
+        for revocation in &mut policy.revocations {
             match revocation {
                 Revocation::Plugin { name } => {
                     ensure!(super::valid_name(name), "Invalid revoked plugin name")
@@ -303,30 +323,35 @@ impl PluginPolicy {
                     repository: repo,
                     commit: pin,
                 } => {
-                    ensure!(
-                        repository(repo)? == *repo,
-                        "Revoked repository must be normalized"
-                    );
+                    *repo = repository(repo)?;
                     if let Some(pin) = pin {
-                        ensure!(commit(pin)? == *pin, "Revoked commit must be normalized");
+                        *pin = commit(pin)?;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(policy)
     }
     fn name_revoked(&self, name: &str) -> bool {
         self.revocations
             .iter()
             .any(|r| matches!(r, Revocation::Plugin { name: n } if n == name))
     }
+    fn source_revoked(&self, name: &str, source: &PluginSource) -> bool {
+        self.name_revoked(name)
+            || self.revocations.iter().any(|r| {
+                matches!(r,
+            Revocation::Source { repository, commit } if repository == &source.repository
+                && commit.as_ref().is_none_or(|c| c == &source.commit))
+            })
+    }
     pub fn check_source(&self, name: &str, source: &PluginSource) -> Result<()> {
-        ensure!(
-            !self.name_revoked(name),
-            "Plugin has been revoked by local policy"
-        );
+        let policy = self.normalized()?;
         source.validate()?;
-        ensure!(!self.revocations.iter().any(|r| matches!(r, Revocation::Source { repository, commit } if repository == &source.repository && commit.as_ref().is_none_or(|c| c == &source.commit))), "Plugin source has been revoked by local policy");
+        ensure!(
+            !policy.source_revoked(name, source),
+            "Plugin or its source has been revoked by local policy"
+        );
         Ok(())
     }
     pub fn check_candidate(
@@ -335,10 +360,11 @@ impl PluginPolicy {
         source: &PluginSource,
         requirements: &[String],
     ) -> Result<()> {
-        self.check_source(name, source)?;
+        let policy = self.normalized()?;
+        policy.check_source(name, source)?;
         ensure!(
             requirements.is_empty()
-                || self.dependency_approvals.iter().any(|a| a.name == name
+                || policy.dependency_approvals.iter().any(|a| a.name == name
                     && a.source == *source
                     && a.requirements == requirements),
             "Plugin dependencies require approval for this exact source and requirements"
@@ -347,11 +373,11 @@ impl PluginPolicy {
     }
 }
 pub fn write_policy(root: &Path, policy: &PluginPolicy) -> Result<()> {
-    policy.validate()?;
+    let policy = policy.normalized()?;
     let _lock = wait_for_installation(root)?;
     fs::create_dir_all(root.join("plugins"))?;
     let mut file = tempfile::NamedTempFile::new_in(root.join("plugins"))?;
-    serde_json::to_writer_pretty(&mut file, policy)?;
+    serde_json::to_writer_pretty(&mut file, &policy)?;
     file.flush()?;
     file.as_file().sync_all()?;
     file.persist(root.join("plugins/policy.json"))?;
@@ -393,15 +419,13 @@ pub fn provenance_status(root: &Path, plugin: &Installed) -> ProvenanceStatus {
             "Plugin has no recorded provenance; review and reinstall it",
         );
     };
-    if let Err(e) = policy.check_source(&plugin.name, &p.source) {
-        let text = format!("{e:#}");
+    if let Err(e) = p.source.validate() {
+        return status(ProvenanceState::Drift, format!("{e:#}"));
+    }
+    if policy.source_revoked(&plugin.name, &p.source) {
         return status(
-            if text.contains("revoked") {
-                ProvenanceState::Revoked
-            } else {
-                ProvenanceState::Drift
-            },
-            text,
+            ProvenanceState::Revoked,
+            "Plugin source revoked by local policy",
         );
     }
     if p.version != 1 || p.source.commit != plugin.sha {
@@ -513,5 +537,35 @@ impl PluginAdmission {
         self.current(false, false)
             .and_then(|p| require_admitted(&self.root, &p))
             .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn github_alias_revocation_matches_only_the_pinned_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("plugins")).unwrap();
+        let pin = "abcdef0123456789abcdef0123456789abcdef01";
+        let raw = format!(
+            r#"{{"revocations":[{{"kind":"source","repository":"https://GitHub.com/Example/Plugin.GIT/","commit":"{}"}}]}}"#,
+            pin.to_ascii_uppercase()
+        );
+        fs::write(dir.path().join("plugins/policy.json"), raw).unwrap();
+        let policy = PluginPolicy::read(dir.path()).unwrap();
+        let entry = CatalogEntry {
+            name: "example".into(),
+            repo: "https://github.com/example/plugin".into(),
+            sha: pin.into(),
+            ..Default::default()
+        };
+        let source = PluginSource::from_catalog(&entry).unwrap();
+        assert!(policy.check_source("example", &source).is_err());
+        let newer = PluginSource {
+            commit: "123456789abcdef0123456789abcdef012345678".into(),
+            ..source
+        };
+        assert!(policy.check_source("example", &newer).is_ok());
     }
 }
