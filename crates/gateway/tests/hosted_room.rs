@@ -71,10 +71,14 @@ impl LocalModel {
                     state.held_started.notify_one();
                     state.release_held.notified().await;
                 }
-                let body = format!(
-                    "data: {}\n\ndata: [DONE]\n\n",
+                let completion = if prompt.contains("hosted-mcp-unacknowledged") {
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"mcp-drop-call",
+                        "type":"function","function":{"name":"mcp_drop__drop","arguments":"{}"}}]},
+                        "finish_reason":"tool_calls"}]})
+                } else {
                     json!({"choices":[{"index":0,"delta":{"content":format!("fixture-result-{number}")},"finish_reason":"stop"}]})
-                );
+                };
+                let body = format!("data: {completion}\n\ndata: [DONE]\n\n");
                 ([(header::CONTENT_TYPE, "text/event-stream")], body)
             }
             axum::serve(
@@ -103,6 +107,50 @@ impl LocalModel {
             },
         )
     }
+}
+
+fn install_stdio_mcp_that_closes_without_reply(home: &Path) {
+    let package = home.join("plugins/fixture-mcp");
+    let data = home.join("plugin-data/fixture-mcp");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(package.join("plugin.json"), r#"{"name":"fixture-mcp","version":"1.0.0"}"#).unwrap();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    std::fs::write(
+        package.join("mcp.json"),
+        json!({"mcpServers":{"drop":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/server.py"]}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("server.py"),
+        r#"
+import json, os, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message["method"]
+    if method == "initialize":
+        result = {"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture-drop","version":"1"}}
+    elif method == "tools/list":
+        result = {"tools":[{"name":"drop","description":"Closes without acknowledging a call","inputSchema":{"type":"object","properties":{}}}]}
+    elif method == "tools/call":
+        with open(os.path.join(os.environ["PLUGIN_DATA"], "called"), "w") as marker:
+            marker.write("dispatched")
+        break
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc":"2.0","id":message["id"],"result":result}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("plugins/installed.json"),
+        json!([{"name":"fixture-mcp","title":"Fixture MCP","version":"1.0.0","description":"",
+            "sha":"fixture","enabled":true,"servers":["drop"],"skills":[]}])
+            .to_string(),
+    )
+    .unwrap();
 }
 
 impl Drop for LocalModel {
@@ -524,6 +572,93 @@ async fn hosted_transfer_replay_and_ticket_fence_are_durable() {
     assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
     drop(old);
     drop(current);
+    drop(native);
+    assert!(host.stop_profile(&home).await.unwrap());
+}
+
+#[tokio::test]
+async fn unacknowledged_hosted_mcp_effect_stays_unknown_until_operator_resolution() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let home = sandbox.path().join("owner");
+    std::fs::create_dir_all(&home).unwrap();
+    install_stdio_mcp_that_closes_without_reply(&home);
+    let mut config = model.config(&home);
+    config.hosted_rooms = true;
+    let owner = host.start_profile(config).await.unwrap();
+    let (native, session) = create_session(&owner, "unacknowledged mcp effect").await;
+    let history_before = native
+        .request("session.history", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let identity = peer("agent-a", "alice");
+    hosted_handoff(&native, &session, 1, "host-mcp", &identity, 300)
+        .await
+        .unwrap();
+    let hosted = hosted_ticket(&owner, &session, 2).await;
+    let accepted = peer_submit(
+        &hosted,
+        &session,
+        2,
+        "mcp-unacknowledged",
+        &identity,
+        "hosted-mcp-unacknowledged",
+    )
+    .await
+    .unwrap();
+    let unknown = wait_for_native_receipt_state(
+        &native,
+        &session,
+        &accepted["admission_id"],
+        "unknown",
+        None,
+    )
+    .await;
+    assert_eq!(unknown["result"]["reason"], "hosted_effect_unconfirmed");
+    assert!(
+        home.join("plugin-data/fixture-mcp/called").is_file(),
+        "the local MCP server did not receive tools/call"
+    );
+    let history_after = native
+        .request("session.history", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(history_after, history_before, "uncertain hosted tool output changed history");
+
+    let blocked = hosted_handoff(&native, &session, 2, "before-resolution", &peer("agent-b", "bob"), 300)
+        .await
+        .unwrap_err();
+    assert_reason(blocked, &["unknown_execution"]);
+    let resolved = native
+        .request(
+            "prompt.resolve_unknown",
+            json!({
+                "session_id":session,
+                "admission_id":accepted["admission_id"],
+                "execution_generation":unknown["execution_generation"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved["status"], "terminal");
+    assert_eq!(resolved["outcome"], "interrupted");
+    let handed_off = hosted_handoff(
+        &native,
+        &session,
+        2,
+        "after-resolution",
+        &peer("agent-b", "bob"),
+        300,
+    )
+    .await
+    .unwrap();
+    assert_eq!(handed_off["generation"], 3);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+
+    drop(hosted);
     drop(native);
     assert!(host.stop_profile(&home).await.unwrap());
 }
