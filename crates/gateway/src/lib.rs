@@ -20,7 +20,9 @@ pub use permissions::{SessionGrant, SessionOperation};
 use permissions::Principal;
 
 mod auth;
+mod http_runs;
 mod rest;
+mod run_projection;
 mod shell_exec;
 mod upload;
 mod webhooks;
@@ -484,6 +486,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/profiles/sessions/sidebar", get(rest::sidebar))
             .route("/api/sessions", get(rest::sessions))
             .route("/api/sessions/{session_id}/messages", get(rest::history))
+            .merge(http_runs::routes())
             .route("/api/ws", get(upgrade))
             .route("/api/webapp/socket-ticket", post(terminal::ticket))
             .route("/api/host-terminal", get(terminal::upgrade))
@@ -1884,31 +1887,9 @@ impl Shared {
             .as_u64()
             .or_else(|| params["last_seen"].as_u64())
             .unwrap_or(0);
-        let mismatch =
-            optional_string(params, "replay_epoch")?.is_some_and(|epoch| epoch != self.epoch);
+        let epoch = optional_string(params, "replay_epoch")?;
         let view = lock(&session.view);
-        let first = view
-            .replay
-            .front()
-            .and_then(|e| e["seq"].as_u64())
-            .unwrap_or(view.sequence + 1);
-        let truncated = mismatch
-            || cursor > view.sequence
-            || cursor < view.evicted_through
-            || (cursor < view.sequence && cursor + 1 < first);
-        let events: Vec<_> = if mismatch {
-            vec![]
-        } else {
-            view.replay
-                .iter()
-                .filter(|e| e["seq"].as_u64().unwrap_or(0) > cursor)
-                .map(|event| project_event(event, peer.scoped()))
-                .collect()
-        };
-        Ok(
-            json!({"count":events.len(),"events":events,"latest_seq":view.sequence,"last_sequence":view.sequence,
-            "truncated":truncated,"snapshot_required":truncated,"epoch":self.epoch,"replay_epoch":self.epoch,"open_requests":[]}),
-        )
+        Ok(self.replay_from_view(&view, cursor, epoch, peer.scoped(), None))
     }
 
     async fn interrupt(self: &Arc<Self>, params: &Value, peer: &Peer, admission: bool) -> RpcResult {

@@ -1,23 +1,38 @@
 //! Full-profile HTTP access to the owner's run authority.
 use super::*;
-use axum::extract::{DefaultBodyLimit, Path, rejection::{JsonRejection, QueryRejection}};
+use axum::extract::{
+    DefaultBodyLimit, FromRequestParts, Path,
+    rejection::{JsonRejection, QueryRejection},
+};
+use axum::http::request::Parts;
 
 const MAX_BODY: usize = 1024 * 1024;
 
 pub(super) fn routes() -> Router<Arc<Shared>> {
     Router::new()
         .route("/api/sessions/{session_id}/runs", post(submit))
-        .route("/api/sessions/{session_id}/runs/{admission_id}", get(snapshot))
-        .route("/api/sessions/{session_id}/runs/{admission_id}/approvals/{prompt_id}", post(approval))
-        .route("/api/sessions/{session_id}/runs/{admission_id}/clarifications/{prompt_id}", post(clarification))
+        .route(
+            "/api/sessions/{session_id}/runs/{admission_id}",
+            get(snapshot),
+        )
+        .route(
+            "/api/sessions/{session_id}/runs/{admission_id}/approvals/{prompt_id}",
+            post(approval),
+        )
+        .route(
+            "/api/sessions/{session_id}/runs/{admission_id}/clarifications/{prompt_id}",
+            post(clarification),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProfileQuery { profile: Option<String> }
+struct ProfileQuery {
+    profile: Option<String>,
+}
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SnapshotQuery {
     profile: Option<String>,
@@ -44,42 +59,90 @@ struct Submit {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Approval { choice: String, execution_generation: u64 }
+struct Approval {
+    choice: String,
+    execution_generation: u64,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Clarification { answer: String, execution_generation: u64 }
+struct Clarification {
+    answer: String,
+    execution_generation: u64,
+}
 
 fn reply(status: StatusCode, value: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 fn failure(status: StatusCode, code: i64, reason: &str, message: &str) -> Response {
-    reply(status, json!({"error":{"code":code,"message":message,"data":{"reason":reason}}}))
+    reply(
+        status,
+        json!({"error":{"code":code,"message":message,"data":{"reason":reason}}}),
+    )
 }
-fn invalid(message: &str) -> Response { failure(StatusCode::BAD_REQUEST, -32602, "invalid_params", message) }
-fn authorize(access: Result<auth::Access, Response>, shared: &Shared, profile: Option<&str>) -> Result<auth::Access, Response> {
-    let access = access.map_err(|response| {
-        let status = response.status();
-        failure(status, 4403, if status == StatusCode::UNAUTHORIZED { "unauthenticated" } else { "permission_denied" }, "Access denied")
-    })?;
+fn invalid(message: &str) -> Response {
+    failure(StatusCode::BAD_REQUEST, -32602, "invalid_params", message)
+}
+struct RunAccess(auth::Access);
+
+impl FromRequestParts<Arc<Shared>> for RunAccess {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, shared: &Arc<Shared>) -> Result<Self, Response> {
+        let access = auth::Access::from_request_parts(parts, shared)
+            .await
+            .map_err(|response| {
+                let status = response.status();
+                let reason = if status == StatusCode::UNAUTHORIZED {
+                    "unauthenticated"
+                } else {
+                    "permission_denied"
+                };
+                failure(status, 4403, reason, "Access denied")
+            })?;
+        if revoked(&access) {
+            return Err(failure(
+                StatusCode::UNAUTHORIZED,
+                4403,
+                "unauthenticated",
+                "Access revoked",
+            ));
+        }
+        Ok(Self(access))
+    }
+}
+
+fn check_profile(shared: &Shared, profile: Option<&str>) -> Result<(), Response> {
     if !rest::profile_matches(shared, profile, false) {
-        return Err(failure(StatusCode::FORBIDDEN, 4403, "unsupported_profile", "This gateway serves a different profile"));
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            4403,
+            "unsupported_profile",
+            "This gateway serves a different profile",
+        ));
     }
-    if access.revoked.as_ref().is_some_and(|token| token.is_cancelled()) {
-        return Err(failure(StatusCode::UNAUTHORIZED, 4403, "unauthenticated", "Access revoked"));
-    }
-    Ok(access)
+    Ok(())
 }
 fn revoked(access: &auth::Access) -> bool {
-    access.revoked.as_ref().is_some_and(|token| token.is_cancelled())
+    access
+        .revoked
+        .as_ref()
+        .is_some_and(|token| token.is_cancelled())
 }
 fn result(result: RpcResult, success: StatusCode, access: &auth::Access) -> Response {
-    if revoked(access) { return failure(StatusCode::UNAUTHORIZED, 4403, "unauthenticated", "Access revoked"); }
+    if revoked(access) {
+        return failure(
+            StatusCode::UNAUTHORIZED,
+            4403,
+            "unauthenticated",
+            "Access revoked",
+        );
+    }
     match result {
         Ok(value) => reply(success, value),
         Err(error) => {
             let reason = error.data["reason"].as_str().unwrap_or("");
             let status = match reason {
-                "owner_draining" | "shutting_down" => StatusCode::SERVICE_UNAVAILABLE,
+                "owner_draining" | "shutdown" => StatusCode::SERVICE_UNAVAILABLE,
                 "permission_denied" | "unsupported_profile" | "forbidden" => StatusCode::FORBIDDEN,
                 "not_found" => StatusCode::NOT_FOUND,
                 "invalid_params" | "unsupported_control" => StatusCode::BAD_REQUEST,
@@ -94,67 +157,128 @@ fn result(result: RpcResult, success: StatusCode, access: &auth::Access) -> Resp
     }
 }
 fn query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, Response> {
-    query.map(|Query(value)| value).map_err(|_| invalid("Invalid query parameters"))
+    query
+        .map(|Query(value)| value)
+        .map_err(|_| invalid("Invalid query parameters"))
 }
 fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
-    body.map(|Json(value)| value).map_err(|_| invalid("Invalid JSON body"))
+    body.map(|Json(value)| value)
+        .map_err(|error| match error.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                -32602,
+                "body_too_large",
+                "Request body exceeds the run input limit",
+            ),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => failure(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                -32602,
+                "unsupported_media_type",
+                "Send a JSON request body",
+            ),
+            _ => invalid("Invalid JSON body"),
+        })
 }
 
 async fn submit(
-    access: Result<auth::Access, Response>, State(shared): State<Arc<Shared>>,
-    Path(session_id): Path<String>, q: Result<Query<ProfileQuery>, QueryRejection>,
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    Path(session_id): Path<String>,
+    q: Result<Query<ProfileQuery>, QueryRejection>,
     input: Result<Json<Submit>, JsonRejection>,
-) -> Response {
-    let q = match query(q) { Ok(q) => q, Err(e) => return e };
-    let access = match authorize(access, &shared, q.profile.as_deref()) { Ok(a) => a, Err(e) => return e };
-    let input = match body(input) { Ok(input) => input, Err(e) => return e };
-    if input.submission_id.is_empty() || input.submission_id.len() > 256 { return invalid("submission_id must contain 1-256 bytes"); }
-    let mut params = match serde_json::to_value(input) { Ok(value) => value, Err(_) => return invalid("Invalid JSON body") };
+) -> Result<Response, Response> {
+    check_profile(&shared, query(q)?.profile.as_deref())?;
+    let input = body(input)?;
+    if input.submission_id.is_empty() || input.submission_id.len() > 256 {
+        return Err(invalid("submission_id must contain 1-256 bytes"));
+    }
+    let fenced = input.expected_instance_id.is_some();
+    if fenced != input.expected_revision.is_some() || fenced != input.expected_generation.is_some()
+    {
+        return Err(invalid(
+            "Supply expected_instance_id, expected_revision, and expected_generation together",
+        ));
+    }
+    let mut params = serde_json::to_value(input).map_err(|_| invalid("Invalid JSON body"))?;
     params["session_id"] = json!(session_id);
     let response = shared.submit_http(&params).await;
     let status = match &response {
-        Ok(receipt) if matches!(receipt["status"].as_str(), Some("terminal" | "unknown" | "parked")) => StatusCode::OK,
+        Ok(receipt)
+            if matches!(
+                receipt["status"].as_str(),
+                Some("terminal" | "unknown" | "parked")
+            ) =>
+        {
+            StatusCode::OK
+        }
         _ => StatusCode::ACCEPTED,
     };
-    result(response, status, &access)
+    Ok(result(response, status, &access))
 }
 
 async fn snapshot(
-    access: Result<auth::Access, Response>, State(shared): State<Arc<Shared>>,
-    Path((session_id, admission_id)): Path<(String, String)>, q: Result<Query<SnapshotQuery>, QueryRejection>,
-) -> Response {
-    let q = match query(q) { Ok(q) => q, Err(e) => return e };
-    let access = match authorize(access, &shared, q.profile.as_deref()) { Ok(a) => a, Err(e) => return e };
-    let response = shared.http_run_snapshot(&session_id, &admission_id, q.last_sequence.unwrap_or(0), q.replay_epoch.as_deref()).await;
-    result(response, StatusCode::OK, &access)
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    Path((session_id, admission_id)): Path<(String, String)>,
+    q: Result<Query<SnapshotQuery>, QueryRejection>,
+) -> Result<Response, Response> {
+    let q = query(q)?;
+    check_profile(&shared, q.profile.as_deref())?;
+    let response = shared
+        .http_run_snapshot(
+            &session_id,
+            &admission_id,
+            q.last_sequence.unwrap_or(0),
+            q.replay_epoch.as_deref(),
+        )
+        .await;
+    Ok(result(response, StatusCode::OK, &access))
 }
 
 async fn approval(
-    access: Result<auth::Access, Response>, State(shared): State<Arc<Shared>>,
-    Path((session_id, admission_id, prompt_id)): Path<(String, String, String)>, q: Result<Query<ProfileQuery>, QueryRejection>,
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    Path((session_id, admission_id, prompt_id)): Path<(String, String, String)>,
+    q: Result<Query<ProfileQuery>, QueryRejection>,
     input: Result<Json<Approval>, JsonRejection>,
-) -> Response {
-    let q = match query(q) { Ok(q) => q, Err(e) => return e };
-    let access = match authorize(access, &shared, q.profile.as_deref()) { Ok(a) => a, Err(e) => return e };
-    let input = match body(input) { Ok(input) => input, Err(e) => return e };
+) -> Result<Response, Response> {
+    check_profile(&shared, query(q)?.profile.as_deref())?;
+    let input = body(input)?;
     let response = match input.choice.as_str() {
         "once" => messaging::Response::Approve,
         "deny" => messaging::Response::Deny,
-        _ => return invalid("choice must be once or deny"),
+        _ => return Err(invalid("choice must be once or deny")),
     };
-    let response = shared.control_http_run(&session_id, &admission_id, &prompt_id, input.execution_generation, &response).await;
-    result(response, StatusCode::OK, &access)
+    let response = shared
+        .control_http_run(
+            &session_id,
+            &admission_id,
+            &prompt_id,
+            input.execution_generation,
+            &response,
+        )
+        .await;
+    Ok(result(response, StatusCode::OK, &access))
 }
 
 async fn clarification(
-    access: Result<auth::Access, Response>, State(shared): State<Arc<Shared>>,
-    Path((session_id, admission_id, prompt_id)): Path<(String, String, String)>, q: Result<Query<ProfileQuery>, QueryRejection>,
+    RunAccess(access): RunAccess,
+    State(shared): State<Arc<Shared>>,
+    Path((session_id, admission_id, prompt_id)): Path<(String, String, String)>,
+    q: Result<Query<ProfileQuery>, QueryRejection>,
     input: Result<Json<Clarification>, JsonRejection>,
-) -> Response {
-    let q = match query(q) { Ok(q) => q, Err(e) => return e };
-    let access = match authorize(access, &shared, q.profile.as_deref()) { Ok(a) => a, Err(e) => return e };
-    let input = match body(input) { Ok(input) => input, Err(e) => return e };
+) -> Result<Response, Response> {
+    check_profile(&shared, query(q)?.profile.as_deref())?;
+    let input = body(input)?;
     let response = messaging::Response::Clarify(input.answer);
-    let response = shared.control_http_run(&session_id, &admission_id, &prompt_id, input.execution_generation, &response).await;
-    result(response, StatusCode::OK, &access)
+    let response = shared
+        .control_http_run(
+            &session_id,
+            &admission_id,
+            &prompt_id,
+            input.execution_generation,
+            &response,
+        )
+        .await;
+    Ok(result(response, StatusCode::OK, &access))
 }
