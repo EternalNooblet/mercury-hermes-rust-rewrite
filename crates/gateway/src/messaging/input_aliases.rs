@@ -59,7 +59,7 @@ impl Ingress {
         aliases.dedup();
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let decision = scope.route_event(&state.policy, &event)?;
                 let candidate = scope.intake_candidate(&state.policy, event, decision, None)?;
                 let advance = scope.scoped_advance(advance)?;

@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify},
+    sync::{Mutex as AsyncMutex, Notify, oneshot},
     task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
@@ -74,6 +74,7 @@ struct Slot {
     state: Mutex<State>,
     acknowledgements: Arc<Mutex<Acknowledgements>>,
     changed: Notify,
+    drain_checks: Mutex<Vec<oneshot::Sender<bool>>>,
 }
 
 pub struct State {
@@ -143,7 +144,7 @@ impl Ingress {
     /// Storage for bundled adapters that update their protocol state in the
     /// same transaction as gateway receipts and checkpoints.
     pub fn storage(&self) -> AdapterStorage<'_> {
-        AdapterStorage::new(&self.store, &self.connection)
+        AdapterStorage::new(self)
     }
 
     pub fn installation(&self) -> Option<&VerifiedInstallation> {
@@ -165,6 +166,73 @@ impl Ingress {
             return Err(GatewayError::StaleConnection);
         }
         action(&state)
+    }
+
+    /// Serialize inbound commits with the start of owner drain. Connection
+    /// authority alone also covers egress and remains live during the grace period.
+    pub fn checked_admission<T>(
+        &self,
+        action: impl FnOnce(&State) -> Result<T, GatewayError>,
+    ) -> Result<T, GatewayError> {
+        self.checked(true, |state| self.with_admission(|open| {
+            if !open {
+                return Err(GatewayError::TemporarilyUnavailable);
+            }
+            action(state)
+        }))
+    }
+
+    pub(super) fn with_admission<T>(
+        &self,
+        action: impl FnOnce(bool) -> Result<T, GatewayError>,
+    ) -> Result<T, GatewayError> {
+        let owner = self.slot.owner.upgrade().ok_or(GatewayError::StaleConnection)?;
+        let _admissions = lock(&owner.admissions);
+        if owner.shutdown.is_cancelled() {
+            return Err(GatewayError::StaleConnection);
+        }
+        action(owner.is_accepting_work())
+    }
+
+    /// Wake a polling adapter when the owner pauses intake. Its delivery
+    /// cancellation token remains valid for the rest of the grace period.
+    pub async fn intake_paused(&self) {
+        if let Some(pause) = self.slot.owner.upgrade().map(|owner| owner.admission_paused.clone()) {
+            pause.cancelled().await;
+        }
+    }
+
+    pub fn is_accepting_work(&self) -> bool {
+        self.slot.owner.upgrade().is_some_and(|owner| owner.is_accepting_work())
+    }
+
+    pub(super) fn check_drain_responses<'a>(
+        &self,
+        state: &State,
+        events: impl IntoIterator<Item = &'a InboundEvent>,
+    ) -> Result<(), GatewayError> {
+        let mut events = events.into_iter().peekable();
+        if events.peek().is_none() {
+            return Err(GatewayError::TemporarilyUnavailable);
+        }
+        for event in events {
+            let mut event = event.clone();
+            self.normalize_event(&mut event)?;
+            let InboundBody::Control(Control::Respond { action_id, response }) = &event.body else {
+                return Err(GatewayError::TemporarilyUnavailable);
+            };
+            let Ok(route) = self.route_event(&state.policy, &event)? else {
+                return Err(GatewayError::Forbidden);
+            };
+            let clarification = matches!(response, Response::Clarify(_));
+            if !db(self.store.action(&route, action_id))?.is_some_and(|action| {
+                action.recipient == event.sender.id && clarification == (action.kind == "clarification")
+            }) || (!clarification && !self.authorize_operator(&state.policy, &event.room, &event.sender)?)
+            {
+                return Err(GatewayError::Forbidden);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn apply_evidence_invalidation(
@@ -325,7 +393,10 @@ impl Ingress {
         }
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked(true, |state| scope.with_admission(|open| {
+                if !open {
+                    scope.check_drain_responses(state, &events)?;
+                }
                 let mut candidates = Vec::with_capacity(events.len());
                 for event in events {
                     let decision = scope.route_event(&state.policy, &event)?;
@@ -339,7 +410,7 @@ impl Ingress {
                     advance.as_ref(),
                 ))?
                 .ok_or(GatewayError::CheckpointChanged)
-            })
+            }))
         })
         .await?;
         self.notify();
@@ -576,6 +647,7 @@ impl Ingress {
         if state.generation.as_deref() == Some(&self.generation) {
             state.accepting = false;
             state.webhook = None;
+            lock(&self.slot.drain_checks).clear();
         }
     }
 
@@ -834,6 +906,7 @@ impl Host {
             }),
             acknowledgements: Arc::default(),
             changed: Notify::new(),
+            drain_checks: Mutex::default(),
         });
         let task = tokio::spawn(supervise(
             Arc::downgrade(owner),
@@ -1153,6 +1226,26 @@ impl Host {
         }
     }
 
+    pub(crate) async fn drain_pending(&self) -> bool {
+        let checks = self.slots.lock().await.values().filter_map(|managed| {
+            let slot = &managed.slot;
+            let state = lock(&slot.state);
+            if !state.accepting || managed.task.is_finished() {
+                return None;
+            }
+            let (check, result) = oneshot::channel();
+            lock(&slot.drain_checks).push(check);
+            slot.changed.notify_one();
+            Some(result)
+        }).collect::<Vec<_>>();
+        for check in checks {
+            if check.await.unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub async fn status(&self, profile: &str) -> Result<serde_json::Value> {
         let connections: Vec<_> = self
             .slots
@@ -1433,8 +1526,11 @@ async fn supervise(
     credential: Option<String>,
     stop: CancellationToken,
 ) {
+    let Some(intake_pause) = owner.upgrade().map(|owner| owner.admission_paused.clone()) else {
+        return;
+    };
     let mut wait = Duration::from_millis(250);
-    while !stop.is_cancelled() && owner.strong_count() != 0 {
+    while !stop.is_cancelled() && !intake_pause.is_cancelled() && owner.strong_count() != 0 {
         lock(&slot.state).health = Health::Connecting;
         let child = stop.child_token();
         let connect = async {
@@ -1456,6 +1552,7 @@ async fn supervise(
         let verified = tokio::select! {
             biased;
             _ = stop.cancelled() => break,
+            _ = intake_pause.cancelled() => break,
             result = connect => result,
         };
         let checked = verified.and_then(|verified| {
@@ -1491,6 +1588,7 @@ async fn supervise(
                             lock(&slot.state).health = Health::Backoff;
                             tokio::select! {
                                 _ = stop.cancelled() => break,
+                                _ = intake_pause.cancelled() => break,
                                 _ = tokio::time::sleep(wait) => continue,
                             }
                         };
@@ -1534,6 +1632,7 @@ async fn supervise(
         }
         tokio::select! {
             _ = stop.cancelled() => break,
+            _ = intake_pause.cancelled() => break,
             _ = tokio::time::sleep(wait) => wait = (wait * 2).min(Duration::from_secs(5)),
         }
     }
@@ -1555,6 +1654,7 @@ async fn drive(
     adapter: Arc<dyn Adapter>,
     stop: CancellationToken,
 ) -> ConnectionFailure {
+    let intake_owner = owner.clone();
     let (transport, work) = tokio::join!(
         async {
             let outcome = tokio::select! {
@@ -1562,6 +1662,13 @@ async fn drive(
                 _ = stop.cancelled() => ConnectionFailure::Stopped,
                 outcome = adapter.listen(scope.clone(), stop.clone()) => outcome,
             };
+            if matches!(outcome, ConnectionFailure::Stopped | ConnectionFailure::Retryable)
+                && intake_owner.upgrade().is_some_and(|owner| owner.admission_paused.is_cancelled())
+            {
+                // Some listeners return when intake is paused. Keep their
+                // already verified outbox and in-flight outcomes live.
+                stop.cancelled().await;
+            }
             scope.drain();
             stop.cancel();
             outcome
@@ -1599,7 +1706,13 @@ async fn work_loop(
             _ = scope.slot.changed.notified() => {}
             _ = tick.tick() => {}
         }
+        // Answer after a full pass through native receipts and the outbox, so
+        // a just-committed native reply cannot fall between separate idle checks.
+        let checks = std::mem::take(&mut *lock(&scope.slot.drain_checks));
         if lock(&scope.slot.state).health != Health::Ready {
+            for check in checks {
+                let _ = check.send(!sends.is_empty());
+            }
             continue;
         }
         let Some(shared) = owner.upgrade() else {
@@ -1618,6 +1731,9 @@ async fn work_loop(
             } else {
                 Err(error)
             };
+        }
+        for check in checks {
+            let _ = check.send(!sends.is_empty());
         }
     };
     scope.drain();
@@ -1704,7 +1820,9 @@ async fn deliver(
             }
             let transport = db(scope.store.next_transport(&scope.connection,&pending.intent.id))?;
             let policy = outbound_policy(scope, state, &pending, transport.as_ref())?;
-            db(scope.store.claim(&scope.connection, &scope.generation, &pending, &policy))
+            scope.with_admission(|open| {
+                db(scope.store.claim(&scope.connection, &scope.generation, &pending, &policy, open))
+            })
         })?;
         let Some(attempt) = attempt else { continue };
         let scope = scope.clone();

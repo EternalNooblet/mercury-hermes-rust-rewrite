@@ -150,13 +150,46 @@ pub(crate) async fn receive(
     let target = (payload["api_app_id"].as_str() == Some(receiver.id.app.as_str()))
         .then(|| installation(hub, kind, payload))
         .flatten();
+    if !ingress.is_accepting_work() {
+        let target = target.ok_or(GatewayError::TemporarilyUnavailable)?;
+        let connection = &target.connection;
+        let scope = &target.ingress;
+        if is_inactive(connection, scope)? {
+            return Err(GatewayError::TemporarilyUnavailable);
+        }
+        match kind {
+            "interactive" if payload["actions"][0]["action_id"].as_str()
+                .is_some_and(|id| id.starts_with("mercury-respond-")) => {
+                return delivery::interaction(connection, scope, payload, &wire).await;
+            }
+            "events_api" if payload["type"] == "app_rate_limited"
+                || matches!(payload["event"]["type"].as_str(), Some("app_uninstalled" | "member_left_channel")) => {
+                event(connection, scope, payload, &wire).await?;
+                return Ok(None);
+            }
+            "events_api" if matches!(payload["event"]["type"].as_str(), Some("message" | "app_mention")) => {
+                let event = &payload["event"];
+                if let Some(mut source) = message(connection, event, event, scope)?
+                    && source.peer.is_none() && parse_command(&source.text).is_none()
+                    && let Some(response) = delivery::text_response(connection, scope, &source.event, &source.text)?
+                {
+                    observe(scope, &source.event.room, &source.event.sender.id).await?;
+                    source.event.body = InboundBody::Control(response);
+                    scope.submit(vec![source.event], None).await?;
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+        return Err(GatewayError::TemporarilyUnavailable);
+    }
     let proposed = target
         .as_ref()
         .map(|target| target.ingress.connection_name().to_owned());
     let scope = ingress.clone();
     let app = receiver.id.app.clone();
     let persist_wire = wire.clone();
-    let stage = blocking(move || scope.checked(true, |_| db(scope.storage().write(|tx| {
+    let stage = blocking(move || scope.checked_admission(|_| db(scope.storage().write(|tx| {
         tx.execute("INSERT OR IGNORE INTO messaging_slack_wire(app,wire,fingerprint,target) VALUES(?1,?2,?3,?4)",
             params![app,persist_wire,fingerprint,proposed])?;
         let (saved, target, committed, response): (String, Option<String>, bool, Option<String>) = tx.query_row(
@@ -548,7 +581,7 @@ async fn stage(ingress: &Ingress, source: Source) -> Result<(), GatewayError> {
             }], None))?;
             return Ok((event, None));
         }
-        db(scope.storage().write(|tx| {
+        db(scope.storage().write_admission(|tx| {
             let expires = now().saturating_add(INPUT_MS);
             let serialized = serde_json::to_string(&source)?;
             let connection = scope.connection_name();
@@ -623,7 +656,7 @@ async fn stage(ingress: &Ingress, source: Source) -> Result<(), GatewayError> {
 
 async fn stage_peer(ingress: &Ingress, source: Source) -> Result<(), GatewayError> {
     let scope = ingress.clone();
-    blocking(move || scope.checked(true, |_| db(scope.storage().write(|tx| {
+    blocking(move || scope.checked_admission(|_| db(scope.storage().write(|tx| {
         tx.execute(
             "INSERT OR IGNORE INTO messaging_slack_peer_posts(connection,event,source,expires)
              VALUES(?1,?2,?3,?4)",

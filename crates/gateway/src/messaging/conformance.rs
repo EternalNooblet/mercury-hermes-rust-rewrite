@@ -468,6 +468,39 @@ async fn polling_checkpoint_deduplicates_and_routes_across_restart() {
 }
 
 #[tokio::test]
+async fn drain_fences_channel_intake_while_a_committed_send_settles() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let poll = Driver::new(Transport::Poll, "drain-account", true);
+    let gateway = model.gateway(root.path(), vec![poll.config(policy())]).await;
+    let ingress = poll.ready().await;
+    assert_eq!(poll.push(dm("before-drain", "one", "before drain")).await.disposition, Disposition::Accepted);
+    let sent = poll.sent().await;
+    let delivery_id = sent.attempt.delivery_id.clone();
+
+    {
+        let _admissions = lock(&gateway.shared.admissions);
+        gateway.shared.admission_paused.cancel();
+    }
+    let refused = poll.frame(vec![dm("during-drain", "two", "during drain")], Some(Advance {
+        stream: "drain".into(),
+        previous: None,
+        checkpoint: "would-be-next".into(),
+    })).await;
+    assert!(matches!(refused, Err(GatewayError::TemporarilyUnavailable)));
+    assert_eq!(ingress.checkpoint("drain".into()).await.unwrap(), None);
+    assert!(timeout(LIMIT, gateway.shared.messaging.drain_pending()).await.unwrap());
+
+    sent.finish(confirmed("drained"));
+    status(&gateway, |s| {
+        delivery(s, &delivery_id, 0).is_some_and(|part| part["part_state"] == "sent")
+    }).await;
+    assert!(!timeout(LIMIT, gateway.shared.messaging.drain_pending()).await.unwrap());
+    assert_eq!(model.requests().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn push_delivery_reconciles_rate_limits_and_uncertainty_in_order() {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -1135,7 +1168,7 @@ async fn reopens_durable_intake_queue_claim_and_committed_result() {
             transport: None,
             subsets: false,
             retransmission: false,
-        })
+        }, true)
             .unwrap()
             .unwrap()
             .attempt,

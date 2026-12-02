@@ -688,8 +688,9 @@ impl Store {
         generation: &str,
         pending: &PendingDelivery,
         policy: &OutboundPolicy,
+        recover_uncertain: bool,
     ) -> Result<Option<SendAttempt>> {
-        self.write(|tx| effect_store::claim(tx,connection,generation,pending,policy))
+        self.write(|tx| effect_store::claim(tx,connection,generation,pending,policy,recover_uncertain))
     }
 
     pub(super) fn recheck(

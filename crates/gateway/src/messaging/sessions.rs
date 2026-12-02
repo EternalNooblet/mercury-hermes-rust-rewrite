@@ -20,11 +20,21 @@ pub(super) async fn advance(
         if stop.is_cancelled() {
             return Ok(());
         }
-        match &input.event.body {
-            InboundBody::Control(control) => apply_control(owner, scope, &input, control).await?,
+        let result = match &input.event.body {
+            InboundBody::Control(control)
+                if owner.is_accepting_work() || matches!(control, Control::Respond { .. }) =>
+            {
+                apply_control(owner, scope, &input, control).await
+            }
             InboundBody::Command(Command::UseSkill { .. } | Command::Background { .. })
-            | InboundBody::Message(_) | InboundBody::Wake => advance_message(owner, scope, adapter, input).await?,
-            InboundBody::Command(command) => apply_command(owner, scope, &input, command).await?,
+            | InboundBody::Message(_) | InboundBody::Wake => advance_message(owner, scope, adapter, input).await,
+            InboundBody::Command(command) if owner.is_accepting_work() => {
+                apply_command(owner, scope, &input, command).await
+            }
+            InboundBody::Command(_) | InboundBody::Control(_) => Ok(()),
+        };
+        if result != Err(GatewayError::TemporarilyUnavailable) || owner.is_accepting_work() {
+            result?;
         }
     }
     Ok(())
@@ -47,6 +57,8 @@ async fn session_for(
         None if !create => return Ok(None),
         None => {
             let owner = owner.clone();
+            let scope = scope.clone();
+            let route = route.clone();
             let key = creation_key.clone();
             let route_id = route.id.clone();
             let title = if route.is_background() {
@@ -54,7 +66,7 @@ async fn session_for(
             } else {
                 format!("{} conversation", scope.platform())
             };
-            let created = tokio::task::spawn_blocking(move || {
+            let created = tokio::task::spawn_blocking(move || scope.checked_admission(|_| {
                 let mut collision = false;
                 let result = owner
                     .library
@@ -81,18 +93,19 @@ async fn session_for(
                         .save(&summary.directory)
                     });
                 if collision {
+                    db(scope.store.block_route(&route.id))?;
                     Ok(None)
                 } else {
-                    result.map(|summary| Some(summary.id))
+                    let summary = db(result)?;
+                    db(scope.store.bind(&route, &summary.id))?;
+                    Ok(Some(summary.id))
                 }
-            })
+            }))
             .await
             .map_err(|_| GatewayError::TemporarilyUnavailable)?;
-            let Some(id) = db(created)? else {
-                db(scope.store.block_route(&route.id))?;
+            let Some(id) = created? else {
                 return Ok(None);
             };
-            db(scope.store.bind(route, &id))?;
             id
         }
     };
@@ -154,7 +167,7 @@ async fn advance_message(
     let background = work.route.is_background();
     let unadmitted = matches!(work.stage.as_str(), "pending" | "admitting");
     let allowed = scope.checked(true, |state| authorized(scope, state, &work))?;
-    let session = session_for(owner, scope, &work.route, allowed && unadmitted).await?;
+    let session = session_for(owner, scope, &work.route, allowed && unadmitted && owner.is_accepting_work()).await?;
     let native_id = submission(&work.route, &work.event.id)?;
     if !allowed {
         let withdrawn = scope.checked(true, |state| {
@@ -198,13 +211,13 @@ async fn advance_message(
             ))?;
             return db(scope.store.block_route(&work.route.id));
         }
-        None if !allowed => return Ok(()),
+        None if !allowed || !owner.is_accepting_work() => return Ok(()),
         None => {
             let synthetic_message;
             let message = match &work.event.body {
                 InboundBody::Message(message) => message,
                 InboundBody::Wake => {
-                    synthetic_message = scope.checked(true, |state| {
+                    synthetic_message = scope.checked_admission(|state| {
                         if !authorized(scope, state, &work)? {
                             return Err(GatewayError::Forbidden);
                         }
@@ -221,7 +234,7 @@ async fn advance_message(
                 }
                 _ => return Err(GatewayError::Invalid),
             };
-            let attachments = match scope.checked(true, |state| {
+            let attachments = match scope.checked_admission(|state| {
                 if !authorized(scope, state, &work)? {
                     return Ok(None);
                 }
@@ -250,6 +263,7 @@ async fn advance_message(
             let result = owner.submit_channel(session, text, attachments, native_id).await;
             if let Err(error) = result {
                 return match error.data["reason"].as_str() {
+                    Some("owner_draining") => Ok(()),
                     Some("admission_conflict") => {
                         db(scope.store.mark(
                             &work.route,
@@ -297,13 +311,13 @@ async fn advance_message(
         return Ok(());
     }
     match receipt["status"].as_str() {
-        Some("queued") if allowed => {
+        Some("queued") if allowed && owner.is_accepting_work() => {
             let feedback = (!background && !wake)
                 .then(|| adapter.first_tool_feedback(scope.clone(), &work.event))
                 .flatten();
-            let claim = scope.checked(true, |state| {
+            scope.checked(true, |state| {
                 if !authorized(scope, state, &work)? {
-                    return Ok(None);
+                    return Ok(());
                 }
                 let context = scope.prepared_context_source(state, &work.event, &work.route)?;
                 let attachments = attachment_context(scope, &work)?;
@@ -336,8 +350,8 @@ async fn advance_message(
                     super::ApprovalPolicy::Smart => "smart",
                     super::ApprovalPolicy::Off => "off",
                 }.to_owned());
-                db(owner.claim_channel(
-                    &session,
+                db(owner.start_channel_turn(
+                    session.clone(),
                     &native_id,
                     ChannelExecution {
                         tools,
@@ -362,9 +376,6 @@ async fn advance_message(
                     },
                 ))
             })?;
-            if let Some(claim) = claim {
-                owner.spawn_worker(session, claim).await;
-            }
         }
         Some("started") if allowed && !background => {
             scope.checked(true, |state| {
@@ -531,7 +542,7 @@ async fn apply_command(
     let session = if matches!(command, Command::Queue) {
         session_for(owner, scope, &work.route, false).await?
     } else { None };
-    scope.checked(true, |state| commands::execute(
+    scope.checked_admission(|state| commands::execute(
         scope, work, command, session.as_deref(),
         authorized(scope, state, work)? && match command {
             Command::SelectModel { model } => state.policy.turn_policy(&work.event.room).model
@@ -550,7 +561,7 @@ async fn apply_control(
     control: &Control,
 ) -> Result<(), GatewayError> {
     let session = session_for(owner, scope, &work.route, false).await?;
-    scope.checked(true, |state| {
+    let apply = |state: &super::runtime::State| {
         if !authorized(scope, state, work)? {
             return finish_control(scope, work, "forbidden");
         }
@@ -664,7 +675,12 @@ async fn apply_control(
             }
         };
         finish_control(scope, work, outcome(result)?)
-    })
+    };
+    if matches!(control, Control::Respond { .. }) {
+        scope.checked(true, apply)
+    } else {
+        scope.checked_admission(apply)
+    }
 }
 
 fn outcome(result: crate::RpcResult) -> Result<&'static str, GatewayError> {

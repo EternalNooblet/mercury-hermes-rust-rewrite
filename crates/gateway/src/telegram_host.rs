@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::{Mutex, mpsc, oneshot}, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use worker::Connector;
 pub(super) use worker::{legacy_submission_key, submission_key};
@@ -18,6 +18,7 @@ struct Active {
     token: Token,
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    drain_check: Option<mpsc::Sender<oneshot::Sender<bool>>>,
 }
 
 pub(crate) struct Host {
@@ -138,7 +139,10 @@ impl Host {
         restoring: bool,
     ) -> Result<Option<Value>, String> {
         let mut active = self.active.lock().await;
-        if self.shutdown.is_cancelled() {
+        let admission_owner = owner.as_ref().and_then(Weak::upgrade);
+        if self.shutdown.is_cancelled()
+            || admission_owner.as_ref().is_some_and(|owner| !owner.is_accepting_work())
+        {
             return Ok(None);
         }
         let Some(settings) = self.load_settings().await? else {
@@ -174,10 +178,16 @@ impl Host {
             .token
             .ok_or("Save a Telegram bot token before connecting")?;
         let client = self.client(token.clone())?;
-        let bot = client
-            .verify(&self.shutdown)
-            .await
-            .map_err(|e| e.to_string())?;
+        let verify = client.verify(&self.shutdown);
+        let bot = if let Some(owner) = &admission_owner {
+            tokio::select! {
+                biased;
+                _ = owner.admission_paused.cancelled() => return Ok(None),
+                result = verify => result,
+            }
+        } else {
+            verify.await
+        }.map_err(|e| e.to_string())?;
         if settings
             .bot
             .as_ref()
@@ -207,12 +217,14 @@ impl Host {
             bot: bot.clone(),
             cancel: cancel.clone(),
         });
+        let agent_replies = settings.agent_replies && owner.is_some();
+        let (drain_check, checks) = mpsc::channel(1);
         let last_error = self.last_error.clone();
         *lock(&last_error) = None;
         let task = tokio::spawn(async move {
             let _lease = lease;
             let result = connector
-                .run(owner.filter(|_| settings.agent_replies))
+                .run(owner, agent_replies, checks)
                 .await;
             if let Err(error) = result {
                 *lock(&last_error) = Some(error);
@@ -223,6 +235,7 @@ impl Host {
             token,
             cancel,
             task,
+            drain_check: agent_replies.then_some(drain_check),
         });
         Ok(Some(json!({"connected":true,"enabled":true,"bot":bot})))
     }
@@ -298,6 +311,18 @@ impl Host {
             connection.cancel.cancel();
             let _ = connection.task.await;
         }
+    }
+
+    pub(crate) async fn drain_pending(&self) -> bool {
+        let check = self.active.lock().await.as_ref()
+            .filter(|active| !active.task.is_finished())
+            .and_then(|active| active.drain_check.clone());
+        let Some(check) = check else { return false };
+        let (sender, result) = oneshot::channel();
+        if check.send(sender).await.is_err() {
+            return false;
+        }
+        result.await.unwrap_or(false)
     }
 }
 

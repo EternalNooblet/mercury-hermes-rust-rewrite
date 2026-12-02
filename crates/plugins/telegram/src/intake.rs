@@ -156,6 +156,11 @@ impl Telegram {
                     .map_err(gateway_failure)?;
                 self.sync_menu(&cancel).await;
                 tokio::select! {
+                    biased;
+                    _ = ingress.intake_paused() => {
+                        cancel.cancelled().await;
+                        Ok(ConnectionFailure::Stopped)
+                    }
                     outcome = self.poll(&ingress, &cancel) => Ok(outcome),
                     _ = media::resume(&self.0, &ingress, &cancel) => Ok(ConnectionFailure::Stopped),
                 }

@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{self, MissedTickBehavior},
 };
@@ -24,16 +25,30 @@ pub(super) struct Connector {
 }
 
 impl Connector {
-    pub(super) async fn run(self: &Arc<Self>, owner: Option<Weak<Shared>>) -> Result<(), String> {
+    pub(super) async fn run(
+        self: &Arc<Self>,
+        owner: Option<Weak<Shared>>,
+        agent_replies: bool,
+        drain_checks: mpsc::Receiver<oneshot::Sender<bool>>,
+    ) -> Result<(), String> {
+        let intake_pause = owner.as_ref().and_then(Weak::upgrade)
+            .map_or_else(CancellationToken::new, |owner| owner.admission_paused.clone());
         let (poll, agent) = tokio::join!(
             async {
-                let result = self.poll().await;
+                let result = tokio::select! {
+                    biased;
+                    _ = intake_pause.cancelled() => {
+                        self.cancel.cancelled().await;
+                        Ok(())
+                    }
+                    result = self.poll(owner.clone()) => result,
+                };
                 self.cancel.cancel();
                 result
             },
             async {
-                let result = if let Some(owner) = owner {
-                    self.agent(owner).await
+                let result = if let Some(owner) = owner.clone().filter(|_| agent_replies) {
+                    self.agent(owner, drain_checks).await
                 } else {
                     self.cancel.cancelled().await;
                     Ok(())
@@ -57,21 +72,36 @@ impl Connector {
             .map_err(|_| "Telegram storage task stopped unexpectedly".to_owned())?
     }
 
-    async fn poll(&self) -> Result<(), String> {
+    async fn poll(&self, owner: Option<Weak<Shared>>) -> Result<(), String> {
         while !self.cancel.is_cancelled() {
             let offset = self
                 .stored(|store, bot, _| store.poll_offset(bot, now()))
                 .await?;
             match self.client.poll(self.bot.id, offset, &self.cancel).await {
                 Ok(batch) => {
+                    let owner = owner.clone();
                     self.stored(move |store, bot, token| {
-                        store.commit_poll(
+                        let owner = match owner {
+                            Some(owner) => match owner.upgrade() {
+                                Some(owner) => Some(owner),
+                                None => return Ok(()),
+                            },
+                            None => None,
+                        };
+                        store.commit_poll_guarded(
                             bot,
                             token,
                             &batch.messages,
                             offset,
                             batch.next_offset,
                             now(),
+                            || {
+                                let admissions = owner.as_ref().map(|owner| lock(&owner.admissions));
+                                if owner.as_ref().is_some_and(|owner| !owner.is_accepting_work()) {
+                                    return None;
+                                }
+                                Some(admissions)
+                            },
                         )
                     })
                     .await?;
@@ -100,21 +130,29 @@ impl Connector {
         }
     }
 
-    async fn agent(self: &Arc<Self>, owner: Weak<Shared>) -> Result<(), String> {
+    async fn agent(
+        self: &Arc<Self>,
+        owner: Weak<Shared>,
+        mut drain_checks: mpsc::Receiver<oneshot::Sender<bool>>,
+    ) -> Result<(), String> {
         let mut tick = time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sends = JoinSet::new();
         let mut result = loop {
-            tokio::select! {
+            let check = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => break Ok(()),
                 Some(sent) = sends.join_next(), if !sends.is_empty() => {
                     if let Err(error) = joined_send(sent) { break Err(error); }
+                    continue;
                 }
-                _ = tick.tick() => {
-                    let Some(owner) = owner.upgrade() else { break Ok(()); };
-                    if let Err(error) = self.advance(owner, &mut sends).await { break Err(error); }
-                }
+                Some(check) = drain_checks.recv() => Some(check),
+                _ = tick.tick() => None,
+            };
+            let Some(owner) = owner.upgrade() else { break Ok(()); };
+            if let Err(error) = self.advance(owner, &mut sends).await { break Err(error); }
+            if let Some(check) = check {
+                let _ = check.send(!sends.is_empty());
             }
         };
         self.cancel.cancel();
@@ -183,12 +221,13 @@ impl Connector {
             })
             .await?;
         let session = match self
-            .session_for(owner, chat, allowed && work.stage == WorkStage::Received)
+            .session_for(owner, chat, allowed && work.stage == WorkStage::Received && owner.is_accepting_work())
             .await?
         {
             Route::Session(session) => session,
             Route::Busy => return Ok(()),
-            Route::Missing if !allowed && work.stage == WorkStage::Received => return Ok(()),
+            Route::Missing | Route::Blocked
+                if work.stage == WorkStage::Received && (!allowed || !owner.is_accepting_work()) => return Ok(()),
             Route::Missing | Route::Blocked => {
                 return self
                     .record_turn(work.update_id, TurnOutcome::Blocked("route_unavailable"))
@@ -207,7 +246,7 @@ impl Connector {
                     .record_turn(work.update_id, TurnOutcome::Blocked("receipt_unavailable"))
                     .await;
             }
-            None if !allowed => return Ok(()),
+            None if !allowed || !owner.is_accepting_work() => return Ok(()),
             None => {
                 match owner
                     .submit_telegram(session.clone(), work.text, input)
@@ -217,7 +256,7 @@ impl Connector {
                     // Nothing was admitted: a fault the owner can fix (storage, a restart, a settings
                     // change) leaves the message to be submitted again, not discarded.
                     Err(error) if matches!(error.data["reason"].as_str(),
-                        Some("shutdown" | "internal_error" | "owner_changed" | "revision_conflict")) => return Ok(()),
+                        Some("owner_draining" | "shutdown" | "internal_error" | "owner_changed" | "revision_conflict")) => return Ok(()),
                     Err(error) if error.data["reason"] == "admission_conflict" => {
                         return self
                             .record_turn(work.update_id, TurnOutcome::Blocked("admission_conflict"))
@@ -232,23 +271,19 @@ impl Connector {
             }
         };
         match receipt["status"].as_str() {
-            Some("queued") if allowed && !self.cancel.is_cancelled() => {
+            Some("queued") if allowed && !self.cancel.is_cancelled() && owner.is_accepting_work() => {
                 let owner_for_claim = owner.clone();
                 let session_for_claim = session.clone();
-                let claim = self
+                self
                     .stored(move |store, bot, token| {
                         store
                             .with_agent_policy(bot, token, chat, || {
                                 owner_for_claim
-                                    .claim_telegram_turn(&session_for_claim)
+                                    .start_telegram_turn(session_for_claim)
                                     .map_err(|e| e.to_string())
                             })
-                            .map(Option::flatten)
                     })
                     .await?;
-                if let Some(claim) = claim {
-                    owner.spawn_worker(session, claim).await;
-                }
                 Ok(())
             }
             Some("unknown") if work.stage != WorkStage::TurnUnknown => {
@@ -286,7 +321,11 @@ impl Connector {
             None => {
                 let owner = owner.clone();
                 let creation_key = key.clone();
-                let created = tokio::task::spawn_blocking(move || {
+                let created = self.stored(move |store, bot, _| {
+                    let _admissions = lock(&owner.admissions);
+                    if !owner.is_accepting_work() {
+                        return Ok(Err(Route::Missing));
+                    }
                     let mut conflict = false;
                     let result = owner.library.create_background_session(
                         &format!("Telegram · {chat}"),
@@ -314,22 +353,18 @@ impl Connector {
                         },
                     );
                     if conflict {
-                        Ok(None)
+                        Ok(Err(Route::Blocked))
                     } else {
-                        result
-                            .map(|summary| Some(summary.id))
-                            .map_err(|error| error.to_string())
+                        let summary = result.map_err(|error| error.to_string())?;
+                        store.save_route(bot, chat, &summary.id)?;
+                        Ok(Ok(summary.id))
                     }
                 })
-                .await
-                .map_err(|_| "Telegram route creation stopped unexpectedly".to_owned())??;
-                let Some(created) = created else {
-                    return Ok(Route::Blocked);
-                };
-                let mapped = created.clone();
-                self.stored(move |store, bot, _| store.save_route(bot, chat, &mapped))
-                    .await?;
-                created
+                .await?;
+                match created {
+                    Ok(created) => created,
+                    Err(route) => return Ok(route),
+                }
             }
         };
         match owner.session(&id).await {
