@@ -451,10 +451,29 @@ mod storage_tests {
     }
 
     fn rows_written(store: &Store, save: impl FnOnce()) -> u64 {
-        let count = || store.saved.lock().unwrap().db.total_changes();
-        let before = count();
+        // Count only canonical rows: derived FTS tables and their shadow writes are
+        // intentionally excluded from the incremental transcript-write invariant.
+        {
+            let saved = store.saved.lock().unwrap();
+            saved.db.execute_batch("CREATE TEMP TABLE write_audit (event INTEGER);").unwrap();
+            for table in ["conversations", "turns", "receipts"] {
+                for action in ["INSERT", "UPDATE", "DELETE"] {
+                    saved.db.execute_batch(&format!(
+                        "CREATE TEMP TRIGGER audit_{table}_{action} AFTER {action} ON main.{table} BEGIN INSERT INTO write_audit VALUES (1); END;"
+                    )).unwrap();
+                }
+            }
+        }
         save();
-        count() - before
+        let saved = store.saved.lock().unwrap();
+        let count: u64 = saved.db.query_row("SELECT count(*) FROM write_audit", [], |row| row.get(0)).unwrap();
+        for table in ["conversations", "turns", "receipts"] {
+            for action in ["INSERT", "UPDATE", "DELETE"] {
+                saved.db.execute_batch(&format!("DROP TRIGGER audit_{table}_{action};")).unwrap();
+            }
+        }
+        saved.db.execute_batch("DROP TABLE write_audit;").unwrap();
+        count
     }
 
     #[test]

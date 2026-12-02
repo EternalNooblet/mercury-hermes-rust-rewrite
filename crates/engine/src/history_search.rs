@@ -257,13 +257,36 @@ mod tests {
         );
         rebuild(root.path(), &ids).unwrap();
         assert_eq!(before, search(root.path(), &ids, &query("alpha")).unwrap());
-        history.rewind(0);
+        history.turns.push(Turn {
+            prompt: "removedmarker".into(),
+            context: String::new(),
+            model: "m".into(),
+            attachments: vec![],
+            entries: vec![],
+            status: Status::Complete,
+        });
+        store.save(&history).unwrap();
+        assert_eq!(
+            search(root.path(), &ids, &query("removedmarker"))
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        history.rewind(1);
         store.save(&history).unwrap();
         assert!(
-            search(root.path(), &ids, &query("alpha"))
+            search(root.path(), &ids, &query("removedmarker"))
                 .unwrap()
                 .hits
                 .is_empty()
+        );
+        assert_eq!(
+            search(root.path(), &ids, &query("alpha"))
+                .unwrap()
+                .hits
+                .len(),
+            2
         );
         drop(store);
         crate::delete_conversation(&dir).unwrap();
