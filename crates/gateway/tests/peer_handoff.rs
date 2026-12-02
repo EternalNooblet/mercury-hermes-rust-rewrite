@@ -629,9 +629,15 @@ async fn native_scoped_submit_grant_is_bound_to_the_route_generation() {
     );
 
     let grant = native_submit_grant(&session_id);
-    let route_one = alpha.mint_scoped_at_route(grant.clone(), 1).await.unwrap();
+    let route_one = alpha.mint_scoped(grant.clone()).await.unwrap();
     let stale_submitter = GatewayClient::new(ClientOptions::default());
     route_one.connect(&stale_submitter).await.unwrap();
+
+    let attachment = json!({"session_id":session_id,"name":"note.txt","data_url":"data:text/plain;base64,aGVsbG8="});
+    let staged = native
+        .request("file.attach", attachment.clone())
+        .await
+        .unwrap();
 
     let a = peer("agent-a", "alice");
     let b = peer("agent-b", "bob");
@@ -650,6 +656,27 @@ async fn native_scoped_submit_grant_is_bound_to_the_route_generation() {
     let handed_back = handoff(&native, &session_id, 4, "route-native", None).await;
     assert_eq!(handed_back["generation"], 5);
     assert_eq!(handed_back["peer"], Value::Null);
+    assert!(alpha.mint_scoped_at_route(grant.clone(), 1).await.is_err());
+
+    let stale_attachment = native
+        .request("file.attach", attachment.clone())
+        .await
+        .unwrap_err();
+    assert_reason(stale_attachment, &["stale_route"]);
+    let expired_attachment = native.request("prompt.submit", json!({
+        "session_id":session_id, "expected_route_generation":5, "text":"use draft attachment",
+        "attachments":[{"path":staged["path"]}],
+    })).await.unwrap_err();
+    assert_reason(expired_attachment, &["invalid_params"]);
+    let mut current_attachment = attachment;
+    current_attachment["expected_route_generation"] = json!(5);
+    assert_eq!(
+        native
+            .request("file.attach", current_attachment)
+            .await
+            .unwrap()["attached"],
+        true
+    );
 
     // The old generic submit grant cannot spoof the current fence in its request payload.
     let stale = stale_submitter
@@ -669,16 +696,20 @@ async fn native_scoped_submit_grant_is_bound_to_the_route_generation() {
     let accepted = current_submitter
         .request(
             "prompt.submit",
-            json!({"session_id":session_id,"submission_id":"current-grant","expected_route_generation":5,"text":"authorized route-five submit"}),
+            json!({"session_id":session_id,"submission_id":"current-grant","text":"authorized route-five submit"}),
         )
         .await
         .unwrap();
-    let settled = wait_for_native_receipt(
-        &current_submitter,
-        &session_id,
-        accepted["admission_id"].as_str().unwrap(),
-    )
-    .await;
+    let admission = accepted["admission_id"].as_str().unwrap();
+    let read_denied = current_submitter
+        .request(
+            "prompt.receipt",
+            json!({"session_id":session_id,"admission_id":admission}),
+        )
+        .await
+        .unwrap_err();
+    assert_reason(read_denied, &["permission_denied"]);
+    let settled = wait_for_native_receipt(&native, &session_id, admission).await;
     assert_eq!(settled["status"], "terminal");
     assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
 
