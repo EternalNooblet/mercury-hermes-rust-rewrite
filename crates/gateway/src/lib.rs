@@ -101,6 +101,7 @@ pub const METHODS: &[&str] = &[
     "session.create",
     "session.route",
     "session.handoff",
+    "room.handoff",
     "peer.submit",
     "peer.result",
     "session.resume",
@@ -173,6 +174,8 @@ pub struct GatewayConfig {
     /// Empty generates a random 256-bit token. Supply a saved token for native clients.
     pub token: String,
     pub provider: Config,
+    /// Enables hosted-room execution for callers with native or hosted-peer authority.
+    pub hosted_rooms: bool,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
@@ -187,6 +190,7 @@ impl GatewayConfig {
             library_root: library_root.into(),
             token: String::new(),
             provider,
+            hosted_rooms: false,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             messaging_audio: None,
@@ -378,6 +382,7 @@ impl Gateway {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
+            hosted_rooms: config.hosted_rooms,
             profile_id,
             memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, config.provider.clone()),
             plugins: hermes_engine::plugins::PluginRuntime::for_profile(
@@ -537,6 +542,7 @@ struct ListFilter {
 
 struct Shared {
     authority_epoch: u64,
+    hosted_rooms: bool,
     profile_id: String,
     profile_name: String,
     memory: Arc<profile_memory::NativeSlot>,
@@ -1142,6 +1148,12 @@ impl Shared {
         result
     }
 
+    fn can_execute_hosted_rooms(&self, peer: &Peer) -> bool {
+        self.hosted_rooms
+            && ((peer.canonical && peer.local_native && !peer.scoped())
+                || peer.peer_route().is_some_and(|route| route.hosted_room))
+    }
+
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
         if peer.peer_route().is_some() {
             return permissions::handshake(method)
@@ -1200,6 +1212,7 @@ impl Shared {
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer));
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
                 }
@@ -1209,11 +1222,15 @@ impl Shared {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
                 let methods: Vec<_> = METHODS.iter().chain(methods::METHODS)
                     .map(|method| (*method).to_owned()).chain(self.messaging.stock_methods())
-                    .filter(|method| self.allows_method(peer, method)).collect();
+                    .filter(|method| self.allows_method(peer, method)
+                        && (*method != "room.handoff"
+                            || (self.hosted_rooms && peer.canonical && peer.local_native && !peer.scoped())))
+                    .collect();
                 Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
-            "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
+            "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
+                "hosted_room_execution":self.can_execute_hosted_rooms(peer)})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
@@ -1249,6 +1266,12 @@ impl Shared {
             "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
             "session.route" => self.session_route_rpc(params).await,
             "session.handoff" => self.handoff_route(params).await,
+            "room.handoff" => {
+                if !self.hosted_rooms || !peer.canonical || !peer.local_native || peer.scoped() {
+                    return Err(denied());
+                }
+                self.handoff_hosted_room(params).await
+            }
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
                 self.list(params, peer, method == "session.active_list")

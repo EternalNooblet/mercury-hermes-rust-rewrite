@@ -30,6 +30,7 @@ pub async fn serve(
     let mut host: IpAddr = "127.0.0.1".parse()?;
     let mut root = None;
     let mut ephemeral = false;
+    let mut hosted_rooms = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|argument| argument == "telegram") {
@@ -48,6 +49,7 @@ pub async fn serve(
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
+            "--hosted-rooms" => hosted_rooms = true,
             "--port" => {
                 port = args
                     .next()
@@ -74,7 +76,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust loopback gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
+                    "Hermes Rust loopback gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--hosted-rooms]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nHosted rooms: opt in with --hosted-rooms\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
                 );
                 return Ok(());
             }
@@ -98,6 +100,7 @@ pub async fn serve(
         return Ok(());
     }
     let mut config = GatewayConfig::new(&root, Config::from_env());
+    config.hosted_rooms = hosted_rooms;
     config.stock_adapters = stock_adapters;
     config.bind = (host, port).into();
     let token_path = if ephemeral {
@@ -178,6 +181,7 @@ async fn serve_host(
     let mut port = 8765;
     let mut host: IpAddr = "127.0.0.1".parse()?;
     let mut homes = Vec::new();
+    let mut hosted_rooms = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--host" => {
@@ -189,8 +193,9 @@ async fn serve_host(
             "--profile" => homes.push(PathBuf::from(
                 args.next().context("--profile requires a profile home")?,
             )),
+            "--hosted-rooms" => hosted_rooms = true,
             "--help" | "-h" => {
-                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] --profile PATH [--profile PATH ...]");
+                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
                 return Ok(());
             }
             _ => bail!("Unknown host option {arg}. Use --help"),
@@ -202,6 +207,7 @@ async fn serve_host(
     let mut served = 0;
     for home in homes {
         let mut config = GatewayConfig::new(&home, Config::from_env());
+        config.hosted_rooms = hosted_rooms;
         config.stock_adapters.clone_from(&stock_adapters);
         profiles.push(match gateway.start_profile(config).await {
             Ok(owner) => {
