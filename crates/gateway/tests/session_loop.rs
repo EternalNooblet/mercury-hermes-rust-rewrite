@@ -96,6 +96,8 @@ fn launch(root: &Path, config: &Config) -> Process {
             .env("HERMES_RUST_BASE_URL", &config.base_url)
             .env("HERMES_RUST_MODEL", &config.model)
             .env_remove("HERMES_RUST_API_KEY")
+            .env_remove("HERMES_RUST_PROVIDER_KIND")
+            .env_remove("HERMES_RUST_CLIPROXYAPI_SETTINGS")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
