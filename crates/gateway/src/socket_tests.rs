@@ -240,3 +240,84 @@ async fn keepalives_are_serviced_during_ordered_shell_capture() {
     socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_backed_up_subscription_gets_a_recoverable_gap_while_its_sibling_continues() {
+    use super::client::{ClientMessage, ClientOptions, GatewayClient};
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(
+        profile.path(),
+        Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+        },
+    ))
+    .await
+    .unwrap();
+    let a = gateway
+        .shared
+        .library
+        .create_session(None, Some("Backed-up A"))
+        .unwrap()
+        .id;
+    let b = gateway
+        .shared
+        .library
+        .create_session(None, Some("Sibling B"))
+        .unwrap()
+        .id;
+    let client = GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        ..ClientOptions::default()
+    });
+    let mut events = client.subscribe();
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    client.request("session.resume", json!({"session_id":a})).await.unwrap();
+    client.request("session.resume", json!({"session_id":b})).await.unwrap();
+
+    let session_a = gateway.shared.session(&a).await.unwrap();
+    let session_b = gateway.shared.session(&b).await.unwrap();
+    for index in 0..300 {
+        gateway.shared.emit(&session_a, "message.delta", json!({"text":"a","offset":index}));
+    }
+    gateway.shared.emit(&session_b, "message.complete", json!({"status":"complete","text":"Sibling B"}));
+
+    let mut gap = None;
+    let mut sibling = None;
+    while gap.is_none() || sibling.is_none() {
+        let message = timeout(Duration::from_secs(5), events.recv()).await.expect("gateway event timed out").expect("gateway event stream closed");
+        let ClientMessage::Event(event) = message else { continue };
+        if event["type"] == "session.replay_gap" && event["session_id"] == a {
+            gap = Some(event);
+        } else if event["type"] == "message.complete" && event["session_id"] == b {
+            sibling = Some(event);
+        }
+    }
+    let gap = gap.unwrap();
+    assert_eq!(gap["session_id"], a);
+    assert!(gap.get("seq").is_none() || gap["seq"].is_null());
+    assert_eq!(gap["payload"]["snapshot_required"], true);
+    assert_eq!(gap["payload"]["reason"], "backpressure");
+    assert!(gap["payload"]["latest_seq"].as_u64().unwrap() >= 257);
+    assert!(gap["payload"]["replay_epoch"].is_string());
+    assert_eq!(sibling.unwrap()["payload"]["text"], "Sibling B");
+    assert_eq!(client.request("gateway.ping", json!({})).await.unwrap()["ok"], true);
+
+    let resumed = client.request("session.resume", json!({"session_id":a})).await.unwrap();
+    assert_eq!(resumed["session_id"], a);
+    gateway.shared.emit(&session_a, "message.complete", json!({"status":"complete","text":"A after gap"}));
+    loop {
+        let message = timeout(Duration::from_secs(5), events.recv()).await.expect("post-resume event timed out").expect("post-resume event stream closed");
+        let ClientMessage::Event(event) = message else { continue };
+        if event["type"] == "message.complete" && event["session_id"] == a {
+            assert_eq!(event["payload"]["text"], "A after gap");
+            break;
+        }
+    }
+    client.close();
+    gateway.shutdown().await.unwrap();
+}
