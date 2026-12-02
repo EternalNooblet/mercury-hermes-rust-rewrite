@@ -64,7 +64,6 @@ pub(crate) fn place(directory: &Path) -> (PathBuf, String) {
     }
     (directory.to_path_buf(), ".".into())
 }
-
 fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -75,7 +74,6 @@ fn exists(path: &Path) -> Result<bool> {
         Err(error) => Err(error).context("Could not open the chat database"),
     }
 }
-
 /// The profile's database, if it has one yet.
 pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
     let path = root.join(FILE);
@@ -215,8 +213,12 @@ fn document_body(db: &Connection, name: &str) -> Result<Option<String>> {
 
 pub fn read_document(db: &mut Connection, name: &str) -> Result<Option<Document>> {
     let read = db.transaction()?;
-    let Some(body) = document_body(&read, name)? else { return Ok(None) };
-    let records = read
+    read_document_in(&read, name)
+}
+
+fn read_document_in(db: &Connection, name: &str) -> Result<Option<Document>> {
+    let Some(body) = document_body(db, name)? else { return Ok(None) };
+    let records = db
         .prepare("SELECT kind, id, body FROM records WHERE document = ?1 ORDER BY kind, position")?
         .query_map([name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -225,6 +227,15 @@ pub fn read_document(db: &mut Connection, name: &str) -> Result<Option<Document>
 
 /// Write what differs from `before`, which the caller read under its own lock.
 pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
+    if before == Some(after) {
+        return Ok(());
+    }
+    let change = writing(db)?;
+    write_document_in(&change, name, before, after)?;
+    change.commit().context("Could not save to the chat database")
+}
+
+fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
     if before == Some(after) {
         return Ok(());
     }
@@ -239,7 +250,6 @@ pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>
     let old = before.map(positioned).unwrap_or_default();
     let new = positioned(after);
     ensure!(new.len() == after.records.len(), "Duplicate record in {name}");
-    let change = writing(db)?;
     change.execute(
         "INSERT INTO documents (name, revision, body) VALUES (?1, 1, ?2)
          ON CONFLICT (name) DO UPDATE SET revision = revision + 1, body = excluded.body",
@@ -260,7 +270,28 @@ pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>
             }
         }
     }
-    change.commit().context("Could not save to the chat database")
+    Ok(())
+}
+
+/// Read, change and save one document while holding one immediate SQLite transaction.
+///
+/// The callback sees the document and its revision from the same transaction. Returning an
+/// error rolls back the complete operation, including any attempted record changes.
+pub(crate) fn edit_document<T>(
+    root: &Path,
+    name: &str,
+    edit: impl FnOnce(Option<Document>, Option<i64>) -> Result<(Document, T)>,
+) -> Result<T> {
+    let mut db = open(root)?;
+    let change = writing(&mut db)?;
+    let before = read_document_in(&change, name)?;
+    let revision = before.as_ref().map(|_| {
+        change.query_row("SELECT revision FROM documents WHERE name = ?1", [name], |row| row.get(0))
+    }).transpose()?;
+    let (after, result) = edit(before.clone(), revision)?;
+    write_document_in(&change, name, before.as_ref(), &after)?;
+    change.commit().context("Could not save to the chat database")?;
+    Ok(result)
 }
 
 #[cfg(test)]
