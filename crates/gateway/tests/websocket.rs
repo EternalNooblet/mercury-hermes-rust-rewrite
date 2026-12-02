@@ -694,6 +694,7 @@ async fn replay_cutoff_then_resume_warms_a_completed_turn_after_the_result() {
     assert_eq!(notification_close["error"]["data"]["reason"], "not_attached");
     let resumed = viewer.ok("session.resume", json!({"session_id":sid})).await;
     assert_eq!(resumed["running"], false);
+    assert_eq!(resumed["replay_from_sequence"], cutoff);
     assert_eq!(resumed["latest_receipt"]["outcome"], "complete");
     let warmed = viewer.event("message.complete").await;
     assert_eq!(warmed["session_id"], sid);
@@ -775,6 +776,9 @@ async fn detach_others_failures_preserve_the_original_attachment() {
     viewer.ok("session.resume", json!({"session_id":ids[0]})).await;
     let full = viewer.call("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
     assert_eq!(full["error"]["data"]["reason"], "session_limit");
+    viewer.ok("session.close", json!({"session_id":ids[0]})).await;
+    viewer.ok("session.resume", json!({"session_id":ids[0]})).await;
+    holder.ok("session.close", json!({"session_id":ids[0]})).await;
     let invalid_epoch = viewer
         .call(
             "session.resume",
@@ -786,10 +790,14 @@ async fn detach_others_failures_preserve_the_original_attachment() {
     let live_sessions = live["sessions"].as_array().unwrap();
     assert_eq!(live_sessions.len(), 64);
     assert!(!live_sessions.iter().any(|row| row["id"] == ids[64]));
-    holder.ok("session.close", json!({"session_id":ids[0]})).await;
     viewer.ok("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
-    assert_eq!(viewer.call("session.close", json!({"session_id":ids[0]})).await["error"]["data"]["reason"], "not_attached");
+    let live = viewer.ok("session.list", json!({"scope":"live"})).await;
+    let live_sessions = live["sessions"].as_array().unwrap();
+    assert_eq!(live_sessions.len(), 64);
+    assert!(live_sessions.iter().any(|row| row["id"] == ids[64]));
+    assert!(!live_sessions.iter().any(|row| row["id"] == ids[0]));
     viewer.ok("session.close", json!({"session_id":ids[64]})).await;
+    assert_eq!(viewer.call("session.close", json!({"session_id":ids[0]})).await["error"]["data"]["reason"], "not_attached");
     holder.socket.close(None).await.unwrap();
     viewer.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();

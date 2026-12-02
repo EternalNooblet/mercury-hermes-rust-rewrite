@@ -89,7 +89,10 @@ impl SocketEvents {
     /// Return a saved position and whether an absent position may have been evicted.
     pub(super) fn take_replay(&self, sid: &str) -> (Option<ReplayPosition>, bool) {
         let mut state = lock(&self.state);
-        let position = state.replay.iter().position(|(saved, _)| saved == sid)
+        let position = state
+            .replay
+            .iter()
+            .position(|(saved, _)| saved == sid)
             .and_then(|index| state.replay.remove(index))
             .map(|(_, position)| position);
         let missing_cutoff = position.is_none() && state.replay_cutoff_evicted;
@@ -112,45 +115,23 @@ impl SocketEvents {
             .is_some_and(|stream| stream.overflowed)
     }
 
-    /// Install a fresh session stream.  Reattaching replaces unsent frames;
-    /// retaining the prior round-robin slot keeps unrelated stream order
-    /// stable.  An oversized catch-up tail is represented by an empty live
-    /// stream so the caller can return an authoritative snapshot instead.
-    pub(super) fn attach(&self, sid: &str, paused: bool, frames: Vec<Arc<str>>) -> bool {
+    /// Install a stream paused behind its resume reply. An oversized tail
+    /// creates an empty stream and asks the caller to return a fresh snapshot.
+    pub(super) fn attach(&self, sid: &str, frames: Vec<Arc<str>>) -> bool {
         let bytes = frames
             .iter()
             .try_fold(0usize, |total, frame| total.checked_add(frame.len()));
         let fits = frames.len() <= MAX_PENDING_EVENTS
             && bytes.is_some_and(|total| total <= MAX_PENDING_BYTES);
 
-        let notify = {
-            let mut state = lock(&self.state);
-            let prior_slot = state.scheduled.iter().position(|saved| saved == sid);
-            state.scheduled.retain(|saved| saved != sid);
-
-            let mut stream = Stream::empty(next_generation(&mut state), paused);
-            if fits {
-                stream.bytes = bytes.expect("a fitting frame list has a byte total");
-                stream.frames = frames.into();
-            }
-            let has_ready_frames = !stream.paused && !stream.frames.is_empty();
-            stream.scheduled = has_ready_frames;
-            state.streams.insert(sid.to_owned(), stream);
-
-            if has_ready_frames {
-                if let Some(slot) = prior_slot {
-                    state
-                        .scheduled
-                        .insert(slot.min(state.scheduled.len()), sid.to_owned());
-                } else {
-                    state.scheduled.push_back(sid.to_owned());
-                }
-            }
-            has_ready_frames
-        };
-        if notify {
-            self.ready.notify_one();
+        let mut state = lock(&self.state);
+        state.scheduled.retain(|saved| saved != sid);
+        let mut stream = Stream::empty(next_generation(&mut state), true);
+        if fits {
+            stream.bytes = bytes.expect("a fitting frame list has a byte total");
+            stream.frames = frames.into();
         }
+        state.streams.insert(sid.to_owned(), stream);
         fits
     }
 
@@ -319,8 +300,11 @@ mod tests {
     #[tokio::test]
     async fn takes_one_ready_frame_per_stream_in_rotation() {
         let events = SocketEvents::default();
-        assert!(events.attach("a", false, vec![frame("a1"), frame("a2")]));
-        assert!(events.attach("b", false, vec![frame("b1")]));
+        events.ensure_attached("a");
+        events.ensure_attached("b");
+        events.publish("a", frame("a1"), || frame("gap"));
+        events.publish("a", frame("a2"), || frame("gap"));
+        events.publish("b", frame("b1"), || frame("gap"));
 
         assert_eq!(&*events.next().await, "a1");
         assert_eq!(&*events.next().await, "b1");
@@ -330,7 +314,7 @@ mod tests {
     #[tokio::test]
     async fn paused_tail_waits_for_reply_barrier() {
         let events = SocketEvents::default();
-        assert!(events.attach("a", true, vec![frame("tail")]));
+        assert!(events.attach("a", vec![frame("tail")]));
         assert!(events.is_live("a"));
         let generation = events.paused_generation("a").unwrap();
         events.unpause("a", generation);
@@ -340,9 +324,9 @@ mod tests {
     #[tokio::test]
     async fn late_reply_acknowledgement_cannot_release_a_replacement_stream() {
         let events = SocketEvents::default();
-        assert!(events.attach("a", true, vec![frame("old")]));
+        assert!(events.attach("a", vec![frame("old")]));
         let old = events.paused_generation("a").unwrap();
-        assert!(events.attach("a", true, vec![frame("new")]));
+        assert!(events.attach("a", vec![frame("new")]));
         let new = events.paused_generation("a").unwrap();
         assert_ne!(old, new);
 
@@ -364,7 +348,7 @@ mod tests {
 
         assert!(!events.is_live("a"));
         assert_eq!(&*events.next().await, "gap");
-        assert!(events.attach("a", false, vec![]));
+        assert!(events.attach("a", vec![]));
         assert!(events.is_live("a"));
     }
 
@@ -392,7 +376,7 @@ mod tests {
     fn oversized_tail_requests_snapshot_but_keeps_an_empty_live_stream() {
         let events = SocketEvents::default();
         let frames = (0..=MAX_PENDING_EVENTS).map(|_| frame("x")).collect();
-        assert!(!events.attach("a", true, frames));
+        assert!(!events.attach("a", frames));
         assert!(events.is_live("a"));
     }
 }

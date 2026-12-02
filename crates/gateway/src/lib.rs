@@ -1505,7 +1505,7 @@ impl Shared {
                 // Publication takes the same view lock. The writer releases
                 // the new lane only after it sends the snapshot response.
                 peer.subscribe(&session, id);
-                if !peer.events.attach(id, true, frames) {
+                if !peer.events.attach(id, frames) {
                     snapshot_required = true;
                 } else if has_tail {
                     snapshot["replay_from_sequence"] = json!(cursor);

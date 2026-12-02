@@ -309,6 +309,7 @@ async fn a_backed_up_subscription_gets_a_recoverable_gap_while_its_sibling_conti
 
     let resumed = client.request("session.resume", json!({"session_id":a})).await.unwrap();
     assert_eq!(resumed["session_id"], a);
+    assert_eq!(resumed["snapshot_required"], true);
     gateway.shared.emit(&session_a, "message.complete", json!({"status":"complete","text":"A after gap"}));
     loop {
         let message = timeout(Duration::from_secs(5), events.recv()).await.expect("post-resume event timed out").expect("post-resume event stream closed");
