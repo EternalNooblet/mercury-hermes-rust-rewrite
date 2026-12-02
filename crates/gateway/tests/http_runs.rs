@@ -572,3 +572,38 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
     host.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn evicted_active_run_replay_returns_its_native_transcript_snapshot() {
+    let home = TempDir::new().unwrap();
+    manual_approvals(home.path());
+    let session = new_session(home.path());
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+
+    let submit = client
+        .post(format!("{}/api/sessions/{session}/runs", gateway.http_url()))
+        .bearer_auth(gateway.token())
+        .json(&json!({"text":"emit a stream sentinel before approval","submission_id":"sentinel-stream"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit.status(), reqwest::StatusCode::ACCEPTED);
+    let receipt: Value = submit.json().await.unwrap();
+    let admission = receipt["admission_id"].as_str().unwrap();
+
+    // The provider emitted more than the replay ring retains. The approval keeps the
+    // exact run active while the GET has to fall back to its canonical transcript.
+    let recovered = wait_for_open_request(&client, &gateway, &session, admission).await;
+    assert_eq!(recovered["snapshot_required"], true);
+    assert!(recovered["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["text"].as_str().is_some_and(|text| text.contains("RUN_SNAPSHOT_SENTINEL_"))
+        })
+    }), "snapshot did not include the streamed assistant transcript: {recovered}");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+
+    gateway.shutdown().await.unwrap();
+}
+
