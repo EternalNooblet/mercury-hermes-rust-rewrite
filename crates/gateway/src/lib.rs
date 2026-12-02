@@ -99,6 +99,10 @@ pub const METHODS: &[&str] = &[
     "gateway.capabilities",
     "client.capabilities",
     "session.create",
+    "session.route",
+    "session.handoff",
+    "peer.submit",
+    "peer.result",
     "session.resume",
     "session.activate",
     "session.list",
@@ -590,6 +594,10 @@ struct Peer {
 impl Peer {
     fn grant(&self) -> Option<&SessionGrant> {
         self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
+    }
+
+    fn peer_route(&self) -> Option<&crate::peer_routes::PeerRouteGrant> {
+        self.principal.as_ref().and_then(|principal| principal.peer_route.as_deref())
     }
 
     fn scoped(&self) -> bool {
@@ -1122,6 +1130,16 @@ impl Shared {
     }
 
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        if peer.peer_route().is_some() {
+            return permissions::handshake(method)
+                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");
+        }
+        if matches!(method, "peer.submit" | "peer.result") {
+            return false;
+        }
+        if matches!(method, "session.route" | "session.handoff") {
+            return peer.canonical && peer.local_native && !peer.scoped();
+        }
         (self.mount.is_empty() || method != "profiles.create")
             && peer.grant().is_none_or(|grant| {
                 permissions::handshake(method) || permissions::operation(method)
@@ -1214,6 +1232,10 @@ impl Shared {
                 }).await.map_err(|_| RpcError::internal("Scheduler has not bound this run yet; retry with the same request_id"))?.map_err(RpcError::internal)?;
                 Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error}))
             }
+            "peer.submit" => self.submit_peer(params, peer.peer_route().ok_or_else(denied)?).await,
+            "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
+            "session.route" => self.session_route_rpc(params).await,
+            "session.handoff" => self.handoff_route(params).await,
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
                 self.list(params, peer, method == "session.active_list")

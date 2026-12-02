@@ -31,12 +31,22 @@ pub(crate) struct Principal {
     pub profile: String,
     pub actor: String,
     pub grant: Option<Arc<SessionGrant>>,
+    pub peer_route: Option<Arc<crate::peer_routes::PeerRouteGrant>>,
 }
 
 impl Principal {
-    pub fn full(profile: String, actor: String) -> Self { Self { profile, actor, grant: None } }
+    pub fn full(profile: String, actor: String) -> Self { Self { profile, actor, grant: None, peer_route: None } }
     pub fn scoped(profile: String, grant: SessionGrant) -> Self {
-        Self { profile, actor: grant.actor.clone(), grant: Some(Arc::new(grant)) }
+        Self { profile, actor: grant.actor.clone(), grant: Some(Arc::new(grant)), peer_route: None }
+    }
+    pub fn peer(profile: String, route: crate::peer_routes::PeerRouteGrant) -> Self {
+        let actor = route.identity.actor.clone();
+        let grant = SessionGrant {
+            actor: actor.clone(),
+            sessions: BTreeSet::from([route.session_id.clone()]),
+            operations: BTreeSet::from([SessionOperation::Discover, SessionOperation::Read, SessionOperation::Submit]),
+        };
+        Self { profile, actor, grant: Some(Arc::new(grant)), peer_route: Some(Arc::new(route)) }
     }
 }
 
