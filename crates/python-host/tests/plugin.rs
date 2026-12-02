@@ -1,6 +1,7 @@
 //! The host runs a real plugin in embedded CPython and speaks MCP stdio to it.
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -40,6 +41,16 @@ def register(ctx):
 
 struct Host { child: std::process::Child, out: Receiver<String>, next: u64 }
 impl Host {
+    fn spawn(mut command: Command) -> Self {
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        Self::new(child)
+    }
+
     fn new(mut child: std::process::Child) -> Self {
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (send, out) = mpsc::channel();
@@ -103,10 +114,9 @@ fn a_plugin_registers_tools_and_hooks_through_the_rust_ctx() {
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(plugin.join("plugin.yaml"), "name: shout\n").unwrap();
     std::fs::write(plugin.join("__init__.py"), PLUGIN).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_hermes-python-host")).arg("serve").arg(&plugin)
-        .env("PLUGIN_CONFIG_VOLUME", "loud").env_remove("HERMES_TEST_UNSET_KEY")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-    let mut host = Host::new(child);
+    let mut cmd = fixture_command(&dir, &plugin);
+    cmd.env("PLUGIN_CONFIG_VOLUME", "loud").env_remove("HERMES_TEST_UNSET_KEY");
+    let mut host = Host::spawn(cmd);
 
     let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     assert_eq!(hello["result"]["capabilities"]["experimental"]["hermes"]["hooks"], json!(["pre_tool_call"]));
@@ -150,9 +160,7 @@ async def _slow(args, **_):
 def register(ctx):
     ctx.register_tool("slow", "slow", {"name": "slow", "description": "", "parameters": {"type": "object"}}, _slow, is_async=True)
 "#).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_hermes-python-host")).arg("serve").arg(&plugin)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-    let mut host = Host::new(child);
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
     host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     host.send(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "slow", "arguments": {}}}));
     host.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}));
@@ -170,10 +178,11 @@ fn a_plugin_that_fails_to_load_exits_with_an_error() {
     let plugin = dir.path().join("needs-hermes");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(plugin.join("__init__.py"), "from hermes_cli.config import load_config\ndef register(ctx): pass\n").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_hermes-python-host")).arg("serve").arg(&plugin)
-        .env_remove("HERMES_HOME").stdin(Stdio::null()).output().unwrap();
+    let mut cmd = fixture_command(&dir, &plugin);
+    let out = cmd.stdin(Stdio::null()).stderr(Stdio::piped()).output().unwrap();
     assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("hermes_cli"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("hermes_cli.config"), "stderr: {stderr}");
 }
 
 const COMMAND_AND_MEMORY: &str = r#"
@@ -221,20 +230,26 @@ fn launch_plugin(src: &str, allow_services: bool) -> (tempfile::TempDir, Host) {
     let plugin = dir.path().join("fixture");
     std::fs::create_dir(&plugin).unwrap();
     std::fs::write(plugin.join("__init__.py"), src).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hermes-python-host"));
-    cmd.arg("serve")
-        .arg(plugin)
-        .env("PLUGIN_CONFIG_TRACE", dir.path().join("trace"))
-        .env_remove("HERMES_HOME")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
+    let mut cmd = fixture_command(&dir, &plugin);
+    cmd.env("PLUGIN_CONFIG_TRACE", dir.path().join("trace"));
     if allow_services {
         cmd.env("HERMES_PLUGIN_SERVICES", "1");
     } else {
         cmd.env_remove("HERMES_PLUGIN_SERVICES");
     }
-    let child = cmd.spawn().unwrap();
-    (dir, Host::new(child))
+    (dir, Host::spawn(cmd))
+}
+
+fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
+    let hermes_home = std::path::absolute(dir.path()).unwrap().join("hermes-home");
+    std::fs::create_dir_all(&hermes_home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-python-host"));
+    command
+        .arg("serve")
+        .arg(plugin)
+        .env("HERMES_HOME", hermes_home)
+        .env_remove("HERMES_PLUGIN_SERVICES");
+    command
 }
 
 #[test]
