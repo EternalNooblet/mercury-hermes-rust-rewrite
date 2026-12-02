@@ -84,7 +84,7 @@ pub(super) struct Definition {
 }
 
 macro_rules! def {
-    ($path:literal, [$($alias:literal),*], $action:ident, $access:ident, $scope:ident, $gate:ident, $busy:ident, $args:ident, $hint:literal, $description:literal, $category:literal) => {
+    ($path:literal, [$($alias:literal),*], $action:ident, $access:ident, $scope:ident, $gate:ident, $busy:ident, $args:ident, $hint:expr, $description:expr, $category:literal) => {
         Definition { path: $path, aliases: &[$($alias),*], action: Action::$action, access: Access::$access, scope: Scope::$scope, gate: Gate::$gate, busy: Busy::$busy, arguments: Arguments::$args, hint: $hint, description: $description, category: $category }
     };
 }
@@ -190,7 +190,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Always,
         Handler,
         Optional,
-        "[model]",
+        "[model] [--provider <provider>]",
         "Show or select the model",
         "Configuration"
     ),
@@ -198,10 +198,10 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         "archive",
         [],
         Archive,
-        Native,
+        Private,
         Chat,
         Always,
-        Idle,
+        Allow,
         None,
         "",
         "Archive the conversation",
@@ -267,8 +267,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Chat,
         Always,
         Allow,
-        None,
-        "",
+        Optional,
+        "[id]",
         "Approve the pending request",
         "Session"
     ),
@@ -280,14 +280,14 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Chat,
         Always,
         Allow,
-        None,
-        "",
+        Optional,
+        "[id]",
         "Deny the pending request",
         "Session"
     ),
     def!(
-        "approval",
-        ["approval mode"],
+        "approvals",
+        ["approvals mode"],
         ApprovalMode,
         Native,
         Profile,
@@ -299,7 +299,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         "Configuration"
     ),
     def!(
-        "approval manual",
+        "approvals manual",
         [],
         ApprovalManual,
         Private,
@@ -312,7 +312,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         "Configuration"
     ),
     def!(
-        "approval smart",
+        "approvals smart",
         [],
         ApprovalSmart,
         Private,
@@ -325,7 +325,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         "Configuration"
     ),
     def!(
-        "approval off",
+        "approvals off",
         [],
         ApprovalOff,
         Private,
@@ -339,7 +339,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
     ),
     def!(
         "config",
-        [],
+        ["config show"],
         Config,
         Native,
         Profile,
@@ -398,7 +398,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Always,
         Allow,
         Required,
-        "<schedule> <prompt>",
+        "<schedule> -- <prompt>",
         "Add a scheduled routine",
         "Background & Automation"
     ),
@@ -502,9 +502,9 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Cpa,
         Idle,
         Optional,
-        "[endpoint] [provider]",
-        "Show CLIProxyAPI account health",
-        "Plugins"
+        super::cpa_status::USAGE,
+        super::cpa_status::DESCRIPTION,
+        "Plugin commands"
     ),
     def!(
         "cpa quota",
@@ -517,7 +517,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Optional,
         "[endpoint] [provider]",
         "Show CLIProxyAPI live quota",
-        "Plugins"
+        "Plugin commands"
     ),
     def!(
         "identity",
@@ -530,7 +530,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Optional,
         "[exact text]",
         "Review and approve the active Reliquary Ego Identity",
-        "Plugins"
+        "Plugin commands"
     ),
 ];
 
@@ -657,7 +657,7 @@ const RESERVED: &[&str] = &[
     "update",
 ];
 
-pub(super) const RETIRED_HINT: &str = "Use /loop … --later --forever instead.";
+pub(super) const RETIRED_HINT: &str = "Use /loop … --later --forever.";
 
 pub(super) fn canonical_word(name: &str) -> String {
     name.trim()
@@ -697,7 +697,7 @@ pub(super) enum Parsed<'a> {
 
 /// Match complete words, favoring folded definitions over their parent command.
 pub(super) fn parse(raw: &str) -> Parsed<'_> {
-    let input = raw.trim_start().trim_start_matches('/');
+    let input = raw.trim_start().trim_start_matches('/').trim_start();
     let Some(first) = input.split_whitespace().next() else {
         return Parsed::Invalid;
     };
@@ -737,10 +737,12 @@ pub(super) fn parse(raw: &str) -> Parsed<'_> {
     if is_reserved(&root) {
         return Parsed::Reserved { name: root };
     }
-    Parsed::Plugin {
-        name: root,
-        args: input[first.len()..].trim_start(),
-    }
+    // Keep the plugin worker protocol's original single-delimiter split.
+    let args = input
+        .trim_end()
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, args)| args);
+    Parsed::Plugin { name: root, args }
 }
 
 #[cfg(test)]
@@ -759,14 +761,14 @@ mod tests {
             ("/CTX", Action::Context),
             ("/cron list", Action::CronList),
             ("/reset", Action::New),
-            ("/approval mode", Action::ApprovalMode),
+            ("/approvals mode", Action::ApprovalMode),
         ] {
             assert!(
                 matches!(parse(text), Parsed::Builtin { definition, .. } if definition.action == action)
             );
         }
         assert!(
-            matches!(parse("/my_plugin a  b "), Parsed::Plugin { name, args } if name == "my-plugin" && args == "a  b ")
+            matches!(parse("/my_plugin  a  b "), Parsed::Plugin { name, args } if name == "my-plugin" && args == " a  b")
         );
     }
     #[test]
@@ -776,7 +778,7 @@ mod tests {
             "heartbeat",
             "codex_runtime",
             "cron",
-            "approval",
+            "approvals",
             "approve",
             "identity",
         ] {

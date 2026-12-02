@@ -5,6 +5,7 @@ use hermes_engine::{cron, plugins, settings::ProfileSettings, skill_catalog, too
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
+    "command.complete",
     "command.resolve",
     "complete.path",
     "config.show",
@@ -396,6 +397,21 @@ impl Shared {
             "cron.manage" => self.manage_cron(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
                 let session = self.attached(params, peer).await?;
+                // A newly admitted turn cannot run tools while the restore is writing the workspace.
+                let _engine = if method == "rollback.restore" {
+                    let engine = session.engine.try_lock().map_err(|_| {
+                        RpcError::new(4001, "session_busy", "Wait for the current response")
+                    })?;
+                    {
+                        let view = lock(&session.view);
+                        if view.running {
+                            return Err(RpcError::fenced("session_busy", "Finish the active turn before restoring a checkpoint", &view));
+                        }
+                    }
+                    Some(engine)
+                } else {
+                    None
+                };
                 let workspace = lock(&session.settings).cwd.clone();
                 let (method, hash) = (method.to_owned(), optional_string(params, "hash")?.map(str::to_owned));
                 let whole = params["file_path"].is_null();
@@ -430,14 +446,8 @@ impl Shared {
                 let items = blocking(move || Ok(complete_path(&base, &word))).await?;
                 Ok(json!({"items":items}))
             }
-            "command.resolve" => {
-                let name = required_string(params, "name")?;
-                let catalog = self.commands_catalog(params, peer).await?;
-                let path = format!("/{}", name.trim_start_matches('/').to_ascii_lowercase().replace('_', "-"));
-                let found = &catalog["commands"][&path];
-                if found.is_null() { return Err(RpcError::new(4004, "unknown_command", "No such command")); }
-                Ok(json!({"canonical":path,"description":found["description"],"category":"Plugin commands"}))
-            }
+            "command.complete" => self.command_complete(params, peer).await,
+            "command.resolve" => self.command_resolve(params, peer).await,
             "skills.reload" => {
                 let status = blocking(move || skill_catalog::status(library.root())).await?;
                 // Skills are read for every turn, so there is nothing cached to drop.

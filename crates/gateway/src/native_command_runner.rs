@@ -1,16 +1,69 @@
 //! Native slash commands call the same gateway owners as RPC clients.
 use super::native_commands::Action;
-use super::{LiveSession, Peer, RpcError, RpcResult, Shared, lock, new_id};
+use super::{LiveSession, Peer, RpcError, RpcResult, Shared, lock, new_id, optional_string};
 use hermes_engine::settings::ProfileSettings;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-fn wrapped(result: Value) -> Value {
-    let output = result["output"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| serde_json::to_string_pretty(&result).unwrap_or_default());
+fn reply(action: Action, args: &str, result: Value) -> Value {
+    let output = match action {
+        Action::Version => format!(
+            "Mercury gateway {}",
+            result["version"].as_str().unwrap_or_default()
+        ),
+        Action::New => format!(
+            "Started {}",
+            result["info"]["title"]
+                .as_str()
+                .unwrap_or("a new conversation")
+        ),
+        Action::Title if !args.is_empty() => format!("Title set to {args}"),
+        Action::Title => result["title"].as_str().unwrap_or_default().into(),
+        Action::Model if !args.is_empty() => format!(
+            "Model set to {}",
+            model_selection(args).map_or(args, |(model, _)| model)
+        ),
+        Action::Model => format!(
+            "{} ({})",
+            result["model"].as_str().unwrap_or_default(),
+            result["provider"].as_str().unwrap_or_default()
+        ),
+        Action::ApprovalMode
+        | Action::ApprovalManual
+        | Action::ApprovalSmart
+        | Action::ApprovalOff => {
+            format!(
+                "Approval mode is {}",
+                result["approval_mode"].as_str().unwrap_or_default()
+            )
+        }
+        Action::Approve => "Approval accepted".into(),
+        Action::Deny => "Approval denied".into(),
+        _ => result["output"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| serde_json::to_string_pretty(&result).unwrap_or_default()),
+    };
     json!({"type":"exec", "output":output, "result":result})
+}
+
+fn model_selection(args: &str) -> Result<(&str, Option<&str>), RpcError> {
+    let Some((offset, flag)) = args.match_indices("--provider").find(|(offset, flag)| {
+        let before = &args[..*offset];
+        let after = &args[offset + flag.len()..];
+        (before.is_empty() || before.ends_with(char::is_whitespace))
+            && (after.is_empty() || after.starts_with(char::is_whitespace))
+    }) else {
+        return Ok((args, None));
+    };
+    let model = args[..offset].trim_end();
+    let provider = args[offset + flag.len()..].trim();
+    if model.is_empty() || provider.starts_with("--") || provider.split_whitespace().count() != 1 {
+        return Err(RpcError::invalid(
+            "Use /model <model> [--provider <provider>]",
+        ));
+    }
+    Ok((model, Some(provider)))
 }
 
 impl Shared {
@@ -29,11 +82,10 @@ impl Shared {
                 .map(|id| json!({"session_id":id}))
                 .ok_or_else(|| RpcError::invalid("An attached conversation is required"))
         };
-        let request_id = || {
-            params["request_id"]
-                .as_str()
+        let request_id = || -> Result<String, RpcError> {
+            Ok(optional_string(params, "request_id")?
                 .map(str::to_owned)
-                .unwrap_or_else(new_id)
+                .unwrap_or_else(new_id))
         };
         let result = match action {
             Action::Help => {
@@ -115,9 +167,7 @@ impl Shared {
                 let (id, generation) = {
                     let view = lock(&s.view);
                     let selected = if args.is_empty() {
-                        params["prompt_id"]
-                            .as_str()
-                            .or(params["approval_id"].as_str())
+                        optional_string(params, "prompt_id")?
                     } else {
                         Some(args)
                     };
@@ -130,9 +180,7 @@ impl Shared {
                             .map(|(id, _)| id.clone())
                             .ok_or_else(|| RpcError::invalid("No tool approval is pending"))?;
                         if live.next().is_some() {
-                            return Err(RpcError::invalid(
-                                "Select a pending approval with prompt_id",
-                            ));
+                            return Err(RpcError::invalid("Select a pending approval by ID"));
                         }
                         id
                     };
@@ -153,7 +201,7 @@ impl Shared {
                 let (method, payload) = match action {
                     Action::New => (
                         "session.create",
-                        json!({"title":if args.is_empty() { Value::Null } else { json!(args) }, "request_id":request_id()}),
+                        json!({"title":if args.is_empty() { Value::Null } else { json!(args) }, "request_id":request_id()?}),
                     ),
                     Action::Status => ("session.status", chat()?),
                     Action::Usage => ("session.usage", chat()?),
@@ -167,14 +215,10 @@ impl Shared {
                         let mut payload = chat()?;
                         payload["text"] = json!(args);
                         payload["queued"] = json!(true);
-                        payload["submission_id"] = json!(
-                            params["submission_id"]
-                                .as_str()
-                                .unwrap_or_else(|| params["request_id"].as_str().unwrap_or(""))
-                        );
-                        if payload["submission_id"] == "" {
-                            payload["submission_id"] = json!(new_id());
-                        }
+                        payload["submission_id"] = match optional_string(params, "submission_id")? {
+                            Some(id) => json!(id),
+                            None => json!(request_id()?),
+                        };
                         for key in [
                             "expected_instance_id",
                             "expected_revision",
@@ -196,7 +240,7 @@ impl Shared {
                             .get("execution_generation")
                             .cloned()
                             .unwrap_or_else(|| info["execution_generation"].clone());
-                        payload["request_id"] = json!(request_id());
+                        payload["request_id"] = json!(request_id()?);
                         if action == Action::Steer {
                             payload["text"] = json!(args);
                             ("session.steer", payload)
@@ -209,19 +253,39 @@ impl Shared {
                             RpcError::invalid("An attached conversation is required")
                         })?;
                         let info = self.info(s);
-                        let mut value = if action == Action::Title {
-                            json!({"title":args})
-                        } else {
-                            json!({"model":args})
-                        };
-                        if action == Action::Model {
-                            if let Some(provider) = params["provider"].as_str() {
-                                value["provider"] = json!(provider);
-                            }
+                        let model_change = action == Action::Model;
+                        let named_request = optional_string(params, "request_id")?.is_some();
+                        if named_request
+                            && (params["expected_revision"].as_u64().is_none()
+                                || model_change && params["expected_generation"].as_u64().is_none())
+                        {
+                            return Err(RpcError::invalid(
+                                "Retriable edits require expected_revision and model edits also require expected_generation",
+                            ));
                         }
-                        let payload = json!({"session_id":sid,"operation":if action == Action::Title {"rename"} else {"model"},"payload":value,
-                            "request_id":request_id(),"expected_revision":params.get("expected_revision").cloned().unwrap_or_else(|| info["revision"].clone()),
-                            "expected_generation":params.get("expected_generation").cloned().unwrap_or_else(|| info["execution_generation"].clone())});
+                        let (operation, value) = if model_change {
+                            let (model, flag) = model_selection(args)?;
+                            let field = optional_string(params, "provider")?;
+                            if let (Some(flag), Some(field)) = (flag, field)
+                                && flag != field
+                            {
+                                return Err(RpcError::invalid("Select one model provider"));
+                            }
+                            ("model", json!({"model":model,"provider":flag.or(field)}))
+                        } else {
+                            ("rename", json!({"title":args}))
+                        };
+                        let revision = params.get("expected_revision").unwrap_or(&info["revision"]);
+                        let generation =
+                            params
+                                .get("expected_generation")
+                                .unwrap_or(if model_change {
+                                    &info["execution_generation"]
+                                } else {
+                                    &Value::Null
+                                });
+                        let payload = json!({"session_id":sid,"operation":operation,"payload":value,
+                            "request_id":request_id()?,"expected_revision":revision,"expected_generation":generation});
                         ("session.mutate", payload)
                     }
                     Action::CronList => ("cron.manage", json!({"action":"list"})),
@@ -266,6 +330,6 @@ impl Shared {
                 Box::pin(self.dispatch(method, &payload, peer)).await?
             }
         };
-        Ok(wrapped(result))
+        Ok(reply(action, args, result))
     }
 }

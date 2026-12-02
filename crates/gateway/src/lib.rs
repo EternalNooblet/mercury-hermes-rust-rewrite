@@ -13,6 +13,8 @@ mod profile_memory;
 mod python_history;
 mod python_memory;
 mod slash_commands;
+mod native_commands;
+mod native_command_runner;
 mod cpa_status;
 mod ego_commands;
 mod methods;
