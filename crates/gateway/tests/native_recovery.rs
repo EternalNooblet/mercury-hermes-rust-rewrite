@@ -205,9 +205,11 @@ async fn approve_terminal(
     client: &GatewayClient,
     receiver: &mut tokio::sync::broadcast::Receiver<ClientMessage>,
     session_id: &str,
+    workspace: &Path,
 ) {
     let request = next_event(receiver, "approval.request", session_id).await;
     assert_eq!(request["payload"]["tool_name"], "terminal", "{request}");
+    assert_checkpoint_approval(&request, workspace);
     client
         .request(
             "approval.respond",
@@ -216,6 +218,54 @@ async fn approve_terminal(
                 "prompt_id":request["payload"]["prompt_id"],
                 "execution_generation":request["execution_generation"],
                 "choice":"once"
+            }),
+        )
+        .await
+        .unwrap();
+    let complete = next_event(receiver, "message.complete", session_id).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+}
+
+fn assert_checkpoint_approval(event: &Value, workspace: &Path) {
+    let call = event["payload"]["command"]
+        .as_str()
+        .expect("approval includes the terminal call");
+    let arguments = call
+        .strip_prefix("terminal(")
+        .and_then(|call| call.strip_suffix(')'))
+        .expect("terminal approval command uses the native tool call form");
+    let arguments: Value =
+        serde_json::from_str(arguments).expect("terminal approval arguments are JSON");
+    assert_eq!(
+        arguments["checkpoint_paths"],
+        json!(["edit.txt", "removed.txt"])
+    );
+
+    // The current approval event exposes the exact tool arguments but no resolved workspace field.
+    for field in ["workspace", "workspace_root", "cwd"] {
+        if let Some(value) = event["payload"][field].as_str() {
+            assert_eq!(Path::new(value), workspace);
+        }
+    }
+}
+
+async fn deny_terminal(
+    client: &GatewayClient,
+    receiver: &mut tokio::sync::broadcast::Receiver<ClientMessage>,
+    session_id: &str,
+    workspace: &Path,
+) {
+    let request = next_event(receiver, "approval.request", session_id).await;
+    assert_eq!(request["payload"]["tool_name"], "terminal", "{request}");
+    assert_checkpoint_approval(&request, workspace);
+    client
+        .request(
+            "approval.respond",
+            json!({
+                "session_id":session_id,
+                "prompt_id":request["payload"]["prompt_id"],
+                "execution_generation":request["execution_generation"],
+                "choice":"deny"
             }),
         )
         .await
@@ -450,6 +500,39 @@ async fn terminal_checkpoints_survive_reopen_and_restore_only_reviewed_workspace
         .await
         .unwrap();
     let session_id = session["session_id"].as_str().unwrap();
+    let before_denial = client
+        .request("rollback.list", json!({"session_id":session_id}))
+        .await
+        .unwrap();
+    let before_denial_count = before_denial["checkpoints"].as_array().unwrap().len();
+    client
+        .request(
+            "prompt.submit",
+            json!({
+                "session_id":session_id,"submission_id":"terminal-write-denied","text":TERMINAL_PROMPT
+            }),
+        )
+        .await
+        .unwrap();
+    deny_terminal(&client, &mut events, session_id, &workspace).await;
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("edit.txt")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("removed.txt")).unwrap(),
+        "restore me\n"
+    );
+    let after_denial = client
+        .request("rollback.list", json!({"session_id":session_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        after_denial["checkpoints"].as_array().unwrap().len(),
+        before_denial_count,
+        "a denied terminal request leaves checkpoint inventory unchanged"
+    );
+
     client
         .request(
             "prompt.submit",
@@ -459,7 +542,7 @@ async fn terminal_checkpoints_survive_reopen_and_restore_only_reviewed_workspace
         )
         .await
         .unwrap();
-    approve_terminal(&client, &mut events, session_id).await;
+    approve_terminal(&client, &mut events, session_id, &workspace).await;
     assert_eq!(
         std::fs::read_to_string(workspace.join("edit.txt")).unwrap(),
         "revised"
@@ -563,7 +646,7 @@ async fn terminal_checkpoints_survive_reopen_and_restore_only_reviewed_workspace
         )
         .await
         .unwrap();
-    approve_terminal(&reopened, &mut events, session_id).await;
+    approve_terminal(&reopened, &mut events, session_id, &workspace).await;
     let refreshed = reopened
         .request("rollback.list", json!({"session_id":session_id}))
         .await
