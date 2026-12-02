@@ -9,11 +9,18 @@ use hermes_library::Library;
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tempfile::TempDir;
-use tokio::{net::TcpListener, task::JoinHandle, time::{sleep, timeout}};
+use tokio::{
+    net::TcpListener,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 
 struct Provider {
     address: SocketAddr,
@@ -42,16 +49,30 @@ impl Provider {
                 let messages = request["messages"].as_array().unwrap();
                 let last = messages.last().unwrap();
                 let body = if last["role"] == "tool" {
-                    let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    let result: Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
                     assert_eq!(result["exit_code"], 0, "terminal failed: {result}");
-                    assert!(result.to_string().contains("http-run-fixture"), "echo output missing: {result}");
-                    format!("data: {}\n\ndata: [DONE]\n\n", json!({
-                        "choices":[{"index":0,"delta":{"content":"Approved command completed."},"finish_reason":"stop"}]
-                    }))
-                } else if last["content"].as_str().is_some_and(|text| text.contains("stream sentinel")) {
+                    assert!(
+                        result.to_string().contains("http-run-fixture"),
+                        "echo output missing: {result}"
+                    );
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "choices":[{"index":0,"delta":{"content":"Approved command completed."},"finish_reason":"stop"}]
+                        })
+                    )
+                } else if last["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("stream sentinel"))
+                {
                     let mut body = String::new();
                     for index in 0..520 {
-                        let text = if index == 0 { "RUN_SNAPSHOT_SENTINEL_" } else { "x" };
+                        let text = if index == 0 {
+                            "RUN_SNAPSHOT_SENTINEL_"
+                        } else {
+                            "x"
+                        };
                         body.push_str(&format!("data: {}\n\n", json!({
                             "choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]
                         })));
@@ -68,9 +89,12 @@ impl Provider {
                     let call = json!({"index":0,"id":"http_run_echo","function":{
                         "name":"terminal","arguments":json!({"command":"echo http-run-fixture"}).to_string()
                     }});
-                    format!("data: {}\n\ndata: [DONE]\n\n", json!({
-                        "choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]
-                    }))
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]
+                        })
+                    )
                 };
                 Response::builder()
                     .header(header::CONTENT_TYPE, "text/event-stream")
@@ -87,7 +111,11 @@ impl Provider {
             .await
             .unwrap();
         });
-        Self { address, requests, task }
+        Self {
+            address,
+            requests,
+            task,
+        }
     }
 
     fn config(&self) -> Config {
@@ -100,12 +128,16 @@ impl Provider {
 }
 
 impl Drop for Provider {
-    fn drop(&mut self) { self.task.abort(); }
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn new_session(home: &std::path::Path) -> String {
     let library = Library::open(home).unwrap();
-    let session = library.create_session(None, Some("HTTP run fixture")).unwrap();
+    let session = library
+        .create_session(None, Some("HTTP run fixture"))
+        .unwrap();
     session.id
 }
 
@@ -115,7 +147,9 @@ fn manual_approvals(home: &std::path::Path) {
 }
 
 async fn launch(home: &std::path::Path, provider: &Provider) -> RunningGateway {
-    Gateway::start(GatewayConfig::new(home, provider.config())).await.unwrap()
+    Gateway::start(GatewayConfig::new(home, provider.config()))
+        .await
+        .unwrap()
 }
 
 fn http() -> reqwest::Client {
@@ -151,7 +185,10 @@ async fn wait_for_open_request(
         loop {
             let (status, value) = get_run(client, gateway, session, admission).await;
             assert_eq!(status, reqwest::StatusCode::OK, "{value}");
-            if value["open_requests"].as_array().is_some_and(|rows| !rows.is_empty()) {
+            if value["open_requests"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            {
                 return value;
             }
             sleep(Duration::from_millis(20)).await;
@@ -212,7 +249,10 @@ async fn hosted_wait_for_open_request(
         loop {
             let (status, value) = hosted_get_run(client, owner, token, session, admission).await;
             assert_eq!(status, reqwest::StatusCode::OK, "{value}");
-            if value["open_requests"].as_array().is_some_and(|rows| !rows.is_empty()) {
+            if value["open_requests"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            {
                 return value;
             }
             sleep(Duration::from_millis(20)).await;
@@ -300,7 +340,9 @@ async fn http_run_retries_approval_and_replay_survive_owner_restart() {
     // A different authorized HTTP client can observe the exact approval and generation.
     let pending = wait_for_open_request(&client, &gateway, &session, &admission).await;
     let prompt = pending["open_requests"][0]["prompt_id"].as_str().unwrap();
-    let generation = pending["open_requests"][0]["execution_generation"].as_u64().unwrap();
+    let generation = pending["open_requests"][0]["execution_generation"]
+        .as_u64()
+        .unwrap();
     let approval_url = format!(
         "{}/api/sessions/{session}/runs/{admission}/approvals/{prompt}",
         gateway.http_url()
@@ -324,14 +366,31 @@ async fn http_run_retries_approval_and_replay_survive_owner_restart() {
         .await
         .unwrap();
     assert_eq!(accepted.status(), reqwest::StatusCode::OK);
-    assert_eq!(accepted.json::<Value>().await.unwrap()["status"], "resolved");
+    assert_eq!(
+        accepted.json::<Value>().await.unwrap()["status"],
+        "resolved"
+    );
     let settled = wait_for_terminal(&client, &gateway, &session, &admission).await;
     assert_eq!(settled["receipt"]["outcome"], "complete");
     let events = settled["events"].as_array().unwrap();
-    assert!(events.iter().any(|event| event["type"] == "message.complete"));
-    assert!(events.iter().all(|event| event["admission_id"] == admission));
-    let sequences: Vec<_> = events.iter().map(|event| event["seq"].as_u64().unwrap()).collect();
-    assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]), "events were not chronological: {sequences:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "message.complete")
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event["admission_id"] == admission)
+    );
+    let sequences: Vec<_> = events
+        .iter()
+        .map(|event| event["seq"].as_u64().unwrap())
+        .collect();
+    assert!(
+        sequences.windows(2).all(|pair| pair[0] < pair[1]),
+        "events were not chronological: {sequences:?}"
+    );
     let old_epoch = settled["replay_epoch"].as_str().unwrap().to_owned();
     assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
     gateway.shutdown().await.unwrap();
@@ -339,7 +398,10 @@ async fn http_run_retries_approval_and_replay_survive_owner_restart() {
     // The committed admission is the retry key after restart; it must not call the provider again.
     let restarted = launch(home.path(), &provider).await;
     let retry = client
-        .post(format!("{}/api/sessions/{session}/runs", restarted.http_url()))
+        .post(format!(
+            "{}/api/sessions/{session}/runs",
+            restarted.http_url()
+        ))
         .bearer_auth(restarted.token())
         .json(&payload)
         .send()
@@ -381,7 +443,10 @@ async fn http_run_auth_and_profile_scope_do_not_confuse_sessions_or_receipts() {
     let client = http();
 
     let unauthorized = client
-        .post(format!("{}/api/sessions/{alpha_session}/runs", alpha.http_url()))
+        .post(format!(
+            "{}/api/sessions/{alpha_session}/runs",
+            alpha.http_url()
+        ))
         .json(&json!({"text":"unauthorized","submission_id":"no-token"}))
         .send()
         .await
@@ -389,13 +454,19 @@ async fn http_run_auth_and_profile_scope_do_not_confuse_sessions_or_receipts() {
     assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let wrong_profile_token = client
-        .post(format!("{}/api/sessions/{alpha_session}/runs", alpha.http_url()))
+        .post(format!(
+            "{}/api/sessions/{alpha_session}/runs",
+            alpha.http_url()
+        ))
         .bearer_auth(beta.token())
         .json(&json!({"text":"wrong profile token","submission_id":"wrong-profile"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_profile_token.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        wrong_profile_token.status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
 
     // A valid token for another profile cannot see this profile's session or admission.
     let foreign = client
@@ -432,14 +503,20 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
     manual_approvals(&home);
     let provider = Provider::start().await;
     let host = GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
-    let owner = host.start_profile(GatewayConfig::new(&home, provider.config())).await.unwrap();
+    let owner = host
+        .start_profile(GatewayConfig::new(&home, provider.config()))
+        .await
+        .unwrap();
     assert_eq!(ready(&owner).await["state"], "ready");
 
     let native = GatewayClient::new(ClientOptions::default());
     owner.connect(&native).await.unwrap();
     let mut events = native.subscribe();
     let session = native
-        .request("session.create", json!({"title":"mixed transport","source":"gui"}))
+        .request(
+            "session.create",
+            json!({"title":"mixed transport","source":"gui"}),
+        )
         .await
         .unwrap()["session_id"]
         .as_str()
@@ -450,7 +527,10 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
         "submission_id":"native-a",
         "text":"Run the approved echo command"
     });
-    let native_receipt = native.request("prompt.submit", native_payload.clone()).await.unwrap();
+    let native_receipt = native
+        .request("prompt.submit", native_payload.clone())
+        .await
+        .unwrap();
     assert_eq!(native_receipt["status"], "started");
     let prompt = wait_event(&mut events, "approval.request").await;
     let prompt_id = prompt["payload"]["prompt_id"].as_str().unwrap().to_owned();
@@ -477,7 +557,10 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
     assert_eq!(queued["status"], "queued");
     let admission_b = queued["admission_id"].as_str().unwrap().to_owned();
 
-    let retry_a = native.request("prompt.submit", native_payload.clone()).await.unwrap();
+    let retry_a = native
+        .request("prompt.submit", native_payload.clone())
+        .await
+        .unwrap();
     assert_eq!(retry_a["admission_id"], admission_a);
     let retry_b = http
         .post(&session_runs)
@@ -487,14 +570,23 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
         .await
         .unwrap();
     assert_eq!(retry_b.status(), reqwest::StatusCode::ACCEPTED);
-    assert_eq!(retry_b.json::<Value>().await.unwrap()["admission_id"], admission_b);
+    assert_eq!(
+        retry_b.json::<Value>().await.unwrap()["admission_id"],
+        admission_b
+    );
 
     let a_view = hosted_wait_for_open_request(&http, &owner, &token, &session, &admission_a).await;
     assert_eq!(a_view["open_requests"].as_array().unwrap().len(), 1);
     assert_eq!(a_view["open_requests"][0]["prompt_id"], prompt_id);
     assert!(!a_view.to_string().contains(&admission_b));
     assert!(!a_view.to_string().contains("Run the queued follow-up"));
-    assert!(a_view["events"].as_array().unwrap().iter().all(|event| event["admission_id"] == admission_a));
+    assert!(
+        a_view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["admission_id"] == admission_a)
+    );
 
     owner.begin_drain(Duration::from_secs(5)).await.unwrap();
     let refused = http
@@ -521,30 +613,39 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
         .await
         .unwrap();
     assert_eq!(approval.status(), reqwest::StatusCode::OK);
-    assert_eq!(approval.json::<Value>().await.unwrap()["status"], "resolved");
+    assert_eq!(
+        approval.json::<Value>().await.unwrap()["status"],
+        "resolved"
+    );
     let a_terminal = hosted_wait_for_terminal(&http, &owner, &token, &session, &admission_a).await;
     assert_eq!(a_terminal["receipt"]["outcome"], "complete");
-    assert!(a_terminal["events"].as_array().unwrap().iter().all(|event| event["admission_id"] == admission_a));
+    assert!(
+        a_terminal["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["admission_id"] == admission_a)
+    );
     assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
 
     // The drain fences admission before B is claimed. Its durable identity survives re-open;
     // startup recovery may already have changed its queued status to started by observation time.
     owner.drain(Duration::from_secs(5)).await.unwrap();
     native.close();
-    let reopened = host.start_profile(GatewayConfig::new(&home, provider.config())).await.unwrap();
+    let reopened = host
+        .start_profile(GatewayConfig::new(&home, provider.config()))
+        .await
+        .unwrap();
     assert_eq!(ready(&reopened).await["state"], "ready");
     let reopened_token = reopened.local_token().await.unwrap();
-    let b_view = hosted_wait_for_open_request(
-        &http,
-        &reopened,
-        &reopened_token,
-        &session,
-        &admission_b,
-    )
-    .await;
+    let b_view =
+        hosted_wait_for_open_request(&http, &reopened, &reopened_token, &session, &admission_b)
+            .await;
     assert_eq!(b_view["receipt"]["admission_id"], admission_b);
     let prompt_b = b_view["open_requests"][0]["prompt_id"].as_str().unwrap();
-    let generation_b = b_view["open_requests"][0]["execution_generation"].as_u64().unwrap();
+    let generation_b = b_view["open_requests"][0]["execution_generation"]
+        .as_u64()
+        .unwrap();
     let approval_b = http
         .post(format!(
             "{}/api/sessions/{session}/runs/{admission_b}/approvals/{prompt_b}",
@@ -556,14 +657,8 @@ async fn hosted_native_approval_and_queued_http_run_survive_drain_without_cross_
         .await
         .unwrap();
     assert_eq!(approval_b.status(), reqwest::StatusCode::OK);
-    let b_terminal = hosted_wait_for_terminal(
-        &http,
-        &reopened,
-        &reopened_token,
-        &session,
-        &admission_b,
-    )
-    .await;
+    let b_terminal =
+        hosted_wait_for_terminal(&http, &reopened, &reopened_token, &session, &admission_b).await;
     assert_eq!(b_terminal["receipt"]["admission_id"], admission_b);
     assert_eq!(b_terminal["receipt"]["outcome"], "complete");
     assert_eq!(provider.requests.load(Ordering::Relaxed), 4);
@@ -596,14 +691,18 @@ async fn evicted_active_run_replay_returns_its_native_transcript_snapshot() {
     // exact run active while the GET has to fall back to its canonical transcript.
     let recovered = wait_for_open_request(&client, &gateway, &session, admission).await;
     assert_eq!(recovered["snapshot_required"], true);
-    assert!(recovered["messages"].as_array().is_some_and(|messages| {
-        messages.iter().any(|message| {
-            message["role"] == "assistant"
-                && message["text"].as_str().is_some_and(|text| text.contains("RUN_SNAPSHOT_SENTINEL_"))
-        })
-    }), "snapshot did not include the streamed assistant transcript: {recovered}");
+    assert!(
+        recovered["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["role"] == "assistant"
+                    && message["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("RUN_SNAPSHOT_SENTINEL_"))
+            })
+        }),
+        "snapshot did not include the streamed assistant transcript: {recovered}"
+    );
     assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
 
     gateway.shutdown().await.unwrap();
 }
-
