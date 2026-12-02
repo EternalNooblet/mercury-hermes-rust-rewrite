@@ -567,8 +567,12 @@ pub fn event(
     })
 }
 
-pub async fn until(mut ready: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(15), async {
+pub async fn until(ready: impl FnMut() -> bool) {
+    until_within(Duration::from_secs(15), ready).await;
+}
+
+pub async fn until_within(limit: Duration, mut ready: impl FnMut() -> bool) {
+    timeout(limit, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

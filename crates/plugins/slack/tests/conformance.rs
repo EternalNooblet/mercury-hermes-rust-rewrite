@@ -1,7 +1,7 @@
 mod fixtures;
 
 use axum::http::StatusCode;
-use fixtures::{ACTOR, APP, FIRST, Fixture, Peer, SECOND, bot, event, state, until};
+use fixtures::{ACTOR, APP, FIRST, Fixture, Peer, SECOND, bot, event, state, until, until_within};
 use hermes_gateway_core::{
     RunningGateway,
     messaging::{
@@ -11,7 +11,7 @@ use hermes_gateway_core::{
 };
 use hermes_slack_plugin::STOCK_ADAPTER;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 async fn setup() -> (tempfile::TempDir, Model, Fixture, RunningGateway) {
@@ -995,7 +995,9 @@ async fn mention(fixture: &Fixture, peer: &mut Peer, thread: &str, ordinal: u32,
     let mut message = event(FIRST, &format!("thread-{ordinal}"), &format!("Ev{ordinal}"), "CPUBLIC", ordinal, "<@UBOT1> catch me up");
     message["payload"]["event"]["thread_ts"] = json!(thread);
     peer.ack(message).await;
-    until(|| fixture.calls("chat.postMessage").len() == posted).await;
+    // These reads move megabytes of thread history through a debug build, which can take a
+    // loaded CI runner past the usual 15 seconds; the wait only has to catch a hang.
+    until_within(Duration::from_secs(60), || fixture.calls("chat.postMessage").len() == posted).await;
 }
 
 #[tokio::test]
