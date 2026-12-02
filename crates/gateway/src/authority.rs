@@ -691,6 +691,7 @@ impl Shared {
         view.started = Some(now());
         view.cancel = Some(cancel);
         view.current_admission = Some(receipt.id.clone());
+        view.turn_approval_mode = None;
         view.corrections = Some(async_channel::bounded(16));
         view.correction_receipts.clear();
     }
