@@ -129,7 +129,7 @@ fn native_submit_grant(session_id: &str) -> SessionGrant {
     SessionGrant {
         actor: "scoped-native-submit".into(),
         sessions: BTreeSet::from([session_id.to_owned()]),
-        operations: BTreeSet::from([SessionOperation::Submit]),
+        operations: BTreeSet::from([SessionOperation::Discover, SessionOperation::Submit]),
     }
 }
 
@@ -261,6 +261,53 @@ async fn wait_for_native_receipt(
     })
     .await
     .expect("native admission did not settle")
+}
+
+async fn wait_for_native_receipt_state(
+    client: &GatewayClient,
+    session_id: &str,
+    admission_id: &str,
+    status: &str,
+    outcome: Option<&str>,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let receipt = client
+                .request(
+                    "prompt.receipt",
+                    json!({"session_id":session_id,"admission_id":admission_id,"include_result":true}),
+                )
+                .await
+                .unwrap();
+            if receipt["status"] == status
+                && outcome.is_none_or(|expected| receipt["outcome"] == expected)
+            {
+                return receipt;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("native admission did not reach the expected state")
+}
+
+async fn wait_for_hosted_lease_expiry(
+    client: &GatewayClient,
+    session_id: &str,
+    generation: u64,
+) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match peer_result(client, session_id, generation, "lease-expiry-probe").await {
+                Err(error) if error.reason() == Some("room_lease_expired") => return,
+                Err(error) if error.reason() == Some("not_found") => {}
+                result => panic!("unexpected hosted lease probe result: {result:?}"),
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("hosted room lease did not expire")
 }
 
 async fn wait_for_http_receipt(
@@ -430,11 +477,22 @@ async fn hosted_transfer_replay_and_ticket_fence_are_durable() {
         .unwrap();
     assert_eq!(next["generation"], 3);
     let current = hosted_ticket(&owner, &session, 3).await;
+    let hosted_description = current
+        .request("runtime.describe", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(hosted_description["hosted_room_execution"], true);
     assert_reason(
-        peer_submit(&old, &session, 3, "spoof", &b, "must not execute")
+        peer_submit(&old, &session, 3, "stale-generation", &a, "must not execute")
             .await
             .unwrap_err(),
         &["stale_route"],
+    );
+    assert_reason(
+        peer_submit(&old, &session, 2, "wrong-identity", &b, "must not execute")
+            .await
+            .unwrap_err(),
+        &["permission_denied"],
     );
     assert_reason(
         peer_result(&old, &session, 3, "first").await.unwrap_err(),
@@ -442,6 +500,11 @@ async fn hosted_transfer_replay_and_ticket_fence_are_durable() {
     );
     let back = handoff(&native, &session, 3, "native", None).await;
     assert_eq!(back["generation"], 4);
+    let hosted_description = current
+        .request("runtime.describe", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(hosted_description["hosted_room_execution"], false);
     assert_reason(
         peer_submit(
             &current,
@@ -475,6 +538,10 @@ async fn expired_hosted_work_cannot_publish_or_run_queued_work_and_survives_rest
     config.hosted_rooms = true;
     let owner = host.start_profile(config).await.unwrap();
     let (native, session) = create_session(&owner, "expiry fence").await;
+    let history_before = native
+        .request("session.history", json!({"session_id":session}))
+        .await
+        .unwrap();
     let identity = peer("agent-a", "alice");
     hosted_handoff(&native, &session, 1, "lease", &identity, 3)
         .await
@@ -497,24 +564,44 @@ async fn expired_hosted_work_cannot_publish_or_run_queued_work_and_survives_rest
     .await
     .unwrap();
     assert_ne!(first["admission_id"], queued["admission_id"]);
-    sleep(Duration::from_secs(4)).await;
+    let hosted_description = hosted
+        .request("runtime.describe", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(hosted_description["hosted_room_execution"], true);
+    wait_for_hosted_lease_expiry(&hosted, &session, 2).await;
     assert_reason(
-        peer_submit(&hosted, &session, 2, "late", &identity, "must not run")
-            .await
-            .unwrap_err(),
+        peer_submit(&hosted, &session, 2, "late", &identity, "must not run").await.unwrap_err(),
         &["room_lease_expired"],
     );
-    model.state.release_held.notify_one();
-    sleep(Duration::from_millis(300)).await;
+    let hosted_description = hosted
+        .request("runtime.describe", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(hosted_description["hosted_room_execution"], false);
+    let hosted_capabilities = hosted
+        .request("gateway.capabilities", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(hosted_capabilities["hosted_room_execution"], false);
+    let expired = wait_for_native_receipt_state(&native, &session, &first["admission_id"], "unknown", None).await;
+    let cancelled = wait_for_native_receipt_state(
+        &native,
+        &session,
+        &queued["admission_id"],
+        "terminal",
+        Some("cancelled"),
+    )
+    .await;
+    assert_eq!(expired["result"]["reason"], "room_lease_expired");
+    assert_eq!(cancelled["result"]["reason"], "room_lease_expired");
     assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+    model.state.release_held.notify_one();
     let history = native
         .request("session.history", json!({"session_id":session}))
         .await
         .unwrap();
-    assert!(
-        !history.to_string().contains("fixture-result-1"),
-        "expired work published: {history}"
-    );
+    assert_eq!(history, history_before, "expired work changed conversation history");
     let resumed = native
         .request("session.resume", json!({"session_id":session}))
         .await
@@ -547,27 +634,42 @@ async fn expired_hosted_work_cannot_publish_or_run_queued_work_and_survives_rest
             .any(|row| row["admission_id"] == first["admission_id"] && row["status"] == "unknown"),
         "{resumed}"
     );
-    match owner.mint_hosted_room(&session, 2).await {
-        Err(_) => (),
-        Ok(ticket) => {
-            let restarted = GatewayClient::new(ClientOptions::default());
-            ticket.connect(&restarted).await.unwrap();
-            assert_reason(
-                peer_submit(
-                    &restarted,
-                    &session,
-                    2,
-                    "restart",
-                    &identity,
-                    "must not run",
-                )
-                .await
-                .unwrap_err(),
-                &["room_lease_expired"],
-            );
-        }
-    }
+    let history_after_restart = native
+        .request("session.history", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(history_after_restart, history_before, "restart changed conversation history");
+    let mint_error = match owner.mint_hosted_room(&session, 2).await {
+        Err(error) => error,
+        Ok(_) => panic!("expired hosted room unexpectedly minted a ticket"),
+    };
+    assert!(mint_error.to_string().contains("room_lease_expired"), "{mint_error:#}");
     assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+
+    // A still-live durable lease is unavailable when the same profile restarts with hosting off.
+    let (_, live_session) = create_session(&owner, "disabled on restart").await;
+    let live_identity = peer("agent-b", "bob");
+    hosted_handoff(&native, &live_session, 1, "live-before-disable", &live_identity, 3600)
+        .await
+        .unwrap();
+    let _old_ticket = owner.mint_hosted_room(&live_session, 2).await.unwrap();
     drop(native);
+    assert!(host.stop_profile(&home).await.unwrap());
+    let config = model.config(&home);
+    let owner = host.start_profile(config).await.unwrap();
+    let disabled_native = GatewayClient::new(ClientOptions::default());
+    owner.connect(&disabled_native).await.unwrap();
+    let mint_error = match owner.mint_hosted_room(&live_session, 2).await {
+        Err(error) => error,
+        Ok(_) => panic!("disabled hosted room unexpectedly minted a ticket"),
+    };
+    assert!(mint_error.to_string().contains("hosted_rooms_disabled"), "{mint_error:#}");
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+    let live_route = disabled_native
+        .request("session.route", json!({"session_id":live_session}))
+        .await
+        .unwrap();
+    assert!(live_route["hosted_room"]["expires_at_ms"].as_u64().is_some());
+    drop(disabled_native);
     assert!(host.stop_profile(&home).await.unwrap());
 }
