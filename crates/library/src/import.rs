@@ -620,7 +620,89 @@ fn child_rank(session: &HermesSession) -> u8 {
     }
 }
 
+fn legacy_identity(message: &HermesMessage) -> String {
+    format!(
+        "legacy:{}",
+        json!([
+            message.role,
+            message.content,
+            message.timestamp,
+            message.tool_call_id,
+            message.tool_calls
+        ])
+    )
+}
+
+// A stored display identity and durable UIDs are independent aliases: a
+// rewritten copy can retain a UID while acquiring a new display identity.
+fn removal_aliases(message: &HermesMessage) -> Vec<String> {
+    let mut aliases = Vec::new();
+    if let Some(value) = message
+        .raw
+        .get("display_identity")
+        .filter(|value| !value.is_null())
+    {
+        aliases.push(format!("display:{value}"));
+    }
+    if let Some(uid) = message
+        .raw
+        .get("message_uid")
+        .and_then(Value::as_str)
+        .filter(|uid| !uid.is_empty())
+    {
+        aliases.push(format!("uid:{uid}"));
+    }
+    if let Some(value) = message.raw.get("absorbed_message_uids") {
+        if let Some(uids) = decode_json_field(value).as_array() {
+            aliases.extend(
+                uids.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|uid| !uid.is_empty())
+                    .map(|uid| format!("uid:{uid}")),
+            );
+        }
+    }
+    if aliases.is_empty() {
+        aliases.push(legacy_identity(message));
+    }
+    aliases
+}
+
 fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
+    // Lineage segments are read in lineage order, which need not be global row-id order.
+    // Resolve each alias by id before filtering the existing display representatives.
+    let mut states: HashMap<String, (i64, bool)> = HashMap::new();
+    let mut legacy_states: HashMap<String, (i64, bool)> = HashMap::new();
+    let mut legacy_missing_removals: HashMap<String, i64> = HashMap::new();
+    let mut legacy_survivors: HashMap<String, i64> = HashMap::new();
+    for message in &archive.messages {
+        let removed = !(message.active || message.compacted);
+        let legacy = legacy_identity(message);
+        let missing_display = message
+            .raw
+            .get("display_identity")
+            .is_none_or(Value::is_null);
+        if removed && missing_display {
+            let id = legacy_missing_removals
+                .entry(legacy.clone())
+                .or_insert(message.id);
+            *id = (*id).max(message.id);
+        }
+        if !removed {
+            let id = legacy_survivors.entry(legacy.clone()).or_insert(message.id);
+            *id = (*id).max(message.id);
+        }
+        let state = legacy_states.entry(legacy).or_insert((message.id, removed));
+        if message.id > state.0 {
+            *state = (message.id, removed);
+        }
+        for alias in removal_aliases(message) {
+            let state = states.entry(alias).or_insert((message.id, removed));
+            if message.id > state.0 {
+                *state = (message.id, removed);
+            }
+        }
+    }
     let mut representatives: HashMap<String, (usize, &HermesMessage)> = HashMap::new();
     for (index, message) in archive.messages.iter().enumerate() {
         if !(message.active || message.compacted)
@@ -645,16 +727,7 @@ fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
         {
             format!("uid:{uid}")
         } else {
-            format!(
-                "legacy:{}",
-                json!([
-                    message.role,
-                    message.content,
-                    message.timestamp,
-                    message.tool_call_id,
-                    message.tool_calls
-                ])
-            )
+            legacy_identity(message)
         };
         match representatives.get_mut(&identity) {
             Some((_, current)) if (message.active, message.id) > (current.active, current.id) => {
@@ -666,7 +739,31 @@ fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
             _ => {}
         }
     }
-    let mut messages: Vec<_> = representatives.into_values().collect();
+    let mut messages: Vec<_> = representatives
+        .into_values()
+        .filter(|(_, message)| {
+            let legacy = legacy_identity(message);
+            let missing_display = message
+                .raw
+                .get("display_identity")
+                .is_none_or(Value::is_null);
+            let legacy_removed = if missing_display {
+                legacy_states
+                    .get(&legacy)
+                    .is_some_and(|(_, removed)| *removed)
+            } else {
+                legacy_missing_removals.get(&legacy).is_some_and(|id| {
+                    legacy_survivors
+                        .get(&legacy)
+                        .is_none_or(|survivor| id > survivor)
+                })
+            };
+            !legacy_removed
+                && !removal_aliases(message)
+                    .iter()
+                    .any(|alias| states.get(alias).is_some_and(|(_, removed)| *removed))
+        })
+        .collect();
     messages.sort_by_key(|(index, _)| *index);
     messages.into_iter().map(|(_, message)| message).collect()
 }
@@ -798,4 +895,126 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
     let mut warnings: Vec<_> = warnings.into_iter().collect();
     warnings.sort();
     (history, count, warnings)
+}
+#[cfg(test)]
+mod removal_projection_tests {
+    use super::*;
+
+    fn row(id: i64, content: &str, active: bool, compacted: bool, raw: Value) -> HermesMessage {
+        HermesMessage {
+            id,
+            session_id: "s".into(),
+            role: "user".into(),
+            content: json!(content),
+            tool_call_id: None,
+            tool_calls: Value::Null,
+            tool_name: None,
+            timestamp: id as f64,
+            active,
+            compacted,
+            display_metadata: Value::Null,
+            raw: serde_json::from_value(raw).unwrap(),
+        }
+    }
+
+    #[test]
+    fn removal_aliases_follow_latest_row_id_and_preserve_display_order() {
+        let mut legacy_old = row(3, "legacy", true, false, json!({}));
+        legacy_old.timestamp = 7.0;
+        let mut legacy_removed = row(8, "legacy", false, false, json!({}));
+        legacy_removed.timestamp = 7.0;
+        let rows = vec![
+            row(
+                1,
+                "display removed",
+                true,
+                false,
+                json!({"display_identity":"a"}),
+            ),
+            row(
+                2,
+                "uid removed",
+                true,
+                false,
+                json!({"display_identity":"b", "message_uid":"u"}),
+            ),
+            legacy_old,
+            row(4, "compacted", false, true, json!({"message_uid":"keep"})),
+            row(5, "repeat", true, false, json!({"message_uid":"repeat1"})),
+            row(6, "repeat", true, false, json!({"message_uid":"repeat2"})),
+            row(12, "restored", true, false, json!({"message_uid":"revive"})),
+            row(7, "removed", false, false, json!({"display_identity":"a"})),
+            legacy_removed,
+            row(
+                9,
+                "rewritten",
+                false,
+                false,
+                json!({"display_identity":"different", "absorbed_message_uids":"[\"u\"]"}),
+            ),
+            row(
+                10,
+                "removed before restore",
+                false,
+                false,
+                json!({"message_uid":"revive"}),
+            ),
+        ];
+        let archive = HermesArchive {
+            version: 1,
+            database: PathBuf::new(),
+            upstream_session_id: "s".into(),
+            imported_at: String::new(),
+            schema_version: None,
+            sessions: vec![],
+            messages: rows,
+        };
+        let ids: Vec<_> = visible_messages(&archive)
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec![4, 5, 6, 12]);
+        assert_eq!(archive.messages.len(), 11);
+    }
+    #[test]
+    fn legacy_bridge_handles_backfilled_uids_without_folding_explicit_identities() {
+        let mut rows = vec![
+            row(1, "backfilled", true, false, json!({"message_uid":"old"})),
+            row(2, "backfilled", false, false, json!({"message_uid":"new"})),
+            row(
+                3,
+                "mixed",
+                true,
+                false,
+                json!({"display_identity":"stored"}),
+            ),
+            row(4, "mixed", false, false, json!({"message_uid":"other"})),
+            row(5, "separate", false, false, json!({})),
+            row(6, "separate", true, false, json!({"display_identity":"d1"})),
+            row(
+                7,
+                "separate",
+                false,
+                false,
+                json!({"display_identity":"d2"}),
+            ),
+        ];
+        for row in &mut rows {
+            row.timestamp = 1.0;
+        }
+        let archive = HermesArchive {
+            version: 1,
+            database: PathBuf::new(),
+            upstream_session_id: "s".into(),
+            imported_at: String::new(),
+            schema_version: None,
+            sessions: vec![],
+            messages: rows,
+        };
+        let ids: Vec<_> = visible_messages(&archive)
+            .iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec![6]);
+    }
 }
