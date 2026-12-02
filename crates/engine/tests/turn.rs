@@ -284,31 +284,23 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert_eq!(req.len(),3);
     assert!(!req[1]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
     assert!(req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
-    let memory_description = |request: &Value| {
-        request["tools"].as_array().unwrap().iter()
+    for (request, skills_enabled) in [(&req[0], true), (&req[1], true), (&req[2], false)] {
+        let tools = request["tools"].as_array().unwrap();
+        let description = tools.iter()
             .find(|tool| tool["function"]["name"] == "memory")
-            .expect("memory remains available") ["function"]["description"]
-            .as_str().expect("memory has a description").to_owned()
-    };
-    let enabled_description = memory_description(&req[0]);
-    let enabled_names: Vec<_> = req[0]["tools"].as_array().unwrap().iter()
-        .filter_map(|tool| tool["function"]["name"].as_str()).collect();
-    assert!(enabled_names.contains(&"skills_list"));
-    assert!(enabled_names.contains(&"skill_view"));
-    assert!(enabled_description.contains("skills_list"));
-    assert!(enabled_description.contains("skill_view"));
-    assert!(!enabled_description.contains("skill_manage"));
-    assert!(!enabled_description.contains("session_search"));
+            .expect("memory remains available")["function"]["description"]
+            .as_str().expect("memory has a description");
 
-    let filtered_description = memory_description(&req[2]);
-    let filtered_names: Vec<_> = req[2]["tools"].as_array().unwrap().iter()
-        .filter_map(|tool| tool["function"]["name"].as_str()).collect();
-    assert!(!filtered_names.contains(&"skills_list"));
-    assert!(!filtered_names.contains(&"skill_view"));
-    assert!(!filtered_description.contains("skills_list"));
-    assert!(!filtered_description.contains("skill_view"));
-    assert!(!filtered_description.contains("skill_manage"));
-    assert!(!filtered_description.contains("session_search"));
+        assert!(!description.contains("skill_manage"));
+        assert!(!description.contains("session_search"));
+        let expected_hint_count = if skills_enabled { 1 } else { 0 };
+        for hint in ["skills_list", "skill_view"] {
+            let tool_is_available = tools.iter().any(|tool| tool["function"]["name"] == hint);
+            assert_eq!(tool_is_available, skills_enabled, "unexpected availability for {hint}");
+            assert_eq!(description.matches(hint).count(), expected_hint_count,
+                "memory guidance should mention {hint} exactly when the tool is available");
+        }
+    }
 }
 
 /// These tests exercise the approval prompt, so they pin the Manual mode.
