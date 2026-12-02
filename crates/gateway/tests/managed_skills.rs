@@ -480,26 +480,27 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
         &["skills_list", "skill_view", "skill_view"],
     )
     .await;
-    let state = provider.state.lock().unwrap();
-    assert!(
-        state
-            .list_results
-            .iter()
-            .any(|row| row.to_string().contains("managed:aurora"))
-    );
-    assert!(
-        state
-            .view_results
-            .iter()
-            .any(|row| row.to_string().contains("Use the Aurora checklist"))
-    );
-    assert!(
-        state
-            .view_results
-            .iter()
-            .any(|row| row.to_string().contains(GUIDE.trim()))
-    );
-    drop(state);
+    {
+        let state = provider.state.lock().unwrap();
+        assert!(
+            state
+                .list_results
+                .iter()
+                .any(|row| row.to_string().contains("managed:aurora"))
+        );
+        assert!(
+            state
+                .view_results
+                .iter()
+                .any(|row| row.to_string().contains("Use the Aurora checklist"))
+        );
+        assert!(
+            state
+                .view_results
+                .iter()
+                .any(|row| row.to_string().contains(GUIDE.trim()))
+        );
+    }
     drop(reopened);
 
     // Stage an edit, reject that exact immutable review, and verify the
@@ -555,20 +556,21 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
         &["skills_list", "skill_view", "skill_view"],
     )
     .await;
-    let state = provider.state.lock().unwrap();
-    assert!(
-        state
-            .view_results
-            .iter()
-            .any(|row| row.to_string().contains("Use the Aurora checklist"))
-    );
-    assert!(
-        !state
-            .view_results
-            .iter()
-            .any(|row| row.to_string().contains("updated Aurora checklist"))
-    );
-    drop(state);
+    {
+        let state = provider.state.lock().unwrap();
+        assert!(
+            state
+                .view_results
+                .iter()
+                .any(|row| row.to_string().contains("Use the Aurora checklist"))
+        );
+        assert!(
+            !state
+                .view_results
+                .iter()
+                .any(|row| row.to_string().contains("updated Aurora checklist"))
+        );
+    }
     drop(after_reject);
     gateway.shutdown().await;
 }
