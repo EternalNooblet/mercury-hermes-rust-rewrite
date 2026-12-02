@@ -481,3 +481,33 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
     }
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn dropping_startup_releases_the_profile_reservation() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("abandoned");
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+
+    let mut startup = Box::pin(host.start_profile(config(&home, &model)));
+    assert!(futures_util::poll!(startup.as_mut()).is_pending());
+    drop(startup);
+
+    let reopened = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match host.start_profile(config(&home, &model)).await {
+                Ok(owner) => break owner,
+                Err(error) if error.to_string() == "Gateway host already manages this profile" => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("profile startup failed: {error:#}"),
+            }
+        }
+    })
+    .await
+    .expect("abandoned startup retained the profile reservation");
+    assert_eq!(reopened.origin, format!("http://{}", host.address()));
+    host.shutdown().await.unwrap();
+}
