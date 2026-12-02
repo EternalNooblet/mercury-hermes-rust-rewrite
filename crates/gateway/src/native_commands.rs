@@ -792,8 +792,8 @@ pub(super) fn parse_loop_command(args: &str) -> Result<super::session_loop::Loop
                 until = Some(condition.to_owned());
                 i -= 1;
             }
-            token if token.value.starts_with("--") => {
-                return Err(format!("Unknown /loop option {}", token.value));
+            token if token.starts_with("--") => {
+                return Err(format!("Unknown /loop option {token}"));
             }
             _ => prompt_tokens.push((tokens[i].start, tokens[i].end)),
         }
@@ -804,7 +804,11 @@ pub(super) fn parse_loop_command(args: &str) -> Result<super::session_loop::Loop
     for (start, end) in prompt_tokens {
         if let Some(previous_end) = previous_end {
             let gap = &args[previous_end..start];
-            prompt.push(if gap.contains('\n') { '\n' } else { ' ' });
+            if gap.chars().all(char::is_whitespace) {
+                prompt.push_str(gap);
+            } else {
+                prompt.push(if gap.contains('\n') { '\n' } else { ' ' });
+            }
         }
         prompt.push_str(&args[start..end]);
         previous_end = Some(end);
@@ -819,7 +823,7 @@ pub(super) fn parse_loop_command(args: &str) -> Result<super::session_loop::Loop
     } else if forever {
         run_limit = None;
         pause_at_limit = false;
-    } else if !explicit_limit {
+    } else {
         run_limit = Some(LOOP_DEFAULT_LIMIT);
     }
     Ok(LoopCommand::Start(LoopSpec {
