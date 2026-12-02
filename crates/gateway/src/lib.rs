@@ -18,7 +18,7 @@ mod methods;
 mod permissions;
 mod peer_routes;
 pub use permissions::{SessionGrant, SessionOperation};
-pub use peer_routes::{PeerIdentity, SessionRoute};
+pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::Principal;
 
 mod auth;

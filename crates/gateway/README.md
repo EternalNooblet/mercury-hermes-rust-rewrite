@@ -100,6 +100,14 @@ Handoff requires a settled conversation. Busy or unknown work is reported with i
 
 To delegate native Submit or Control after handback, the private owner issues `OwnerConnection::mint_scoped_at_route` for a single session at its current native generation. Ordinary `mint_scoped` binds those operations to the initial generation. Read permissions are independent of route ownership. Background publishers without a generation use the initial native route. A scheduler retry can still settle an already committed result after handoff, and existing outbound deliveries continue through the outbox.
 
+### Hosted rooms
+
+Start `hermes-gateway --hosted-rooms` or `hermes-gateway gateway host --hosted-rooms` to enable room execution. Embedded gateways set `GatewayConfig.hosted_rooms` when starting the profile. Native discovery reports `hosted_room_execution` to eligible clients. The profile and session IDs identify the room and its conversation storage.
+
+A private native owner calls `room.handoff` with `session_id`, `expected_route_generation`, `request_id`, `peer`, and `lease_seconds` from 1 to 3600. The durable response includes the new generation and `hosted_room.expires_at_ms` in Unix milliseconds. An exact retry returns the original expiry. Assign a fresh term at a settled boundary with a new handoff request and the current generation.
+
+Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.submit` and `peer.result` with that ticket and generation. Lease expiry stops new work and fences result publication. The profile cancels unstarted requests and records interrupted execution as unknown for private operator settlement. `session.handoff` with `peer: null` returns a settled room to native ownership. A hosted room requires that handoff before a native client can compress or rewind its transcript.
+
 ## Supported operations
 
 | Methods | Behavior |
