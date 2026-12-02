@@ -42,7 +42,7 @@ pub struct TerminalSummary {
 pub struct TerminalPlan {
     pub summary: TerminalSummary,
     pub preview: String,
-    pub confirmation: String,
+    pub confirmation: Option<String>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct TerminalRestore {
@@ -53,7 +53,7 @@ pub struct TerminalRestore {
 #[derive(Debug)]
 pub struct TerminalToken {
     pub id: String,
-    lease: File,
+    _lease: File,
 }
 impl Group {
     fn summary(&self) -> TerminalSummary {
@@ -69,6 +69,7 @@ impl Group {
     }
 }
 fn workspace_identity(path: &Path) -> Result<String> {
+    #[cfg(unix)]
     let meta = fs::metadata(path)?;
     #[cfg(unix)]
     {
@@ -94,7 +95,7 @@ fn workspace_identity(path: &Path) -> Result<String> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = meta;
+        let _ = path;
         bail!("Workspace identity unavailable")
     }
 }
@@ -341,7 +342,7 @@ impl Store {
             restored_files: Vec::new(),
         });
         self.save_terminal(&index)?;
-        Ok(TerminalToken { id, lease })
+        Ok(TerminalToken { id, _lease: lease })
     }
     pub fn finish_terminal(&self, token: TerminalToken) -> Result<Option<TerminalSummary>> {
         let _lock = self.terminal_lock()?;
@@ -429,39 +430,61 @@ impl Store {
             .iter()
             .find(|g| g.id == id && g.workspace == workspace && g.session_id == session_id)
             .context("Checkpoint not found")?;
-        ensure!(
-            g.state == "ready",
-            "Checkpoint cannot be restored in its current state"
-        );
-        ensure!(
-            workspace_identity(&workspace)? == g.identity,
-            "Workspace was replaced"
-        );
-        self.validate_terminal_paths(
-            &workspace,
-            &g.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
-        )?;
-        let dir = Dir::open_ambient_dir(&workspace, ambient_authority())?;
-        for item in &g.items {
+        let confirmation = if g.state == "ready" {
             ensure!(
-                read_current(&dir, &item.path)? == item.after,
-                "File changed after checkpoint"
+                workspace_identity(&workspace)? == g.identity,
+                "Workspace was replaced"
+            );
+            self.validate_terminal_paths(
+                &workspace,
+                &g.items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(),
+            )?;
+            let dir = Dir::open_ambient_dir(&workspace, ambient_authority())?;
+            for item in &g.items {
+                ensure!(
+                    read_current(&dir, &item.path)? == item.after,
+                    "File changed after checkpoint"
+                );
+            }
+            Some(hash(&serde_json::to_vec(g)?))
+        } else {
+            None
+        };
+        // Bound the complete preview while giving every selected file a share.
+        let per_content = 16_000 / (g.items.len().max(1) * 2);
+        let show = |content: &Option<String>| -> String {
+            match content {
+                None => "[missing file]".into(),
+                Some(text) if text.is_empty() => "[empty file]".into(),
+                Some(text) => {
+                    let mut chars = text.chars();
+                    let mut shown: String = chars.by_ref().take(per_content).collect();
+                    if chars.next().is_some() {
+                        shown.push_str("\n[truncated]");
+                    }
+                    shown
+                }
+            }
+        };
+        let mut preview = format!("Checkpoint state: {}\n", g.state);
+        if g.state == "partial" {
+            preview.push_str(
+                "Recorded restored files may be incomplete if recovery was interrupted.\n",
             );
         }
-        let confirmation = hash(&serde_json::to_vec(g)?);
-        let preview = g
-            .items
-            .iter()
-            .map(|i| {
-                format!(
-                    "{}: {} -> {} bytes",
-                    i.path.display(),
-                    i.after.as_ref().map_or(0, String::len),
-                    i.before.as_ref().map_or(0, String::len)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        for item in &g.items {
+            preview.push_str(&format!(
+                "\n--- {} ---\nCaptured before:\n{}\n",
+                item.path.display(),
+                show(&item.before)
+            ));
+            if matches!(g.state.as_str(), "ready" | "restored") {
+                preview.push_str(&format!("Captured after:\n{}\n", show(&item.after)));
+            } else {
+                preview
+                    .push_str("After: outcome uncertain; no restore confirmation is available.\n");
+            }
+        }
         Ok(TerminalPlan {
             summary: g.summary(),
             preview,
@@ -595,21 +618,36 @@ mod tests {
         let summary = store.finish_terminal(token)?.unwrap();
         assert_eq!(summary.paths.len(), 2);
         let plan = store.prepare_terminal_restore(&workspace, "session", &summary.id)?;
+        assert!(plan.preview.contains("old") && plan.preview.contains("new"));
+        assert!(plan.preview.contains("[missing file]"));
         fs::write(workspace.join("one"), "later")?;
         assert!(
             store
-                .restore_terminal(&workspace, "session", &summary.id, &plan.confirmation)
+                .restore_terminal(
+                    &workspace,
+                    "session",
+                    &summary.id,
+                    plan.confirmation.as_deref().unwrap()
+                )
                 .is_err()
         );
         fs::write(workspace.join("one"), "new")?;
-        let result =
-            store.restore_terminal(&workspace, "session", &summary.id, &plan.confirmation)?;
+        let result = store.restore_terminal(
+            &workspace,
+            "session",
+            &summary.id,
+            plan.confirmation.as_deref().unwrap(),
+        )?;
         assert_eq!(result.restored_files.len(), 2);
         assert!(result.error.is_none());
         assert_eq!(fs::read_to_string(workspace.join("one"))?, "old");
         assert_eq!(fs::read_to_string(workspace.join("two"))?, "delete");
         let token = store.begin_terminal(&workspace, "session", 3, "call2", &paths)?;
+        let interrupted_id = token.id.clone();
         drop(token);
+        let uncertain = store.prepare_terminal_restore(&workspace, "session", &interrupted_id)?;
+        assert!(uncertain.confirmation.is_none());
+        assert!(uncertain.preview.contains("old"));
         assert_eq!(
             store.terminal_list(&workspace, "session")?[0].state,
             "uncertain"
