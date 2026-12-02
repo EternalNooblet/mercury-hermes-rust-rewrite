@@ -1,0 +1,573 @@
+#![allow(dead_code, unused_imports)]
+//! End-to-end peer ownership transfer over the profile owner's native WebSocket.
+//!
+//! These cases use only local profile owners and a deterministic loopback model. They exercise
+//! route generations, attenuated peer tickets, durable admission identity, and result recovery.
+
+use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
+use hermes_engine::Config;
+use hermes_gateway::{
+    GatewayConfig, GatewayHost, SessionGrant, SessionOperation,
+    client::{ClientOptions, GatewayClient},
+    owner::OwnerConnection,
+};
+use hermes_library::Library;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    net::TcpListener,
+    sync::Notify,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+#[derive(Default)]
+struct ModelState {
+    requests: AtomicUsize,
+    captured_prompts: Mutex<Vec<String>>,
+    held_started: Notify,
+    release_held: Notify,
+}
+
+struct LocalModel {
+    address: SocketAddr,
+    state: Arc<ModelState>,
+    task: JoinHandle<()>,
+}
+
+impl LocalModel {
+    async fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(ModelState::default());
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            async fn complete(
+                State(state): State<Arc<ModelState>>,
+                Json(request): Json<Value>,
+            ) -> impl IntoResponse {
+                let number = state.requests.fetch_add(1, Ordering::Relaxed) + 1;
+                let prompt = request["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .and_then(|message| message["content"].as_str())
+                    .unwrap_or_default();
+                state
+                    .captured_prompts
+                    .lock()
+                    .unwrap()
+                    .push(prompt.to_owned());
+                if prompt.contains("hold-peer-turn") {
+                    state.held_started.notify_one();
+                    state.release_held.notified().await;
+                }
+                let body = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":format!("fixture-result-{number}")},"finish_reason":"stop"}]})
+                );
+                ([(header::CONTENT_TYPE, "text/event-stream")], body)
+            }
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(complete))
+                    .with_state(task_state),
+            )
+            .await
+            .unwrap();
+        });
+        Self {
+            address,
+            state,
+            task,
+        }
+    }
+
+    fn config(&self, home: &Path) -> GatewayConfig {
+        GatewayConfig::new(
+            home,
+            Config {
+                base_url: format!("http://{}/v1", self.address),
+                model: "peer-handoff-fixture".into(),
+                api_key: String::new(),
+            },
+        )
+    }
+}
+
+impl Drop for LocalModel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn create_session(owner: &OwnerConnection, title: &str) -> (GatewayClient, String) {
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    let created = client
+        .request("session.create", json!({"title":title,"source":"gui"}))
+        .await
+        .unwrap();
+    (client, created["session_id"].as_str().unwrap().to_owned())
+}
+
+fn peer(agent: &str, actor: &str) -> Value {
+    json!({"agent":agent,"tenant":"fixture-team","actor":actor,"context_id":"same-context"})
+}
+
+fn native_submit_grant(session_id: &str) -> SessionGrant {
+    SessionGrant {
+        actor: "scoped-native-submit".into(),
+        sessions: BTreeSet::from([session_id.to_owned()]),
+        operations: BTreeSet::from([SessionOperation::Submit]),
+    }
+}
+
+async fn handoff(
+    native: &GatewayClient,
+    session_id: &str,
+    expected_route_generation: u64,
+    request_id: &str,
+    identity: Option<Value>,
+) -> Value {
+    try_handoff(
+        native,
+        session_id,
+        expected_route_generation,
+        request_id,
+        identity,
+    )
+    .await
+    .unwrap()
+}
+
+async fn try_handoff(
+    native: &GatewayClient,
+    session_id: &str,
+    expected_route_generation: u64,
+    request_id: &str,
+    identity: Option<Value>,
+) -> Result<Value, hermes_gateway::client::ClientError> {
+    native
+        .request(
+            "session.handoff",
+            json!({
+                "session_id":session_id,
+                "expected_route_generation":expected_route_generation,
+                "request_id":request_id,
+                "peer":identity,
+            }),
+        )
+        .await
+}
+
+async fn mint_peer(owner: &OwnerConnection, session_id: &str, generation: u64) -> GatewayClient {
+    let ticket = owner.mint_peer(session_id, generation).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    ticket.connect(&client).await.unwrap();
+    client
+}
+
+async fn peer_submit(
+    client: &GatewayClient,
+    session_id: &str,
+    route_generation: u64,
+    request_id: &str,
+    identity: &Value,
+    text: &str,
+) -> Result<Value, hermes_gateway::client::ClientError> {
+    client
+        .request(
+            "peer.submit",
+            json!({
+                "session_id":session_id,
+                "route_generation":route_generation,
+                "request_id":request_id,
+                "peer":identity,
+                "text":text,
+            }),
+        )
+        .await
+}
+
+async fn peer_result(
+    client: &GatewayClient,
+    session_id: &str,
+    route_generation: u64,
+    request_id: &str,
+) -> Result<Value, hermes_gateway::client::ClientError> {
+    client
+        .request(
+            "peer.result",
+            json!({
+                "session_id":session_id,
+                "route_generation":route_generation,
+                "request_id":request_id,
+            }),
+        )
+        .await
+}
+
+async fn wait_for_result(
+    client: &GatewayClient,
+    session_id: &str,
+    route_generation: u64,
+    request_id: &str,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let receipt = peer_result(client, session_id, route_generation, request_id)
+                .await
+                .unwrap();
+            if receipt["status"] == "terminal" {
+                return receipt;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("peer admission did not settle")
+}
+
+async fn wait_for_native_receipt(
+    client: &GatewayClient,
+    session_id: &str,
+    admission_id: &str,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let receipt = client
+                .request(
+                    "prompt.receipt",
+                    json!({"session_id":session_id,"admission_id":admission_id,"include_result":true}),
+                )
+                .await
+                .unwrap();
+            if receipt["status"] == "terminal" {
+                return receipt;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("native admission did not settle")
+}
+
+async fn wait_for_http_receipt(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    session_id: &str,
+    admission_id: &str,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!(
+                    "{api_base}/api/sessions/{session_id}/runs/{admission_id}"
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let run: Value = response.json().await.unwrap();
+            if run["receipt"]["status"] == "terminal" {
+                return run["receipt"].clone();
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("HTTP admission did not settle")
+}
+
+fn assert_reason(error: hermes_gateway::client::ClientError, expected: &[&str]) {
+    let reason = error.reason().unwrap_or_default();
+    assert!(
+        expected.contains(&reason),
+        "expected one of {expected:?}, received {error:?}"
+    );
+}
+
+async fn hosted_handoff(
+    native: &GatewayClient,
+    session: &str,
+    generation: u64,
+    request: &str,
+    identity: &Value,
+    seconds: u64,
+) -> Result<Value, hermes_gateway::client::ClientError> {
+    native
+        .request(
+            "room.handoff",
+            json!({"session_id":session,"expected_route_generation":generation,
+        "request_id":request,"peer":identity,"lease_seconds":seconds}),
+        )
+        .await
+}
+
+async fn hosted_ticket(owner: &OwnerConnection, session: &str, generation: u64) -> GatewayClient {
+    let ticket = owner.mint_hosted_room(session, generation).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    ticket.connect(&client).await.unwrap();
+    client
+}
+
+#[tokio::test]
+async fn hosted_discovery_is_opt_in_and_tickets_are_scoped() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let disabled_home = sandbox.path().join("disabled");
+    let enabled_home = sandbox.path().join("enabled");
+    std::fs::create_dir_all(&disabled_home).unwrap();
+    std::fs::create_dir_all(&enabled_home).unwrap();
+    let disabled = host
+        .start_profile(model.config(&disabled_home))
+        .await
+        .unwrap();
+    let mut config = model.config(&enabled_home);
+    config.hosted_rooms = true;
+    let enabled = host.start_profile(config).await.unwrap();
+    let (off, off_session) = create_session(&disabled, "disabled").await;
+    let (native, session) = create_session(&enabled, "enabled").await;
+    let identity = peer("agent-a", "alice");
+    for (client, flag) in [(&off, false), (&native, true)] {
+        for method in ["runtime.describe", "gateway.capabilities"] {
+            let result = client.request(method, json!({})).await.unwrap();
+            assert_eq!(result["hosted_room_execution"], flag, "{method}: {result}");
+        }
+    }
+    assert!(
+        hosted_handoff(&off, &off_session, 1, "disabled", &identity, 10)
+            .await
+            .is_err()
+    );
+    for invalid in [0, 3601] {
+        assert!(
+            hosted_handoff(&native, &session, 1, "invalid", &identity, invalid)
+                .await
+                .is_err()
+        );
+    }
+    let grant = native_submit_grant(&session);
+    let scoped_ticket = enabled.mint_scoped(grant).await.unwrap();
+    let scoped = GatewayClient::new(ClientOptions::default());
+    scoped_ticket.connect(&scoped).await.unwrap();
+    let methods = scoped.request("rpc.discover", json!({})).await.unwrap();
+    assert!(
+        !methods["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("room.handoff"))
+    );
+    assert!(
+        hosted_handoff(&scoped, &session, 1, "forbidden", &identity, 10)
+            .await
+            .is_err()
+    );
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 0);
+    drop(scoped);
+    drop(native);
+    drop(off);
+    assert!(host.stop_profile(&enabled_home).await.unwrap());
+    assert!(host.stop_profile(&disabled_home).await.unwrap());
+}
+
+#[tokio::test]
+async fn hosted_transfer_replay_and_ticket_fence_are_durable() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let home = sandbox.path().join("owner");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut config = model.config(&home);
+    config.hosted_rooms = true;
+    let owner = host.start_profile(config).await.unwrap();
+    let (native, session) = create_session(&owner, "hosted handoff").await;
+    let a = peer("agent-a", "alice");
+    let b = peer("agent-b", "bob");
+    let first = hosted_handoff(&native, &session, 1, "to-a", &a, 60)
+        .await
+        .unwrap();
+    assert_eq!(first["generation"], 2);
+    assert!(first["hosted_room"]["expires_at_ms"].as_u64().is_some());
+    assert_eq!(
+        hosted_handoff(&native, &session, 1, "to-a", &a, 60)
+            .await
+            .unwrap(),
+        first
+    );
+    assert!(
+        hosted_handoff(&native, &session, 1, "to-a", &b, 60)
+            .await
+            .is_err()
+    );
+    assert!(owner.mint_peer(&session, 2).await.is_err());
+    let old = hosted_ticket(&owner, &session, 2).await;
+    let accepted = peer_submit(&old, &session, 2, "first", &a, "hello")
+        .await
+        .unwrap();
+    let settled = wait_for_result(&old, &session, 2, "first").await;
+    assert_eq!(accepted["admission_id"], settled["admission_id"]);
+    let next = hosted_handoff(&native, &session, 2, "to-b", &b, 60)
+        .await
+        .unwrap();
+    assert_eq!(next["generation"], 3);
+    let current = hosted_ticket(&owner, &session, 3).await;
+    assert_reason(
+        peer_submit(&old, &session, 3, "spoof", &b, "must not execute")
+            .await
+            .unwrap_err(),
+        &["stale_route"],
+    );
+    assert_reason(
+        peer_result(&old, &session, 3, "first").await.unwrap_err(),
+        &["stale_route"],
+    );
+    let back = handoff(&native, &session, 3, "native", None).await;
+    assert_eq!(back["generation"], 4);
+    assert_reason(
+        peer_submit(
+            &current,
+            &session,
+            3,
+            "after-native",
+            &b,
+            "must not execute",
+        )
+        .await
+        .unwrap_err(),
+        &["stale_route"],
+    );
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+    drop(old);
+    drop(current);
+    drop(native);
+    assert!(host.stop_profile(&home).await.unwrap());
+}
+
+#[tokio::test]
+async fn expired_hosted_work_cannot_publish_or_run_queued_work_and_survives_restart() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let home = sandbox.path().join("owner");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut config = model.config(&home);
+    config.hosted_rooms = true;
+    let owner = host.start_profile(config).await.unwrap();
+    let (native, session) = create_session(&owner, "expiry fence").await;
+    let identity = peer("agent-a", "alice");
+    hosted_handoff(&native, &session, 1, "lease", &identity, 3)
+        .await
+        .unwrap();
+    let hosted = hosted_ticket(&owner, &session, 2).await;
+    let first = peer_submit(&hosted, &session, 2, "held", &identity, "hold-peer-turn")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), model.state.held_started.notified())
+        .await
+        .expect("model did not start");
+    let queued = peer_submit(
+        &hosted,
+        &session,
+        2,
+        "queued",
+        &identity,
+        "must not run after expiry",
+    )
+    .await
+    .unwrap();
+    assert_ne!(first["admission_id"], queued["admission_id"]);
+    sleep(Duration::from_secs(4)).await;
+    assert_reason(
+        peer_submit(&hosted, &session, 2, "late", &identity, "must not run")
+            .await
+            .unwrap_err(),
+        &["room_lease_expired"],
+    );
+    model.state.release_held.notify_one();
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+    let history = native
+        .request("session.history", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert!(
+        !history.to_string().contains("fixture-result-1"),
+        "expired work published: {history}"
+    );
+    let resumed = native
+        .request("session.resume", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert!(
+        resumed["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["admission_id"] == first["admission_id"] && row["status"] == "unknown"),
+        "{resumed}"
+    );
+    drop(hosted);
+    drop(native);
+    assert!(host.stop_profile(&home).await.unwrap());
+    let mut config = model.config(&home);
+    config.hosted_rooms = true;
+    let owner = host.start_profile(config).await.unwrap();
+    let native = GatewayClient::new(ClientOptions::default());
+    owner.connect(&native).await.unwrap();
+    let resumed = native
+        .request("session.resume", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert!(
+        resumed["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["admission_id"] == first["admission_id"] && row["status"] == "unknown"),
+        "{resumed}"
+    );
+    match owner.mint_hosted_room(&session, 2).await {
+        Err(_) => (),
+        Ok(ticket) => {
+            let restarted = GatewayClient::new(ClientOptions::default());
+            ticket.connect(&restarted).await.unwrap();
+            assert_reason(
+                peer_submit(
+                    &restarted,
+                    &session,
+                    2,
+                    "restart",
+                    &identity,
+                    "must not run",
+                )
+                .await
+                .unwrap_err(),
+                &["room_lease_expired"],
+            );
+        }
+    }
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 1);
+    drop(native);
+    assert!(host.stop_profile(&home).await.unwrap());
+}
