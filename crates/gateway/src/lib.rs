@@ -612,8 +612,12 @@ impl LiveSession {
 }
 
 fn with_approval_mode(mut info: Value, view: &View, configured: &str) -> Value {
-    let active = view.turn_approval_mode.as_deref().filter(|_| view.running);
-    info["approval_mode"] = json!(active.unwrap_or(configured));
+    let mode = if view.running {
+        view.turn_approval_mode.as_deref().unwrap_or("unknown")
+    } else {
+        configured
+    };
+    info["approval_mode"] = json!(mode);
     info
 }
 
