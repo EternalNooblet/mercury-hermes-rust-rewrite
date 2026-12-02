@@ -751,7 +751,7 @@ impl Session {
                     } else {
                         let retain = retention.as_ref().expect("advertised retention").clone();
                         let _effect = hosted_effects::enter()?;
-                        match tokio::task::spawn_blocking(move || retain()).await? {
+                        match hosted_effects::blocking(move || retain()).await? {
                             Ok(request) => (true, json!({"status":"pending_source","request_id":request}).to_string()),
                             Err(_) => (false, json!({"status":"unavailable","code":"source_capture_unavailable"}).to_string()),
                         }

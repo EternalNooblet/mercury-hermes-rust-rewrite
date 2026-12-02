@@ -60,6 +60,19 @@ pub(crate) fn enter() -> Result<Option<Dispatched>> {
     }).unwrap_or(Ok(None))
 }
 
+/// Recheck at the start of work queued on the blocking pool.
+pub(crate) fn blocking<T: Send + 'static>(
+    effect: impl FnOnce() -> Result<T> + Send + 'static,
+) -> tokio::task::JoinHandle<Result<T>> {
+    let lease = current_lease();
+    tokio::task::spawn_blocking(move || {
+        if let Some(lease) = lease {
+            lease.check()?;
+        }
+        effect()
+    })
+}
+
 pub(crate) async fn cancelled() {
     match HOSTED.try_with(|lease| lease.cancel.clone()) {
         Ok(cancel) => cancel.cancelled().await,

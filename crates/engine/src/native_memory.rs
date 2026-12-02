@@ -322,7 +322,7 @@ pub(crate) async fn invoke(
     let config = config.clone();
     let selection = {
         let effect = crate::hosted_effects::enter()?;
-        let task = tokio::task::spawn_blocking(move || backend.invoke(request, &config));
+        let task = crate::hosted_effects::blocking(move || backend.invoke(request, &config));
         if effect.is_some() {
             task.await.ok()
         } else {
