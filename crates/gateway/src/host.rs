@@ -14,6 +14,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{sync::oneshot, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -96,6 +97,7 @@ impl Registration {
     }
 
     fn unpublish(&self) {
+        self.stop.cancel();
         lock(&self.registry)
             .profiles
             .get_mut(&self.key)
@@ -161,6 +163,12 @@ impl GatewayHost {
             config.token = format!("{}{}", new_id(), new_id());
         }
         let key = home_key(&id);
+        let settling = lock(&self.registry).profiles.get(&key)
+            .filter(|profile| profile.stop.is_cancelled()).map(|profile| profile.done.clone());
+        if let Some(settling) = settling {
+            tokio::time::timeout(Duration::from_secs(8), settling.cancelled())
+                .await.context("Previous hosted profile is still shutting down")?;
+        }
         let mount = format!("{MOUNT_ROOT}{}", new_id());
         let stop = CancellationToken::new();
         let abandoned = stop.clone().drop_guard();

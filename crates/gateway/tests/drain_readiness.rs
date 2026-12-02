@@ -1,5 +1,4 @@
 use axum::{Json, Router, body::Body, http::header, response::Response, routing::post};
-use futures_util::StreamExt;
 use hermes_engine::{Config, settings::ProfileSettings};
 use hermes_gateway::{GatewayConfig, GatewayHost, client::{ClientMessage, ClientOptions, GatewayClient}, owner::OwnerConnection};
 use hermes_library::Library;
@@ -31,10 +30,13 @@ impl Provider {
                 let messages = request["messages"].as_array().unwrap();
                 let last = messages.last().unwrap();
                 let body = if last["role"] == "tool" {
+                    let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(result["exit_code"], 0, "{result}");
+                    assert!(result.to_string().contains("drain-fixture"), "{result}");
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Approved tool finished.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned()
                 } else {
                     let call = json!({"index":0,"id":"drain_fixture_tool","function":{
-                        "name":"terminal","arguments":json!({"command":"printf drain-fixture"}).to_string()
+                        "name":"terminal","arguments":json!({"command":"echo drain-fixture"}).to_string()
                     }});
                     format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]}))
                 };
@@ -161,8 +163,10 @@ async fn hosted_drain_accepts_old_approval_and_fences_new_work_per_profile() {
     let beta_session = session(&beta_client, "beta remains available").await;
     let (pending, receipt_id) = approval(&alpha_client, &alpha_session, "pre-drain-work").await;
 
-    let grace = alpha.begin_drain(Duration::from_secs(5)).await.unwrap();
-    assert!(grace <= Duration::from_secs(5));
+    let grace = alpha.begin_drain(Duration::from_secs(10)).await.unwrap();
+    assert!(grace <= Duration::from_secs(10));
+    let remaining = alpha.begin_drain(Duration::from_secs(60)).await.unwrap();
+    assert!(remaining <= grace, "a repeated request must keep the original deadline");
     let draining = alpha.readiness().await.unwrap();
     assert_eq!(draining["state"], "draining", "{draining}");
     assert_eq!(draining["accepting_work"], false);
@@ -253,18 +257,19 @@ async fn expired_grace_releases_lock_and_retry_keeps_the_original_receipt() {
     let owner = host.start_profile(config(&home, &provider)).await.unwrap();
     assert_eq!(ready(&owner).await["state"], "ready");
 
-    let client = client(&owner).await;
-    let sid = session(&client, "deadline fallback").await;
-    let (pending, receipt_id) = approval(&client, &sid, "recover-after-deadline").await;
+    let original = client(&owner).await;
+    let sid = session(&original, "deadline fallback").await;
+    let (pending, receipt_id) = approval(&original, &sid, "recover-after-deadline").await;
     let started = tokio::time::Instant::now();
     owner.begin_drain(Duration::ZERO).await.unwrap();
     owner.drain(Duration::ZERO).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(5), "zero grace did not impose a bounded fallback");
-    client.close();
+    original.close();
 
     let replacement = host.start_profile(config(&home, &provider)).await.unwrap();
     assert_eq!(ready(&replacement).await["state"], "ready");
     let recovered = client(&replacement).await;
+    recovered.request("session.resume", json!({"session_id":sid})).await.unwrap();
     let retry = recovered.request("prompt.submit", json!({
         "session_id":sid,"submission_id":"recover-after-deadline","text":"run an approved terminal tool"
     })).await.unwrap();
@@ -275,4 +280,3 @@ async fn expired_grace_releases_lock_and_retry_keeps_the_original_receipt() {
     recovered.close();
     host.shutdown().await.unwrap();
 }
-

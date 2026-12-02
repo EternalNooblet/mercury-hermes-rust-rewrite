@@ -243,8 +243,13 @@ impl OwnerConnection {
 
     /// Wait for the draining instance to settle and release its profile lock.
     pub async fn drain(&self, grace: Duration) -> Result<()> {
-        let remaining = self.begin_drain(grace).await?;
-        self.wait_for_release(Instant::now() + remaining + Duration::from_secs(8), None).await
+        ensure!(self.native, "Manage the stock gateway with its own service controls");
+        crate::drain::validate_grace(grace)?;
+        match self.begin_drain(grace).await {
+            Ok(remaining) => self.wait_for_release(Instant::now() + remaining + Duration::from_secs(8), None).await,
+            // An earlier request can finish the drain while a retry connects.
+            Err(error) => self.wait_stopped(Some(error)).await,
+        }
     }
 
     async fn wait_stopped(&self, refused: Option<anyhow::Error>) -> Result<()> {
