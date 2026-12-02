@@ -4,6 +4,8 @@ A native rewrite of the [Hermes Agent](https://github.com/NousResearch/hermes-ag
 
 This is an independent community project, not an official Nous Research release. The upstream pull request is [NousResearch/hermes-agent#159125](https://github.com/NousResearch/hermes-agent/pull/159125).
 
+Start with [your first chat](docs/first-chat.md), [the contributor guide](CONTRIBUTING.md), or [the documentation index](docs/INDEX.md).
+
 ## Download
 
 | Platform | Download |
@@ -119,6 +121,8 @@ Hermes plugins written in Python (`plugin.yaml` + `__init__.py` with `register(c
 - A plugin's `python_dependencies` are installed as wheels into the plugin's own data folder when you install it. Nothing runs at install time.
 - A plugin that imports Hermes internals (`hermes_cli`, `tools`, ...) falls back to an installed Hermes Python agent, if there is one.
 
+The [Python host reference](crates/python-host/README.md) documents process startup, protocol versioning, framing, cancellation, and verification.
+
 ## Build from source
 
 Install a recent stable Rust (`rustup update stable`), Git, and [Zig 0.16.0](https://ziglang.org/download/). Put `zig` on `PATH`, or set `ZIG` to its absolute executable path. The `embedded-herdr` feature builds the pinned Herdr terminal core into Hermes; the Python plugin host is a separate binary that must be built beside the desktop executable.
@@ -181,6 +185,8 @@ The packaging scripts are `scripts/package-macos.sh`, `scripts/package-linux.sh`
 | `crates/python-host` | Embedded CPython that runs Python plugins |
 | `benchmarks/` | Benchmark harness and results |
 
+Chat history and the catalog live in `mercury.db`. The [session storage guide](crates/library/README.md#storage-and-concurrency) explains the profile layout and migration of earlier JSON data.
+
 ## Credentials
 
 Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Keychain, Windows Credential Manager or the Linux Secret Service. Without one (a headless Linux host), they stay in files only your account can read. Because builds are not signed with a developer certificate, macOS may ask once after an update whether Hermes may use the key.
@@ -191,8 +197,7 @@ Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Key
 - **Missing:**
   - signing and notarization, which need paid certificates;
   - installing updates by itself: Hermes downloads, verifies and opens the installer when you ask;
-  - most of the stock gateway's methods ([`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists them), and desktop plugin surfaces other than pages;
-  - conversations in a database: they are JSON files, and only the running reply is rewritten while it streams.
+  - most of the stock gateway's methods ([`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists them), and desktop plugin surfaces other than pages.
 
 ## License
 
