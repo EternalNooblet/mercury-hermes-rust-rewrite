@@ -669,37 +669,52 @@ fn removal_aliases(message: &HermesMessage) -> Vec<String> {
 }
 
 fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
-    // Lineage segments are read in lineage order, which need not be global row-id order.
-    // Resolve each alias by id before filtering the existing display representatives.
-    let mut states: HashMap<String, (i64, bool)> = HashMap::new();
-    let mut legacy_states: HashMap<String, (i64, bool)> = HashMap::new();
-    let mut legacy_missing_removals: HashMap<String, i64> = HashMap::new();
-    let mut legacy_survivors: HashMap<String, i64> = HashMap::new();
-    for message in &archive.messages {
-        let removed = !(message.active || message.compacted);
-        let legacy = legacy_identity(message);
-        let missing_display = message
+    // Resolve tombstones by global row id; lineage order need not match id order.
+    // Legacy tombstones bridge rows where at least one copy lacks a display identity.
+    #[derive(Default)]
+    struct LegacyRemoval {
+        any: Option<i64>,
+        missing_display: Option<i64>,
+    }
+    let mut aliases: HashMap<String, i64> = HashMap::new();
+    let mut legacy: HashMap<String, LegacyRemoval> = HashMap::new();
+    for message in archive
+        .messages
+        .iter()
+        .filter(|m| !m.active && !m.compacted)
+    {
+        for alias in removal_aliases(message) {
+            let id = aliases.entry(alias).or_insert(message.id);
+            *id = (*id).max(message.id);
+        }
+        let removal = legacy.entry(legacy_identity(message)).or_default();
+        removal.any = Some(removal.any.map_or(message.id, |id| id.max(message.id)));
+        if message
             .raw
             .get("display_identity")
-            .is_none_or(Value::is_null);
-        if removed && missing_display {
-            let id = legacy_missing_removals
-                .entry(legacy.clone())
-                .or_insert(message.id);
-            *id = (*id).max(message.id);
+            .is_none_or(Value::is_null)
+        {
+            removal.missing_display = Some(
+                removal
+                    .missing_display
+                    .map_or(message.id, |id| id.max(message.id)),
+            );
         }
-        if !removed {
-            let id = legacy_survivors.entry(legacy.clone()).or_insert(message.id);
-            *id = (*id).max(message.id);
-        }
-        let state = legacy_states.entry(legacy).or_insert((message.id, removed));
-        if message.id > state.0 {
-            *state = (message.id, removed);
-        }
-        for alias in removal_aliases(message) {
-            let state = states.entry(alias).or_insert((message.id, removed));
-            if message.id > state.0 {
-                *state = (message.id, removed);
+    }
+    if !aliases.is_empty() {
+        for message in archive.messages.iter().filter(|m| m.active || m.compacted) {
+            for alias in removal_aliases(message) {
+                if aliases.get(&alias).is_some_and(|id| message.id > *id) {
+                    aliases.remove(&alias);
+                }
+            }
+            if let Some(removal) = legacy.get_mut(&legacy_identity(message)) {
+                if removal.any.is_some_and(|id| message.id > id) {
+                    removal.any = None;
+                }
+                if removal.missing_display.is_some_and(|id| message.id > id) {
+                    removal.missing_display = None;
+                }
             }
         }
     }
@@ -742,26 +757,26 @@ fn visible_messages(archive: &HermesArchive) -> Vec<&HermesMessage> {
     let mut messages: Vec<_> = representatives
         .into_values()
         .filter(|(_, message)| {
-            let legacy = legacy_identity(message);
-            let missing_display = message
-                .raw
-                .get("display_identity")
-                .is_none_or(Value::is_null);
-            let legacy_removed = if missing_display {
-                legacy_states
-                    .get(&legacy)
-                    .is_some_and(|(_, removed)| *removed)
-            } else {
-                legacy_missing_removals.get(&legacy).is_some_and(|id| {
-                    legacy_survivors
-                        .get(&legacy)
-                        .is_none_or(|survivor| id > survivor)
-                })
-            };
+            if aliases.is_empty() && legacy.is_empty() {
+                return true;
+            }
+            let legacy_removed = legacy
+                .get(&legacy_identity(message))
+                .is_some_and(|removal| {
+                    if message
+                        .raw
+                        .get("display_identity")
+                        .is_none_or(Value::is_null)
+                    {
+                        removal.any.is_some()
+                    } else {
+                        removal.missing_display.is_some()
+                    }
+                });
             !legacy_removed
                 && !removal_aliases(message)
                     .iter()
-                    .any(|alias| states.get(alias).is_some_and(|(_, removed)| *removed))
+                    .any(|alias| aliases.contains_key(alias))
         })
         .collect();
     messages.sort_by_key(|(index, _)| *index);
