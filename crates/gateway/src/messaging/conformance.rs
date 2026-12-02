@@ -1495,12 +1495,19 @@ async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
                 sleep(Duration::from_millis(20)).await;
             }
         }).await.unwrap();
-        if *committed {
+        if *notified {
             assert_eq!(run.status, RunStatus::Completed);
             assert_eq!(&run.output, output);
         } else {
             assert_eq!(run.status, RunStatus::Failed);
-            assert!(run.error.unwrap().contains("changed ownership"));
+            let error = run.error.unwrap();
+            if *committed {
+                assert!(error.contains("routine result was saved"));
+                assert!(error.contains("Channel delivery was held"));
+            } else {
+                assert!(error.contains("before the result could be published"));
+            }
+            assert!(error.contains("changed ownership"));
         }
         assert_eq!(crate::read_record(routine).unwrap().history.turns.len(), usize::from(*committed));
         assert_eq!(

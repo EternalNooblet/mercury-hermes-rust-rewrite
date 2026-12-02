@@ -199,23 +199,39 @@ pub(super) async fn routine_for(shared: &Arc<Shared>, job_id: &str, title: &str)
     shared.session(&summary.id).await.map_err(|error| anyhow::anyhow!(error.message))
 }
 
+enum RoutinePublication {
+    Deferred,
+    Settled,
+    DeliveryHeld(&'static str),
+}
+
 async fn publish_routine_turn(
     shared: &Arc<Shared>,
     store: &Store,
     claim: &Claim,
     turn: &hermes_engine::Turn,
     notification: Option<(&str, &str)>,
-) -> Result<bool> {
+) -> Result<RoutinePublication> {
+    let producer = ("cron", &claim.run.id);
     let source = format!("cron:{}", claim.run.id);
     loop {
-        if shared.shutdown.is_cancelled() { return Ok(false); }
+        if shared.shutdown.is_cancelled() { return Ok(RoutinePublication::Deferred); }
         {
             // Select and publish together with respect to catalog archive and delete operations.
             let _catalog = shared.catalog_edits.lock().await;
             let routine = if let Some(id) = &claim.run.gateway_routine_session {
                 match shared.session(id).await {
                     Ok(session) => session,
-                    Err(error) if error.data["reason"] == "not_found" => return Ok(true),
+                    Err(error) if error.data["reason"] == "not_found" => {
+                        if let Some((route, _)) = notification
+                            && shared.messaging.notification_text(route, &producer)?.is_none()
+                        {
+                            return Ok(RoutinePublication::DeliveryHeld(
+                                "The result remains in the run conversation. Channel delivery was held because the routine conversation is unavailable.",
+                            ));
+                        }
+                        return Ok(RoutinePublication::Settled);
+                    }
                     Err(error) => anyhow::bail!(error.message),
                 }
             } else {
@@ -234,11 +250,15 @@ async fn publish_routine_turn(
                     // outbox intent can drain but this run cannot create one.
                     let view = lock(&routine.view);
                     if view.authority.allows_background() {
-                        shared.messaging.notify_route(route, &("cron", &claim.run.id), output.to_owned())?;
+                        shared.messaging.notify_route(route, &producer, output.to_owned())?;
+                    } else if shared.messaging.notification_text(route, &producer)?.is_none() {
+                        return Ok(RoutinePublication::DeliveryHeld(
+                            "The routine result was saved. Channel delivery was held because the routine conversation changed ownership.",
+                        ));
                     }
                 }
                 shared.emit(&routine, "session.info", shared.info(&routine));
-                return Ok(true);
+                return Ok(RoutinePublication::Settled);
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -374,7 +394,7 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
         finished
     };
     let turn = finished.turn;
-    let outcome = match &turn {
+    let mut outcome = match &turn {
         Some(turn) => match &turn.status {
             hermes_engine::Status::Complete => Outcome::Completed { output: turn.entries.iter().filter_map(|entry| if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") },
             hermes_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
@@ -385,20 +405,22 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
         None => Outcome::Failed { error: "Run ended without a conversation turn".into() },
     };
     let notification = match &outcome {
-        Outcome::Completed { output } => claim.job.deliver.strip_prefix("channel:")
+        Outcome::Completed { output } if !output.trim().is_empty() => claim.job.deliver.strip_prefix("channel:")
             .map(|route| (route, output.as_str())),
         _ => None,
     };
     if let Some(turn) = &turn {
         match publish_routine_turn(&shared, &store, &claim, turn, notification).await {
-            Ok(true) => {},
-            Ok(false) => return Ok(()),
+            Ok(RoutinePublication::Settled) => {}
+            Ok(RoutinePublication::Deferred) => return Ok(()),
+            Ok(RoutinePublication::DeliveryHeld(reason)) => {
+                outcome = Outcome::Failed { error: reason.into() };
+            }
             Err(error) if error.is::<crate::peer_routes::BackgroundRouteChanged>() => {
-                store.finish(&claim, Outcome::Failed {
+                outcome = Outcome::Failed {
                     error: "The routine conversation changed ownership before the result could be published".into(),
-                }, chrono::Utc::now())?;
-                return Ok(());
-            },
+                };
+            }
             Err(error) => return Err(error),
         }
     }
@@ -583,7 +605,10 @@ mod tests {
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         };
-        assert!(publish_routine_turn(&gateway.shared, store, &claim, &turn, None).await.unwrap());
+        assert!(matches!(
+            publish_routine_turn(&gateway.shared, store, &claim, &turn, None).await.unwrap(),
+            RoutinePublication::Settled
+        ));
         let saved = store.gateway_claims().unwrap().into_iter()
             .find(|saved| saved.run.id == claim.run.id).unwrap();
         let archived_id = saved.run.gateway_routine_session.as_deref().unwrap();
@@ -591,7 +616,10 @@ mod tests {
         let replacement = routine_for(&gateway.shared, &claim.job.id, claim.job.title()).await.unwrap();
         assert_ne!(lock(&replacement.summary).id, archived_id);
 
-        assert!(publish_routine_turn(&gateway.shared, store, &saved, &turn, None).await.unwrap());
+        assert!(matches!(
+            publish_routine_turn(&gateway.shared, store, &saved, &turn, None).await.unwrap(),
+            RoutinePublication::Settled
+        ));
         assert_eq!(read_record(&archived.directory).unwrap().history.turns.len(), 1);
         assert!(read_record(&replacement.dir).unwrap().history.turns.is_empty());
         server.abort();
