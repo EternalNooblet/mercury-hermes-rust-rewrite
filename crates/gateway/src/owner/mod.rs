@@ -632,9 +632,8 @@ mod tests {
         super::super::lock(&session.view).running = false;
         let (ready, stopping) = control_reply(&request(&changed), &home, &gateway.shared).await;
         assert_eq!(ready["result"]["stopping"], true); assert!(stopping);
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let peer = crate::Peer { id: "late-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
-        super::super::lock(&session.peers).insert(peer.id.clone(), peer.clone());
+        let peer = crate::Peer { id: "late-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
+        peer.subscribe(&session, &summary.id);
         let late = gateway.shared.submit(&json!({"session_id":summary.id,"text":"late","submission_id":"late"}), &peer).await;
         assert!(late.is_err());
         assert!(super::super::lock(&session.view).authority.receipts.is_empty());

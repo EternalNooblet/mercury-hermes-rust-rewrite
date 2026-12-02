@@ -355,10 +355,9 @@ mod tests {
     }
 
     fn local_peer() -> Peer {
-        let (tx, _rx) = tokio::sync::mpsc::channel(32);
         Peer {
             id: crate::new_id(),
-            tx,
+            events: std::sync::Arc::default(),
             stop: crate::CancellationToken::new(),
             canonical: true,
             local_native: true,

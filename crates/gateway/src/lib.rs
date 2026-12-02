@@ -25,6 +25,7 @@ mod terminal;
 mod authority;
 mod scheduler;
 mod catalog;
+mod socket_events;
 mod turn_control;
 use authority::{Authority, Receipt};
 mod telegram_host;
@@ -523,11 +524,26 @@ struct Shared {
 #[derive(Clone)]
 struct Peer {
     id: String,
-    tx: mpsc::Sender<Value>,
+    events: Arc<socket_events::SocketEvents>,
     stop: CancellationToken,
     canonical: bool,
     // A private local control-socket grant establishes native caller provenance.
     pub(crate) local_native: bool,
+}
+
+impl Peer {
+    fn subscribe(&self, session: &LiveSession, sid: &str) {
+        let mut peers = lock(&session.peers);
+        self.events.ensure_attached(sid);
+        peers.insert(self.id.clone(), self.clone());
+    }
+
+    fn unsubscribe(&self, session: &LiveSession, sid: &str) {
+        let mut peers = lock(&session.peers);
+        if peers.remove(&self.id).is_some() {
+            self.events.remove(sid);
+        }
+    }
 }
 
 const TELEGRAM_SOURCE: &str = "telegram";
@@ -2723,11 +2739,11 @@ where
 
 async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, local_native: bool, revoked: CancellationToken) {
     let (mut sink, mut source) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Value>(256);
+    let (tx, mut rx) = mpsc::channel::<SocketReply>(256);
     let stop = shared.shutdown.child_token();
     let peer = Peer {
         id: new_id(),
-        tx,
+        events: Arc::default(),
         stop: stop.clone(),
         canonical,
         local_native,
@@ -2735,22 +2751,30 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
     let ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
         "skin":{},"change_events":false,"heartbeat":true,"replay_epoch":shared.epoch,"session_authority":canonical,
         "instance_id":shared.instance_id,"profile_id":shared.profile_id,"authority_epoch":shared.authority_epoch}}});
-    let _ = peer.tx.try_send(ready);
+    let _ = tx.try_send(SocketReply { frame: ready, resume: None });
     let writer_stop = stop.clone();
+    let events = peer.events.clone();
     let writer = tokio::spawn(async move {
         loop {
-            tokio::select! {
-                _=writer_stop.cancelled()=>break,
-                frame=rx.recv()=>match frame {
-                    Some(frame) => {
-                        let sent = tokio::select! {
-                            _ = writer_stop.cancelled() => false,
-                            result = tokio::time::timeout(Duration::from_secs(10), sink.send(Message::Text(frame.to_string().into()))) => matches!(result, Ok(Ok(()))),
-                        };
-                        if !sent { break; }
-                    }
-                    None=>break,
+            let (message, resume) = tokio::select! {
+                biased;
+                _ = writer_stop.cancelled() => break,
+                reply = rx.recv() => match reply {
+                    Some(reply) => (Message::Text(reply.frame.to_string().into()), reply.resume),
+                    None => break,
                 },
+                event = events.next() => (Message::Text(event.as_ref().into()), None),
+            };
+            let sent = tokio::select! {
+                _ = writer_stop.cancelled() => false,
+                result = tokio::time::timeout(Duration::from_secs(10), sink.send(message)) => matches!(result, Ok(Ok(()))),
+            };
+            if !sent {
+                break;
+            }
+            if let Some((sid, generation)) = resume {
+                // The snapshot is on the wire before the newly attached stream can send.
+                events.unpause(&sid, generation);
             }
         }
         rx.close();
@@ -2778,7 +2802,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
                             frame["jsonrpc"] == "2.0" && frame["method"] == "gateway.ping"
                         }) {
                             match socket_reply(&shared, &peer, parsed).await {
-                                Some(reply) => peer.tx.send(reply).await.is_ok(),
+                                Some(reply) => tx.send(reply).await.is_ok(),
                                 None => true,
                             }
                         } else {
@@ -2810,7 +2834,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
             };
             let Some(request) = request else { break };
             if let Some(reply) = socket_reply(&shared, &peer, request).await
-                && peer.tx.send(reply).await.is_err()
+                && tx.send(reply).await.is_err()
             {
                 break;
             }
@@ -2818,22 +2842,28 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
     };
     tokio::join!(read, dispatch);
     stop.cancel();
-    for session in shared.sessions.lock().await.values() {
-        lock(&session.peers).remove(&peer.id);
+    for (sid, session) in shared.sessions.lock().await.iter() {
+        peer.unsubscribe(session, sid);
     }
     let _ = writer.await;
     shared.connections.fetch_sub(1, Ordering::AcqRel);
+}
+
+struct SocketReply {
+    frame: Value,
+    resume: Option<(String, u64)>,
 }
 
 async fn socket_reply(
     shared: &Arc<Shared>,
     peer: &Peer,
     parsed: serde_json::Result<Value>,
-) -> Option<Value> {
-    let (id, result) = match parsed {
+) -> Option<SocketReply> {
+    let (id, result, resume) = match parsed {
         Err(_) => (
             Value::Null,
             Err(RpcError::new(-32700, "parse_error", "Invalid JSON")),
+            None,
         ),
         Ok(frame) => {
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
@@ -2851,20 +2881,34 @@ async fn socket_reply(
                         "invalid_request",
                         "Expected a JSON-RPC 2.0 method request",
                     )),
+                    None,
                 )
             } else {
                 let method = frame["method"].as_str().unwrap_or("");
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
                 let result = shared.dispatch(method, &params, peer).await;
-                frame.get("id")?;
-                (id, result)
+                let resume = if result.is_ok() && matches!(method, "session.resume" | "session.activate") {
+                    params["session_id"].as_str().and_then(|sid| {
+                        peer.events.paused_generation(sid).map(|generation| (sid.to_owned(), generation))
+                    })
+                } else {
+                    None
+                };
+                if frame.get("id").is_none() {
+                    if let Some((sid, generation)) = resume {
+                        peer.events.unpause(&sid, generation);
+                    }
+                    return None;
+                }
+                (id, result, resume)
             }
         }
     };
-    Some(match result {
+    let frame = match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
         Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error.value()}),
-    })
+    };
+    Some(SocketReply { frame, resume })
 }
 
 #[cfg(test)]

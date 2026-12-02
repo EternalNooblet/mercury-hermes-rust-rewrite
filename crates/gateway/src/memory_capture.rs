@@ -797,12 +797,11 @@ mod tests {
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let shared = &gateway.shared;
-        let (tx, _rx) = mpsc::channel(256);
-        let peer = Peer { id: "rewinder".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "rewinder".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
         let created = shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));
-        lock(&session.peers).insert(peer.id.clone(), peer.clone());
+        peer.subscribe(&session, &sid);
         let say = async |text: &str| {
             shared.submit(&json!({"session_id":sid,"text":text,"submission_id":text}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
             tokio::time::timeout(Duration::from_secs(10), async {
