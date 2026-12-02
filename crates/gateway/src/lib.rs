@@ -1148,10 +1148,20 @@ impl Shared {
         result
     }
 
-    fn can_execute_hosted_rooms(&self, peer: &Peer) -> bool {
-        self.hosted_rooms
-            && ((peer.canonical && peer.local_native && !peer.scoped())
-                || peer.peer_route().is_some_and(|route| route.hosted_room))
+    async fn can_execute_hosted_rooms(&self, peer: &Peer) -> bool {
+        if !self.hosted_rooms {
+            return false;
+        }
+        if peer.canonical && peer.local_native && !peer.scoped() {
+            return true;
+        }
+        let Some(grant) = peer.peer_route().filter(|grant| grant.hosted_room) else {
+            return false;
+        };
+        let Ok(session) = self.session(&grant.session_id).await else {
+            return false;
+        };
+        lock(&session.view).authority.route.check_peer(grant, self.hosted_rooms).is_ok()
     }
 
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
@@ -1162,8 +1172,9 @@ impl Shared {
         if matches!(method, "peer.submit" | "peer.result") {
             return false;
         }
-        if matches!(method, "session.route" | "session.handoff") {
-            return peer.canonical && peer.local_native && !peer.scoped();
+        if matches!(method, "session.route" | "session.handoff" | "room.handoff") {
+            return peer.canonical && peer.local_native && !peer.scoped()
+                && (method != "room.handoff" || self.hosted_rooms);
         }
         (self.mount.is_empty() || method != "profiles.create")
             && peer.grant().is_none_or(|grant| {
@@ -1212,7 +1223,7 @@ impl Shared {
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
-                result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer));
+                result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
                 }
@@ -1222,15 +1233,13 @@ impl Shared {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
                 let methods: Vec<_> = METHODS.iter().chain(methods::METHODS)
                     .map(|method| (*method).to_owned()).chain(self.messaging.stock_methods())
-                    .filter(|method| self.allows_method(peer, method)
-                        && (*method != "room.handoff"
-                            || (self.hosted_rooms && peer.canonical && peer.local_native && !peer.scoped())))
+                    .filter(|method| self.allows_method(peer, method))
                     .collect();
                 Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
-                "hosted_room_execution":self.can_execute_hosted_rooms(peer)})),
+                "hosted_room_execution":self.can_execute_hosted_rooms(peer).await})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
@@ -1266,12 +1275,7 @@ impl Shared {
             "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
             "session.route" => self.session_route_rpc(params).await,
             "session.handoff" => self.handoff_route(params).await,
-            "room.handoff" => {
-                if !self.hosted_rooms || !peer.canonical || !peer.local_native || peer.scoped() {
-                    return Err(denied());
-                }
-                self.handoff_hosted_room(params).await
-            }
+            "room.handoff" => self.handoff_hosted_room(params).await,
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
                 self.list(params, peer, method == "session.active_list")
@@ -2333,7 +2337,7 @@ impl Shared {
     ) -> bool {
         config.model.clone_from(&admission.model);
         let id = lock(&session.summary).id.clone();
-        let deadline = {
+        let hosted_lease_expires_at_ms = {
             let mut view = lock(&session.view);
             if peer_routes::active_claim(&view, &admission).is_none() {
                 eprintln!("Cannot start stale turn {}", admission.id);
@@ -2343,11 +2347,12 @@ impl Shared {
                 self.expire_hosted_turn(&session, &id, &mut view, &admission);
                 return false;
             }
-            view.authority.route.hosted_room.as_ref().map(|lease| {
-                let millis = lease.expires_at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
-                tokio::time::Instant::now() + Duration::from_millis(millis.max(0) as u64)
-            })
+            view.authority.route.hosted_room.as_ref().map(|lease| lease.expires_at_ms)
         };
+        let deadline = hosted_lease_expires_at_ms.map(|expires_at_ms| {
+            let millis = expires_at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
+            tokio::time::Instant::now() + Duration::from_millis(millis.max(0) as u64)
+        });
         let hosted = deadline.is_some();
         let deadline_elapsed = || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
         let timer_lifetime = CancellationToken::new();
@@ -2365,6 +2370,7 @@ impl Shared {
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
             volatile_history: hosted,
+            hosted_lease_expires_at_ms,
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
         };
@@ -2544,9 +2550,25 @@ impl Shared {
             receipt.committed_ns = committed_ns;
             receipt.python_delivery = python_capture;
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
-            if let Err(error) = authority.persist(&session.writer, Some(&history)) {
+            let committed = if hosted {
+                authority.persist_checked(&session.writer, &history, || {
+                    ensure!(
+                        !deadline_elapsed()
+                            && authority.route.check_hosted_execution(self.hosted_rooms).is_ok(),
+                        peer_routes::HostedCommitExpired,
+                    );
+                    Ok(())
+                })
+            } else {
+                authority.persist(&session.writer, Some(&history))
+            };
+            if let Err(error) = committed {
                 if let Some(engine) = hosted_engine.as_mut() {
                     engine.accept_committed_history(prior);
+                }
+                if error.is::<peer_routes::HostedCommitExpired>() {
+                    self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                    return false;
                 }
                 // A failed commit leaves the on-disk claim uncertain. Fence this
                 // session until the owner reopens and reconciles it.

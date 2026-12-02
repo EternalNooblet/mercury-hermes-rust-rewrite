@@ -265,6 +265,15 @@ impl Authority {
         writer.commit(history, &serde_json::to_value(self)?)
     }
 
+    pub(super) fn persist_checked(
+        &self,
+        writer: &ConversationWriter,
+        history: &History,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        writer.commit_checked(Some(history), &serde_json::to_value(self)?, check)
+    }
+
     pub(super) fn cancel_group(&mut self, round: &str) {
         for receipt in &mut self.receipts {
             if receipt.status == "queued" && receipt.group.as_ref().is_some_and(|group| group.round == round) {
@@ -356,7 +365,15 @@ impl AdmissionOrigin {
                     && expected_route_generation.unwrap_or_else(initial_route_generation)
                         == authority.route.generation
             }
-            Self::Peer { grant, .. } => return authority.route.check_peer(grant, hosted_rooms),
+            Self::Peer { grant, .. } => {
+                return authority.route.check_peer(grant, hosted_rooms).map_err(|error| {
+                    if !grant.hosted_room && error.data["reason"] == "stale_route" {
+                        stale_route(view)
+                    } else {
+                        error
+                    }
+                });
+            }
             Self::Background { .. } | Self::Channel | Self::Telegram => authority.allows_background(),
         };
         if allowed { Ok(()) } else { Err(stale_route(view)) }

@@ -165,6 +165,17 @@ impl std::fmt::Display for BackgroundRouteChanged {
 
 impl std::error::Error for BackgroundRouteChanged {}
 
+#[derive(Debug)]
+pub(super) struct HostedCommitExpired;
+
+impl std::fmt::Display for HostedCommitExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The hosted room lease ended before the transcript committed")
+    }
+}
+
+impl std::error::Error for HostedCommitExpired {}
+
 pub(super) fn active_claim(view: &View, admission: &Receipt) -> Option<usize> {
     if !view.running || view.current_admission.as_deref() != Some(admission.id.as_str()) {
         return None;
