@@ -521,7 +521,7 @@ fn related_guidance_matches_exact_selected_names() {
     for name in names {
         assert!(!base.contains(name));
         let mut specs = vec![builtin.clone(), json!({"function": {"name": name}})];
-        add_tool_guidance(&mut specs, Some(builtin.clone()));
+        add_tool_guidance(&mut specs, Some(&builtin));
         let description = specs[0]["function"]["description"].as_str().unwrap();
         for expected in names {
             assert_eq!(description.contains(expected), expected == name, "{name}: {expected}");
@@ -529,10 +529,10 @@ fn related_guidance_matches_exact_selected_names() {
         assert_eq!(specs[0]["function"]["parameters"], builtin["function"]["parameters"]);
     }
     let mut specs = vec![builtin.clone(), json!({"function": {"name": "skills_list_extra"}})];
-    add_tool_guidance(&mut specs, Some(builtin.clone()));
+    add_tool_guidance(&mut specs, Some(&builtin));
     assert_eq!(specs[0], builtin);
     let mut unrelated = vec![json!({"function": {"name": "memory", "description": "external"}}), json!({"function": {"name": "skill_view"}})];
     let before = unrelated.clone();
-    add_tool_guidance(&mut unrelated, Some(builtin));
+    add_tool_guidance(&mut unrelated, Some(&builtin));
     assert_eq!(unrelated, before);
 }

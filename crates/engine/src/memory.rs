@@ -15,9 +15,9 @@ use std::{
 };
 
 /// Add hints only for related tools present in the selected turn's tool specs.
-pub(crate) fn add_tool_guidance(specs: &mut [Value], builtin: Option<Value>) {
+pub(crate) fn add_tool_guidance(specs: &mut [Value], builtin: Option<&Value>) {
     let Some(builtin) = builtin else { return };
-    let Some(index) = specs.iter().position(|spec| *spec == builtin) else { return };
+    let Some(index) = specs.iter().position(|spec| spec == builtin) else { return };
     let hints = [
         ("skills_list", "Use skills_list to discover available skills."),
         ("skill_view", "Use skill_view to read a skill."),
