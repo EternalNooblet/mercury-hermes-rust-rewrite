@@ -319,6 +319,22 @@ struct NativeRecord {
     authority: Option<Value>,
 }
 
+/// Caller holds the conversation lock. Retire files only after verifying the moved copy.
+fn migrate_legacy(db: &mut rusqlite::Connection, id: &str, dir: &Path) -> Result<Option<NativeRecord>> {
+    let record = load_record(db, id)?;
+    if record.is_some() { return Ok(record); }
+    let Some(legacy) = read_legacy(dir)? else { return Ok(None) };
+    ensure!(legacy.history.version == 1, "Unsupported conversation format {}", legacy.history.version);
+    let change = db::writing(db)?;
+    write_changes(&change, id, None, &legacy)?;
+    change.commit().context("Could not move the conversation into the chat database")?;
+    let moved = load_record(db, id)?;
+    ensure!(moved.as_ref() == Some(&legacy), "The conversation did not move into the chat database intact; its file was kept");
+    db::retire(&dir.join(LEGACY));
+    db::retire(&dir.join(LEGACY_CHECKPOINT));
+    Ok(moved)
+}
+
 /// Gateway participants coordinate through one handle so a streaming save cannot replace a newly
 /// admitted prompt.
 pub struct Store {
@@ -353,18 +369,7 @@ impl Store {
         crate::file_lock::exclusive(&lock).context("This conversation is already open in another window or cannot be locked")?;
         let (root, id) = db::place(dir);
         let mut db = db::open(&root)?;
-        let mut record = load_record(&mut db, &id)?;
-        if record.is_none() && let Some(legacy) = read_legacy(dir)? {
-            ensure!(legacy.history.version == 1, "Unsupported conversation format {}", legacy.history.version);
-            let change = db::writing(&mut db)?;
-            write_changes(&change, &id, None, &legacy)?;
-            change.commit().context("Could not move the conversation into the chat database")?;
-            let moved = load_record(&mut db, &id)?;
-            ensure!(moved.as_ref() == Some(&legacy), "The conversation did not move into the chat database intact; its file was kept");
-            db::retire(&dir.join(LEGACY));
-            db::retire(&dir.join(LEGACY_CHECKPOINT));
-            record = moved;
-        }
+        let record = migrate_legacy(&mut db, &id, dir)?;
         let mut history = record.as_ref().map(|record| record.history.clone()).unwrap_or_default();
         if history.version != 1 { bail!("Unsupported conversation format {}", history.version); }
         let mut recovered = false;
@@ -747,7 +752,15 @@ pub(crate) fn migrate_search_legacy(root: &Path, ids: &[String]) -> Result<()> {
         };
         if !fs::symlink_metadata(dir.join(LEGACY)).is_ok_and(|m| m.file_type().is_file())
             || !regular_or_absent(LEGACY_CHECKPOINT) || !regular_or_absent("session.lock") { continue; }
-        let _ = Store::open(&dir);
+        let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("session.lock")) else { continue };
+        if lock.try_lock().is_err() { continue; }
+        // Recheck after taking the lock, before reading the legacy files.
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir())
+            || !fs::symlink_metadata(dir.join(LEGACY)).is_ok_and(|m| m.file_type().is_file())
+            || !regular_or_absent(LEGACY_CHECKPOINT) || !regular_or_absent("session.lock") { continue; }
+        let Ok(mut connection) = db::open(root) else { continue };
+        let (_, key) = db::place(&dir);
+        let _ = migrate_legacy(&mut connection, &key, &dir);
     }
     Ok(())
 }

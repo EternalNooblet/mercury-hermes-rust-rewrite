@@ -136,7 +136,7 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
     };
     let roles = query.roles.clone();
     let roles = serde_json::to_string(&roles.iter().map(|r| r.name()).collect::<Vec<_>>())?;
-    let mut statement = db.prepare("SELECT m.conversation, m.turn_index, m.message_index, m.role, substr(snippet(search_fts, 0, '', '', '…', 16), 1, 240) FROM search_fts JOIN search_messages m ON m.id = search_fts.rowid WHERE search_fts MATCH ?1 AND m.conversation IN (SELECT value FROM json_each(?2)) AND m.role IN (SELECT value FROM json_each(?3)) ORDER BY bm25(search_fts), m.conversation, m.turn_index, m.message_index LIMIT ?4 OFFSET ?5")?;
+    let mut statement = db.prepare("SELECT m.conversation, m.turn_index, m.message_index, m.role, substr(snippet(search_fts, 0, '', '', '…', 16), 1, 240) FROM search_fts JOIN search_messages m ON m.id = search_fts.rowid JOIN json_each(?2) allowed ON allowed.value = m.conversation WHERE search_fts MATCH ?1 AND m.role IN (SELECT value FROM json_each(?3)) ORDER BY CAST(allowed.key AS INTEGER), m.turn_index DESC, m.message_index ASC LIMIT ?4 OFFSET ?5")?;
     let mut hits = statement
         .query_map(
             params![
@@ -149,10 +149,15 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
             |r| {
                 let id: String = r.get(0)?;
                 let role: String = r.get(3)?;
+                let index = |column| -> rusqlite::Result<usize> {
+                    let value: i64 = r.get(column)?;
+                    usize::try_from(value)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+                };
                 Ok(Match {
                     session_id: id.strip_prefix("sessions/").unwrap_or(&id).to_owned(),
-                    turn_index: r.get(1)?,
-                    message_index: r.get(2)?,
+                    turn_index: index(1)?,
+                    message_index: index(2)?,
                     role: match role.as_str() {
                         "user" => Role::User,
                         "assistant" => Role::Assistant,
@@ -190,9 +195,9 @@ pub fn rebuild(root: &Path, session_ids: &[String]) -> Result<usize> {
           INSERT INTO search_fts(search_fts, rowid, body) VALUES ('delete', old.id, old.body);
         END;",
     )?;
-    let count: usize = tx.query_row("SELECT count(*) FROM search_messages WHERE conversation IN (SELECT value FROM json_each(?1))", [allowed], |r| r.get(0))?;
+    let count: i64 = tx.query_row("SELECT count(*) FROM search_messages WHERE conversation IN (SELECT value FROM json_each(?1))", [allowed], |r| r.get(0))?;
     tx.commit()?;
-    Ok(count)
+    Ok(usize::try_from(count)?)
 }
 
 #[cfg(test)]
@@ -352,6 +357,69 @@ mod tests {
                 .hits
                 .len(),
             1
+        );
+    }
+    #[test]
+    fn eligible_order_and_positions_determine_order() {
+        let root = tempfile::tempdir().unwrap();
+        for id in ["first", "second", "excluded"] {
+            let dir = root.path().join("sessions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut history = History::default();
+            for text in ["common older", "common newer"] {
+                history.turns.push(Turn {
+                    prompt: text.into(),
+                    context: String::new(),
+                    model: "m".into(),
+                    attachments: vec![],
+                    entries: vec![],
+                    status: Status::Complete,
+                });
+            }
+            crate::create_conversation(&dir, &history).unwrap();
+        }
+        let ids = vec!["second".into(), "first".into()];
+        let page = search(root.path(), &ids, &query("common")).unwrap();
+        let positions: Vec<_> = page
+            .hits
+            .iter()
+            .map(|h| (h.session_id.as_str(), h.turn_index))
+            .collect();
+        assert_eq!(
+            positions,
+            [("second", 1), ("second", 0), ("first", 1), ("first", 0)]
+        );
+    }
+
+    #[test]
+    fn legacy_search_leaves_running_status_for_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions").join("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn {
+            prompt: "running message".into(),
+            context: String::new(),
+            model: "m".into(),
+            attachments: vec![],
+            entries: vec![],
+            status: Status::Running,
+        });
+        std::fs::write(
+            dir.join("conversation.json"),
+            serde_json::to_vec(&history).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            search(root.path(), &["legacy".into()], &query("running"))
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(
+            crate::read_history(&dir).unwrap().turns[0].status,
+            Status::Running
         );
     }
 }
