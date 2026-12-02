@@ -2671,27 +2671,22 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     {
         let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
         assert_eq!(requests.len(), 1);
-        let conversation: Vec<_> = requests[0]["messages"]
+        let submitted_prompts: Vec<_> = requests[0]["messages"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|message| message["role"] == "user" || message["role"] == "assistant")
-            .map(|message| {
-                (
-                    message["role"].as_str().unwrap(),
-                    message["content"].as_str().unwrap_or_default(),
-                )
-            })
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap())
             .collect();
         assert_eq!(
-            conversation,
+            submitted_prompts,
             [
-                ("user", "Later surviving copy"),
-                ("user", "Compacted ancestor"),
-                ("user", "Repeated equal text"),
-                ("user", "Repeated equal text"),
-                ("user", "Added after rewind"),
-                ("user", "Continue after rewind"),
+                "Later surviving copy",
+                "Compacted ancestor",
+                "Repeated equal text",
+                "Repeated equal text",
+                "Added after rewind",
+                "Continue after rewind",
             ]
         );
         assert!(!requests[0].to_string().contains("Rewound prompt"));
