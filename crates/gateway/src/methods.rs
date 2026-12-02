@@ -111,6 +111,9 @@ impl Shared {
                 let text = required_string(params, "query")?.to_owned();
                 let roles = match params.get("roles") {
                     None => vec![Role::User, Role::Assistant],
+                    Some(Value::Array(values)) if !(1..=3).contains(&values.len()) => {
+                        return Err(RpcError::invalid("roles must contain one to three entries"));
+                    }
                     Some(Value::Array(values)) => values.iter().map(|value| match value.as_str() {
                         Some("user") => Ok(Role::User),
                         Some("assistant") => Ok(Role::Assistant),
@@ -127,7 +130,7 @@ impl Shared {
                     }
                 };
                 let query = Query { text, roles, limit: number("limit", 20)?, offset: number("offset", 0)? };
-                query.validate().map_err(|_| RpcError::invalid("Invalid history search query, roles, limit, or offset"))?;
+                query.validate().map_err(|error| RpcError::invalid(error.to_string()))?;
                 let archive = match optional_string(params, "archive")? {
                     None | Some("active") => hermes_library::ArchiveFilter::Active,
                     Some("archived") => hermes_library::ArchiveFilter::Archived,
