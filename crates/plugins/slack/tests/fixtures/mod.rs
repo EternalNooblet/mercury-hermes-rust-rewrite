@@ -62,6 +62,7 @@ pub struct Call {
     pub team: String,
     pub method: String,
     pub body: Value,
+    pub at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -337,6 +338,7 @@ async fn api(
             team: team.into(),
             method: method.clone(),
             body: body.clone(),
+            at: std::time::Instant::now(),
         });
         let key = (team.into(), method.clone());
         let failure = if state.rate_limited.contains(&key) {
@@ -524,6 +526,7 @@ async fn private_response(
         team: handle.clone(),
         method: "response_url".into(),
         body,
+        at: std::time::Instant::now(),
     });
     if handle == "expired-fixture" {
         StatusCode::GONE
@@ -567,12 +570,8 @@ pub fn event(
     })
 }
 
-pub async fn until(ready: impl FnMut() -> bool) {
-    until_within(Duration::from_secs(15), ready).await;
-}
-
-pub async fn until_within(limit: Duration, mut ready: impl FnMut() -> bool) {
-    timeout(limit, async {
+pub async fn until(mut ready: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(15), async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
