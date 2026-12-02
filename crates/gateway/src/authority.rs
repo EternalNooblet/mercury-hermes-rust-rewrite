@@ -1,5 +1,9 @@
 //! Durable admission and ordered execution for a gateway-owned session.
 use super::*;
+use crate::peer_routes::{
+    PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
+    initial_route_generation, is_initial_route_generation,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct GroupMember {
@@ -34,6 +38,10 @@ pub(super) struct Receipt {
     pub(super) options: GenerationOptions,
     sequence: u64,
     pub(super) generation: u64,
+    #[serde(default = "initial_route_generation", skip_serializing_if = "is_initial_route_generation")]
+    pub(super) route_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) peer_admission: Option<PeerAdmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_epoch: Option<u64>,
     pub(super) status: String,
@@ -70,7 +78,7 @@ impl Receipt {
         let epoch = self.owner_epoch.or((self.generation > 0).then_some(1)).unwrap_or(authority_epoch);
         let mut result = json!({"admission_id":self.id,"ref":{"profile_id":profile,"session_id":sid},
             "sequence":self.sequence,"status":self.status,"outcome":self.outcome,
-            "authority_epoch":epoch,"execution_generation":self.generation});
+            "authority_epoch":epoch,"execution_generation":self.generation,"route_generation":self.route_generation});
         if include_result {
             result["result"] = json!(self.result);
             if let Some(delivery) = self.python_delivery {
@@ -79,6 +87,15 @@ impl Receipt {
         }
         result
     }
+
+    pub(super) fn peer_value(&self, profile: &str, sid: &str, authority_epoch: u64) -> Value {
+        let mut receipt = self.value(profile, sid, authority_epoch, true);
+        if let Some(peer) = &self.peer_admission {
+            receipt["peer"] = json!(peer.identity);
+            receipt["request_id"] = json!(peer.request_id);
+        }
+        receipt
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -86,6 +103,10 @@ pub(super) struct Authority {
     version: u32,
     pub(super) generation: u64,
     pub(super) receipts: VecDeque<Receipt>,
+    #[serde(default)]
+    pub(super) route: SessionRoute,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub(super) handoffs: VecDeque<RouteHandoff>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) source_rewinds: Vec<memory_capture::CommittedRewind>,
     #[serde(default)]
@@ -104,6 +125,8 @@ impl Default for Authority {
             version: 1,
             generation: 0,
             receipts: VecDeque::new(),
+            route: SessionRoute::default(),
+            handoffs: VecDeque::new(),
             source_rewinds: Vec::new(),
             imported_queue: false,
             staged: BTreeMap::new(),
@@ -147,7 +170,7 @@ impl Authority {
                 changed = true;
             }
         }
-        if !authority.imported_queue {
+        if !authority.imported_queue && authority.allows_background() {
             match fs::read(dir.join("queued-prompts.json")) {
                 Ok(bytes) => {
                     authority.import_legacy(serde_json::from_slice(&bytes)?, settings)?;
@@ -185,6 +208,8 @@ impl Authority {
                 } else {
                     0
                 },
+                route_generation: self.route.generation,
+                peer_admission: None,
                 owner_epoch: turn_index.is_some().then_some(1),
                 status: if turn_index.is_some() {
                     "unknown"
@@ -248,12 +273,23 @@ impl Authority {
         }
     }
 
+    pub(super) fn allows_background(&self) -> bool {
+        self.route.peer.is_none() && is_initial_route_generation(&self.route.generation)
+    }
+
+    pub(super) fn peer_receipt(&self, admission: &PeerAdmission) -> Option<&Receipt> {
+        self.receipts.iter().find(|receipt| {
+            receipt.peer_admission.as_ref() == Some(admission)
+                && receipt.group.as_ref().is_none_or(|member| member.first)
+        })
+    }
+
     fn claim(&mut self, turns: usize, authority_epoch: u64) -> Option<Receipt> {
         let head = self
             .receipts
             .iter_mut()
             .find(|item| item.status != "terminal")?;
-        if head.status != "queued" {
+        if head.status != "queued" || !self.route.matches_receipt(head) {
             return None;
         }
         self.generation += 1;
@@ -285,10 +321,34 @@ struct LegacyEntry {
 }
 
 enum AdmissionOrigin {
-    Chat,
+    Chat { expected_route_generation: Option<u64> },
     Background { unattended: bool },
     Channel,
     Telegram,
+    Peer { admission: PeerAdmission, route_generation: u64 },
+}
+
+impl AdmissionOrigin {
+    fn matches_route(&self, authority: &Authority) -> bool {
+        match self {
+            Self::Chat { expected_route_generation } => {
+                authority.route.peer.is_none()
+                    && expected_route_generation.unwrap_or_else(initial_route_generation)
+                        == authority.route.generation
+            }
+            Self::Peer { admission, route_generation } => {
+                *route_generation == authority.route.generation
+                    && authority.route.peer.as_ref() == Some(&admission.identity)
+            }
+            Self::Background { .. } | Self::Channel | Self::Telegram => authority.allows_background(),
+        }
+    }
+}
+
+fn stale_route(view: &View) -> RpcError {
+    let mut error = RpcError::fenced("stale_route", "The session route changed; refresh before submitting work", view);
+    error.data["route_generation"] = json!(view.authority.route.generation);
+    error
 }
 
 struct SubmissionFence {
@@ -350,6 +410,10 @@ impl Shared {
             ],
         )?;
         let text = required_string(params, "text")?.trim().to_owned();
+        let expected_route_generation = params.get("expected_route_generation").map(|value| {
+            value.as_u64().filter(|generation| *generation > 0)
+                .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))
+        }).transpose()?;
         let session = match peer {
             Some(peer) => self.attached(params, peer).await?,
             None => self.resolve(params).await?,
@@ -408,8 +472,37 @@ impl Shared {
                 generation: params["expected_generation"].as_u64().ok_or_else(|| RpcError::invalid("expected_generation is required"))?,
             })
         } else { None };
-        let receipt = self.admit(session, text, attachments, input, queue, AdmissionOrigin::Chat, fence).await?;
+        let origin = AdmissionOrigin::Chat { expected_route_generation };
+        let receipt = self.admit(session, text, attachments, input, queue, origin, fence).await?;
         if canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
+    }
+
+    pub(super) async fn submit_peer(self: &Arc<Self>, params: &Value, grant: &PeerRouteGrant) -> RpcResult {
+        let session_id = required_string(params, "session_id")?;
+        let identity: PeerIdentity = serde_json::from_value(params["peer"].clone())
+            .map_err(|_| RpcError::invalid("peer must identify the agent, tenant, actor, and context"))?;
+        if session_id != grant.session_id.as_str() || identity != grant.identity {
+            return Err(RpcError::new(4403, "permission_denied", "Peer request is outside the route grant"));
+        }
+        let route_generation = params["route_generation"].as_u64().filter(|generation| *generation > 0)
+            .ok_or_else(|| RpcError::invalid("route_generation must be a positive integer"))?;
+        if route_generation != grant.generation {
+            return Err(RpcError::new(4001, "stale_route", "The request generation must match the route grant"));
+        }
+        let request_id = required_string(params, "request_id")?;
+        if request_id.trim().is_empty() || request_id.len() > 256 || request_id.chars().any(char::is_control) {
+            return Err(RpcError::invalid("request_id must contain 1-256 bytes without control characters"));
+        }
+        let text = required_string(params, "text")?;
+        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
+            return Err(RpcError::invalid("Enter a message within the prompt limit"));
+        }
+        let session = self.session(session_id).await?;
+        let origin = AdmissionOrigin::Peer {
+            admission: PeerAdmission { identity: grant.identity.clone(), request_id: request_id.into() },
+            route_generation: grant.generation,
+        };
+        self.admit(session, text.into(), Vec::new(), None, true, origin, None).await
     }
 
     pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool) -> RpcResult {
@@ -505,6 +598,7 @@ impl Shared {
     ) -> Result<bool> {
         let Ok(mut engine) = session.engine.try_lock() else { return Ok(false); };
         let mut view = lock(&session.view);
+        ensure!(view.authority.allows_background(), "The background producer no longer owns this session route");
         let source = format!("producer-result:{source}");
         let payload = serde_json::to_value(turn)?;
         if let Some(existing) = view.authority.receipts.iter().find(|r| r.input_id.as_deref() == Some(&source)) {
@@ -523,6 +617,7 @@ impl Shared {
             id: new_id(), input_id: Some(source), text: turn.prompt.clone(), attachments: turn.attachments.clone(),
             model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
+            route_generation: authority.route.generation, peer_admission: None,
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None,
@@ -569,9 +664,9 @@ impl Shared {
             let settings = lock(&session.settings);
             (settings.generation_options.clone(), settings.accepts_profile_memory())
         };
-        let ordinary_chat = matches!(origin, AdmissionOrigin::Chat) && summary.bot.is_none()
+        let ordinary_chat = matches!(origin, AdmissionOrigin::Chat { .. }) && summary.bot.is_none()
             && accepts_profile_memory && self.selected_memory().await.native();
-        let python_selection = if matches!(origin, AdmissionOrigin::Chat)
+        let python_selection = if matches!(origin, AdmissionOrigin::Chat { .. })
             && attachments.is_empty()
             && hermes_engine::references::parse(&text).is_empty()
             && !hermes_engine::memory_capture::contains_inline_data(&text)
@@ -591,6 +686,11 @@ impl Shared {
             model: config.model.clone(),
             sequence: 0,
             generation: 0,
+            route_generation: initial_route_generation(),
+            peer_admission: match &origin {
+                AdmissionOrigin::Peer { admission, .. } => Some(admission.clone()),
+                _ => None,
+            },
             owner_epoch: None,
             status: "queued".into(),
             outcome: None,
@@ -601,7 +701,7 @@ impl Shared {
             committed_ns: None,
             python_selection,
             python_delivery: None,
-            unattended: telegram || matches!(origin, AdmissionOrigin::Background { unattended: true }),
+            unattended: telegram || matches!(origin, AdmissionOrigin::Peer { .. } | AdmissionOrigin::Background { unattended: true }),
             channel: None,
             // Freeze native memory admission at submission. REL access also checks the binding.
             ordinary_chat,
@@ -614,13 +714,24 @@ impl Shared {
             let settings = lock(&session.settings);
             let config = lock(&session.config);
             let mut view = lock(&session.view);
-            if let Some(input) = &candidate.input_id
-                && let Some(existing) = view
-                    .authority
-                    .receipts
-                    .iter()
-                    .find(|r| r.input_id.as_ref() == Some(input))
-            {
+            if !origin.matches_route(&view.authority) {
+                return Err(stale_route(&view));
+            }
+            candidate.route_generation = view.authority.route.generation;
+            // Compare peer request identity across transfers. An earlier route's
+            // admission cannot become a new execution or report under a new lease.
+            let existing = match &candidate.peer_admission {
+                Some(peer) => view.authority.peer_receipt(peer),
+                None => candidate.input_id.as_ref().and_then(|input| {
+                    view.authority.receipts.iter().find(|receipt| {
+                        receipt.peer_admission.is_none() && receipt.input_id.as_ref() == Some(input)
+                    })
+                }),
+            };
+            if let Some(existing) = existing {
+                if !view.authority.route.matches_receipt(existing) {
+                    return Err(stale_route(&view));
+                }
                 if existing.text != candidate.text || existing.attachments != candidate.attachments || existing.unattended != candidate.unattended
                 {
                     return Err(RpcError::new(
@@ -629,7 +740,7 @@ impl Shared {
                         "Submission identity was reused with a different payload",
                     ));
                 }
-                return Ok(existing.value(&self.profile_id, &sid, self.authority_epoch, false));
+                return Ok(self.admission_value(existing, &sid));
             }
             self.require_admission()?;
             if let Some(fence) = &fence {
@@ -688,7 +799,9 @@ impl Shared {
             for (name, display) in members.into_iter().skip(1) {
                 let mut child = candidate.clone();
                 child.id = new_id();
-                child.input_id = Some(format!("group-child:{}:{}", candidate.id, next.receipts.len()));
+                if child.peer_admission.is_none() {
+                    child.input_id = Some(format!("group-child:{}:{}", candidate.id, next.receipts.len()));
+                }
                 child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
@@ -718,7 +831,15 @@ impl Shared {
         if !started {
             self.emit(&session, "session.info", self.info(&session));
         }
-        Ok(candidate.value(&self.profile_id, &sid, self.authority_epoch, false))
+        Ok(self.admission_value(&candidate, &sid))
+    }
+
+    fn admission_value(&self, receipt: &Receipt, sid: &str) -> Value {
+        if receipt.peer_admission.is_some() {
+            receipt.peer_value(&self.profile_id, sid, self.authority_epoch)
+        } else {
+            receipt.value(&self.profile_id, sid, self.authority_epoch, false)
+        }
     }
 
     fn begin(view: &mut View, receipt: &Receipt, cancel: CancellationToken) {
@@ -844,15 +965,16 @@ impl Shared {
         }
         // Only acquire the session lock for work owned by this gateway.
         let (_, authority) = hermes_engine::read_conversation(&summary.directory)?;
-        let authority: Option<Authority> = authority.map(serde_json::from_value).transpose()?;
-        if !authority.is_some_and(|a| {
-            a.receipts
-                .iter()
-                .find(|r| r.status != "terminal")
-                .is_some_and(|r| r.status == "queued")
-        }) {
+        let Some(authority) = authority.map(serde_json::from_value::<Authority>).transpose()? else {
+            return Ok(());
+        };
+        let Some(head) = authority.receipts.iter().find(|r| r.status != "terminal") else {
+            return Ok(());
+        };
+        if head.status != "queued" {
             return Ok(());
         }
+        ensure!(authority.route.matches_receipt(head), "Queued admission belongs to an obsolete session route");
         let session = self
             .session(&summary.id)
             .await
@@ -887,6 +1009,9 @@ impl Shared {
             let mut next = view.authority.clone();
             let index = next.receipts.iter().position(|receipt| receipt.id == id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if !next.route.matches_receipt(&next.receipts[index]) {
+                return Err(stale_route(&view));
+            }
             if next.receipts[index].status != "parked" {
                 return Ok(next.receipts[index].value(&self.profile_id, &sid, self.authority_epoch, false));
             }
@@ -962,11 +1087,15 @@ impl Shared {
         let result = {
             let mut view = lock(&session.view);
             let mut next = view.authority.clone();
+            let route = &next.route;
             let receipt = next
                 .receipts
                 .iter_mut()
                 .find(|r| r.id == id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if !route.matches_receipt(receipt) {
+                return Err(stale_route(&view));
+            }
             if receipt.generation != generation {
                 return Err(RpcError::fenced(
                     "stale_generation",
