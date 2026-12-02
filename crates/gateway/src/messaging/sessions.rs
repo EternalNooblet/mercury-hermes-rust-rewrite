@@ -630,6 +630,7 @@ async fn apply_control(
                 &action.request,
                 action.generation,
                 response,
+                None,
                 || {
                     scope.store.settle_action(
                         &work.route,

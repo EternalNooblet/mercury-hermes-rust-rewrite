@@ -364,10 +364,12 @@ impl Shared {
         let _admissions = lock(&self.admissions);
         self.require_admission()?;
         let expected = params.get("expected_route_generation").map(|v| v.as_u64().filter(|n| *n > 0)
-            .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or(1);
-        let mut view = lock(&session.view);
-        if view.authority.route.peer.is_some() || view.authority.route.generation != expected {
-            return Err(stale_route(&view));
+            .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or_else(initial_route_generation);
+        {
+            let view = lock(&session.view);
+            if view.authority.route.peer.is_some() || view.authority.route.generation != expected {
+                return Err(stale_route(&view));
+            }
         }
         let attachment = if let Some(descriptor) = params.get("staged_upload").filter(|v| !v.is_null()) {
             let source = upload::resolve_staged(self.library.root(),descriptor).map_err(|e| RpcError::invalid(e.to_string()))?;
@@ -379,6 +381,7 @@ impl Shared {
         };
         let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
         let key = path.to_string_lossy().into_owned();
+        let mut view = lock(&session.view);
         if view.authority.staged.get(&key) != Some(&attachment) {
             let mut next = view.authority.clone();
             next.staged.insert(key.clone(),attachment.clone());

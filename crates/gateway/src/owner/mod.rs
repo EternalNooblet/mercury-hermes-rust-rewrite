@@ -654,8 +654,8 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                             shared.library.session(id)
                                 .map_err(|_| anyhow::anyhow!("A granted session is unavailable in this profile"))?;
                         }
-                        let generation = match params.get("expected_route_generation") {
-                            None => 1,
+                        let principal = match params.get("expected_route_generation") {
+                            None => crate::permissions::Principal::scoped(shared.profile_id.clone(), grant),
                             Some(value) => {
                                 let generation = value.as_u64().filter(|n| *n > 0).context("invalid route generation")?;
                                 ensure!(grant.sessions.len() == 1, "A route-scoped ticket requires one session");
@@ -664,10 +664,10 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                                 let view = super::lock(&session.view);
                                 ensure!(view.authority.route.peer.is_none() && view.authority.route.generation == generation,
                                     "stale_route: the native route generation changed");
-                                generation
+                                crate::permissions::Principal::scoped_at_route(shared.profile_id.clone(), grant, generation)
                             }
                         };
-                        let ticket = shared.tickets.issue_scoped(crate::permissions::Principal::scoped_at_route(shared.profile_id.clone(), grant, generation))
+                        let ticket = shared.tickets.issue_scoped(principal)
                             .context("too_many_tickets")?;
                         Ok(ticket_reply(ticket))
                     }

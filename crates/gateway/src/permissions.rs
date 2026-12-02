@@ -38,7 +38,7 @@ pub(crate) struct Principal {
 impl Principal {
     pub fn full(profile: String, actor: String) -> Self { Self { profile, actor, grant: None, peer_route: None, native_route_generation: None } }
     pub fn scoped(profile: String, grant: SessionGrant) -> Self {
-        Self::scoped_at_route(profile, grant, 1)
+        Self::scoped_at_route(profile, grant, crate::peer_routes::initial_route_generation())
     }
     pub fn scoped_at_route(profile: String, grant: SessionGrant, generation: u64) -> Self {
         Self { profile, actor: grant.actor.clone(), grant: Some(Arc::new(grant)), peer_route: None, native_route_generation: Some(generation) }

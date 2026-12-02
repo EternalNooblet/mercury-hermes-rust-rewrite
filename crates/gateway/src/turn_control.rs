@@ -60,11 +60,13 @@ impl Shared {
             .as_u64()
             .ok_or_else(|| RpcError::invalid("execution_generation is required"))?;
         match method {
-            "clarify.respond" => self.answer_prompt_scoped(
-                &session, Some(peer),
+            "clarify.respond" => self.answer_prompt_checked(
+                &session,
                 required_string(params, "request_id")?,
                 generation,
                 &messaging::Response::Clarify(required_string(params, "answer")?.into()),
+                Some(peer),
+                || Ok(()),
             ),
             "session.steer" | "session.redirect" => self.correct_turn_scoped(
                 &session, Some(peer),
@@ -237,37 +239,20 @@ impl Shared {
         Ok(result)
     }
 
-    pub(super) fn answer_prompt(
-        &self,
-        session: &LiveSession,
-        request: &str,
-        generation: u64,
-        response: &messaging::Response,
-    ) -> RpcResult {
-        self.answer_prompt_scoped(session, None, request, generation, response)
-    }
-
-    fn answer_prompt_scoped(
-        &self, session: &LiveSession, peer: Option<&Peer>, request: &str,
-        generation: u64, response: &messaging::Response,
-    ) -> RpcResult {
-        let id = lock(&session.summary).id.clone();
-        let mut view = lock(&session.view);
-        if let Some(peer) = peer { peer.check_native_route(&view)?; }
-        Self::check_generation(&view, generation)?;
-        self.answer_prompt_locked(session, &id, &mut view, request, response, || Ok(()))
-    }
-
     pub(super) fn answer_prompt_checked(
         &self,
         session: &LiveSession,
         request: &str,
         generation: u64,
         response: &messaging::Response,
+        peer: Option<&Peer>,
         before: impl FnOnce() -> Result<(), RpcError>,
     ) -> RpcResult {
         let id = lock(&session.summary).id.clone();
         let mut view = lock(&session.view);
+        if let Some(peer) = peer {
+            peer.check_native_route(&view)?;
+        }
         Self::check_generation(&view, generation)?;
         self.answer_prompt_locked(session, &id, &mut view, request, response, before)
     }
