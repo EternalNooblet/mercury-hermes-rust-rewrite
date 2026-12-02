@@ -679,6 +679,19 @@ async fn replay_cutoff_then_resume_warms_a_completed_turn_after_the_result() {
         .events
         .iter()
         .any(|event| event["type"] == "message.complete" && event["session_id"] == sid));
+    viewer
+        .socket
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","method":"session.resume","params":{"session_id":sid}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let notification_close = viewer
+        .call("session.close", json!({"session_id":sid}))
+        .await;
+    assert_eq!(notification_close["error"]["data"]["reason"], "not_attached");
     let resumed = viewer.ok("session.resume", json!({"session_id":sid})).await;
     assert_eq!(resumed["running"], false);
     assert_eq!(resumed["latest_receipt"]["outcome"], "complete");
@@ -762,6 +775,17 @@ async fn detach_others_failures_preserve_the_original_attachment() {
     viewer.ok("session.resume", json!({"session_id":ids[0]})).await;
     let full = viewer.call("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
     assert_eq!(full["error"]["data"]["reason"], "session_limit");
+    let invalid_epoch = viewer
+        .call(
+            "session.resume",
+            json!({"session_id":ids[64],"detach_others":true,"last_seen":0,"replay_epoch":1}),
+        )
+        .await;
+    assert_eq!(invalid_epoch["error"]["code"], -32602);
+    let live = viewer.ok("session.list", json!({"scope":"live"})).await;
+    let live_sessions = live["sessions"].as_array().unwrap();
+    assert_eq!(live_sessions.len(), 64);
+    assert!(!live_sessions.iter().any(|row| row["id"] == ids[64]));
     holder.ok("session.close", json!({"session_id":ids[0]})).await;
     viewer.ok("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
     assert_eq!(viewer.call("session.close", json!({"session_id":ids[0]})).await["error"]["data"]["reason"], "not_attached");
