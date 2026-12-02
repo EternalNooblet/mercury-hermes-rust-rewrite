@@ -112,7 +112,7 @@ pub(super) struct Authority {
     #[serde(default)]
     imported_queue: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    staged: BTreeMap<String,Attachment>,
+    pub(super) staged: BTreeMap<String,Attachment>,
     /// When each turn of a restored chat was sent, by turn index. A restore keeps no receipts, which
     /// belong to the gateway that admitted the work.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -363,6 +363,12 @@ impl Shared {
         let name = required_string(params, "name")?.to_owned();
         let _admissions = lock(&self.admissions);
         self.require_admission()?;
+        let expected = params.get("expected_route_generation").map(|v| v.as_u64().filter(|n| *n > 0)
+            .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or(1);
+        let mut view = lock(&session.view);
+        if view.authority.route.peer.is_some() || view.authority.route.generation != expected {
+            return Err(stale_route(&view));
+        }
         let attachment = if let Some(descriptor) = params.get("staged_upload").filter(|v| !v.is_null()) {
             let source = upload::resolve_staged(self.library.root(),descriptor).map_err(|e| RpcError::invalid(e.to_string()))?;
             let mut snapshot = Attachment::capture(&session.dir,&source).map_err(|e| RpcError::invalid(e.to_string()))?;
@@ -373,7 +379,6 @@ impl Shared {
         };
         let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
         let key = path.to_string_lossy().into_owned();
-        let mut view = lock(&session.view);
         if view.authority.staged.get(&key) != Some(&attachment) {
             let mut next = view.authority.clone();
             next.staged.insert(key.clone(),attachment.clone());
@@ -472,6 +477,7 @@ impl Shared {
                 generation: params["expected_generation"].as_u64().ok_or_else(|| RpcError::invalid("expected_generation is required"))?,
             })
         } else { None };
+        let expected_route_generation = peer.and_then(Peer::native_route_generation).or(expected_route_generation);
         let origin = AdmissionOrigin::Chat { expected_route_generation };
         let receipt = self.admit(session, text, attachments, input, queue, origin, fence).await?;
         if canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
@@ -720,6 +726,11 @@ impl Shared {
                 return Err(stale_route(&view));
             }
             candidate.route_generation = view.authority.route.generation;
+            if matches!(origin, AdmissionOrigin::Chat { .. }) && candidate.route_generation > 1
+                && candidate.attachments.iter().any(|attachment| !view.authority.staged.values().any(|staged| staged == attachment))
+            {
+                return Err(RpcError::invalid("Attach files again for the current session route"));
+            }
             // Compare peer request identity across transfers. An earlier route's
             // admission cannot become a new execution or report under a new lease.
             let existing = match &candidate.peer_admission {
@@ -1008,6 +1019,7 @@ impl Shared {
         let result = {
             let _admissions = lock(&self.admissions);
             let mut view = lock(&session.view);
+            peer.check_native_route(&view)?;
             let mut next = view.authority.clone();
             let index = next.receipts.iter().position(|receipt| receipt.id == id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
@@ -1088,6 +1100,7 @@ impl Shared {
             .ok_or_else(|| RpcError::invalid("execution_generation is required"))?;
         let result = {
             let mut view = lock(&session.view);
+            peer.check_native_route(&view)?;
             let mut next = view.authority.clone();
             let route = &next.route;
             let receipt = next

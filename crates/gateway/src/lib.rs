@@ -600,6 +600,19 @@ impl Peer {
         self.principal.as_ref().and_then(|principal| principal.peer_route.as_deref())
     }
 
+    fn native_route_generation(&self) -> Option<u64> {
+        self.principal.as_ref().and_then(|principal| principal.native_route_generation)
+    }
+
+    fn check_native_route(&self, view: &View) -> Result<(), RpcError> {
+        if let Some(generation) = self.native_route_generation()
+            && (view.authority.route.peer.is_some() || view.authority.route.generation != generation)
+        {
+            return Err(RpcError::new(4001, "stale_route", "The scoped native route has changed"));
+        }
+        Ok(())
+    }
+
     fn scoped(&self) -> bool {
         self.grant().is_some()
     }
@@ -1939,6 +1952,7 @@ impl Shared {
         let session = self.attached(params, peer).await?;
         let id = lock(&session.summary).id.clone();
         let mut view = lock(&session.view);
+        peer.check_native_route(&view)?;
         if admission {
             let admission_id = required_string(params, "admission_id")?;
             let receipt = view.authority
@@ -2028,6 +2042,7 @@ impl Shared {
         let mut identity = Vec::new();
         {
             let mut view = lock(&session.view);
+            peer.check_native_route(&view)?;
             if peer.canonical {
                 let generation = params["execution_generation"]
                     .as_u64()

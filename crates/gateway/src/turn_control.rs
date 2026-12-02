@@ -50,8 +50,8 @@ impl Shared {
         }
         let session = self.attached(params, peer).await?;
         if method == "prompt.replace_queued" {
-            return self.replace_queued(
-                &session,
+            return self.replace_queued_scoped(
+                &session, Some(peer),
                 required_string(params, "admission_id")?,
                 required_string(params, "text")?,
             );
@@ -60,14 +60,14 @@ impl Shared {
             .as_u64()
             .ok_or_else(|| RpcError::invalid("execution_generation is required"))?;
         match method {
-            "clarify.respond" => self.answer_prompt(
-                &session,
+            "clarify.respond" => self.answer_prompt_scoped(
+                &session, Some(peer),
                 required_string(params, "request_id")?,
                 generation,
                 &messaging::Response::Clarify(required_string(params, "answer")?.into()),
             ),
-            "session.steer" | "session.redirect" => self.correct_turn(
-                &session,
+            "session.steer" | "session.redirect" => self.correct_turn_scoped(
+                &session, Some(peer),
                 generation,
                 required_string(params, "text")?,
                 method == "session.redirect",
@@ -122,12 +122,20 @@ impl Shared {
         redirect: bool,
         id: Option<&str>,
     ) -> RpcResult {
+        self.correct_turn_scoped(session, None, generation, text, redirect, id)
+    }
+
+    fn correct_turn_scoped(
+        &self, session: &LiveSession, peer: Option<&Peer>, generation: u64,
+        text: &str, redirect: bool, id: Option<&str>,
+    ) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid(
                 "Enter a correction within the prompt limit",
             ));
         }
         let mut view = lock(&session.view);
+        if let Some(peer) = peer { peer.check_native_route(&view)?; }
         Self::check_generation(&view, generation)?;
         if view.authority.route.peer.is_some() {
             return Err(RpcError::new(4001, "stale_route", "Chat corrections require the native route"));
@@ -186,6 +194,12 @@ impl Shared {
         admission: &str,
         text: &str,
     ) -> RpcResult {
+        self.replace_queued_scoped(session, None, admission, text)
+    }
+
+    fn replace_queued_scoped(
+        &self, session: &LiveSession, peer: Option<&Peer>, admission: &str, text: &str,
+    ) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid(
                 "Enter replacement text within the prompt limit",
@@ -194,6 +208,7 @@ impl Shared {
         let sid = lock(&session.summary).id.clone();
         let result = {
             let mut view = lock(&session.view);
+            if let Some(peer) = peer { peer.check_native_route(&view)?; }
             let mut next = view.authority.clone();
             let receipt = next
                 .receipts
@@ -229,7 +244,18 @@ impl Shared {
         generation: u64,
         response: &messaging::Response,
     ) -> RpcResult {
-        self.answer_prompt_checked(session, request, generation, response, || Ok(()))
+        self.answer_prompt_scoped(session, None, request, generation, response)
+    }
+
+    fn answer_prompt_scoped(
+        &self, session: &LiveSession, peer: Option<&Peer>, request: &str,
+        generation: u64, response: &messaging::Response,
+    ) -> RpcResult {
+        let id = lock(&session.summary).id.clone();
+        let mut view = lock(&session.view);
+        if let Some(peer) = peer { peer.check_native_route(&view)?; }
+        Self::check_generation(&view, generation)?;
+        self.answer_prompt_locked(session, &id, &mut view, request, response, || Ok(()))
     }
 
     pub(super) fn answer_prompt_checked(

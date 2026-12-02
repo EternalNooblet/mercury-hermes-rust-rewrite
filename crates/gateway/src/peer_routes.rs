@@ -306,6 +306,7 @@ impl Shared {
         };
         let mut authority = view.authority.clone();
         authority.route = receipt.route.clone();
+        authority.staged.clear();
         authority.handoffs.push_back(receipt.clone());
         if authority.handoffs.len() > MAX_HANDOFFS {
             authority.handoffs.pop_front();
