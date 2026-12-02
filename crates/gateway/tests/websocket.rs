@@ -2248,6 +2248,112 @@ async fn crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_a
 }
 
 #[tokio::test]
+async fn queued_submission_retry_keeps_original_identity_after_edits_and_restart() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Queued retry"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"queued-retry-head","text":"slow"}),
+        )
+        .await;
+    client.event("message.delta").await;
+
+    let original = json!({
+        "session_id":sid,
+        "submission_id":"queued-retry-follower",
+        "text":"original queued text",
+        "queued":true
+    });
+    let queued = client.ok("prompt.submit", original.clone()).await;
+    assert_eq!(queued["status"], "queued");
+    let first_edit = client
+        .ok(
+            "prompt.replace_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"],"text":"first edited text"}),
+        )
+        .await;
+    assert_eq!(first_edit["admission_id"], queued["admission_id"]);
+    assert_eq!(first_edit["sequence"], queued["sequence"]);
+    let latest_text = "latest edited text";
+    let latest_edit = client
+        .ok(
+            "prompt.replace_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"],"text":latest_text}),
+        )
+        .await;
+    assert_eq!(latest_edit["admission_id"], queued["admission_id"]);
+    assert_eq!(latest_edit["sequence"], queued["sequence"]);
+
+    let retried = client.ok("prompt.submit", original.clone()).await;
+    assert_eq!(retried["admission_id"], queued["admission_id"]);
+    assert_eq!(retried["sequence"], queued["sequence"]);
+    assert_eq!(retried["status"], "queued");
+    let changed = json!({
+        "session_id":sid,
+        "submission_id":"queued-retry-follower",
+        "text":latest_text,
+        "queued":true
+    });
+    assert_eq!(
+        client.call("prompt.submit", changed.clone()).await["error"]["data"]["reason"],
+        "admission_conflict"
+    );
+
+    client
+        .ok(
+            "prompt.cancel",
+            json!({"session_id":sid,"admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "complete"
+    );
+    let completed = client.ok("session.resume", session.clone()).await;
+    let turns = completed["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "the queued submission commits exactly once");
+    assert_eq!(turns[1]["prompt"], latest_text);
+    assert!(completed["pending"].as_array().unwrap().is_empty());
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    let gateway = provider.gateway(&root).await;
+    let mut restarted = Client::native(&gateway).await;
+    restarted.ok("session.resume", session).await;
+    let after_restart = restarted.ok("prompt.submit", original).await;
+    assert_eq!(after_restart["admission_id"], queued["admission_id"]);
+    assert_eq!(after_restart["sequence"], queued["sequence"]);
+    assert_eq!(after_restart["status"], "terminal");
+    assert_eq!(
+        restarted.call("prompt.submit", changed).await["error"]["data"]["reason"],
+        "admission_conflict"
+    );
+    let final_state = restarted
+        .ok("session.resume", json!({"session_id":sid}))
+        .await;
+    let turns = final_state["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1]["prompt"], latest_text);
+    restarted.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn due_routine_runs_and_publishes_with_no_desktop() {
     use hermes_engine::cron::{Draft, RunStatus, Store};
     let provider = Provider::start().await;
