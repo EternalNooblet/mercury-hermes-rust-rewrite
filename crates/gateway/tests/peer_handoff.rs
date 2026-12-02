@@ -8,8 +8,9 @@ use hermes_engine::Config;
 use hermes_gateway::{
     GatewayConfig, GatewayHost,
     client::{ClientOptions, GatewayClient},
-    owner::{self, OwnerConnection},
+    owner::OwnerConnection,
 };
+use hermes_library::Library;
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
@@ -203,6 +204,59 @@ async fn wait_for_result(
     })
     .await
     .expect("peer admission did not settle")
+}
+
+async fn wait_for_native_receipt(
+    client: &GatewayClient,
+    session_id: &str,
+    admission_id: &str,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let receipt = client
+                .request(
+                    "prompt.receipt",
+                    json!({"session_id":session_id,"admission_id":admission_id,"include_result":true}),
+                )
+                .await
+                .unwrap();
+            if receipt["status"] == "terminal" {
+                return receipt;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("native admission did not settle")
+}
+
+async fn wait_for_http_receipt(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    session_id: &str,
+    admission_id: &str,
+) -> Value {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .get(format!(
+                    "{api_base}/api/sessions/{session_id}/runs/{admission_id}"
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let run: Value = response.json().await.unwrap();
+            if run["receipt"]["status"] == "terminal" {
+                return run["receipt"].clone();
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("HTTP admission did not settle")
 }
 
 fn assert_reason(error: hermes_gateway::client::ClientError, expected: &[&str]) {
@@ -407,6 +461,10 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
     // Hand the route back to the native owner; the subsequent native admission is generation-fenced.
     let native_after_restart = GatewayClient::new(ClientOptions::default());
     alpha.connect(&native_after_restart).await.unwrap();
+    native_after_restart
+        .request("session.resume", json!({"session_id":session_id}))
+        .await
+        .unwrap();
     let hand_back = handoff(
         &native_after_restart,
         &session_id,
@@ -433,10 +491,172 @@ async fn peer_route_generations_fence_admissions_and_recover_committed_results()
         .await
         .unwrap();
     assert!(native_again["admission_id"].as_str().is_some());
+    let native_retry = native_after_restart
+        .request(
+            "prompt.submit",
+            json!({"session_id":session_id,"submission_id":"native-after-handoff","expected_route_generation":5,"text":"native again"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(native_retry["admission_id"], native_again["admission_id"]);
+    wait_for_native_receipt(
+        &native_after_restart,
+        &session_id,
+        native_again["admission_id"].as_str().unwrap(),
+    )
+    .await;
+
+    // The HTTP run route uses the same hand-back generation fence as native WebSocket admission.
+    let local_token = alpha.local_token().await.unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let http_response = http
+        .post(format!(
+            "{}/api/sessions/{session_id}/runs",
+            alpha.api_base_url()
+        ))
+        .bearer_auth(&local_token)
+        .json(&json!({
+            "submission_id":"http-after-handoff",
+            "text":"HTTP after native handoff",
+            "expected_route_generation":5,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            http_response.status(),
+            reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::OK
+        ),
+        "HTTP submit returned {}",
+        http_response.status()
+    );
+    let http_receipt: Value = http_response.json().await.unwrap();
+    let http_admission = http_receipt["admission_id"].as_str().unwrap();
+    let completed_http = wait_for_http_receipt(
+        &http,
+        &alpha.api_base_url(),
+        &local_token,
+        &session_id,
+        http_admission,
+    )
+    .await;
+    assert_eq!(completed_http["status"], "terminal");
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 6);
 
     drop(restarted_peer);
     drop(native_after_restart);
     drop(beta_native);
     assert!(host.stop_profile(&alpha_home).await.unwrap());
     assert!(host.stop_profile(&beta_home).await.unwrap());
+}
+
+#[tokio::test]
+async fn unresolved_legacy_flight_blocks_handoff_until_native_resolution() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let alpha_home = sandbox.path().join("alpha");
+    std::fs::create_dir_all(&alpha_home).unwrap();
+    let alpha = host.start_profile(model.config(&alpha_home)).await.unwrap();
+    let (before_restart, session_id) = create_session(&alpha, "legacy unresolved fixture").await;
+
+    // Seed the old owner queue's durable in-flight shape. Import happens on resume, so restart
+    // after writing this file and let the attached private owner recover it as unknown.
+    let session_directory = Library::open(&alpha_home)
+        .unwrap()
+        .session(&session_id)
+        .unwrap()
+        .directory;
+    std::fs::write(
+        session_directory.join("queued-prompts.json"),
+        serde_json::to_vec(&json!({
+            "entries":[],
+            "in_flight":{"entry":{"id":1,"text":"uncertain legacy turn","attachments":[]},"turn_index":0}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    drop(before_restart);
+    assert!(host.stop_profile(&alpha_home).await.unwrap());
+
+    let alpha = host.start_profile(model.config(&alpha_home)).await.unwrap();
+    let native = GatewayClient::new(ClientOptions::default());
+    alpha.connect(&native).await.unwrap();
+    let resumed = native
+        .request("session.resume", json!({"session_id":session_id}))
+        .await
+        .unwrap();
+    let unknown = resumed["pending"]
+        .as_array()
+        .and_then(|pending| pending.first())
+        .expect("legacy in-flight row was not imported");
+    assert_eq!(unknown["status"], "unknown");
+    let admission_id = unknown["admission_id"].as_str().unwrap().to_owned();
+    let execution_generation = unknown["execution_generation"].as_u64().unwrap();
+
+    let initial_route = native
+        .request("session.route", json!({"session_id":session_id}))
+        .await
+        .unwrap();
+    assert_eq!(initial_route, json!({"generation":1,"peer":null}));
+    let blocked = native
+        .request(
+            "session.handoff",
+            json!({
+                "session_id":session_id,
+                "expected_route_generation":1,
+                "request_id":"handoff-before-resolution",
+                "peer":peer("agent-a","alice"),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_reason(blocked, &["unknown_execution"]);
+    assert_eq!(
+        native
+            .request("session.route", json!({"session_id":session_id}))
+            .await
+            .unwrap(),
+        initial_route,
+        "unresolved handoff changed route generation"
+    );
+    let still_unknown = native
+        .request("session.resume", json!({"session_id":session_id}))
+        .await
+        .unwrap()["pending"][0]
+        .clone();
+    assert_eq!(still_unknown["admission_id"], admission_id);
+    assert_eq!(still_unknown["execution_generation"], execution_generation);
+    assert_eq!(still_unknown["status"], "unknown");
+
+    let resolved = native
+        .request(
+            "prompt.resolve_unknown",
+            json!({
+                "session_id":session_id,
+                "admission_id":admission_id,
+                "execution_generation":execution_generation,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved["status"], "terminal");
+    assert_eq!(resolved["outcome"], "interrupted");
+    let handed_off = handoff(
+        &native,
+        &session_id,
+        1,
+        "handoff-after-resolution",
+        Some(peer("agent-a", "alice")),
+    )
+    .await;
+    assert_eq!(handed_off["generation"], 2);
+    assert_eq!(handed_off["previous_generation"], 1);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 0);
+
+    drop(native);
+    assert!(host.stop_profile(&alpha_home).await.unwrap());
 }
