@@ -2299,15 +2299,26 @@ impl Shared {
         Ok(receipt)
     }
 
-    fn expire_hosted_turn(&self, session: &LiveSession, id: &str, view: &mut View, admission: &Receipt) {
+    fn hold_hosted_turn_unknown(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        view: &mut View,
+        admission: &Receipt,
+        cause: HostedTurnUncertainty,
+    ) {
         let Some(claim) = peer_routes::active_claim(view, admission) else {
             return;
+        };
+        let (reason, message) = match cause {
+            HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
+            HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
         };
         let mut authority = view.authority.clone();
         let receipt = &mut authority.receipts[claim];
         receipt.status = "unknown".into();
         receipt.turn_index = None;
-        receipt.result = Some(json!({"status":"unknown","reason":"room_lease_expired","unknown_execution":true}));
+        receipt.result = Some(json!({"status":"unknown","reason":reason,"unknown_execution":true}));
         authority.cancel_unavailable_hosted_queue(self.hosted_rooms);
         let failed = authority.persist(&session.writer, None).err();
         // A failed write leaves the started claim on disk. Recovery also marks it unknown.
@@ -2320,11 +2331,11 @@ impl Shared {
         view.corrections = None;
         view.correction_receipts.clear();
         if let Some(error) = failed {
-            self.emit_locked(session, id, view, "error", json!({"message":format!("Could not save expired room execution: {error:#}")}));
+            self.emit_locked(session, id, view, "error", json!({"message":format!("Could not save unknown room execution: {error:#}")}));
         }
         self.emit_locked(
             session, id, view, "message.complete",
-            json!({"text":"","status":"unknown","error":"The hosted room execution lease ended","partial":true}),
+            json!({"text":"","status":"unknown","error":message,"partial":true}),
         );
     }
 
@@ -2344,7 +2355,7 @@ impl Shared {
                 return false;
             }
             if view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
-                self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
                 return false;
             }
             view.authority.route.hosted_room.as_ref().map(|lease| lease.expires_at_ms)
@@ -2446,11 +2457,11 @@ impl Shared {
                 if deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
                     target.clear_native_query();
                     target.set_python_memory(None);
-                    self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                    self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
                     return false;
                 }
             }
-            let result = {
+            let mut result = {
                 let future = target.run_controlled_turn(config, admission.options.clone(), prompt, admission.attachments.clone(), tx, cancel.clone(), controls);
                 tokio::pin!(future);
                 loop {
@@ -2464,12 +2475,17 @@ impl Shared {
             };
             target.clear_native_query();
             target.set_python_memory(None);
-            let lease_ended = hosted && (deadline_elapsed()
-                || lock(&session.view).authority.route.check_hosted_execution(self.hosted_rooms).is_err());
-            let abandoned = lease_ended || result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
+            let abandoned = result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
                 matches!(turn.status, Status::Interrupted | Status::Failed(_)));
-            if abandoned && !self.shutdown.is_cancelled() && let Err(error) = target.release_abandoned_turn(initial_count).await {
-                self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
+            if (hosted || (abandoned && !self.shutdown.is_cancelled()))
+                && let Err(error) = target.release_abandoned_turn(initial_count).await
+            {
+                if hosted {
+                    result = Err(anyhow::Error::new(hermes_engine::HostedEffectUnconfirmed)
+                        .context(format!("Could not settle hosted processes: {error:#}")));
+                } else {
+                    self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
+                }
             }
             (result, target.history().clone(), target.take_reasoning_summaries())
         };
@@ -2480,6 +2496,7 @@ impl Shared {
         if admission.group.is_some() { engine.accept_committed_history(history.clone()); }
         drop(members);
         let mut hosted_engine = hosted.then_some(engine);
+        let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<hermes_engine::HostedEffectUnconfirmed>());
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
             Ok(()) => match history.turns.get(initial_count).map(|t| &t.status) {
@@ -2530,11 +2547,12 @@ impl Shared {
                 eprintln!("Discarded completion for stale turn {}", admission.id);
                 return false;
             };
-            if hosted && (deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err()) {
+            if hosted && (unconfirmed_effect || deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err()) {
                 if let Some(engine) = hosted_engine.as_mut() {
                     engine.accept_committed_history(prior);
                 }
-                self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                let cause = if unconfirmed_effect { HostedTurnUncertainty::EffectUnconfirmed } else { HostedTurnUncertainty::LeaseExpired };
+                self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, cause);
                 return false;
             }
             let mut authority = view.authority.clone();
@@ -2567,7 +2585,7 @@ impl Shared {
                     engine.accept_committed_history(prior);
                 }
                 if error.is::<peer_routes::HostedCommitExpired>() {
-                    self.expire_hosted_turn(&session, &id, &mut view, &admission);
+                    self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
                     return false;
                 }
                 // A failed commit leaves the on-disk claim uncertain. Fence this
@@ -2771,6 +2789,11 @@ impl Shared {
             }
         }
     }
+}
+
+enum HostedTurnUncertainty {
+    LeaseExpired,
+    EffectUnconfirmed,
 }
 
 struct TurnStream {
