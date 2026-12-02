@@ -7,6 +7,7 @@ pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL
 pub mod herdr;
 mod history;
 mod hosted_effects;
+pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 mod file_lock;
 mod mcp;
@@ -365,6 +366,13 @@ impl Session {
             let provider = Provider::new_with_options(config, options)?.renewing(&original);
             plugin_worker::CHAT_ROUTE.scope(original, self.run_model(index, &provider, python_memory, &events, &cancel, &controls)).await
         }).await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.history.turns[index].status = Status::Interrupted;
+                return Err(error.into());
+            }
+        };
         let status = match result {
             None => Status::Interrupted,
             Some(Ok(())) => Status::Complete,

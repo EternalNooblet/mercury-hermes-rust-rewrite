@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use std::{
     future::{Future, pending},
-    sync::{Arc, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::Duration,
 };
 use tokio::time::{Instant, sleep_until};
@@ -12,15 +12,40 @@ tokio::task_local! {
     static HOSTED: Arc<Lease>;
 }
 
+/// A dispatched hosted tool ended without a valid acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostedEffectUnconfirmed;
+
+impl std::fmt::Display for HostedEffectUnconfirmed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("A hosted tool effect could not be confirmed")
+    }
+}
+
+impl std::error::Error for HostedEffectUnconfirmed {}
+
 pub(crate) struct Lease {
     expires_at_ms: i64,
     deadline: Instant,
     cancel: CancellationToken,
     active: AtomicUsize,
+    unconfirmed: Arc<AtomicBool>,
 }
 
 impl Lease {
+    fn confirm_effects(&self) -> std::result::Result<(), HostedEffectUnconfirmed> {
+        if self.unconfirmed.load(Ordering::Acquire) {
+            return Err(HostedEffectUnconfirmed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_unconfirmed(&self) {
+        self.unconfirmed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
+        self.confirm_effects()?;
         ensure!(
             !self.cancel.is_cancelled()
                 && Instant::now() < self.deadline
@@ -84,13 +109,13 @@ pub(crate) async fn drive<T>(
     expires_at_ms: Option<i64>,
     cancel: &CancellationToken,
     run: impl Future<Output = T>,
-) -> Option<T> {
+) -> std::result::Result<Option<T>, HostedEffectUnconfirmed> {
     let Some(expires_at_ms) = expires_at_ms else {
-        return tokio::select! {
+        return Ok(tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             result = run => Some(result),
-        };
+        });
     };
     let millis = expires_at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
     let deadline = Instant::now() + Duration::from_millis(millis.max(0) as u64);
@@ -99,6 +124,11 @@ pub(crate) async fn drive<T>(
         deadline,
         cancel: cancel.clone(),
         active: AtomicUsize::new(0),
+        // Nested delegated turns must surface unresolved effects to the room's caller.
+        unconfirmed: current_lease().map_or_else(
+            || Arc::new(AtomicBool::new(false)),
+            |parent| parent.unconfirmed.clone(),
+        ),
     });
     let run = HOSTED.scope(lease.clone(), run);
     tokio::pin!(run);
@@ -106,14 +136,18 @@ pub(crate) async fn drive<T>(
         biased;
         _ = cancel.cancelled() => {}
         _ = sleep_until(deadline) => cancel.cancel(),
-        result = &mut run => return lease.check().is_ok().then_some(result),
+        result = &mut run => {
+            lease.confirm_effects()?;
+            return Ok(lease.check().is_ok().then_some(result));
+        },
     }
     if lease.active.load(Ordering::Relaxed) != 0 {
         // Dropping this future could detach a blocking task or an external call.
         // The same scope refuses new dispatches while the existing one settles.
         run.await;
     }
-    None
+    lease.confirm_effects()?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -145,6 +179,6 @@ mod tests {
         assert!(!worker.is_finished());
         release.send(()).unwrap();
         assert!(refusal.await.unwrap());
-        assert_eq!(worker.await.unwrap(), None);
+        assert_eq!(worker.await.unwrap().unwrap(), None);
     }
 }

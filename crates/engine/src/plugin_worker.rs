@@ -37,6 +37,18 @@ struct Request {
     reply: oneshot::Sender<Result<Value>>,
 }
 
+/// The worker owns this guard after accepting an effect for dispatch. Dropping the
+/// exchange before a valid reply leaves the effect uncertain even on worker exit.
+struct HostedReply(Option<std::sync::Arc<crate::hosted_effects::Lease>>);
+
+impl Drop for HostedReply {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.0 {
+            lease.mark_unconfirmed();
+        }
+    }
+}
+
 struct Pending {
     tool: bool,
     chat: Option<Config>,
@@ -46,6 +58,8 @@ struct Pending {
     since: Option<Instant>,
     /// Whether the plugin was told that nobody waits for this any more.
     cancelled: bool,
+    // Mark the ledger before closing the reply channel and waking the caller.
+    hosted_reply: HostedReply,
     reply: oneshot::Sender<Result<Value>>,
 }
 
@@ -180,7 +194,14 @@ async fn exchange(
                     continue;
                 }
                 let tool = request.method == "tools/call";
-                pending.insert(next_id, Pending { tool, chat:request.chat, hosted_lease: request.hosted_lease, since: tool.then(Instant::now), cancelled: false, reply: request.reply });
+                let effect = tool
+                    || request.method == "hermes/hook"
+                    || (request.method == "hermes/memory.call" && frame["params"]["method"] == "handle_tool_call");
+                let hosted_reply = HostedReply(if effect { request.hosted_lease.clone() } else { None });
+                pending.insert(next_id, Pending {
+                    tool, chat:request.chat, hosted_lease: request.hosted_lease,
+                    since:tool.then(Instant::now), cancelled:false, hosted_reply, reply:request.reply,
+                });
                 write(&mut input, &bytes, stop).await?;
             }
             message = receive(&mut output, &mut bytes) => {
@@ -209,7 +230,11 @@ async fn exchange(
                         };
                         service_response(&id, response)
                     });
-                } else if let Some(Pending { reply, .. }) = message["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                } else if let Some(Pending { reply, mut hosted_reply, .. }) = message["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                    if crate::mcp::acknowledges_effect(&message) {
+                        hosted_reply.0 = None;
+                    }
+                    drop(hosted_reply);
                     let result = if let Some(error) = message.get("error") {
                         Err(anyhow::anyhow!("{}", error["message"].as_str().unwrap_or("Plugin request failed")))
                     } else {
@@ -391,11 +416,11 @@ mod tests {
         let now = Instant::now();
         let mut pending = BTreeMap::new();
         let (reply, tool_caller) = oneshot::channel();
-        pending.insert(1, Pending { tool: true, chat:None, hosted_lease:None, since: Some(now), cancelled: false, reply });
+        pending.insert(1, Pending { tool: true, chat:None, hosted_lease:None, since: Some(now), cancelled: false, hosted_reply:HostedReply(None), reply });
         let (reply, _first) = oneshot::channel();
-        pending.insert(2, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, reply });
+        pending.insert(2, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, hosted_reply:HostedReply(None), reply });
         let (reply, _second) = oneshot::channel();
-        pending.insert(3, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, reply });
+        pending.insert(3, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, hosted_reply:HostedReply(None), reply });
         assert!(!stuck(&mut pending, now));
         // The second ordinary request has not started, so only the first one's time counts.
         pending.remove(&2);
