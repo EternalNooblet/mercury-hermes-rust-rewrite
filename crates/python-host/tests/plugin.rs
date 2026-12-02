@@ -42,16 +42,12 @@ def register(ctx):
 struct Host { child: std::process::Child, out: Receiver<String>, next: u64 }
 impl Host {
     fn spawn(mut command: Command) -> Self {
-        let child = command
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
-        Self::new(child)
-    }
-
-    fn new(mut child: std::process::Child) -> Self {
         let stdout = BufReader::new(child.stdout.take().unwrap());
         let (send, out) = mpsc::channel();
         std::thread::spawn(move || {
@@ -180,8 +176,8 @@ fn a_plugin_that_fails_to_load_exits_with_an_error() {
     std::fs::write(plugin.join("__init__.py"), "from hermes_cli.config import load_config\ndef register(ctx): pass\n").unwrap();
     let mut cmd = fixture_command(&dir, &plugin);
     let out = cmd.stdin(Stdio::null()).stderr(Stdio::piped()).output().unwrap();
-    assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
     assert!(stderr.contains("hermes_cli.config"), "stderr: {stderr}");
 }
 
