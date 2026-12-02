@@ -593,8 +593,9 @@ impl Shared {
     }
 
     /// Atomically publish a completed producer turn and its source identity.
-    /// Returns false when the conversation is busy. The callback runs once the
-    /// turn can be written, so the producer can persist its destination first.
+    /// Returns false when the conversation is busy. The callback persists the
+    /// destination before the result is written. A matching committed result
+    /// remains recoverable after handoff without repeating the callback.
     pub(crate) fn try_publish_background_turn(
         &self,
         session: &LiveSession,
@@ -602,19 +603,26 @@ impl Shared {
         turn: &hermes_engine::Turn,
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
-        let Ok(mut engine) = session.engine.try_lock() else { return Ok(false); };
         let mut view = lock(&session.view);
-        if !view.authority.allows_background() {
-            return Err(crate::peer_routes::BackgroundRouteChanged.into());
-        }
+        let owns_route = view.authority.allows_background();
         let source = format!("producer-result:{source}");
         let payload = serde_json::to_value(turn)?;
         if let Some(existing) = view.authority.receipts.iter().find(|r| r.input_id.as_deref() == Some(&source)) {
-            ensure!(existing.result.as_ref() == Some(&payload), "Producer identity reused for another result");
-            before_publish()?;
+            ensure!(
+                existing.status == "terminal" && existing.outcome.as_deref() == Some("published")
+                    && existing.result.as_ref() == Some(&payload),
+                "Producer identity reused for another result"
+            );
+            if owns_route {
+                before_publish()?;
+            }
             return Ok(true);
         }
+        if !owns_route {
+            return Err(crate::peer_routes::BackgroundRouteChanged.into());
+        }
         if view.running || view.authority.receipts.iter().any(|r| r.status != "terminal") { return Ok(false); }
+        let Ok(mut engine) = session.engine.try_lock() else { return Ok(false); };
         before_publish()?;
         let mut history = view.history.clone();
         let turn_index = history.turns.len();

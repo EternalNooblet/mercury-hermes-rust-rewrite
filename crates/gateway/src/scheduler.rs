@@ -199,7 +199,13 @@ pub(super) async fn routine_for(shared: &Arc<Shared>, job_id: &str, title: &str)
     shared.session(&summary.id).await.map_err(|error| anyhow::anyhow!(error.message))
 }
 
-async fn publish_routine_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim, turn: &hermes_engine::Turn) -> Result<bool> {
+async fn publish_routine_turn(
+    shared: &Arc<Shared>,
+    store: &Store,
+    claim: &Claim,
+    turn: &hermes_engine::Turn,
+    notification: Option<(&str, &str)>,
+) -> Result<bool> {
     let source = format!("cron:{}", claim.run.id);
     loop {
         if shared.shutdown.is_cancelled() { return Ok(false); }
@@ -223,6 +229,14 @@ async fn publish_routine_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim
                 }
                 Ok(())
             })? {
+                if let Some((route, output)) = notification {
+                    // Handoff uses this same lock. Once it wins, any existing
+                    // outbox intent can drain but this run cannot create one.
+                    let view = lock(&routine.view);
+                    if view.authority.allows_background() {
+                        shared.messaging.notify_route(route, &("cron", &claim.run.id), output.to_owned())?;
+                    }
+                }
                 shared.emit(&routine, "session.info", shared.info(&routine));
                 return Ok(true);
             }
@@ -360,8 +374,23 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
         finished
     };
     let turn = finished.turn;
+    let outcome = match &turn {
+        Some(turn) => match &turn.status {
+            hermes_engine::Status::Complete => Outcome::Completed { output: turn.entries.iter().filter_map(|entry| if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") },
+            hermes_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
+            hermes_engine::Status::Failed(error) => Outcome::Failed { error: error.clone() },
+            hermes_engine::Status::Running => Outcome::Failed { error: "Run ended without a terminal status".into() },
+        },
+        None if finished.receipt.outcome.as_deref() == Some("cancelled") => Outcome::Cancelled { reason: "Stopped by the user".into() },
+        None => Outcome::Failed { error: "Run ended without a conversation turn".into() },
+    };
+    let notification = match &outcome {
+        Outcome::Completed { output } => claim.job.deliver.strip_prefix("channel:")
+            .map(|route| (route, output.as_str())),
+        _ => None,
+    };
     if let Some(turn) = &turn {
-        match publish_routine_turn(&shared, &store, &claim, turn).await {
+        match publish_routine_turn(&shared, &store, &claim, turn, notification).await {
             Ok(true) => {},
             Ok(false) => return Ok(()),
             Err(error) if error.is::<crate::peer_routes::BackgroundRouteChanged>() => {
@@ -372,21 +401,6 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
             },
             Err(error) => return Err(error),
         }
-    }
-    let outcome = match turn {
-        Some(turn) => match turn.status {
-            hermes_engine::Status::Complete => Outcome::Completed { output: turn.entries.iter().filter_map(|entry| if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") },
-            hermes_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
-            hermes_engine::Status::Failed(error) => Outcome::Failed { error },
-            hermes_engine::Status::Running => Outcome::Failed { error: "Run ended without a terminal status".into() },
-        },
-        None if finished.receipt.outcome.as_deref() == Some("cancelled") => Outcome::Cancelled { reason: "Stopped by the user".into() },
-        None => Outcome::Failed { error: "Run ended without a conversation turn".into() },
-    };
-    if let Outcome::Completed { output } = &outcome
-        && let Some(route) = claim.job.deliver.strip_prefix("channel:")
-    {
-        shared.messaging.notify_route(route, &("cron", &claim.run.id), output.clone())?;
     }
     store.finish(&claim, outcome, chrono::Utc::now())?;
     Ok(())
@@ -569,7 +583,7 @@ mod tests {
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         };
-        assert!(publish_routine_turn(&gateway.shared, store, &claim, &turn).await.unwrap());
+        assert!(publish_routine_turn(&gateway.shared, store, &claim, &turn, None).await.unwrap());
         let saved = store.gateway_claims().unwrap().into_iter()
             .find(|saved| saved.run.id == claim.run.id).unwrap();
         let archived_id = saved.run.gateway_routine_session.as_deref().unwrap();
@@ -577,7 +591,7 @@ mod tests {
         let replacement = routine_for(&gateway.shared, &claim.job.id, claim.job.title()).await.unwrap();
         assert_ne!(lock(&replacement.summary).id, archived_id);
 
-        assert!(publish_routine_turn(&gateway.shared, store, &saved, &turn).await.unwrap());
+        assert!(publish_routine_turn(&gateway.shared, store, &saved, &turn, None).await.unwrap());
         assert_eq!(read_record(&archived.directory).unwrap().history.turns.len(), 1);
         assert!(read_record(&replacement.dir).unwrap().history.turns.is_empty());
         server.abort();
