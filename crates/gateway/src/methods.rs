@@ -398,8 +398,8 @@ impl Shared {
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
                 let session = self.attached(params, peer).await?;
                 // A newly admitted turn cannot run tools while the restore is writing the workspace.
-                let _engine = if method == "rollback.restore" {
-                    let engine = session.engine.try_lock().map_err(|_| {
+                let idle_engine = if method == "rollback.restore" {
+                    let engine = session.engine.clone().try_lock_owned().map_err(|_| {
                         RpcError::new(4001, "session_busy", "Wait for the current response")
                     })?;
                     {
@@ -416,6 +416,8 @@ impl Shared {
                 let (method, hash) = (method.to_owned(), optional_string(params, "hash")?.map(str::to_owned));
                 let whole = params["file_path"].is_null();
                 blocking(move || {
+                    let _session = session;
+                    let _engine = idle_engine;
                     let settings = ProfileSettings::load(library.root())?;
                     if !settings.checkpoints_enabled {
                         return Ok(json!({"enabled":false,"checkpoints":[],"success":false,"reason":"Checkpoints are off for this profile"}));

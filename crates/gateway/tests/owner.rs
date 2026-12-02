@@ -221,6 +221,18 @@ async fn native_command_manifest_resolution_completion_and_execution_are_consist
             .any(|name| name == "/rollback")
     );
 
+    let mode = native
+        .request("slash.exec", json!({"command":"/APPROVALS MANUAL"}))
+        .await
+        .unwrap();
+    assert_eq!(mode["result"]["approval_mode"], "manual");
+    assert_eq!(
+        hermes_engine::settings::ProfileSettings::load(dir.path())
+            .unwrap()
+            .approval_mode,
+        "manual"
+    );
+
     let public = GatewayClient::new(ClientOptions::default());
     public
         .connect_native(&owner.origin, &owner.local_token().await.unwrap())
@@ -252,6 +264,16 @@ async fn native_command_manifest_resolution_completion_and_execution_are_consist
         public_denied.reason(),
         Some("permission_denied"),
         "{public_denied:#}"
+    );
+
+    let denied_mode = public
+        .request("slash.exec", json!({"command":"/approvals off"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        denied_mode.reason(),
+        Some("permission_denied"),
+        "{denied_mode:#}"
     );
 
     let public_session = public

@@ -140,6 +140,11 @@ async fn model_options_lists_cliproxyapi_groups() {
     });
     let selected = dispatch(&gateway, "slash.exec", &model_edit, true).await.unwrap();
     assert_eq!(selected["result"]["operation"], "model");
+    // The in-process dispatch fixture drops its event receiver after each call.
+    let resumed = dispatch(&gateway, "session.resume", &json!({"session_id":initial_session}), true)
+        .await
+        .unwrap();
+    assert_eq!(resumed["info"]["provider"], *group);
     let retried = dispatch(&gateway, "slash.exec", &model_edit, true).await.unwrap();
     assert_eq!(selected, retried);
     let active = dispatch(
