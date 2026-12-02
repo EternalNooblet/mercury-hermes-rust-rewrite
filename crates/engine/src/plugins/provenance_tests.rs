@@ -4,7 +4,7 @@
 
 use super::*;
 use serde_json::{Value, json};
-use std::{fs, path::{Path, PathBuf}, process::Command};
+use std::{ffi::OsString, fs, path::{Path, PathBuf}, process::Command};
 
 fn git(root: &Path, args: &[&str]) -> String {
     let output = Command::new("git").args(args).current_dir(root)
@@ -57,11 +57,17 @@ fn repo_approval(source: &PluginSource, requirements: &[&str]) -> Value {
     })
 }
 
-fn checkout(repo: &Path, commit: &str, base: &Path) -> (PathBuf, PathBuf) {
+fn checkout(repo: &Path, commit: &str, base: &Path) -> PathBuf {
     let staging = base.join("checkout");
     fs::create_dir_all(&staging).unwrap();
     checkout_pinned(&staging, repo.to_str().unwrap(), commit).unwrap();
-    (staging.clone(), staging)
+    staging
+}
+
+fn child_names(path: &Path) -> Vec<OsString> {
+    let mut names = fs::read_dir(path).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+    names.sort();
+    names
 }
 
 #[test]
@@ -69,22 +75,24 @@ fn local_git_checkout_uses_the_exact_pin_and_records_that_source() {
     let fixture = tempfile::tempdir().unwrap();
     let (repo, a, b) = local_repository(fixture.path(), "plugin", "def register(ctx):\n    pass\n# commit A\n");
     assert_ne!(a, b);
-    let (root, source) = checkout(&repo, &a, &fixture.path().join("pin"));
-    assert_eq!(git(&root, &["rev-parse", "HEAD"]), a);
-    assert_eq!(fs::read_to_string(source.join("plugin/__init__.py")).unwrap(), "def register(ctx):\n    pass\n# commit A\n");
+    let checkout = checkout(&repo, &a, &fixture.path().join("pin"));
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), a);
+    assert_eq!(fs::read_to_string(checkout.join("plugin/__init__.py")).unwrap().lines().collect::<Vec<_>>(),
+        ["def register(ctx):", "    pass", "# commit A"]);
 
     let profile = fixture.path().join("profile");
     fs::create_dir_all(profile.join("plugins")).unwrap();
-    let installed = install_checkout(&profile, &entry(&a, "plugin"), &source.join("plugin"), |_, _| {
+    let installed = install_checkout(&profile, &entry(&a, "plugin"), &checkout.join("plugin"), |_, _| {
         panic!("a dependency-free fixture must not invoke dependency installation")
     }).unwrap();
     assert_eq!(installed.sha, a);
-    assert_eq!(installed.provenance.as_ref().unwrap().source, PluginSource::from_catalog(&entry(&a, "plugin")));
+    assert_eq!(installed.provenance.as_ref().unwrap().source, PluginSource::from_catalog(&entry(&a, "plugin")).unwrap());
     assert_eq!(provenance_status(&profile, &installed).state, ProvenanceState::Trusted);
 
     // The repository's later commit and a same-name local edit cannot change the installed tree.
-    fs::write(source.join("plugin/__init__.py"), "diverged\n").unwrap();
-    assert_eq!(fs::read_to_string(profile.join("plugins/tiny/__init__.py")).unwrap(), "def register(ctx):\n    pass\n# commit A\n");
+    fs::write(checkout.join("plugin/__init__.py"), "diverged\n").unwrap();
+    assert_eq!(fs::read_to_string(profile.join("plugins/tiny/__init__.py")).unwrap().lines().collect::<Vec<_>>(),
+        ["def register(ctx):", "    pass", "# commit A"]);
 }
 
 #[test]
@@ -100,6 +108,9 @@ fn unapproved_dependency_update_is_refused_before_installer_and_keeps_old_runtim
     let old = install_checkout(&root, &old_entry, &old_source, |_, _| panic!("no requirements")).unwrap();
     let before_index = fs::read(root.join("plugins/installed.json")).unwrap();
     let before_tree = fs::read(root.join("plugins/tiny/__init__.py")).unwrap();
+    let generation_dir = root.join("plugin-data/tiny");
+    let before_generations = child_names(&generation_dir);
+    assert!(!before_generations.is_empty(), "the old Python package generation is part of the rollback state");
 
     let update = fixture.path().join("update");
     fs::create_dir_all(&update).unwrap();
@@ -115,8 +126,8 @@ fn unapproved_dependency_update_is_refused_before_installer_and_keeps_old_runtim
     assert_eq!(fs::read(root.join("plugins/installed.json")).unwrap(), before_index);
     assert_eq!(fs::read(root.join("plugins/tiny/__init__.py")).unwrap(), before_tree);
     assert_eq!(installed(&root).unwrap(), vec![old]);
-    assert_eq!(fs::read_dir(root.join("plugin-data/tiny")).map(|items| items.count()).unwrap_or(0), 0,
-        "rejection leaves no package generation behind");
+    assert_eq!(child_names(&generation_dir), before_generations,
+        "rejection leaves the previously published package generation untouched");
 }
 
 #[test]
@@ -129,7 +140,7 @@ fn dependency_policy_is_rechecked_after_staging_before_update_publication() {
     fs::write(source.join("plugin.yaml"), "name: tiny\npython_dependencies: [tiny==1.0]\n").unwrap();
     fs::write(source.join("__init__.py"), "VALUE = 'candidate'\n").unwrap();
     let catalog = entry(&"3".repeat(40), "");
-    let identity = PluginSource::from_catalog(&catalog);
+    let identity = PluginSource::from_catalog(&catalog).unwrap();
     policy(&root, &repo_approval(&identity, &["tiny==1.0"]));
 
     let (staged_tx, staged_rx) = std::sync::mpsc::channel();
