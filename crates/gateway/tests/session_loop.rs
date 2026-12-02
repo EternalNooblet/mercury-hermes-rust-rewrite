@@ -1,13 +1,17 @@
+mod support;
+
 use axum::{
     Json, Router, body::Body, extract::State, http::header, response::Response, routing::post,
 };
 use hermes_engine::Config;
 use hermes_gateway::{
-    Gateway, GatewayConfig, RunningGateway,
     client::{ClientOptions, GatewayClient},
+    owner::OwnerConnection,
 };
 use serde_json::{Value, json};
 use std::{
+    path::Path,
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -38,7 +42,7 @@ async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> 
         model.release.notified().await;
     }
     let content = if text.contains("marker fixture") {
-        "Finished. LOOP_COMPLETE"
+        "Finished.\nLOOP_COMPLETE"
     } else {
         "Fixture reply"
     };
@@ -68,12 +72,37 @@ async fn fixture() -> (Arc<Model>, Config, tokio::task::JoinHandle<()>) {
         task,
     )
 }
-async fn connect(gateway: &RunningGateway) -> GatewayClient {
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn launch(root: &Path, config: &Config) -> Process {
+    Process(
+        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+            .args([
+                "gateway",
+                "run",
+                "--ephemeral-token",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(root)
+            .env("HERMES_RUST_BASE_URL", &config.base_url)
+            .env("HERMES_RUST_MODEL", &config.model)
+            .env_remove("HERMES_RUST_API_KEY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+async fn connect(owner: &OwnerConnection) -> GatewayClient {
     let client = GatewayClient::new(ClientOptions::default());
-    client
-        .connect_native(&gateway.http_url(), gateway.token())
-        .await
-        .unwrap();
+    owner.connect(&client).await.unwrap();
     client
 }
 async fn command(client: &GatewayClient, sid: &str, text: &str) -> Value {
@@ -99,18 +128,18 @@ async fn wait_status(client: &GatewayClient, sid: &str, status: &str, runs: u64)
     .await
     .expect("loop did not reach expected status")
 }
-async fn start(root: &TempDir, config: &Config) -> RunningGateway {
-    Gateway::start(GatewayConfig::new(root.path(), config.clone()))
-        .await
-        .unwrap()
+async fn start(root: &TempDir, config: &Config) -> (Process, OwnerConnection) {
+    let process = launch(root.path(), config);
+    let owner = support::wait_for_owner(root.path(), Duration::from_secs(10)).await;
+    (process, owner)
 }
 
 #[tokio::test]
 async fn interval_tick_waits_for_busy_turn_and_runs_exactly_once_in_session_history() {
     let (model, config, server) = fixture().await;
     let root = TempDir::new().unwrap();
-    let gateway = start(&root, &config).await;
-    let client = connect(&gateway).await;
+    let (_gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
     let sid = client
         .request("session.create", json!({"source":"tui"}))
         .await
@@ -118,6 +147,25 @@ async fn interval_tick_waits_for_busy_turn_and_runs_exactly_once_in_session_hist
         .as_str()
         .unwrap()
         .to_owned();
+    let browser = GatewayClient::new(ClientOptions::default());
+    browser
+        .connect_native(&owner.origin, &owner.local_token().await.unwrap())
+        .await
+        .unwrap();
+    browser
+        .request("session.resume", json!({"session_id":sid}))
+        .await
+        .unwrap();
+    assert!(
+        browser
+            .request(
+                "slash.exec",
+                json!({"session_id":sid,"command":"/loop status"})
+            )
+            .await
+            .is_err()
+    );
+    browser.close();
     client
         .request(
             "prompt.submit",
@@ -135,7 +183,7 @@ async fn interval_tick_waits_for_busy_turn_and_runs_exactly_once_in_session_hist
     let state = command(&client, &sid, "/loop 1s loop occurrence --times 1").await;
     assert_eq!(state["status"], "running");
     assert!(state["id"].is_string());
-    assert!(state["active"].is_boolean());
+    assert!(state["active"].is_null() || state["active"].is_object());
     sleep(Duration::from_millis(1200)).await;
     assert_eq!(
         model.requests.lock().unwrap().len(),
@@ -164,7 +212,7 @@ async fn interval_tick_waits_for_busy_turn_and_runs_exactly_once_in_session_hist
         "the wake belongs to the same session exactly once: {messages:?}"
     );
     client.close();
-    gateway.shutdown().await.unwrap();
+    owner.stop().await.unwrap();
     server.abort();
 }
 
@@ -173,8 +221,8 @@ async fn stopped_or_replaced_queued_tick_cannot_run() {
     for replacement in [false, true] {
         let (model, config, server) = fixture().await;
         let root = TempDir::new().unwrap();
-        let gateway = start(&root, &config).await;
-        let client = connect(&gateway).await;
+        let (_gateway, owner) = start(&root, &config).await;
+        let client = connect(&owner).await;
         let sid = client.request("session.create", json!({})).await.unwrap()["session_id"]
             .as_str()
             .unwrap()
@@ -217,7 +265,7 @@ async fn stopped_or_replaced_queued_tick_cannot_run() {
             .unwrap();
         assert!(!history["messages"].to_string().contains("stale occurrence"));
         client.close();
-        gateway.shutdown().await.unwrap();
+        owner.stop().await.unwrap();
         server.abort();
     }
 }
@@ -226,28 +274,27 @@ async fn stopped_or_replaced_queued_tick_cannot_run() {
 async fn delayed_definition_survives_restart_and_marker_stops_repetition() {
     let (_model, config, server) = fixture().await;
     let root = TempDir::new().unwrap();
-    let gateway = start(&root, &config).await;
-    let client = connect(&gateway).await;
+    let (_gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
     let sid = client.request("session.create", json!({})).await.unwrap()["session_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let before = command(
-        &client,
-        &sid,
-        "/loop every 1s marker fixture --later --forever",
-    )
-    .await;
+    let params = json!({"session_id":sid,"command":"/loop every 3s marker fixture --later --forever", "request_id":"loop-create-once"});
+    let before =
+        client.request("slash.exec", params.clone()).await.unwrap()["result"]["loop"].clone();
     assert_eq!(before["runs"], 0);
     assert!(before["next_due_ms"].is_number());
     client.close();
-    gateway.shutdown().await.unwrap();
-    let gateway = start(&root, &config).await;
-    let client = connect(&gateway).await;
+    owner.stop().await.unwrap();
+    let (_gateway, owner) = start(&root, &config).await;
+    let client = connect(&owner).await;
     client
         .request("session.resume", json!({"session_id":sid}))
         .await
         .unwrap();
+    let replay = client.request("slash.exec", params).await.unwrap();
+    assert_eq!(before["id"], replay["result"]["loop"]["id"]);
     let after = command(&client, &sid, "/loop").await;
     assert_eq!(before["id"], after["id"]);
     let completed = wait_status(&client, &sid, "completed", 1).await;
@@ -255,6 +302,6 @@ async fn delayed_definition_survives_restart_and_marker_stops_repetition() {
     sleep(Duration::from_millis(1200)).await;
     assert_eq!(command(&client, &sid, "/loop status").await["runs"], 1);
     client.close();
-    gateway.shutdown().await.unwrap();
+    owner.stop().await.unwrap();
     server.abort();
 }
