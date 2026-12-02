@@ -12,134 +12,124 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use futures_util::{SinkExt, StreamExt};
-use hermes_engine::{Config, settings::ProfileSettings};
-use hermes_gateway::{Gateway, GatewayConfig, RunningGateway};
+use hermes_engine::{
+    Config,
+    managed_skills::{FileEdit, Operation, SkillAction, Store},
+    settings::ProfileSettings,
+};
 use hermes_gateway::{
-    client::{ClientOptions, GatewayClient},
+    client::{ClientMessage, ClientOptions, GatewayClient},
     owner,
 };
+use hermes_library::Library;
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tempfile::TempDir;
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncBufReadExt, BufReader},
+    net::TcpListener,
+    process::{Child, Command},
     task::JoinHandle,
-    time::timeout,
 };
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
-};
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Client {
-    socket: Socket,
-    events: Vec<Value>,
-    id: u64,
+    client: GatewayClient,
+    events: tokio::sync::broadcast::Receiver<ClientMessage>,
 }
 
 impl Client {
-    async fn native(gateway: &RunningGateway) -> Self {
-        let http = reqwest::Client::new();
-        let ticket: Value = http
-            .post(format!("{}/api/auth/ws-ticket", gateway.http_url()))
-            .bearer_auth(gateway.token())
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let mut request = format!("{}?native_dial=1", gateway.websocket_url())
-            .into_client_request()
-            .unwrap();
-        request.headers_mut().insert(
-            "sec-websocket-protocol",
-            HeaderValue::from_str(&format!(
-                "hermes-gateway-v1, hermes-gateway-ticket.{}",
-                ticket["ticket"].as_str().unwrap(),
-            ))
-            .unwrap(),
-        );
-        let (socket, response) = connect_async(request).await.unwrap();
-        assert_eq!(
-            response.headers()["sec-websocket-protocol"],
-            "hermes-gateway-v1"
-        );
-        let mut client = Self {
-            socket,
-            events: vec![],
-            id: 0,
-        };
-        let ready = client.frame("gateway.ready").await;
-        assert_eq!(ready["params"]["type"], "gateway.ready");
-        assert_eq!(ready["params"]["payload"]["session_authority"], true);
+    async fn native(gateway: &ProcessGateway) -> Self {
+        let client = GatewayClient::new(ClientOptions::default());
+        let events = client.subscribe();
         client
-    }
-
-    async fn frame(&mut self, waiting_for: &str) -> Value {
-        loop {
-            let frame = timeout(Duration::from_secs(30), self.socket.next())
-                .await
-                .unwrap_or_else(|_| panic!("timed out waiting for {waiting_for}"))
-                .expect("gateway closed")
-                .unwrap();
-            if let Message::Text(text) = frame {
-                return serde_json::from_str(&text).unwrap();
-            }
-        }
-    }
-
-    async fn call(&mut self, method: &str, params: Value) -> Value {
-        self.id += 1;
-        let id = self.id;
-        self.socket
-            .send(Message::Text(
-                json!({
-                    "jsonrpc":"2.0", "id":id, "method":method, "params":params,
-                })
-                .to_string()
-                .into(),
-            ))
+            .connect_native(&gateway.http_url(), gateway.token())
             .await
             .unwrap();
-        loop {
-            let frame = self.frame(method).await;
-            if frame["id"] == id {
-                return frame;
-            }
-            self.events.push(frame["params"].clone());
+        let mut this = Self { client, events };
+        let ready = this.event("gateway.ready").await;
+        assert_eq!(ready["payload"]["session_authority"], true);
+        this
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Value {
+        match self.client.request(method, params).await {
+            Ok(result) => json!({"result":result}),
+            Err(error) => json!({"error":{"data":{"reason":error.reason()}}}),
         }
     }
 
-    async fn ok(&mut self, method: &str, params: Value) -> Value {
-        let frame = self.call(method, params).await;
-        assert!(frame["error"].is_null(), "{method}: {frame}");
-        frame["result"].clone()
+    async fn ok(&self, method: &str, params: Value) -> Value {
+        self.client
+            .request(method, params)
+            .await
+            .unwrap_or_else(|error| panic!("{method}: {error:?}"))
     }
 
     async fn event(&mut self, name: &str) -> Value {
-        if let Some(index) = self.events.iter().position(|e| e["type"] == name) {
-            return self.events.remove(index);
-        }
         loop {
-            let frame = self.frame(name).await;
-            assert_eq!(frame["method"], "event", "unexpected frame: {frame}");
-            let event = frame["params"].clone();
-            if event["type"] == name {
-                return event;
+            match self.events.recv().await.unwrap() {
+                ClientMessage::Event(event) if event["type"] == name => return event,
+                ClientMessage::Event(_) | ClientMessage::State(_) => {}
+                ClientMessage::ServerRequest { .. } => {}
             }
-            self.events.push(event);
         }
+    }
+}
+
+struct ProcessGateway {
+    process: Child,
+    endpoint: Value,
+    home: std::path::PathBuf,
+}
+
+impl ProcessGateway {
+    async fn start(home: &Path, provider: &SkillProvider) -> Self {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+            .args(["gateway", "run", "--port", "0", "--data-dir"])
+            .arg(home)
+            .env("HERMES_RUST_BASE_URL", &provider.config().base_url)
+            .env("HERMES_RUST_MODEL", &provider.config().model)
+            .env("HERMES_RUST_API_KEY", &provider.config().api_key)
+            .env("HERMES_RUST_GATEWAY_TOKEN", "managed-skills-fixture-token")
+            .env_remove("APPIMAGE")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(process.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        Self {
+            process,
+            endpoint: serde_json::from_str(&line).unwrap(),
+            home: home.to_owned(),
+        }
+    }
+
+    fn http_url(&self) -> String {
+        self.endpoint["http_url"].as_str().unwrap().to_owned()
+    }
+
+    fn token(&self) -> &'static str {
+        "managed-skills-fixture-token"
+    }
+
+    async fn shutdown(mut self) {
+        owner::discover(&self.home)
+            .await
+            .unwrap()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap();
+        assert!(self.process.wait().await.unwrap().success());
     }
 }
 
@@ -317,14 +307,12 @@ async fn respond(request: Value, state: Arc<Mutex<ProbeState>>) -> Response {
     sse(json!({"content":"Fixture complete."}), "stop")
 }
 
-async fn start_gateway(home: &Path, provider: &SkillProvider) -> RunningGateway {
+async fn start_gateway(home: &Path, provider: &SkillProvider) -> ProcessGateway {
     let mut changes = serde_json::Map::new();
     changes.insert("approval_mode".into(), json!("manual"));
     changes.insert("skill_tools".into(), json!(true));
     ProfileSettings::update(home, &changes).unwrap();
-    Gateway::start(GatewayConfig::new(home, provider.config()))
-        .await
-        .unwrap()
+    ProcessGateway::start(home, provider).await
 }
 
 async fn private_request(home: &Path, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -474,7 +462,7 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
     assert_eq!(approved["id"], proposal_id);
     assert_eq!(approved["status"], "approved");
     drop((public, next));
-    gateway.shutdown().await.unwrap();
+    gateway.shutdown().await;
 
     // Reopen the same profile and use a fresh session: approved main and
     // supporting files are now visible through the ordinary tools.
@@ -579,5 +567,115 @@ async fn managed_skill_review_is_private_exact_and_persistent() {
             .any(|row| row.to_string().contains("updated Aurora checklist"))
     );
     drop(after_reject);
-    gateway.shutdown().await.unwrap();
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn managed_skill_reviews_are_scoped_to_the_owned_bot_profile() {
+    let provider = SkillProvider::start().await;
+    let home = TempDir::new().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    let bot = library.create_bot("Scope Bot", "", "", "").unwrap();
+    let bot_home = library.bot_profile(&bot.name).unwrap();
+    let bot_store = Store::new(&bot_home);
+    let create = bot_store
+        .propose(vec![Operation {
+            name: "bot-aurora".into(),
+            action: SkillAction::Create,
+            expected_revision: None,
+            files: vec![FileEdit::Put {
+                path: "SKILL.md".into(),
+                content:
+                    "---\nname: bot-aurora\ndescription: Bot-only procedure.\n---\n# Bot Aurora\n"
+                        .into(),
+            }],
+        }])
+        .unwrap();
+
+    let gateway = start_gateway(home.path(), &provider).await;
+    let default = private_request(home.path(), "skill.review.list", json!({}))
+        .await
+        .unwrap();
+    assert!(default["reviews"].as_array().unwrap().is_empty());
+    let scoped = private_request(home.path(), "skill.review.list", json!({"bot":bot.name}))
+        .await
+        .unwrap();
+    assert_eq!(scoped["reviews"][0]["id"], create.id);
+    assert_eq!(scoped["reviews"][0]["skills"], json!(["bot-aurora"]));
+
+    let approved = private_request(
+        home.path(),
+        "skill.review.approve",
+        json!({
+            "bot":bot.name,
+            "proposal_id":create.id,
+            "expected_revision":create.revision,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(bot_store.list(false).unwrap().len(), 1);
+    assert!(
+        private_request(home.path(), "skill.review.list", json!({}))
+            .await
+            .unwrap()["reviews"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Two immutable edits are both valid against revision 1. Resolving one
+    // advances the bot skill; resolving the other must fail atomically with
+    // stale_skill_revision, while the default profile remains untouched.
+    let edit = |body: &str| Operation {
+        name: "bot-aurora".into(),
+        action: SkillAction::Edit,
+        expected_revision: Some(1),
+        files: vec![FileEdit::Put {
+            path: "SKILL.md".into(),
+            content: format!(
+                "---\nname: bot-aurora\ndescription: Bot-only procedure.\n---\n# {body}\n"
+            ),
+        }],
+    };
+    let first = bot_store.propose(vec![edit("First edit")]).unwrap();
+    let second = bot_store.propose(vec![edit("Second edit")]).unwrap();
+    let first_approved = private_request(
+        home.path(),
+        "skill.review.approve",
+        json!({
+            "bot":bot.name,
+            "proposal_id":first.id,
+            "expected_revision":first.revision,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_approved["status"], "approved");
+    let stale = private_request(
+        home.path(),
+        "skill.review.approve",
+        json!({
+            "bot":bot.name,
+            "proposal_id":second.id,
+            "expected_revision":second.revision,
+        }),
+    )
+    .await
+    .expect_err("a competing edit must become stale");
+    assert!(
+        stale.to_string().contains("stale_skill_revision"),
+        "{stale}"
+    );
+    assert!(
+        private_request(home.path(), "skill.review.list", json!({}))
+            .await
+            .unwrap()["reviews"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(bot_store.list(false).unwrap()[0].revision, 2);
+    gateway.shutdown().await;
 }
