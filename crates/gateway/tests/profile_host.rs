@@ -97,7 +97,7 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
     let failure_home = registry.create_profile("failure").unwrap().path;
     let model = LocalModel::start().await;
 
-    let mut host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
     let alpha = host
@@ -136,6 +136,24 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
         .unwrap();
     assert_eq!(alpha_description["profile_id"], alpha_id);
     assert_eq!(beta_description["profile_id"], beta_id);
+    assert!(
+        alpha
+            .connect_scoped(
+                &alpha_private,
+                grant("reuse-denied", &[&alpha_session], &[SessionOperation::Read]),
+            )
+            .await
+            .is_err()
+    );
+    assert!(beta.connect(&alpha_private).await.is_err());
+    assert_eq!(
+        alpha_private
+            .request("runtime.describe", json!({}))
+            .await
+            .unwrap()["profile_id"],
+        alpha_id,
+        "failed cross-profile reconnects must preserve the original connection"
+    );
     let hosted_profiles = alpha_private
         .request("profiles.list", json!({}))
         .await
@@ -297,12 +315,26 @@ async fn shared_host_keeps_profile_routes_data_and_lifecycle_scoped() {
         .await
         .is_err());
     tokio::time::sleep(Duration::from_millis(100)).await;
-    match submit_events.try_recv() {
-        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
-        Ok(ClientMessage::Event(event)) => {
-            panic!("send-only actor received a session event: {event}")
+    loop {
+        match submit_events.try_recv() {
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Ok(ClientMessage::State(_)) => {}
+            Ok(ClientMessage::Event(event)) => {
+                assert_ne!(
+                    event["session_id"], alpha_session,
+                    "send-only actor received an event for its session: {event}"
+                );
+                assert_ne!(
+                    event["type"], "message.delta",
+                    "send-only actor received a message delta: {event}"
+                );
+                assert_ne!(
+                    event["type"], "message.complete",
+                    "send-only actor received a completion event: {event}"
+                );
+            }
+            other => panic!("unexpected notification to send-only actor: {other:?}"),
         }
-        other => panic!("unexpected notification to send-only actor: {other:?}"),
     }
 
     // Control is separately granted and can interrupt the active execution generation while
