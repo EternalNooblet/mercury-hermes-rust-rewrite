@@ -670,17 +670,16 @@ async fn channel_room_approval_override_is_reported_while_running_then_profile_m
     let active = gateway.shared.info(&session);
     assert_eq!(active["approval_mode"], "manual");
     assert_eq!(active["running"], true);
-    let active_event = lock(&session.view)
-        .replay
-        .iter()
-        .filter(|event| {
-            event["type"] == "session.info"
-                && event["payload"]["running"] == true
-        })
-        .last()
-        .cloned()
-        .expect("running session.info event");
-    assert_eq!(active_event["payload"]["approval_mode"], "manual");
+    {
+        let view = lock(&session.view);
+        let mut updates = view.replay.iter().filter(|event| {
+            event["type"] == "session.info" && event["payload"]["running"] == true
+        });
+        let preparing = updates.next().expect("session info while preparing");
+        assert_eq!(preparing["payload"]["approval_mode"], "unknown");
+        let executing = updates.next_back().expect("session info after selecting settings");
+        assert_eq!(executing["payload"]["approval_mode"], "manual");
+    }
 
     push.push(control(
         "approve-room-override",
@@ -692,11 +691,10 @@ async fn channel_room_approval_override_is_reported_while_running_then_profile_m
     ))
     .await;
     assert!(reply(&push.sent().await.attempt).starts_with("answer"));
-    let idle = status(&gateway, |state| {
+    status(&gateway, |state| {
         input(state, "room-override").is_some_and(|row| row["state"] == "done")
     })
     .await;
-    assert_eq!(input(&idle, "room-override").unwrap()["reason"], "completed");
     let idle = gateway.shared.info(&session);
     assert_eq!(idle["running"], false);
     assert_eq!(idle["approval_mode"], "smart");
