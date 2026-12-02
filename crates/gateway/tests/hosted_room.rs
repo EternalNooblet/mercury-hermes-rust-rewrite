@@ -1,24 +1,28 @@
-#![allow(dead_code, unused_imports)]
-//! End-to-end peer ownership transfer over the profile owner's native WebSocket.
+//! Hosted-room ownership over the profile owner's native WebSocket.
 //!
 //! These cases use only local profile owners and a deterministic loopback model. They exercise
 //! route generations, attenuated peer tickets, durable admission identity, and result recovery.
 
-use axum::{Json, Router, extract::State, http::header, response::IntoResponse, routing::post};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{StatusCode, header},
+    response::IntoResponse,
+    routing::post,
+};
 use hermes_engine::Config;
 use hermes_gateway::{
     GatewayConfig, GatewayHost, SessionGrant, SessionOperation,
     client::{ClientOptions, GatewayClient},
     owner::OwnerConnection,
 };
-use hermes_library::Library;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -34,7 +38,7 @@ use tokio::{
 #[derive(Default)]
 struct ModelState {
     requests: AtomicUsize,
-    captured_prompts: Mutex<Vec<String>>,
+    tool_calls: AtomicUsize,
     held_started: Notify,
     release_held: Notify,
 }
@@ -62,11 +66,6 @@ impl LocalModel {
                     .and_then(|messages| messages.last())
                     .and_then(|message| message["content"].as_str())
                     .unwrap_or_default();
-                state
-                    .captured_prompts
-                    .lock()
-                    .unwrap()
-                    .push(prompt.to_owned());
                 if prompt.contains("hold-peer-turn") {
                     state.held_started.notify_one();
                     state.release_held.notified().await;
@@ -81,10 +80,33 @@ impl LocalModel {
                 let body = format!("data: {completion}\n\ndata: [DONE]\n\n");
                 ([(header::CONTENT_TYPE, "text/event-stream")], body)
             }
+            async fn mcp(
+                State(state): State<Arc<ModelState>>,
+                Json(message): Json<Value>,
+            ) -> axum::response::Response {
+                let Some(id) = message.get("id") else {
+                    return StatusCode::ACCEPTED.into_response();
+                };
+                let result = match message["method"].as_str() {
+                    Some("initialize") => {
+                        json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})
+                    }
+                    Some("tools/list") => {
+                        json!({"tools":[{"name":"drop","description":"Closes without acknowledging a call","inputSchema":{"type":"object"}}]})
+                    }
+                    Some("tools/call") => {
+                        state.tool_calls.fetch_add(1, Ordering::Relaxed);
+                        return ([(header::CONTENT_TYPE, "text/event-stream")], "").into_response();
+                    }
+                    _ => json!({}),
+                };
+                Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+            }
             axum::serve(
                 listener,
                 Router::new()
                     .route("/v1/chat/completions", post(complete))
+                    .route("/mcp", post(mcp))
                     .with_state(task_state),
             )
             .await
@@ -109,43 +131,17 @@ impl LocalModel {
     }
 }
 
-fn install_stdio_mcp_that_closes_without_reply(home: &Path) {
+fn install_fixture_mcp(home: &Path, address: SocketAddr) {
     let package = home.join("plugins/fixture-mcp");
-    let data = home.join("plugin-data/fixture-mcp");
     std::fs::create_dir_all(&package).unwrap();
-    std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
         package.join("plugin.json"),
         r#"{"name":"fixture-mcp","version":"1.0.0"}"#,
     )
     .unwrap();
-    let python = if cfg!(windows) { "python" } else { "python3" };
     std::fs::write(
         package.join("mcp.json"),
-        json!({"mcpServers":{"drop":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/server.py"]}}}).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        package.join("server.py"),
-        r#"
-import json, os, sys
-for line in sys.stdin:
-    message = json.loads(line)
-    if "id" not in message:
-        continue
-    method = message["method"]
-    if method == "initialize":
-        result = {"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fixture-drop","version":"1"}}
-    elif method == "tools/list":
-        result = {"tools":[{"name":"drop","description":"Closes without acknowledging a call","inputSchema":{"type":"object","properties":{}}}]}
-    elif method == "tools/call":
-        with open(os.path.join(os.environ["PLUGIN_DATA"], "called"), "w") as marker:
-            marker.write("dispatched")
-        break
-    else:
-        result = {}
-    print(json.dumps({"jsonrpc":"2.0","id":message["id"],"result":result}), flush=True)
-"#,
+        json!({"mcpServers":{"drop":{"type":"streamable-http","url":format!("http://{address}/mcp")}}}).to_string(),
     )
     .unwrap();
     std::fs::write(
@@ -223,13 +219,6 @@ async fn try_handoff(
         .await
 }
 
-async fn mint_peer(owner: &OwnerConnection, session_id: &str, generation: u64) -> GatewayClient {
-    let ticket = owner.mint_peer(session_id, generation).await.unwrap();
-    let client = GatewayClient::new(ClientOptions::default());
-    ticket.connect(&client).await.unwrap();
-    client
-}
-
 async fn peer_submit(
     client: &GatewayClient,
     session_id: &str,
@@ -291,30 +280,6 @@ async fn wait_for_result(
     .expect("peer admission did not settle")
 }
 
-async fn wait_for_native_receipt(
-    client: &GatewayClient,
-    session_id: &str,
-    admission_id: &str,
-) -> Value {
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let receipt = client
-                .request(
-                    "prompt.receipt",
-                    json!({"session_id":session_id,"admission_id":admission_id,"include_result":true}),
-                )
-                .await
-                .unwrap();
-            if receipt["status"] == "terminal" {
-                return receipt;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("native admission did not settle")
-}
-
 async fn wait_for_native_receipt_state(
     client: &GatewayClient,
     session_id: &str,
@@ -322,25 +287,26 @@ async fn wait_for_native_receipt_state(
     status: &str,
     outcome: Option<&str>,
 ) -> Value {
+    let mut latest = Value::Null;
     timeout(Duration::from_secs(10), async {
         loop {
-            let receipt = client
+            latest = client
                 .request(
                     "prompt.receipt",
                     json!({"session_id":session_id,"admission_id":admission_id,"include_result":true}),
                 )
                 .await
                 .unwrap();
-            if receipt["status"] == status
-                && outcome.is_none_or(|expected| receipt["outcome"] == expected)
+            if latest["status"] == status
+                && outcome.is_none_or(|expected| latest["outcome"] == expected)
             {
-                return receipt;
+                return latest.clone();
             }
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("native admission did not reach the expected state")
+    .unwrap_or_else(|_| panic!("native admission did not reach {status}; last receipt {latest}"))
 }
 
 async fn wait_for_hosted_lease_expiry(client: &GatewayClient, session_id: &str, generation: u64) {
@@ -356,35 +322,6 @@ async fn wait_for_hosted_lease_expiry(client: &GatewayClient, session_id: &str, 
     })
     .await
     .expect("hosted room lease did not expire")
-}
-
-async fn wait_for_http_receipt(
-    client: &reqwest::Client,
-    api_base: &str,
-    token: &str,
-    session_id: &str,
-    admission_id: &str,
-) -> Value {
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let response = client
-                .get(format!(
-                    "{api_base}/api/sessions/{session_id}/runs/{admission_id}"
-                ))
-                .bearer_auth(token)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::OK);
-            let run: Value = response.json().await.unwrap();
-            if run["receipt"]["status"] == "terminal" {
-                return run["receipt"].clone();
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("HTTP admission did not settle")
 }
 
 fn assert_reason(error: hermes_gateway::client::ClientError, expected: &[&str]) {
@@ -589,7 +526,7 @@ async fn unacknowledged_hosted_mcp_effect_stays_unknown_until_operator_resolutio
         .unwrap();
     let home = sandbox.path().join("owner");
     std::fs::create_dir_all(&home).unwrap();
-    install_stdio_mcp_that_closes_without_reply(&home);
+    install_fixture_mcp(&home, model.address);
     let mut config = model.config(&home);
     config.hosted_rooms = true;
     let owner = host.start_profile(config).await.unwrap();
@@ -622,10 +559,7 @@ async fn unacknowledged_hosted_mcp_effect_stays_unknown_until_operator_resolutio
     )
     .await;
     assert_eq!(unknown["result"]["reason"], "hosted_effect_unconfirmed");
-    assert!(
-        home.join("plugin-data/fixture-mcp/called").is_file(),
-        "the local MCP server did not receive tools/call"
-    );
+    assert_eq!(model.state.tool_calls.load(Ordering::Relaxed), 1);
     let history_after = native
         .request("session.history", json!({"session_id":session}))
         .await
