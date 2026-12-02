@@ -14,6 +14,25 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Add hints only for related tools present in the selected turn's tool specs.
+pub(crate) fn add_tool_guidance(specs: &mut [Value], builtin: Option<Value>) {
+    let Some(builtin) = builtin else { return };
+    let Some(index) = specs.iter().position(|spec| *spec == builtin) else { return };
+    let hints = [
+        ("skills_list", "Use skills_list to discover available skills."),
+        ("skill_view", "Use skill_view to read a skill."),
+        ("skill_manage", "Use skill_manage to maintain task-specific skills."),
+        ("session_search", "Use session_search to find past session context."),
+    ];
+    let guidance: Vec<_> = hints.iter().filter_map(|(name, hint)| {
+        specs.iter().any(|spec| spec["function"]["name"].as_str() == Some(*name)).then_some(*hint)
+    }).collect();
+    if !guidance.is_empty() {
+        let description = specs[index]["function"]["description"].as_str().unwrap_or_default();
+        specs[index]["function"]["description"] = json!(format!("{description}\n\n{}", guidance.join(" ")));
+    }
+}
+
 pub const ENTRY_DELIMITER: &str = "\n§\n";
 pub const DEFAULT_MEMORY_CHAR_LIMIT: usize = 2200;
 pub const DEFAULT_USER_CHAR_LIMIT: usize = 1375;

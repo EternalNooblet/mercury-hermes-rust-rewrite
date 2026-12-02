@@ -600,6 +600,7 @@ impl Session {
                     }
                     native_memory::attach_context(query, &mut request, &mut attempt_tools, provider.config(), &self.settings).await
                 } else { None };
+                memory::add_tool_guidance(&mut attempt_tools, self.memory.as_ref().and_then(|memory| memory.tool_spec()));
                 let request_size = context::estimate(&request, &attempt_tools);
                 let mut streamed = false;
                 let reply = provider.stream_with_evidence(request, &attempt_tools, |delta| {
