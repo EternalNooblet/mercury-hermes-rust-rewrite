@@ -217,14 +217,14 @@ impl Host {
             bot: bot.clone(),
             cancel: cancel.clone(),
         });
-        let agent_replies = settings.agent_replies && owner.is_some();
+        let has_owner = owner.is_some();
         let (drain_check, checks) = mpsc::channel(1);
         let last_error = self.last_error.clone();
         *lock(&last_error) = None;
         let task = tokio::spawn(async move {
             let _lease = lease;
             let result = connector
-                .run(owner, agent_replies, checks)
+                .run(owner, checks)
                 .await;
             if let Err(error) = result {
                 *lock(&last_error) = Some(error);
@@ -235,7 +235,7 @@ impl Host {
             token,
             cancel,
             task,
-            drain_check: agent_replies.then_some(drain_check),
+            drain_check: has_owner.then_some(drain_check),
         });
         Ok(Some(json!({"connected":true,"enabled":true,"bot":bot})))
     }
