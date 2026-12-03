@@ -53,6 +53,8 @@ impl LocalModel {
             base_url: self.base_url.clone(),
             model: "profile-host-fixture".into(),
             api_key: String::new(),
+            kind: hermes_engine::ProviderKind::Auto,
+            cliproxyapi: None,
         }
     }
 }
