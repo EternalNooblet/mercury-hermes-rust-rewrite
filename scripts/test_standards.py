@@ -60,14 +60,21 @@ class CrateBoundaries(unittest.TestCase):
             "Gateway core or adapter reaches a stock adapter or assembly: hermes-matrix-plugin -> hermes-slack-plugin",
         ])
 
-    def test_a_plugin_that_ships_the_app_may_depend_on_it_but_no_adapter_on_it(self):
-        self.package("plugins/cliproxyapi", "hermes-cliproxyapi-plugin", 'gateway = { package = "hermes-gateway", path = "../../gateway", optional = true }')
+    def test_launcher_and_provider_stay_outside_the_adapter_graph(self):
+        self.package("providers/cliproxyapi", "hermes-cliproxyapi-plugin")
+        self.package("providers/cliproxyapi-launcher", "hermes-cliproxyapi-launcher", 'gateway = { package = "hermes-gateway", path = "../../gateway", optional = true }')
         self.members_written()
         self.assertEqual(self.findings(), [])
-        self.append("plugins/slack", 'cpa = { package = "hermes-cliproxyapi-plugin", path = "../cliproxyapi" }')
+        self.append("plugins/slack", 'launcher = { package = "hermes-cliproxyapi-launcher", path = "../../providers/cliproxyapi-launcher" }')
+        self.append("plugins/slack", 'provider = { package = "hermes-cliproxyapi-plugin", path = "../../providers/cliproxyapi" }')
+        findings = self.findings()
         self.assertIn(
-            "Gateway core or adapter reaches a stock adapter or assembly: hermes-slack-plugin -> hermes-cliproxyapi-plugin",
-            self.findings(),
+            "Gateway core or adapter reaches a stock adapter or assembly: hermes-slack-plugin -> hermes-cliproxyapi-launcher",
+            findings,
+        )
+        self.assertIn(
+            "Gateway core or adapter reaches a concrete provider: hermes-slack-plugin -> hermes-cliproxyapi-plugin",
+            findings,
         )
 
     def test_skips_test_only_direction_and_checks_python_aliases(self):

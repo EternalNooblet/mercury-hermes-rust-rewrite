@@ -90,6 +90,8 @@ pub struct TurnControls {
     /// Receives the mode selected for the turn before the first tool can run.
     pub on_approval_mode: Option<Box<dyn FnOnce(&str) + Send + Sync>>,
     pub channel_policy: ChannelTurnPolicy,
+    /// Text-only execution whose durable publication belongs to a host authorization fence.
+    pub restricted: bool,
     pub model_route_pinned: bool,
 }
 
@@ -285,8 +287,10 @@ impl Session {
     pub fn accept_committed_history(&mut self, history: History) { self.history = history; }
     pub fn writer(&self) -> Arc<ConversationWriter> { self.store.clone() }
 
-    fn publish(&self, events: &Sender<Event>) -> Result<()> {
-        self.store.save(&self.history).context("Could not save conversation")?;
+    fn publish(&self, events: &Sender<Event>, defer_commit: bool) -> Result<()> {
+        if !defer_commit {
+            self.store.save(&self.history).context("Could not save conversation")?;
+        }
         events.try_send(Event::Snapshot(self.history.clone())).context("Conversation window closed")
     }
 
@@ -316,16 +320,17 @@ impl Session {
         let python_memory = self.python_memory.take();
         options.validate()?;
         Attachment::validate_set(&attachments)?;
-        let text_only = self.input == SessionInput::TextOnly;
-        ensure!(!text_only || attachments.is_empty(), "This conversation accepts only text");
+        let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
+        let text_only = input == SessionInput::TextOnly;
+        ensure!(!text_only || controls.restricted || attachments.is_empty(), "This conversation accepts only text");
         let prompt = prompt.trim().to_owned();
         ensure!(!prompt.is_empty() || !attachments.is_empty(), "Enter a message or attach a file");
         let mut latest=settings::ProfileSettings::load(&self.profile_root)?;
-        if self.input == SessionInput::Channel && let Some(mode) = &controls.channel_policy.approval_mode {
+        if input == SessionInput::Channel && let Some(mode) = &controls.channel_policy.approval_mode {
             ensure!(matches!(mode.as_str(), "manual" | "smart" | "off"), "Invalid channel approval policy");
             latest.approval_mode.clone_from(mode);
         }
-        let notes = latest.memory_config(self.scheduled || self.input != SessionInput::Native, self.native_enrolled);
+        let notes = latest.memory_config(self.scheduled || input != SessionInput::Native, self.native_enrolled);
         if self.notes_config != notes {
             self.memory = Self::open_notes(&self.profile_root, notes.clone())?;
             self.notes_config = notes;
@@ -342,7 +347,7 @@ impl Session {
         let model = config.model.clone();
         let index = self.history.turns.len();
         // Expanding references can fetch several slow links: Stop must not wait for them.
-        let context = if self.input != SessionInput::Native { Some(String::new()) } else {
+        let context = if input != SessionInput::Native { Some(String::new()) } else {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -351,10 +356,10 @@ impl Session {
         };
         let stopped = context.is_none();
         self.history.turns.push(Turn { context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
-        self.publish(&events)?;
+        self.publish(&events, controls.restricted)?;
         if stopped {
             self.history.turns[index].status = Status::Interrupted;
-            if save_terminal { self.publish(&events)?; }
+            if save_terminal { self.publish(&events, controls.restricted)?; }
             return Ok(());
         }
         let status = tokio::select! {
@@ -407,7 +412,7 @@ impl Session {
             },
         };
         self.history.turns[index].status = status;
-        if save_terminal { self.publish(&events)?; }
+        if save_terminal { self.publish(&events, controls.restricted)?; }
         Ok(())
     }
 
@@ -419,9 +424,10 @@ impl Session {
     ) -> Result<()> {
         self.reasoning_summaries.clear();
         let mut continuation_route = provider.continuation_route();
-        let text_only = self.input == SessionInput::TextOnly;
-        let channel_policy = (self.input == SessionInput::Channel).then_some(&controls.channel_policy);
-        let allow_tools = self.input == SessionInput::Native || (channel_policy.is_some() && controls.channel_tools);
+        let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
+        let text_only = input == SessionInput::TextOnly;
+        let channel_policy = (input == SessionInput::Channel).then_some(&controls.channel_policy);
+        let allow_tools = input == SessionInput::Native || (channel_policy.is_some() && controls.channel_tools);
         let channel_attachments = channel_policy.and_then(|policy| policy.attachments.as_ref());
         let attachment_tool = allow_tools && channel_attachments.is_some()
             && self.settings.tool_enabled(channel_attachments::TOOL);
@@ -442,7 +448,8 @@ impl Session {
         }).clone());
         let turn = &self.history.turns[index];
         let selected = self.settings.memory_provider.clone().resolve(self.native_enrolled);
-        let memory_eligible = self.input == SessionInput::Native && !self.scheduled && !self.child && turn.attachments.is_empty()
+        let scoped_memory = controls.restricted && self.native_query.is_some();
+        let memory_eligible = (input == SessionInput::Native || scoped_memory) && !self.scheduled && !self.child && turn.attachments.is_empty()
             && turn.context.is_empty() && !memory_capture::contains_inline_data(&turn.prompt)
             && references::parse(&turn.prompt).is_empty()
             && !provider.config().contains_credential(&turn.prompt);
@@ -451,7 +458,7 @@ impl Session {
         });
         let retention = self.memory_retention.take().filter(|_| native.is_some());
         let ego = self.native_ego.take().filter(|_| {
-            self.input == SessionInput::Native && !self.scheduled && !self.child && self.settings.memory_ego_enabled
+            input == SessionInput::Native && !self.scheduled && !self.child && self.settings.memory_ego_enabled
                 && selected == settings::MemoryProvider::Reliquary
         });
         let ego_query = ego.as_ref().map(|_| turn.prompt.clone()).unwrap_or_default();
@@ -535,7 +542,7 @@ impl Session {
             let size = context::conversation_size(&self.history, &specs);
             let budget = context::budget(&provider, size).await;
             if size > budget && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
-                self.publish(events)?;
+                self.publish(events, controls.restricted)?;
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
             let mut prompt = if text_only {
@@ -546,7 +553,7 @@ impl Session {
             if let Some(style)=settings::PERSONALITIES.get(&self.settings.personality){prompt.push_str("\n\n");prompt.push_str(style);}
             // The existing host persona occupies this slot when Ego has no approved Identity.
             let persona_start = prompt.len();
-            if let Ok(soul)=std::fs::read_to_string(self.profile_root.join("SOUL.md")) && !soul.trim().is_empty() {prompt.push_str("\n\n");prompt.push_str(soul.trim());}
+            if !controls.restricted && let Ok(soul)=std::fs::read_to_string(self.profile_root.join("SOUL.md")) && !soul.trim().is_empty() {prompt.push_str("\n\n");prompt.push_str(soul.trim());}
             let persona_slot = native_ego::PersonaSlot(persona_start..prompt.len());
             if let Some(prompt_override) = channel_policy.and_then(|policy| policy.prompt.as_deref()) {
                 prompt.push_str("\n\n");
@@ -602,7 +609,7 @@ impl Session {
             let current_entries = self.history.turns[index].entries.len();
             let disclosures = std::mem::take(&mut attachment_reads);
             self.history.turns[index].entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
-            self.publish(events)?;
+            self.publish(events, controls.restricted)?;
             let mut saved = Instant::now();
             let host_prompt = if ego.is_some() {
                 messages[0]["content"].as_str().context("Missing system prompt")?.to_owned()
@@ -650,6 +657,15 @@ impl Session {
                     }
                     native_memory::attach_context(query, &mut request, &mut attempt_tools, &provider, &self.settings).await
                 } else { None };
+                if round == 0 && !retried && scoped_memory
+                    && let Some(query) = &native
+                    && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|profile|
+                        profile.memory_tool
+                        && profile.memory_provider.resolve(self.native_enrolled) == settings::MemoryProvider::Reliquary)
+                {
+                    native_memory::attach_initial_recall(query, &mut request, &self.history.turns[index].prompt,
+                        provider.config(), self.settings.tool_output_bytes).await;
+                }
                 memory::add_tool_guidance(&mut attempt_tools, memory_spec.as_ref());
                 let request_size = context::estimate(&request, &attempt_tools);
                 let mut streamed = false;
@@ -659,7 +675,7 @@ impl Session {
                         text.push_str(delta);
                     }
                     events.try_send(Event::Text(delta.to_owned())).context("Conversation window closed")?;
-                    if saved.elapsed() >= Duration::from_secs(1) {
+                    if !controls.restricted && saved.elapsed() >= Duration::from_secs(1) {
                         self.store.save(&self.history)?;
                         saved = Instant::now();
                     }
@@ -733,7 +749,7 @@ impl Session {
                         let model = &provider.config().model;
                         self.history.turns[index].model.clone_from(model);
                         let _ = events.try_send(Event::Warning(format!("Using fallback model {model} for this turn.")));
-                        self.publish(events)?;
+                        self.publish(events, controls.restricted)?;
                         retried = false;
                         let budget = context::budget(&provider, request_size).await;
                         context::shorten_tool_results(&mut messages, &advertised, budget);
@@ -772,19 +788,21 @@ impl Session {
                 for server in &mut mcp { server.close().await; }
                 return Ok(());
             }
-            ensure!(!text_only, "This conversation cannot execute tool calls");
+            ensure!(!text_only || scoped_memory, "This conversation cannot execute tool calls");
             if let Some(Entry::Assistant { calls: dest, .. }) = self.history.turns[index].entries.last_mut() {
                 dest.clone_from(&calls);
             }
-            self.publish(events)?;
+            self.publish(events, controls.restricted)?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let mut memory_called = false;
             for call in calls {
                 let mut media_result = None;
                 let (approved, result) = if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
-                } else if !allow_tools {
-                    (false, json!({"error":"Tools are disabled for this channel"}).to_string())
+                } else if !allow_tools && !(scoped_memory
+                    && native_memory::MemoryTool::from_name(&call.name).is_some_and(|tool| native_tools.contains(&tool)))
+                {
+                    (false, json!({"error":"This tool is unavailable for the conversation"}).to_string())
                 } else if call.name == channel_attachments::TOOL && channel_policy.is_some() {
                     if let Some(attachments) = channel_attachments.filter(|_| attachment_tool) {
                         match attachments.parse(&call) {
@@ -839,7 +857,7 @@ impl Session {
                         && settings::ProfileSettings::load(&self.profile_root)?.memory_tool
                     {
                         memory_called = true;
-                        let reply = native_memory::invoke(query.clone(), &call, provider.config(), events, &self.settings).await?;
+                        let reply = native_memory::invoke(query.clone(), &call, provider.config(), events, &self.settings, !scoped_memory).await?;
                         if let Some(content) = reply.model_content {
                             memory_results.push((self.history.turns[index].entries.len(), content));
                         }
@@ -890,7 +908,7 @@ impl Session {
                 } else { result };
                 let result=if call.name=="read_file" {result}else{self.settings.bound_tool_result(result)};
                 self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
-                self.publish(events)?;
+                self.publish(events, controls.restricted)?;
             }
         }
         bail!("Tool round limit reached")
@@ -910,7 +928,7 @@ impl Session {
             self.history.turns[index].entries.push(Entry::User { text: text.clone() });
             events.try_send(Event::Correction { text }).context("Conversation window closed")?;
         }
-        self.publish(events)?;
+        self.publish(events, controls.restricted)?;
         Ok(true)
     }
 }

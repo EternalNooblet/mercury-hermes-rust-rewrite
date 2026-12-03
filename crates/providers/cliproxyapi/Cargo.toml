@@ -4,26 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
-[features]
-gateway = ["dep:hermes-gateway"]
-desktop = ["dep:hermes-desktop"]
-embedded-herdr = ["desktop", "hermes-desktop/embedded-herdr"]
-
-[[bin]]
-name = "hermes-cliproxyapi-gateway"
-path = "src/bin/gateway.rs"
-required-features = ["gateway"]
-
-[[bin]]
-name = "hermes-cliproxyapi-desktop"
-path = "src/bin/desktop.rs"
-required-features = ["desktop"]
-
 [dependencies]
 anyhow.workspace = true
 hermes-engine = { path = "../../engine" }
-hermes-gateway = { path = "../../gateway", optional = true }
-hermes-desktop = { path = "../../desktop", optional = true }
 tokio.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fs2 = "0.4"
@@ -41,9 +24,9 @@ axum = { version = "0.8", features = ["multipart", "ws"] }
 async-channel.workspace = true
 hermes-gateway = { path = "../../gateway" }
 hermes-gateway-core = { path = "../../gateway/core", features = ["test-support", "voice-codec"] }
-hermes-discord-plugin = { path = "../discord", features = ["test-support"] }
-hermes-slack-plugin = { path = "../slack" }
+hermes-discord-plugin = { path = "../../plugins/discord", features = ["test-support"] }
+hermes-slack-plugin = { path = "../../plugins/slack" }
 hermes-telegram = { path = "../../telegram" }
-hermes-telegram-plugin = { path = "../telegram" }
-hermes-whatsapp-plugin = { path = "../whatsapp", features = ["test-support"] }
+hermes-telegram-plugin = { path = "../../plugins/telegram" }
+hermes-whatsapp-plugin = { path = "../../plugins/whatsapp", features = ["test-support"] }
 url = "2"

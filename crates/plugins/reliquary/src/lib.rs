@@ -13,6 +13,27 @@ pub use switchboard::{
     ModelSlot, save_switchboard_config, switchboard_config,
 };
 
+pub use memory::copied_turn_payload;
+pub use query::ContextHistory;
+pub use reliquary_memory::{
+    GovernedClient, GovernedClientSession, GovernedContextId, GovernedContextOperation,
+    GovernedRelOperation, GovernedRelTarget, GovernedSourceIdentity, HermesCopiedMessage,
+    HermesCopiedRole, HostHandoffKey, MemoryContextDeliveryOutcome, MemoryContextFollowUp,
+    MemoryContextProjection, MemoryDeliveryOperation, OwnerId, ProductErrorKind,
+};
+
+#[cfg(feature = "test-support")]
+pub use reliquary_memory::{
+    ConfiguredRuntime, EmbeddingEndpoint, EmbeddingEndpointError,
+    EmbeddingNormalization as CoreEmbeddingNormalization, Gateway as MemoryFixtureGateway,
+    GeneralEndpoint, GeneralEndpointError, GovernedDaemon, GovernedService, HostCredentialBinding,
+    HostedEmbeddingInputSemantics, HostedInferenceIdentity, OwnerGrant, Phylactery, Rel,
+    SwitchboardEmbeddingMode, TrustedHostAdmission,
+};
+
+#[cfg(feature = "test-support")]
+pub use storage::enrolled_fixture_rel;
+
 use anyhow::Result;
 use hermes_library::{
     Library,
@@ -31,6 +52,14 @@ impl MemoryPlugin for Reliquary {
     ) -> Result<Option<Arc<dyn MemoryStore>>> {
         Ok(storage::open(library, profile_name, enroll)?
             .map(|memory| Arc::new(memory) as Arc<dyn MemoryStore>))
+    }
+
+    fn registered_capture_owner(
+        &self,
+        home: &std::path::Path,
+        project: Option<&str>,
+    ) -> Result<Option<[u8; 16]>> {
+        storage::registered_capture_owner(home, project)
     }
 
     fn sync_inactive_projects(&self, library: &Library, profile_name: &str) -> Result<()> {

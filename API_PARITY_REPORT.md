@@ -1,10 +1,12 @@
 # Hermes gateway and storage parity report
 
-The current headless contract below describes Mercury `b70a475aa2b88c1c4a620fed9300f4203e0deab0`. The historical method counts compare Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` with stock Hermes Agent v0.23.3 at `caafe5389ae585ef77387a962aee05b1bcf17029`. The Windows observations describe a separate proof build. [Historical method inventory](FEATURE_PARITY.md#gateway-contract-inventory) · [Pinned stock OpenRPC registry](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json)
+The method inventory compares Mercury's scoped roster and Teams with the pinned stock Hermes Agent v0.23.5 contract. The historical storage and profile comparison below uses Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and upstream `caafe5389ae585ef77387a962aee05b1bcf17029`. [Full method inventory](FEATURE_PARITY.md#gateway-contract-inventory) · [Pinned stock OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json)
 
 ## Current headless contract
 
-`rpc.discover` lists registered names. `runtime.describe` reports the profile, owner epoch and runtime capabilities. Calls enforce the method's transport, attachment and private owner requirements. Profile-level methods require the native protocol, and selected profile operations require the private local client. Native session controls and receipt lookup require attachment to the session on that socket. Reconnect replay can be requested before resume. Legacy submission returns `status: "streaming"` and accepts idle sessions. Unknown methods return `-32601`. [Gateway dispatch and attachment](crates/gateway/src/lib.rs) · [Profile method roles](crates/gateway/src/methods.rs) · [Owner fixture](crates/gateway/tests/owner.rs)
+The runtime behavior here describes Mercury `bbc9687ba529723997040aa1f94ac266d5e67b30`.
+
+`rpc.discover` lists registered names. `runtime.describe` reports the profile, owner epoch and runtime capabilities. Calls enforce the method's transport, attachment and private owner requirements. Profile-level methods require the native protocol, and selected profile operations require the private local client. Native session controls and receipt lookup require attachment to the session on that socket. Reconnect replay can be requested before resume. Legacy submission returns `status: "streaming"` and accepts idle sessions. An unknown method on an unscoped connection returns `-32601`. [Gateway dispatch and attachment](crates/gateway/src/lib.rs) · [Profile method roles](crates/gateway/src/methods.rs) · [Owner fixture](crates/gateway/tests/owner.rs)
 
 A native caller can submit with `queued: true` and a stable `submission_id` or `input_id`. The limit is 51 nonterminal receipts per session, including active work and each member of a group round. A submission without `queued: true` receives `session_busy` while work is pending. The owner persists the admission and any initial claim before spawning its worker. `prompt.receipt` retrieves the saved admission and can include its result. [Admission and recovery](crates/gateway/src/authority.rs) · [Receipt lookup](crates/gateway/src/lib.rs) · [Reconnect and retry fixture](crates/gateway/tests/websocket.rs)
 
@@ -20,17 +22,23 @@ Mercury stores its own catalog, turns, receipts and routines in `mercury.db`. Th
 
 ## Advertised methods
 
-The following counts and method lists are the historical `1ac307f` comparison. For current registration at the headless baseline, consult gateway discovery and the method tables. [Gateway methods](crates/gateway/src/lib.rs) · [Profile methods](crates/gateway/src/methods.rs)
+Mercury declares **121** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
+
+| Stock list | Stock names | Advertised by Mercury | Absent |
+| --- | ---: | ---: | ---: |
+| `methods` | 265 | 65 | 200 |
+| `x-canonical-methods` | 54 | 20 | 34 |
+| Either list | 294 | 73 | 221 |
+
+`rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. Scoped team members cannot use the gateway provider settings methods. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
+
+## Historical dispatch comparison
+
+This comparison uses Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and the older Hermes Agent contract. [Historical OpenRPC registry](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json)
 
 The stock OpenRPC file has two method lists. `methods` has **263** names, served by standalone `hermes serve`. `x-canonical-methods` has **54**, the wire of native sessions. **25** names are in both, so the file declares **292** unique names.
 
 At `1ac307f` Mercury's `rpc.discover` combined **48** gateway entries and **36** profile-level entries. Of those **84** names, **67** appear in the stock file and **17** are Mercury's own. Counts measure declared dispatch coverage. A shared name still needs checks for request fields, replies, events, and the client roles that can call it. [Gateway table and discovery](crates/gateway/src/lib.rs) · [Profile-level table and role checks](crates/gateway/src/methods.rs)
-
-| Stock list | Stock names | Advertised by Mercury | Absent |
-| --- | ---: | ---: | ---: |
-| `methods` | 263 | 61 | 202 |
-| `x-canonical-methods` | 54 | 15 | 39 |
-| Either list | 292 | 67 | 225 |
 
 At `1ac307f` Mercury advertised the following native names. `approval.respond`, `profiles.list`, `prompt.cancel`, `prompt.receipt`, `prompt.resolve_unknown`, `prompt.submit`, `runtime.describe`, `session.create`, `session.events.since`, `session.info`, `session.interrupt`, `session.list`, `session.mutate`, `session.resume`, `shell.exec`.
 

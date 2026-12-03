@@ -108,6 +108,8 @@ Extend the engine in task-sized increments. Start with automatic project instruc
 
 Give projects multiple workspace folders, repository discovery, and managed worktrees. Bind the selected workspace and its instructions to the session so a client switch or reconnect preserves the agent's execution context.
 
+Plan cross-project session transfers as future work. Define which permissions authorize the transfer, when the destination gains access to the existing transcript, and how the move affects past Reliquary history and capture of later turns.
+
 Add model-facing web and media tools and browser or computer-use capabilities through the same policy boundaries. Expand provider coverage, account routing, failover, credential rotation, and auxiliary inference incrementally. A fallback must preserve the user's routing and credential policy for the request.
 
 Extend clarification, steering and queued-input edits as native callers adopt them. Exercise controls against the intended session and applicable execution generation, including a reconnect during approval and an attempted stale control. [Hermes native session behavior](https://github.com/NousResearch/hermes-agent/blob/93dd2a4e/website/docs/developer-guide/gateway-local-sessions.md)

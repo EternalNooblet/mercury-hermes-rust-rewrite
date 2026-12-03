@@ -20,18 +20,33 @@ pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pu
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Saved { pub name: String, pub mode: Mode, pub url: String, pub ssh: Ssh }
+pub(super) struct Saved { pub name: String, pub mode: Mode, pub url: String, pub ssh: Ssh, pub tls_ca: String }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub saved: Vec<Saved> }
+pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub saved: Vec<Saved>, pub tls_ca: String }
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    Mode(Mode), Url(String), Token(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
-    Save, TestRemote, TestSsh, ConnectSsh, SshConnected(u64, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), RemoveSaved(usize), OpenLogs,
-    GatewaySignIn(String), GatewaySignedIn(String, Result<(), String>), GatewaySignOut, AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
+    Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
+    Save, TestRemote, TestSsh, ConnectSsh, SshConnected(u64, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
+    GatewaySignIn(String), GatewaySignedIn(String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String),
+    ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
+    ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
+    ProviderSave, ProviderSaved(u64, Result<serde_json::Value, String>),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProviderForm {
+    base_url: String,
+    model: String,
+    api_key: String,
+    has_key: bool,
+    source: String,
+    loading: bool,
+    saving: bool,
+    result: Option<Result<String, String>>,
 }
 
 #[derive(Default)]
@@ -40,37 +55,47 @@ pub(super) struct State {
     testing: bool, revision: u64, result: Option<Result<String, String>>, aliases: Vec<String>,
     /// The live SSH tunnel; chats run through it while it is up.
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
-    signing_in: bool, confirm_reset: bool,
+    signing_in: bool, confirm_reset: bool, handoff_uri: String,
+    pending_enrollment: Option<(String, String)>,
     cloud: Option<Result<hermes_engine::portal::CloudDiscovery, String>>, cloud_loading: bool, cloud_org: Option<String>,
+    provider: ProviderForm, provider_revision: u64,
 }
 
 fn path(root: &Path) -> PathBuf { root.join("connection.json") }
-fn token_path(root: &Path) -> PathBuf { root.join("connection-token") }
+fn token_path(root: &Path, base: &str) -> PathBuf {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let digest = ring::digest::digest(&ring::digest::SHA256, base.trim().trim_end_matches('/').as_bytes());
+    root.join("connection-tokens").join(URL_SAFE_NO_PAD.encode(digest.as_ref()))
+}
 
 /// The pasted session token; empty when there is none.
-pub(super) fn saved_token(root: &Path) -> Result<String, String> {
-    match std::fs::read_to_string(token_path(root)) {
+pub(super) fn saved_token(root: &Path, base: &str) -> Result<String, String> {
+    match std::fs::read_to_string(token_path(root, base)) {
         Ok(text) => secret::unseal(text.trim()).map_err(|e| format!("{e:#}")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error.to_string()),
     }
 }
-fn save_token(root: &Path, token: &str) -> Result<(), String> {
-    let path = token_path(root);
+fn save_token(root: &Path, base: &str, token: &str) -> Result<(), String> {
+    let path = token_path(root, base);
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     secret::prepare(root);
     let _lock = credential_files::lock(&path)?;
     let sealed = secret::seal(root, token).map_err(|e| format!("{e:#}"))?;
     credential_files::replace(&path, sealed.as_bytes())
 }
+#[cfg(test)]
+pub(super) fn save_test_token(root: &Path, base: &str, token: &str) -> Result<(), String> { save_token(root, base, token) }
 
-fn delete_token(root: &Path) -> Result<(), String> {
-    let path = token_path(root);
+fn delete_token(root: &Path, base: &str) -> Result<(), String> {
+    let path = token_path(root, base);
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let _lock = credential_files::lock(&path)?;
     credential_files::remove(&path)
 }
 
 fn migrate_token(root: &Path) -> Result<(), String> {
-    let path = token_path(root);
+    let path = root.join("connection-token");
     if std::fs::read_to_string(&path).is_ok_and(|token| !token.trim().is_empty() && !secret::is_sealed(token.trim())) {
         secret::prepare(root);
     }
@@ -94,14 +119,31 @@ impl State {
     pub fn load(root: &Path) -> Self {
         // Protect a token saved by a version that stored it as text.
         let _ = migrate_token(root);
-        let config = std::fs::read(path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { config, has_token: token_path(root).is_file(), aliases: ssh_aliases(), ..Default::default() }
+        let config: Config = std::fs::read(path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // Bind the legacy single token only to the endpoint selected by that version.
+        let legacy = root.join("connection-token");
+        if !config.url.trim().is_empty() && legacy.is_file() {
+            if let Ok(_lock) = credential_files::lock(&legacy) {
+                let destination = token_path(root, &config.url);
+                if !destination.exists() && let Ok(bytes) = std::fs::read(&legacy) {
+                    let _ = std::fs::create_dir_all(destination.parent().unwrap());
+                    if credential_files::replace(&destination, &bytes).is_ok() { let _ = credential_files::remove(&legacy); }
+                }
+                if legacy.exists() && destination.exists() { let _ = credential_files::remove(&legacy); }
+                // Never reinterpret an unmigrated token as belonging to a later selection.
+                if legacy.exists() { let _ = std::fs::rename(&legacy, root.join("connection-token.unmigrated")); }
+            }
+        } else if legacy.is_file() && let Ok(_lock) = credential_files::lock(&legacy) {
+            let _ = std::fs::rename(&legacy, root.join("connection-token.unmigrated"));
+        }
+        let has_token = token_path(root, &config.url).is_file();
+        Self { config, has_token, aliases: ssh_aliases(), handoff_uri: std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?")).unwrap_or_default(), ..Default::default() }
     }
     fn save(&mut self, root: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.config).map_err(|e| e.to_string())?;
         std::fs::write(path(root), bytes).map_err(|e| e.to_string())?;
         if !self.token.trim().is_empty() {
-            save_token(root, self.token.trim())?;
+            save_token(root, &self.config.url, self.token.trim())?;
             self.token.clear(); self.has_token = true;
         }
         self.dirty = false;
@@ -121,13 +163,36 @@ fn ssh_aliases() -> Vec<String> {
     out.sort(); out.dedup(); out
 }
 
+fn parse_handoff(uri: &str, selected: &str) -> Result<(String, String), String> {
+    let url = reqwest::Url::parse(uri).map_err(|_| "Invalid Mercury sign-in link.")?;
+    if url.scheme() != "mercury" || url.host_str() != Some("gateway-sign-in") || !url.path().is_empty() || url.fragment().is_some() { return Err("Invalid Mercury sign-in link.".into()); }
+    let pairs: Vec<_> = url.query_pairs().collect();
+    if pairs.len() != 2 { return Err("Invalid Mercury sign-in link.".into()); }
+    let gateway = pairs.iter().find(|(k, _)| k == "gateway").map(|(_, v)| v.to_string()).ok_or("Missing gateway.")?;
+    let request = pairs.iter().find(|(k, _)| k == "request").map(|(_, v)| v.to_string()).ok_or("Missing request.")?;
+    if gateway.trim_end_matches('/') != selected.trim().trim_end_matches('/') { return Err("This link is for a different gateway. Select that gateway first.".into()); }
+    if request.len() < 8 || !request.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return Err("Invalid request identifier.".into()); }
+    Ok((gateway, request))
+}
+
 /// GET {url}/api/status with the saved session token (fetchConnectionStatus).
-async fn test_remote(url: String, token: String) -> Result<String, String> {
+async fn test_remote(url: String, token: String, tls_ca: String) -> Result<String, String> {
     let base = url.trim().trim_end_matches('/').to_owned();
     if base.is_empty() { return Err("Enter a remote URL first.".into()); }
     let parsed = reqwest::Url::parse(&base).map_err(|_| "That URL is not valid.".to_owned())?;
-    if !matches!(parsed.scheme(), "http" | "https") { return Err("Use an http:// or https:// URL.".into()); }
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build().map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") { return Err("Use an https:// URL.".into()); }
+    let loopback = parsed.host_str().is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
+    if parsed.scheme() == "http" && !loopback {
+        return Err("Use an https:// URL for a remote gateway.".into());
+    }
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8));
+    if !tls_ca.trim().is_empty() {
+        let pem = std::fs::read(tls_ca.trim()).map_err(|e| format!("Could not read the CA certificate: {e}"))?;
+        for cert in reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| "Could not parse the CA certificate".to_owned())? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(format!("{base}/api/status"));
     if !token.trim().is_empty() { request = request.bearer_auth(token.trim()); }
     let response = request.send().await.map_err(|e| if e.is_timeout() { "The gateway did not answer within 8 seconds.".to_owned() } else { "Could not reach that gateway.".to_owned() })?;
@@ -139,6 +204,15 @@ async fn test_remote(url: String, token: String) -> Result<String, String> {
     let body: serde_json::Value = response.json().await.unwrap_or_default();
     let version = body["version"].as_str().or_else(|| body["hermes_version"].as_str()).unwrap_or_default();
     Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · Hermes {version}") }))
+}
+
+fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &str) {
+    form.base_url = value["base_url"].as_str().unwrap_or_default().to_owned();
+    form.model = value["model"].as_str().unwrap_or_default().to_owned();
+    form.has_key = value["has_key"].as_bool().unwrap_or(false);
+    form.source = value["source"].as_str().unwrap_or_default().to_owned();
+    form.api_key.clear();
+    form.result = Some(Ok(note.to_owned()));
 }
 
 /// The remote probe. The Hermes path is quoted as the tunnel launch quotes it, so the probe tests
@@ -179,11 +253,40 @@ fn test_ssh(ssh: Ssh) -> Result<String, String> {
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|l| l.root().to_owned()) else { return Task::none() };
+    if let Action::ConnectSaved(index) = action {
+        let Some(saved) = app.connections.config.saved.get(index).cloned() else { return Task::none() };
+        if saved.mode != Mode::Remote { app.connections.result = Some(Err("Connect this gateway from its connection settings.".into())); return Task::none(); }
+        let route = match super::remote::Route::remote(&root, &saved.url, &saved.tls_ca) {
+            Ok(route) => route,
+            Err(error) => { app.connections.result = Some(Err(error)); return Task::none(); }
+        };
+        let binding = route.view_key().unwrap_or_default();
+        let conn = app.pooled_gateway(root, route);
+        let name = saved.name;
+        return Task::perform(async move { conn.request("session.list", serde_json::json!({"scope":"stored","limit":1})).await.map(|_| ()) }, move |result| Message::Connection(Action::ConnectedSaved(name.clone(), binding.clone(), result)));
+    }
+    if let Action::DisconnectSaved(index) = action {
+        if let Some(saved) = app.connections.config.saved.get(index).cloned() {
+            let routes: Vec<_> = app.gateway_pool.keys().filter(|route| matches!(route, super::remote::Route::Remote { origin, .. } if origin == saved.url.trim().trim_end_matches('/'))).cloned().collect();
+            for route in routes { if let Err(error) = app.disconnect_gateway(&route) { app.connections.result = Some(Err(error)); return Task::none(); } }
+            app.connections.result = Some(Ok(format!("Disconnected “{}”.", saved.name)));
+        }
+        return Task::none();
+    }
+    if let Action::ConnectedSaved(_, binding, Err(error)) = &action && gateway_oauth::expired(error) {
+        if let Some(route) = app.gateway_pool.keys().find(|route| route.view_key().as_ref() == Some(binding)).cloned() {
+            return app.gateway_policy(route, true);
+        }
+    }
+    let provider_connection = matches!(&action, Action::ProviderLoad | Action::ProviderSave)
+        .then(|| app.chat_connection());
     let state = &mut app.connections;
     let mut changed = true;
+    let mut refresh_chat = false;
+    let mut tls_origin: Option<String> = None;
     match action {
         Action::Mode(mode) => {
-            state.config.mode = mode; state.result = None;
+            state.config.mode = mode; state.result = None; state.provider = ProviderForm::default();
             if mode == Mode::Cloud && app.portal_connected && state.cloud.is_none() && !state.cloud_loading { let org = state.cloud_org.clone(); return update(app, Action::CloudDiscover(org)); }
         }
         Action::CloudDiscover(org) => {
@@ -201,31 +304,51 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::CloudConnect(url) | Action::GatewaySignIn(url) => {
             // An agent's gateway is a remote gateway: point Remote at it and sign in
             // with its native OAuth flow (one browser approval, then it is silent).
-            state.config.mode = Mode::Remote; state.config.url = url.clone(); state.signing_in = true;
+            state.config.mode = Mode::Remote; state.config.url = url.clone(); state.signing_in = true; state.pending_enrollment=None;
             state.result = Some(Ok("Approve the sign-in in your browser…".into()));
             let (root, target) = (root.clone(), url.clone());
             return Task::perform(async move {
-                if !gateway_oauth::supports_native(&target).await? { return Err("NO_NATIVE".to_owned()); }
-                gateway_oauth::sign_in(root, target).await
+                let status = gateway_oauth::flows(&target).await?;
+                let flows = status["auth_flows"].as_array();
+                if flows.is_some_and(|f| f.iter().any(|v| v == "mercury_oauth")) { gateway_oauth::mercury_sign_in(root, target, None, false).await }
+                else if flows.is_some_and(|f| f.iter().any(|v| v == "native_pkce")) { gateway_oauth::sign_in(root, target).await }
+                else { Err("NO_NATIVE".to_owned()) }
             }, move |r| Message::Connection(Action::GatewaySignedIn(url.clone(), r)));
         }
         Action::GatewaySignedIn(url, result) => {
             state.signing_in = false; changed = false;
             state.result = Some(match result {
-                Ok(()) => delete_token(&root).and_then(|()| {
-                    state.token.clear();
-                    state.has_token = false;
-                    state.save(&root).map(|_| format!("Signed in. Chats now run on {url}."))
+                Ok(()) => delete_token(&root, &url).and_then(|()| {
+                    if state.config.url.trim().trim_end_matches('/') == url.trim().trim_end_matches('/') {
+                        state.token.clear(); state.has_token = false;
+                        state.save(&root)?;
+                    }
+                    Ok(format!("Signed in to {url}."))
                 }),
+                Err(e) if e.starts_with("TEAM_REQUEST:") => {
+                    state.pending_enrollment=Some((url.clone(), e["TEAM_REQUEST:".len()..].to_owned()));
+                    Err("This account needs approval. Copy the enrollment code for a gateway administrator, then sign in again after approval.".into())
+                }
                 Err(e) if e == "NO_NATIVE" => { state.dirty = true; let _ = super::open_url(&url);
                     Err("This gateway has no browser sign-in. Paste the session token from its dashboard, then Save.".into()) }
                 Err(e) => Err(e),
             });
         }
         Action::GatewaySignOut => {
-            changed = false;
-            state.result = Some(gateway_oauth::sign_out(&root, &state.config.url).map(|_| "Signed out of this gateway.".into()));
+            let url = state.config.url.clone();
+            return Task::perform({ let url = url.clone(); async move { gateway_oauth::sign_out(&root, &url).await } }, move |r| Message::Connection(Action::GatewaySignedOut(url.clone(), r)));
         }
+        Action::GatewaySignedOut(_, result) => { changed = false; state.result = Some(result.map(|_| "Signed out of this gateway.".into())); }
+        Action::CopyEnrollmentCode => {
+            if let Some((url, code))=&state.pending_enrollment && url.trim().trim_end_matches('/')==state.config.url.trim().trim_end_matches('/') { return iced::clipboard::write(code.clone()); }
+            return Task::none();
+        }
+        Action::HandoffUri(uri) => { state.handoff_uri = uri; changed = false; }
+        Action::HandoffApprove => {
+            let (base, request) = match parse_handoff(&state.handoff_uri, &state.config.url) { Ok(v) => v, Err(e) => { state.result = Some(Err(e)); return Task::none(); } };
+            return Task::perform(async move { gateway_oauth::approve_handoff(&root, &base, &request).await }, |r| Message::Connection(Action::HandoffApproved(r)));
+        }
+        Action::HandoffApproved(result) => { changed = false; state.result = Some(result.map(|_| "Browser sign-in approved.".into())); if state.result.as_ref().is_some_and(Result::is_ok) { state.handoff_uri.clear(); } }
         Action::AskResetGatewaySignIns(ask) => { state.confirm_reset = ask; changed = false; }
         Action::ResetUnreadableGatewaySignIns => {
             changed = false;
@@ -233,8 +356,9 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.result = Some(gateway_oauth::reset_unreadable(&root)
                 .map(|_| "Saved gateway sign-ins were reset. Sign in again with your browser.".into()));
         }
-        Action::Url(v) => state.config.url = v,
+        Action::Url(v) => { if state.config.url != v { state.token.clear(); } state.config.url = v; state.has_token = token_path(&root, &state.config.url).is_file(); },
         Action::Token(v) => state.token = v,
+        Action::TlsCa(v) => state.config.tls_ca = v,
         Action::Host(v) => state.config.ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
         Action::User(v) => state.config.ssh.user = v,
         Action::Port(v) => state.config.ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
@@ -246,19 +370,31 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             changed = false;
             let name = state.name.trim().to_owned();
             if name.is_empty() { state.result = Some(Err("Name this connection first.".into())); return Task::none(); }
-            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone() };
+            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone(), tls_ca: state.config.tls_ca.clone() };
             state.config.saved.retain(|s| s.name != name); state.config.saved.push(entry); state.name.clear();
             state.result = Some(state.save(&root).map(|_| format!("Saved “{name}”.")));
         }
         Action::UseSaved(i) => if let Some(saved) = state.config.saved.get(i).cloned() {
-            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh;
+            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh; state.config.tls_ca = saved.tls_ca;
+            state.provider = ProviderForm::default();
+            state.token.clear(); state.has_token = token_path(&root, &state.config.url).is_file();
             state.result = Some(state.save(&root).map(|_| format!("Using “{}”.", saved.name)));
             changed = false;
         },
+        Action::ConnectedSaved(name, _, result) => {
+            changed = false;
+            if let Err(error) = &result
+                && let Some(origin) = error.strip_prefix("TLS_CERT_REQUIRED:")
+            {
+                tls_origin = Some(origin.to_owned());
+            }
+            state.result = Some(result.map(|_| format!("Connected to “{name}”.")));
+        }
+        Action::ConnectSaved(_) | Action::DisconnectSaved(_) => unreachable!(),
         Action::RemoveSaved(i) => { if i < state.config.saved.len() { state.config.saved.remove(i); } changed = false; state.result = Some(state.save(&root).map(|_| "Removed.".into())); }
         Action::TestRemote => {
             let token = if state.token.trim().is_empty() {
-                match saved_token(&root) {
+                match saved_token(&root, &state.config.url) {
                     Ok(token) => token,
                     Err(error) => { state.result = Some(Err(error)); return Task::none(); }
                 }
@@ -267,7 +403,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             };
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
             let url = state.config.url.clone();
-            return Task::perform(test_remote(url, token), move |r| Message::Connection(Action::Tested(rev, r)));
+            let tls_ca = state.config.tls_ca.clone();
+            return Task::perform(test_remote(url, token, tls_ca), move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::TestSsh => {
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
@@ -298,6 +435,76 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.result = Some(Ok("Disconnected. Chats run on this computer again.".into()));
         }
         Action::Tested(rev, result) => { changed = false; if rev == state.revision { state.testing = false; state.result = Some(result); } }
+        Action::ProviderLoad => {
+            let conn = match provider_connection {
+                Some(Ok(conn)) => conn,
+                Some(Err(error)) => { state.provider.result = Some(Err(error)); return Task::none(); }
+                None => { state.provider.result = Some(Err("Open a gateway connection first.".into())); return Task::none(); }
+            };
+            state.provider_revision = state.provider_revision.wrapping_add(1);
+            let revision = state.provider_revision;
+            state.provider.loading = true;
+            state.provider.result = None;
+            return Task::perform(async move { conn.request("provider.get", serde_json::json!({})).await },
+                move |result| Message::Connection(Action::ProviderLoaded(revision, result)));
+        }
+        Action::ProviderLoaded(revision, result) if revision == state.provider_revision => {
+            changed = false;
+            state.provider.loading = false;
+            match result {
+                Ok(value) => provider_status(&mut state.provider, &value, "Loaded the gateway provider."),
+                Err(error) => {
+                    if let Some((_, origin)) = error.split_once("TLS_CERT_REQUIRED:") {
+                        tls_origin = Some(origin.trim().to_owned());
+                    }
+                    state.provider.result = Some(Err(error));
+                }
+            }
+        }
+        Action::ProviderLoaded(..) => {}
+        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.result = None; }
+        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.result = None; }
+        Action::ProviderApiKey(value) => { changed = false; state.provider.api_key = value; }
+        Action::ProviderSave => {
+            let conn = match provider_connection {
+                Some(Ok(conn)) => conn,
+                Some(Err(error)) => { state.provider.result = Some(Err(error)); return Task::none(); }
+                None => { state.provider.result = Some(Err("Open a gateway connection first.".into())); return Task::none(); }
+            };
+            let base_url = state.provider.base_url.trim().to_owned();
+            let model = state.provider.model.trim().to_owned();
+            if base_url.is_empty() || model.is_empty() {
+                state.provider.result = Some(Err("Enter a provider URL and model first.".into()));
+                return Task::none();
+            }
+            let mut body = serde_json::json!({"base_url": base_url, "model": model});
+            if !state.provider.api_key.trim().is_empty() {
+                body["api_key"] = serde_json::json!(state.provider.api_key.trim());
+            }
+            state.provider_revision = state.provider_revision.wrapping_add(1);
+            let revision = state.provider_revision;
+            state.provider.saving = true;
+            state.provider.result = None;
+            return Task::perform(async move { conn.request("provider.set", body).await },
+                move |result| Message::Connection(Action::ProviderSaved(revision, result)));
+        }
+        Action::ProviderSaved(revision, result) if revision == state.provider_revision => {
+            changed = false;
+            state.provider.saving = false;
+            match result {
+                Ok(value) => {
+                    provider_status(&mut state.provider, &value, "Provider saved. The next turn uses it.");
+                    refresh_chat = true;
+                }
+                Err(error) => {
+                    if let Some((_, origin)) = error.split_once("TLS_CERT_REQUIRED:") {
+                        tls_origin = Some(origin.trim().to_owned());
+                    }
+                    state.provider.result = Some(Err(error));
+                }
+            }
+        }
+        Action::ProviderSaved(..) => {}
         Action::OpenLogs => {
             changed = false;
             let opener = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
@@ -305,6 +512,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
     }
     if changed { state.dirty = true; }
+    if let Some(origin) = tls_origin {
+        if let Some(prompt) = crate::tls_prompt::load(&root, &origin) {
+            app.tls_prompt = Some(prompt);
+            state.provider.result = None;
+        }
+    }
+    if refresh_chat { return app.refresh_gateway_chat(); }
     Task::none()
 }
 
@@ -313,6 +527,47 @@ fn segment<'a>(label: &'static str, active: bool, message: Message, p: ui::Palet
         .style(move |_, status| button::Style {
             background: Some(if active { Color { a: 0.10, ..p.foreground } } else if status == button::Status::Hovered { Color { a: 0.04, ..p.foreground } } else { Color::TRANSPARENT }.into()),
             text_color: if active { p.foreground } else { p.muted }, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }).into()
+}
+
+fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
+    let p = ui::palette(dark);
+    let form = &state.provider;
+    let key_hint = if form.has_key { "saved · paste to replace" } else { "Paste API key" };
+    let field = |placeholder: &'static str, value: &str, action: fn(String) -> Action| -> Element<'_, Message> {
+        text_input(placeholder, value).size(13).padding([7, 10]).width(280)
+            .style(settings::field_style(dark)).on_input(move |v| Message::Connection(action(v))).into()
+    };
+    let rows = vec![
+        settings::card_row("Provider base URL", "The endpoint the remote gateway uses for model calls. HTTPS, or HTTP on loopback.",
+            field("https://api.example.com/v1", &form.base_url, Action::ProviderBaseUrl), dark),
+        settings::card_row("Model", "The default model for new and idle remote sessions.",
+            field("model-id", &form.model, Action::ProviderModel), dark),
+        settings::card_row("API key", "Stored on the remote gateway and never returned. Leave blank to keep the saved key.",
+            text_input(key_hint, &form.api_key).secure(true).size(13).padding([7, 10]).width(280)
+                .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::ProviderApiKey(v))).into(), dark),
+    ];
+    let busy = form.loading || form.saving;
+    let controls = row![
+        button(text(if form.loading { "Loading…" } else { "Load" }).size(12)).padding([5, 10]).style(ui::quiet_button)
+            .on_press_maybe((!busy).then_some(Message::Connection(Action::ProviderLoad))),
+        button(text(if form.saving { "Saving…" } else { "Save provider" }).size(12)).padding([5, 12])
+            .on_press_maybe((!busy).then_some(Message::Connection(Action::ProviderSave))),
+    ].spacing(8).align_y(Alignment::Center);
+    let mut card = column![
+        settings::section_title("Remote provider", dark),
+        settings::card(rows, dark),
+        controls,
+    ].spacing(8);
+    if let Some(result) = &form.result {
+        card = card.push(text(match result { Ok(message) | Err(message) => message.as_str() }).size(12)
+            .color(if result.is_ok() { p.accent } else { Color::from_rgb8(232, 98, 98) }));
+    } else if !form.source.is_empty() {
+        let source = if form.source == "profile" { "saved profile" } else { &form.source };
+        card = card.push(text(format!("Loaded from {source}. The key is not shown.")).size(12).color(p.muted));
+    } else {
+        card = card.push(text("Load the current provider or enter one and save it.").size(12).color(p.muted));
+    }
+    card.into()
 }
 
 pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
@@ -332,6 +587,9 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         Mode::Ssh => "Reach a Hermes install on another machine over SSH.",
     };
     let mut body = column![settings::section_title("Connection mode", dark), modes, text(description).size(13).color(p.muted)].spacing(10);
+    if mode != Mode::Remote && !state.handoff_uri.is_empty() {
+        body = body.push(text("Browser sign-in is waiting. Select the matching Remote gateway to review it.").size(12).color(p.muted));
+    }
     match mode {
         Mode::Local => { body = body.push(Space::new().height(8)).push(super::local_gateway::view(app)); }
         Mode::Remote => {
@@ -342,6 +600,8 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
+                settings::card_row("CA certificate", "Optional PEM file for a gateway signed by a private certificate authority.",
+                    input("Path to CA certificate", &state.config.tls_ca, Action::TlsCa).into(), dark),
             ], dark));
             let url = state.config.url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();
@@ -352,6 +612,20 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 .on_press_maybe((!state.signing_in && !url.is_empty() && status != Status::ResetAvailable)
                     .then(|| Message::Connection(Action::GatewaySignIn(url.clone())))));
             body = body.push(Space::new().height(6)).push(oauth);
+            if state.pending_enrollment.as_ref().is_some_and(|(base, _)| base.trim().trim_end_matches('/')==url.trim().trim_end_matches('/')) {
+                body=body.push(button(text("Copy enrollment code").size(12)).padding([5,10]).style(ui::quiet_button).on_press(Message::Connection(Action::CopyEnrollmentCode)));
+            }
+            body = body.push(text_input("Paste Mercury browser sign-in link", &state.handoff_uri).size(12).padding([7, 10]).on_input(|v| Message::Connection(Action::HandoffUri(v))));
+            if !state.handoff_uri.is_empty() {
+                match parse_handoff(&state.handoff_uri, &url) {
+                    Ok((_, request)) => {
+                        body = body.push(text(format!("Compare this code with the browser: {}", &request[..8])).size(12).color(p.muted));
+                        body = body.push(button(text("Codes match — approve browser sign-in").size(12)).padding([5, 12]).on_press(Message::Connection(Action::HandoffApprove)));
+                    }
+                    Err(error) => body = body.push(text(error).size(12).color(p.muted)),
+                }
+            }
+
             if status == Status::ResetAvailable {
                 let ask = |label, action| button(text(label).size(12)).padding([5, 10]).style(ui::quiet_button)
                     .on_press_maybe((!state.signing_in).then_some(Message::Connection(action)));
@@ -364,6 +638,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 };
                 body = body.push(settings::card(vec![settings::card_row("Saved browser sign-ins are unreadable", about, controls.into(), dark)], dark));
             }
+            body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
         Mode::Cloud => {
             let signed_in = app.portal_connected;
@@ -374,6 +649,9 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 button(text(if signed_in { "Account" } else { "Sign in to Hermes Cloud" }).size(13)).padding([7, 12])
                     .on_press(Message::SettingsView(settings::View::Accounts)).into(), dark)], dark));
             if signed_in { body = body.push(Space::new().height(12)).push(cloud_agents(state, dark)); }
+            body = body.push(Space::new().height(12)).push(settings::card(vec![settings::card_row(
+                "Remote provider", "Provider changes require the deployment token. Browser sign-ins are read-only.",
+                text("Read-only").size(12).color(p.muted).into(), dark)], dark));
         }
         Mode::Ssh => {
             let mut hosts: Vec<String> = state.aliases.clone(); hosts.push("Custom (enter manually)…".into());
@@ -390,6 +668,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.config.ssh.key, Action::Key).into(), dark),
                 settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.config.ssh.hermes_path, Action::HermesPath).into(), dark),
             ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
+            body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
     }
     if let Some(result) = &state.result {
@@ -420,9 +699,11 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     }
     // Saved connections (connections-registry.tsx).
     let mut saved_rows: Vec<Element<'_, Message>> = state.config.saved.iter().enumerate().map(|(i, s)| {
-        let detail = match s.mode { Mode::Remote => s.url.clone(), Mode::Ssh => s.ssh.host.clone(), Mode::Cloud => "Hermes Cloud".into(), Mode::Local => "This computer".into() };
+        let connected = s.mode == Mode::Remote && app.gateway_pool.iter().any(|(route, conn)| matches!(route, super::remote::Route::Remote { origin, .. } if origin == s.url.trim().trim_end_matches('/')) && conn.is_open());
+        let detail = match s.mode { Mode::Remote => format!("{} · {}", s.url, if connected { "Connected" } else { "Disconnected" }), Mode::Ssh => s.ssh.host.clone(), Mode::Cloud => "Hermes Cloud".into(), Mode::Local => "This computer".into() };
         settings::card_row_owned(s.name.clone(), detail,
-            row![button(text("Use").size(12)).padding([5, 10]).on_press(Message::Connection(Action::UseSaved(i))),
+            row![button(text(if connected { "Disconnect" } else { "Connect" }).size(12)).padding([5, 10]).on_press_maybe((s.mode == Mode::Remote).then(|| Message::Connection(if connected { Action::DisconnectSaved(i) } else { Action::ConnectSaved(i) }))),
+                button(text("Use").size(12)).padding([5, 10]).on_press(Message::Connection(Action::UseSaved(i))),
                 button(text("Remove").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RemoveSaved(i)))].spacing(6).into(), dark)
     }).collect();
     saved_rows.push(container(row![
@@ -440,12 +721,34 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 mod tests {
     use super::*;
     #[test]
+    fn pasted_credentials_are_bound_to_their_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        save_token(dir.path(), "https://a.example", "first").unwrap();
+        save_token(dir.path(), "https://b.example", "second").unwrap();
+        assert_eq!(saved_token(dir.path(), "https://a.example/").unwrap(), "first");
+        assert_eq!(saved_token(dir.path(), "https://b.example").unwrap(), "second");
+        let first = super::super::remote::Route::remote(dir.path(), "https://a.example", "").unwrap().view_key().unwrap();
+        save_token(dir.path(), "https://a.example", "other-member").unwrap();
+        let second = super::super::remote::Route::remote(dir.path(), "https://a.example", "").unwrap().view_key().unwrap();
+        assert_ne!(first, second);
+        delete_token(dir.path(), "https://a.example").unwrap();
+        assert_eq!(saved_token(dir.path(), "https://b.example").unwrap(), "second");
+    }
+    #[test]
+    fn handoff_binds_selected_gateway_and_validates_request() {
+        let link = "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh123";
+        assert_eq!(parse_handoff(link, "https://example.com/").unwrap().1, "abcdefgh123");
+        assert!(parse_handoff(link, "https://other.example").is_err());
+        assert!(parse_handoff("mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abc", "https://example.com").is_err());
+        assert!(parse_handoff("mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh&request=other", "https://example.com").is_err());
+    }
+    #[test]
     fn config_round_trips_and_token_is_private() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::load(dir.path());
         assert_eq!(state.config.mode, Mode::Local);
         state.config.mode = Mode::Ssh; state.config.ssh.host = "box".into(); state.token = "secret".into();
-        state.save(dir.path()).unwrap();
+        state.config.url = "https://test.example".into(); state.save(dir.path()).unwrap();
         let reopened = State::load(dir.path());
         assert_eq!(reopened.config.mode, Mode::Ssh);
         assert_eq!(reopened.config.ssh.host, "box");
@@ -457,7 +760,7 @@ mod tests {
         use std::{sync::mpsc, time::Duration};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = token_path(dir.path());
+        let path = dir.path().join("connection-token");
         std::fs::write(&path, "legacy-token").unwrap();
         let guard = credential_files::lock(&path).unwrap();
 
