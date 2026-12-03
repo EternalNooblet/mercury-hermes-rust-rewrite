@@ -68,6 +68,14 @@ pub fn install_command() -> Option<String> {
     Some(format!("sudo {manager} {}", packages.join(" ")))
 }
 
+/// Holds `path` locked across processes until the returned file is dropped. Opened for reading
+/// and writing: Windows refuses to lock a handle opened only to append.
+fn lock_file(path: &Path) -> Result<std::fs::File> {
+    let file = std::fs::File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
 fn private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -141,12 +149,10 @@ impl Desktop {
         }
         let dir = self.dir();
         private_dir(&dir)?;
-        let start_lock = std::fs::File::options().create(true).append(true).open(dir.join("start.lock"))?;
-        fs2::FileExt::lock_exclusive(&start_lock)?;
+        let _start_lock = lock_file(&dir.join("start.lock"))?;
         if self.running() { return Ok(self.status()); }
         // The host-wide band of display numbers is shared by every agent: pick under one lock.
-        let allocation = std::fs::File::options().create(true).append(true).open(std::env::temp_dir().join("hermes-bot-desktop-display.lock"))?;
-        fs2::FileExt::lock_exclusive(&allocation)?;
+        let allocation = lock_file(&std::env::temp_dir().join("hermes-bot-desktop-display.lock"))?;
         let number = self.pick_display()?;
         for name in ["env", "rfb.sock", "launcher.pid"] { let _ = std::fs::remove_file(dir.join(name)); }
         std::fs::write(dir.join("launcher.sh"), LAUNCHER)?;

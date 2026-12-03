@@ -9,7 +9,7 @@
 //! cannot be read fails closed: the human holds it, so an unreadable lease never lets the agent act.
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Write, path::{Path, PathBuf}};
+use std::{io::Write, path::{Path, PathBuf}};
 
 pub const AGENT: &str = "agent";
 pub const HUMAN: &str = "human";
@@ -90,8 +90,7 @@ fn write(path: &Path, lease: &Lease) -> Result<()> {
 fn change(home: &Path, change: impl FnOnce(Lease) -> Result<Option<Lease>>) -> Result<Lease> {
     let path = path(home);
     super::private_dir(path.parent().expect("lease path has a folder"))?;
-    let lock = File::options().create(true).append(true).open(path.with_extension("lock"))?;
-    fs2::FileExt::lock_exclusive(&lock)?;
+    let lock = super::lock_file(&path.with_extension("lock"))?;
     let current = read(&path);
     let next = match change(current.clone())? {
         Some(mut next) => { next.epoch = current.epoch + 1; next.since = now(); write(&path, &next)?; next }
