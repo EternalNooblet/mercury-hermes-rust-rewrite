@@ -143,6 +143,38 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), (Sta
             "provider_busy: wait for active turns or scheduled work to finish".into(),
         ));
     }
+    // A session that is not loaded here still owns committed work. Inspect its
+    // persisted authority and legacy queue so a parked receipt cannot be
+    // stranded on the old endpoint.
+    for summary in shared.library.authority_sessions().map_err(internal)? {
+        if sessions.contains_key(&summary.id) {
+            continue;
+        }
+        let (_, authority) =
+            hermes_engine::read_conversation(&summary.directory).map_err(internal)?;
+        let pending = authority.unwrap_or_default()["receipts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|receipt| receipt["status"] != "terminal");
+        if pending {
+            return Err((
+                StatusCode::CONFLICT,
+                "provider_busy: wait for active turns or scheduled work to finish".into(),
+            ));
+        }
+        if let Ok(file) = std::fs::File::open(summary.directory.join("queued-prompts.json")) {
+            let queue: Value = serde_json::from_reader(file).map_err(internal)?;
+            let queued = !queue["entries"].as_array().is_none_or(Vec::is_empty)
+                || !queue["in_flight"].is_null();
+            if queued {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "provider_busy: wait for active turns or scheduled work to finish".into(),
+                ));
+            }
+        }
+    }
 
     store(shared.library.root())
         .and_then(|store| store.save(Some(ACTIVE), ACTIVE_NAME, &config))
@@ -267,6 +299,110 @@ mod tests {
         let provider = gateway.shared.provider();
         assert_eq!(provider.model, "next-model");
         assert_eq!(provider.api_key, "first-key");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stored_non_terminal_receipt_blocks_the_change_while_the_session_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let summary = gateway.shared.library.create_session(None, None).unwrap();
+        let receipt = |status: &str| {
+            json!({
+                "version":1, "generation":1,
+                "receipts":[{
+                    "id":"stored-receipt", "input_id":null, "text":"later",
+                    "attachments":[], "model":"first-model", "options":{},
+                    "sequence":0, "generation":0, "status":status,
+                    "outcome":null, "result":null, "turn_index":null, "admitted_ns":1
+                }]
+            })
+        };
+        let (writer, _history) =
+            hermes_engine::ConversationWriter::open(&summary.directory).unwrap();
+        writer.commit(None, &receipt("queued")).unwrap();
+        drop(writer);
+
+        let busy = apply(
+            &gateway.shared,
+            body(
+                "https://api.openai.com/v1",
+                "second-model",
+                Some("second-key"),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(busy.0, StatusCode::CONFLICT);
+        assert!(busy.1.contains("provider_busy"));
+
+        let (writer, _history) =
+            hermes_engine::ConversationWriter::open(&summary.directory).unwrap();
+        writer.commit(None, &receipt("terminal")).unwrap();
+        drop(writer);
+        apply(
+            &gateway.shared,
+            body(
+                "https://api.openai.com/v1",
+                "second-model",
+                Some("second-key"),
+            ),
+        )
+        .await
+        .unwrap();
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stored_queued_prompt_blocks_the_change_while_the_session_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let summary = gateway.shared.library.create_session(None, None).unwrap();
+        assert!(
+            !gateway
+                .shared
+                .sessions
+                .lock()
+                .await
+                .contains_key(&summary.id)
+        );
+        let queue = summary.directory.join("queued-prompts.json");
+        fs::write(
+            &queue,
+            serde_json::to_vec(&json!({
+                "entries":[{"id":1,"text":"later","attachments":[]}],
+                "in_flight":null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let busy = apply(
+            &gateway.shared,
+            body(
+                "https://api.openai.com/v1",
+                "second-model",
+                Some("second-key"),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(busy.0, StatusCode::CONFLICT);
+        assert!(busy.1.contains("provider_busy"));
+        assert_eq!(gateway.shared.provider().model, "first-model");
+
+        fs::write(&queue, br#"{"entries":[],"in_flight":null}"#).unwrap();
+        apply(
+            &gateway.shared,
+            body(
+                "https://api.openai.com/v1",
+                "second-model",
+                Some("second-key"),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gateway.shared.provider().model, "second-model");
         gateway.shutdown().await.unwrap();
     }
 
