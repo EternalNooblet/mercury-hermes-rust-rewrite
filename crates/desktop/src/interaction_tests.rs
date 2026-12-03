@@ -838,3 +838,62 @@ fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
         assert_eq!(app.models.reasoning_label(), "High", "a pick from the opened menu sticks");
     });
 }
+
+#[test]
+fn a_bots_screen_card_opens_the_live_pane_and_only_the_viewer_in_control_drives_it() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        for step in [bots::Action::New, bots::Action::Name("Ada".into()), bots::Action::Save] { let _ = app.update(Message::Bot(step)); }
+        let _ = app.update(Message::Navigate(Screen::Profiles));
+        let _ = app.update(Message::Profile(profiles::Action::Select("ada".into())));
+        let (name, home) = bot_screen::target(&app).expect("a bot's page shows its screen");
+        assert_eq!(name, "ada");
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t == "Screen"), "{shown:?}");
+        if !hermes_engine::bot_desktop::supported_host() {
+            assert!(shown.iter().any(|t| t == "Not available on this host"), "{shown:?}");
+        }
+
+        // As a Linux host with the screen running reports it.
+        let running = hermes_engine::bot_desktop::Status { profile: name.clone(), supported: true, installed: true, running: true, ..Default::default() };
+        app.bot_screen.seen(home.clone(), running, hermes_engine::bot_desktop::lease::Lease::default());
+        assert!(texts(&app).iter().any(|t| t == "Live · agent in control") && texts(&app).iter().any(|t| t == "Open live"));
+        let _ = app.update(Message::BotScreen(bot_screen::Action::OpenLive(name.clone(), home.clone())));
+        assert!(app.bot_screen.live_open());
+        let (input, sent) = std::sync::mpsc::channel();
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Stream(0, bot_screen::Event::Attached(bot_screen::Input(input)))));
+        assert!(texts(&app).iter().any(|t| t == "Take over"));
+
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Pointer(10, 20)));
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Key(true, 0x61)));
+        assert!(sent.try_recv().is_err(), "nothing reaches the screen while the agent is in control");
+
+        let held = hermes_engine::bot_desktop::lease::acquire(&home, app.bot_screen.viewer(), "take over").unwrap();
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Leased(home.clone(), Ok(held))));
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t == "You are in control") && shown.iter().any(|t| t == "Hand back"), "{shown:?}");
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Pointer(10, 20)));
+        assert_eq!(sent.try_recv().unwrap(), vec![5, 0, 0, 10, 0, 20]);
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Key(true, 0x61)));
+        assert_eq!(sent.try_recv().unwrap(), vec![4, 1, 0, 0, 0, 0, 0, 0x61]);
+
+        let other = hermes_engine::bot_desktop::lease::release(&home, "", true).and_then(|_| hermes_engine::bot_desktop::lease::acquire(&home, "someone-else", "")).unwrap();
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Leased(home.clone(), Ok(other))));
+        assert!(texts(&app).iter().any(|t| t == "Hand back (force)"));
+        let _ = app.update(Message::BotScreen(bot_screen::Action::Pointer(1, 1)));
+        assert!(sent.try_recv().is_err(), "another viewer's control is not ours");
+        let _ = app.update(Message::BotScreen(bot_screen::Action::CloseLive));
+        assert!(!app.bot_screen.live_open());
+    });
+}
+
+#[test]
+fn keys_reach_the_screen_as_x_keysyms() {
+    use iced::keyboard::{Key, key::Named};
+    assert_eq!(bot_screen::keysym(&Key::Named(Named::Enter)), Some(0xff0d));
+    assert_eq!(bot_screen::keysym(&Key::Character("a".into())), Some(0x61));
+    assert_eq!(bot_screen::keysym(&Key::Character("é".into())), Some(0xe9));
+    assert_eq!(bot_screen::keysym(&Key::Character("€".into())), Some(0x0100_20ac));
+}

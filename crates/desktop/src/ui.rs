@@ -254,6 +254,7 @@ impl Hermes {
         if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(reasoning::overlay(self,anchor,false));}
         if portal && let Some(tray) = { let (left, bottom) = Self::tray_anchor(); super::tray::popover(self, left, bottom) } { layers = layers.push(tray); }
         if let Some(dialog) = super::usage_stats::dialog(self) { layers = layers.push(dialog); }
+        if let Some(pane) = super::bot_screen::pane(self) { layers = layers.push(pane); }
         // The Library's full-window image view covers the whole window, rails included.
         if portal && self.screen == Screen::Artifacts && let Some(lightbox) = self.artifacts.portal_lightbox() { layers = layers.push(lightbox.map(Message::Artifacts)); }
         layers.width(Fill).height(Fill).into()

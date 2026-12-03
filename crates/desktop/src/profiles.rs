@@ -100,6 +100,8 @@ pub(super) struct Owner {
 impl State {
     /// Every agent (profile) on this machine, for the sidebar's machine card.
     pub(super) fn agents(&self) -> &[Profile] { &self.list }
+    /// The bot whose page is open in Agents.
+    pub(super) fn selected_bot(&self) -> Option<&Profile> { self.selected.as_ref().and_then(|n| self.list.iter().find(|p| &p.name == n)).filter(|p| p.is_bot) }
 }
 
 /// The profile this window runs (its data directory is `<root>/profiles/<name>`), else "default".
@@ -445,7 +447,9 @@ pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
     ].spacing(16);
     let facts = container(facts).padding([16, 18]).width(Fill).style(move |_| ui::panel(roles::ink(dark, 0.03), 9.0, Some(roles::ink(dark, 0.07))));
     let soul = soul_editor(state, dark);
-    let mut body = column![facts, soul].spacing(28);
+    let mut body = column![facts].spacing(28);
+    if profile.is_bot { body = body.push(super::bot_screen::hero(app, &profile.name, &profile.path)); }
+    let mut body = body.push(soul);
     if let Some(name) = &state.renaming {
         body = body.push(row![text_input("new-name", name).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(13).padding([8, 10]).width(240),
             button(text("Rename").size(12)).padding([6, 12]).on_press(act(Action::RenameSave)), button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))].spacing(8).align_y(Alignment::Center));
