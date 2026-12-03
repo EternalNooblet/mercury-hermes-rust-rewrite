@@ -486,8 +486,6 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
-                settings::card_row("CA certificate", "Optional PEM root for a private or self-signed gateway certificate. Leave blank for public roots.",
-                    input("/path/to/gateway-ca.crt", &state.config.tls_ca, Action::TlsCa).into(), dark),
             ], dark));
             let url = state.config.url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();
@@ -539,7 +537,6 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Port", "Blank = 22 or the ~/.ssh/config port.", input("22", &state.config.ssh.port, Action::Port).into(), dark),
                 settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.config.ssh.key, Action::Key).into(), dark),
                 settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.config.ssh.hermes_path, Action::HermesPath).into(), dark),
-                settings::card_row("CA certificate", "Optional PEM root when the tunneled gateway uses a private certificate.", input("/path/to/gateway-ca.crt", &state.config.tls_ca, Action::TlsCa).into(), dark),
             ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
             body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
