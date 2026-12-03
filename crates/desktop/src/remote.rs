@@ -589,8 +589,8 @@ mod tests {
         let first = fixture("first").await;
         let second = fixture("second").await;
         let root = tempfile::tempdir().unwrap();
-        let a = Connection::new(root.path().to_owned(), Route::Remote { origin:first, token:"first".into(), binding:"a".into() }, Config { base_url:String::new(), api_key:String::new(), model:String::new() });
-        let b = Connection::new(root.path().to_owned(), Route::Remote { origin:second, token:"second".into(), binding:"b".into() }, Config { base_url:String::new(), api_key:String::new(), model:String::new() });
+        let a = Connection::new(root.path().to_owned(), Route::Remote { origin:first, token:"first".into(), binding:"a".into() }, Config::default());
+        let b = Connection::new(root.path().to_owned(), Route::Remote { origin:second, token:"second".into(), binding:"b".into() }, Config::default());
         let (a_result, b_result) = tokio::join!(a.request("session.list", json!({})), b.request("session.list", json!({})));
         assert_eq!(a_result.unwrap()["gateway"], "first");
         assert_eq!(b_result.unwrap()["gateway"], "second");
@@ -648,7 +648,7 @@ mod tests {
         let b_id=library.bot_registration(&b.name).unwrap();
         let workspace=home.path().join("project"); std::fs::create_dir(&workspace).unwrap();
         let project=library.add_project(&workspace).unwrap();
-        let provider=Config{base_url:"http://127.0.0.1:1/v1".into(),model:"fixture".into(),api_key:String::new()};
+        let provider = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
         let executable=std::env::var_os("HERMES_TEST_GATEWAY_EXE").expect("set HERMES_TEST_GATEWAY_EXE");
         let mut command=std::process::Command::new(executable);
         command.args(["gateway","run","--ephemeral-token","--port","0","--data-dir"]).arg(home.path())
