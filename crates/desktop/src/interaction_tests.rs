@@ -837,7 +837,7 @@ fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
         ui.operate(&renderer, &mut found);
         drop(ui);
         assert!(found.0.is_some(), "the pill carries the menu's anchor");
-        let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(format!("{}\n{}", app.config.base_url, app.config.model), found.0)));
+        let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), found.0)));
         let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
         assert_eq!(app.models.reasoning_label(app.config.kind), "High", "a pick from the opened menu sticks");
     });

@@ -96,7 +96,7 @@ async fn capture_screens() {
     app.models.catalog = vec![reasoning_model.clone()];
     shoot(&app, &mut renderer, "05-reasoning-pill").await;
     let pill = iced::Rectangle::new(iced::Point::new(1050.0, 738.0), iced::Size::new(60.0, 24.0));
-    let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(format!("{}\n{}", app.config.base_url, app.config.model), Some(pill))));
+    let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), Some(pill))));
     assert!(app.reasoning.anchor.is_some(), "the picker opens on its trigger");
     let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
     assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("high"));
