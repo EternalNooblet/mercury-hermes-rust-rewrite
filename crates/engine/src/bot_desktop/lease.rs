@@ -55,7 +55,7 @@ pub fn viewer_hash(viewer: &str) -> String {
 }
 
 fn read(path: &Path) -> Lease {
-    let corrupt = |reason: &str| Lease { holder: HUMAN.into(), viewer_id: Some("unreadable-lease".into()), reason: reason.into(), ..Lease::default() };
+    let corrupt = |reason: &str| Lease { holder: HUMAN.into(), reason: reason.into(), ..Lease::default() };
     match std::fs::read(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Lease::default(),
         Err(_) => corrupt("lease file unreadable"),
@@ -102,6 +102,17 @@ fn change(home: &Path, change: impl FnOnce(Lease) -> Result<Option<Lease>>) -> R
 
 pub fn get(home: &Path) -> Lease { read(&path(home)) }
 
+/// Write input only while this exact acquisition still owns the lease.
+pub fn while_held(home: &Path, viewer: &str, epoch: u64, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    let path = path(home);
+    let _lock = super::lock_file(&path.with_extension("lock"))?;
+    let lease = read(&path);
+    if lease.epoch == epoch && lease.held_by(viewer) {
+        write()?;
+    }
+    Ok(())
+}
+
 /// Take over: this viewer gets control. Refused while another viewer holds it.
 pub fn acquire(home: &Path, viewer: &str, reason: &str) -> Result<Lease> {
     if viewer.trim().is_empty() { bail!("a viewer id is required"); }
@@ -119,5 +130,12 @@ pub fn release(home: &Path, viewer: &str, force: bool) -> Result<Lease> {
         if !lease.human() { return Ok(None); }
         if !force && !lease.held_by(viewer) { bail!("Only the viewer in control can hand back"); }
         Ok(Some(Lease::default()))
+    })
+}
+
+/// Release a completed takeover after its view closed, if the same acquisition is still active.
+pub fn release_after_close(home: &Path, viewer: &str, epoch: u64) -> Result<Lease> {
+    change(home, |lease| {
+        Ok((lease.epoch == epoch && lease.held_by(viewer)).then(Lease::default))
     })
 }

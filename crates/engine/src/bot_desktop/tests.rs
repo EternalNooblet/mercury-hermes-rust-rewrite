@@ -90,9 +90,18 @@ fn one_viewer_takes_over_others_are_refused_and_only_they_or_a_force_hand_back()
     assert!(lease::acquire(home.path(), "viewer-b", "mine").is_err());
     assert!(lease::release(home.path(), "viewer-b", false).is_err());
     assert!(lease::get(home.path()).held_by("viewer-a"));
+    let mut inputs = Vec::new();
+    lease::while_held(home.path(), "viewer-a", held.epoch, || { inputs.push(1); Ok(()) }).unwrap();
     let back = lease::release(home.path(), "viewer-b", true).unwrap();
     assert!(!back.human());
     assert!(back.epoch > held.epoch, "every change raises the epoch");
+    let new = lease::acquire(home.path(), "viewer-a", "take over again").unwrap();
+    let still_held = lease::release_after_close(home.path(), "viewer-a", held.epoch).unwrap();
+    assert_eq!(still_held.epoch, new.epoch);
+    assert!(still_held.held_by("viewer-a"));
+    lease::while_held(home.path(), "viewer-a", held.epoch, || { inputs.push(2); Ok(()) }).unwrap();
+    lease::while_held(home.path(), "viewer-a", new.epoch, || { inputs.push(3); Ok(()) }).unwrap();
+    assert_eq!(inputs, [1, 3]);
     let public = lease::public_view(&held);
     assert!(public["viewer_id"].is_null());
     assert_eq!(public["viewer_hash"], lease::viewer_hash("viewer-a"));
@@ -103,7 +112,9 @@ fn an_unreadable_lease_keeps_the_agent_out() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join("bot-desktop")).unwrap();
     std::fs::write(home.path().join("bot-desktop/lease.json"), b"{not json").unwrap();
-    assert!(lease::get(home.path()).human());
+    let unreadable = lease::get(home.path());
+    assert!(unreadable.human());
+    assert!(unreadable.viewer_id.is_none());
     assert!(lease::acquire(home.path(), "viewer-a", "").is_err(), "nobody takes a corrupt lease");
     assert!(!lease::release(home.path(), "viewer-a", true).unwrap().human(), "a force hand back repairs it");
 }

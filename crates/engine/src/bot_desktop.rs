@@ -194,13 +194,16 @@ impl Desktop {
 
     /// Stops this agent's desktop: its whole process group, then the published files.
     pub fn stop(&self) -> Result<Status> {
+        let dir = self.dir();
+        if !dir.is_dir() { return Ok(self.status()); }
+        let _start_lock = lock_file(&dir.join("start.lock"))?;
         if let Some(pid) = self.launcher_pid() {
             signal_group(pid, "TERM");
             let deadline = Instant::now() + Duration::from_secs(2);
             while started(pid).is_some() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
             if started(pid).is_some() { signal_group(pid, "KILL"); }
         }
-        for name in ["launcher.pid", "env", "rfb.sock"] { let _ = std::fs::remove_file(self.dir().join(name)); }
+        for name in ["launcher.pid", "env", "rfb.sock"] { let _ = std::fs::remove_file(dir.join(name)); }
         Ok(self.status())
     }
 
@@ -221,8 +224,9 @@ impl Desktop {
         let before = lease::get(&self.home);
         if before.human() || !self.running() { return Ok(None); }
         let frame = rfb::grab(&mut self.connect()?)?;
-        if lease::get(&self.home).epoch != before.epoch { return Ok(None); }
-        Ok(Some(jpeg(&frame, THUMB_MAX)?))
+        let thumbnail = jpeg(&frame, THUMB_MAX)?;
+        let after = lease::get(&self.home);
+        Ok((!after.human() && after.epoch == before.epoch).then_some(thumbnail))
     }
 }
 

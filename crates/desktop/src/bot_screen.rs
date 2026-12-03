@@ -24,8 +24,24 @@ pub(super) struct Snapshot { pub status: Status, pub lease: Lease, thumbnail: Op
 
 /// Where the live view's input goes: the writer thread of its connection.
 #[derive(Clone)]
-pub(super) struct Input(pub(super) mpsc::Sender<Vec<u8>>);
+pub(super) struct Input(pub(super) mpsc::Sender<ScreenWrite>);
 impl std::fmt::Debug for Input { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Input") } }
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ScreenWrite {
+    #[cfg(unix)]
+    Refresh([u8; 10]),
+    Input { epoch: u64, bytes: Vec<u8> },
+}
+
+struct ScreenSocket(#[cfg(unix)] std::os::unix::net::UnixStream);
+
+impl Drop for ScreenSocket {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum Event { Attached(Input), Frame(image::Handle, u32, u32), Ended(String) }
@@ -72,10 +88,11 @@ pub(super) struct State {
     busy: bool,
     error: Option<String>,
     live: Option<Live>,
+    next_generation: u64,
 }
 
 impl Default for State {
-    fn default() -> Self { Self { viewer: uuid::Uuid::new_v4().to_string(), seen: None, stale: false, busy: false, error: None, live: None } }
+    fn default() -> Self { Self { viewer: uuid::Uuid::new_v4().to_string(), seen: None, stale: false, busy: false, error: None, live: None, next_generation: 0 } }
 }
 
 impl State {
@@ -102,7 +119,9 @@ fn look(name: String, home: PathBuf, thumbnail: bool) -> Result<Snapshot, String
     let desktop = Desktop::new(&home, name);
     let status = desktop.status();
     let thumbnail = if thumbnail && status.running { grab(&desktop)? } else { None };
-    Ok(Snapshot { status, lease: lease::get(&home), thumbnail })
+    let lease = lease::get(&home);
+    let thumbnail = if lease.human() { None } else { thumbnail };
+    Ok(Snapshot { status, lease, thumbnail })
 }
 
 #[cfg(unix)]
@@ -125,7 +144,10 @@ pub(super) fn subscription(app: &Hermes) -> Subscription<Message> {
     let Some(live) = &app.bot_screen.live else { return tick };
     let running = app.bot_screen.snapshot(&live.home).is_some_and(|s| s.status.running);
     let stream = if running && live.lost.is_none() {
-        Subscription::run_with((live.home.clone(), live.generation), |(home, generation)| stream(home.clone(), *generation))
+        Subscription::run_with(
+            (live.home.clone(), app.bot_screen.viewer.clone(), live.generation),
+            |(home, viewer, generation)| stream(home.clone(), viewer.clone(), *generation),
+        )
     } else { Subscription::none() };
     let keys = if app.bot_screen.holding(&live.home) { iced::event::listen_with(key_event) } else { Subscription::none() };
     Subscription::batch([tick, stream, keys])
@@ -134,19 +156,21 @@ pub(super) fn subscription(app: &Hermes) -> Subscription<Message> {
 /// Opens the screen's socket and turns what it draws into frames: one thread reads the screen,
 /// another writes this window's input and update requests; only the newest frame is kept, so a
 /// slow window never falls behind the screen.
-fn stream(home: PathBuf, generation: u64) -> impl iced::futures::Stream<Item = Message> {
+fn stream(home: PathBuf, viewer: String, generation: u64) -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(4, move |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
         use iced::futures::SinkExt;
         let send = |event| Message::BotScreen(Action::Stream(generation, event));
         let latest: Arc<Mutex<Option<rfb::Frame>>> = Arc::default();
         let (notify, drawn) = async_channel::bounded::<Result<(), String>>(1);
-        let (input, writes) = mpsc::channel::<Vec<u8>>();
+        let (input, writes) = mpsc::channel();
+        let (socket, opened) = tokio::sync::oneshot::channel();
         let slot = latest.clone();
         let requests = input.clone();
         std::thread::spawn(move || {
-            let ended = read_screen(&home, &slot, &notify, &requests, writes);
+            let ended = read_screen(&home, viewer, &slot, &notify, &requests, writes, socket);
             let _ = notify.send_blocking(Err(ended));
         });
+        let _socket = opened.await.ok();
         let _ = out.send(send(Event::Attached(Input(input)))).await;
         while let Ok(next) = drawn.recv().await {
             if let Err(reason) = next { let _ = out.send(send(Event::Ended(reason))).await; return; }
@@ -158,25 +182,42 @@ fn stream(home: PathBuf, generation: u64) -> impl iced::futures::Stream<Item = M
 }
 
 #[cfg(unix)]
-fn read_screen(home: &std::path::Path, slot: &Mutex<Option<rfb::Frame>>, notify: &async_channel::Sender<Result<(), String>>,
-    requests: &mpsc::Sender<Vec<u8>>, writes: mpsc::Receiver<Vec<u8>>) -> String {
+fn read_screen(home: &std::path::Path, viewer: String, slot: &Mutex<Option<rfb::Frame>>, notify: &async_channel::Sender<Result<(), String>>,
+    requests: &mpsc::Sender<ScreenWrite>, writes: mpsc::Receiver<ScreenWrite>, socket: tokio::sync::oneshot::Sender<ScreenSocket>) -> String {
     use std::io::Write;
     let run = || -> anyhow::Result<()> {
         let mut stream = Desktop::new(home, "").connect()?;
+        if socket.send(ScreenSocket(stream.try_clone()?)).is_err() { return Ok(()); }
         let mut frame = rfb::handshake(&mut stream)?;
         stream.set_read_timeout(None)?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
         let mut writer = stream.try_clone()?;
-        std::thread::spawn(move || while let Ok(bytes) = writes.recv() { if writer.write_all(&bytes).is_err() { break; } });
-        let _ = requests.send(rfb::request(&frame, false).to_vec());
+        let input_home = home.to_owned();
+        std::thread::spawn(move || {
+            while let Ok(message) = writes.recv() {
+                let result = match message {
+                    ScreenWrite::Refresh(bytes) => writer.write_all(&bytes).map_err(Into::into),
+                    ScreenWrite::Input { epoch, bytes } => lease::while_held(&input_home, &viewer, epoch, || {
+                        writer.write_all(&bytes)?;
+                        Ok(())
+                    }),
+                };
+                if result.is_err() {
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+        });
+        let _ = requests.send(ScreenWrite::Refresh(rfb::request(&frame, false)));
         loop {
             match rfb::read(&mut stream, &mut frame)? {
                 rfb::Update::Other => continue,
-                rfb::Update::Resized => { let _ = requests.send(rfb::request(&frame, false).to_vec()); }
+                rfb::Update::Resized => { let _ = requests.send(ScreenWrite::Refresh(rfb::request(&frame, false))); }
                 rfb::Update::Drawn => {
                     if let Ok(mut latest) = slot.lock() { *latest = Some(frame.clone()); }
                     let _ = notify.try_send(Ok(()));
                     std::thread::sleep(Duration::from_millis(50));
-                    let _ = requests.send(rfb::request(&frame, true).to_vec());
+                    let _ = requests.send(ScreenWrite::Refresh(rfb::request(&frame, true)));
                 }
             }
         }
@@ -184,7 +225,8 @@ fn read_screen(home: &std::path::Path, slot: &Mutex<Option<rfb::Frame>>, notify:
     match run() { Ok(()) => "the screen closed".into(), Err(error) => format!("{error:#}") }
 }
 #[cfg(not(unix))]
-fn read_screen(_: &std::path::Path, _: &Mutex<Option<rfb::Frame>>, _: &async_channel::Sender<Result<(), String>>, _: &mpsc::Sender<Vec<u8>>, _: mpsc::Receiver<Vec<u8>>) -> String {
+fn read_screen(_: &std::path::Path, _: String, _: &Mutex<Option<rfb::Frame>>, _: &async_channel::Sender<Result<(), String>>,
+    _: &mpsc::Sender<ScreenWrite>, _: mpsc::Receiver<ScreenWrite>, _: tokio::sync::oneshot::Sender<ScreenSocket>) -> String {
     "Bot screens run on Linux hosts".into()
 }
 
@@ -260,7 +302,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 Ok(status) => {
                     let lease = lease::get(&home);
                     state.seen = Some((home, Snapshot { status, lease, thumbnail: None }));
-                    if let Some(live) = &mut state.live { live.lost = None; live.frame = None; live.input = None; live.generation += 1; }
+                    if let Some(live) = &mut state.live {
+                        live.lost = None;
+                        live.frame = None;
+                        live.input = None;
+                        live.generation = state.next_generation;
+                        state.next_generation = state.next_generation.wrapping_add(1);
+                    }
                     return update(app, Action::Tick);
                 }
                 Err(error) => state.error = Some(error),
@@ -268,19 +316,29 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::OpenLive(name, home) => {
             state.error = None;
-            state.live = Some(Live { name, home, generation: 0, frame: None, input: None, lost: None, buttons: 0, at: (0, 0) });
+            state.live = Some(Live { name, home, generation: state.next_generation, frame: None, input: None, lost: None, buttons: 0, at: (0, 0) });
+            state.next_generation = state.next_generation.wrapping_add(1);
             return Task::batch([release_focus(), update(app, Action::Tick)]);
         }
         Action::CloseLive => {
             let Some(live) = state.live.take() else { return Task::none() };
             // Leaving with control hands it back, or the agent would stay locked out.
-            if state.holding(&live.home) {
+            if let Some(snapshot) = state.snapshot(&live.home)
+                && snapshot.lease.held_by(&state.viewer)
+            {
                 let viewer = state.viewer.clone();
                 let home = live.home.clone();
-                return Task::perform(blocking(move || lease::release(&home, &viewer, false).map_err(|e| format!("{e:#}"))), move |r| act(Action::Leased(live.home.clone(), r)));
+                let epoch = snapshot.lease.epoch;
+                return Task::perform(blocking(move || lease::release_after_close(&home, &viewer, epoch).map_err(|e| format!("{e:#}"))), move |r| act(Action::Leased(live.home.clone(), r)));
             }
         }
-        Action::Reconnect => if let Some(live) = &mut state.live { live.lost = None; live.frame = None; live.input = None; live.generation += 1; },
+        Action::Reconnect => if let Some(live) = &mut state.live {
+            live.lost = None;
+            live.frame = None;
+            live.input = None;
+            live.generation = state.next_generation;
+            state.next_generation = state.next_generation.wrapping_add(1);
+        },
         Action::Stream(generation, event) => {
             let Some(live) = state.live.as_mut().filter(|live| live.generation == generation) else { return Task::none() };
             match event {
@@ -303,7 +361,19 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             Ok(lease) => {
                 state.error = None;
                 let taken = lease.held_by(&state.viewer);
-                if let Some((at, snapshot)) = &mut state.seen && *at == home { snapshot.lease = lease; }
+                if taken && state.live.as_ref().is_none_or(|live| live.home != home) {
+                    let at = home.clone();
+                    let viewer = state.viewer.clone();
+                    let epoch = lease.epoch;
+                    return Task::perform(
+                        blocking(move || lease::release_after_close(&home, &viewer, epoch).map_err(|e| format!("{e:#}"))),
+                        move |r| act(Action::Leased(at.clone(), r)),
+                    );
+                }
+                if let Some((at, snapshot)) = &mut state.seen && *at == home {
+                    if lease.human() { snapshot.thumbnail = None; }
+                    snapshot.lease = lease;
+                }
                 if taken { return release_focus(); }
             }
             Err(error) => state.error = Some(error),
@@ -339,7 +409,13 @@ fn release_focus() -> Task<Message> {
 
 /// Input reaches the screen only from the viewer that holds the lease.
 fn send(state: &State, bytes: Vec<u8>) -> Task<Message> {
-    if let Some(live) = &state.live && state.holding(&live.home) && let Some(Input(input)) = &live.input { let _ = input.send(bytes); }
+    if let Some(live) = &state.live
+        && let Some(snapshot) = state.snapshot(&live.home)
+        && snapshot.lease.held_by(&state.viewer)
+        && let Some(Input(input)) = &live.input
+    {
+        let _ = input.send(ScreenWrite::Input { epoch: snapshot.lease.epoch, bytes });
+    }
     Task::none()
 }
 

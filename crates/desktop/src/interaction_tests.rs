@@ -875,13 +875,14 @@ fn a_bots_screen_card_opens_the_live_pane_and_only_the_viewer_in_control_drives_
         assert!(sent.try_recv().is_err(), "nothing reaches the screen while the agent is in control");
 
         let held = hermes_engine::bot_desktop::lease::acquire(&home, app.bot_screen.viewer(), "take over").unwrap();
+        let epoch = held.epoch;
         let _ = app.update(Message::BotScreen(bot_screen::Action::Leased(home.clone(), Ok(held))));
         let shown = texts(&app);
         assert!(shown.iter().any(|t| t == "You are in control") && shown.iter().any(|t| t == "Hand back"), "{shown:?}");
         let _ = app.update(Message::BotScreen(bot_screen::Action::Pointer(10, 20)));
-        assert_eq!(sent.try_recv().unwrap(), vec![5, 0, 0, 10, 0, 20]);
+        assert_eq!(sent.try_recv().unwrap(), bot_screen::ScreenWrite::Input { epoch, bytes: vec![5, 0, 0, 10, 0, 20] });
         let _ = app.update(Message::BotScreen(bot_screen::Action::Key(true, 0x61)));
-        assert_eq!(sent.try_recv().unwrap(), vec![4, 1, 0, 0, 0, 0, 0, 0x61]);
+        assert_eq!(sent.try_recv().unwrap(), bot_screen::ScreenWrite::Input { epoch, bytes: vec![4, 1, 0, 0, 0, 0, 0, 0x61] });
 
         let other = hermes_engine::bot_desktop::lease::release(&home, "", true).and_then(|_| hermes_engine::bot_desktop::lease::acquire(&home, "someone-else", "")).unwrap();
         let _ = app.update(Message::BotScreen(bot_screen::Action::Leased(home.clone(), Ok(other))));
