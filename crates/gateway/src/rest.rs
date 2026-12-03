@@ -557,7 +557,7 @@ mod listing_tests {
         let later = library.create_session(None,Some("Latest chat")).unwrap();
         hermes_engine::restore_conversation(&later.directory,json!({"version":1,"turns":[turn("latest")]})).unwrap();
         library.set_session_flags(&later.id,None,Some(true)).unwrap();
-        let config = || GatewayConfig::new(root.path(), Config { base_url:"http://127.0.0.1:1/v1".into(), model:"test".into(),api_key:String::new() });
+        let config = || GatewayConfig::new(root.path(), Config { base_url:"http://127.0.0.1:1/v1".into(), model:"test".into(),api_key:String::new(), ..Default::default() });
         let gateway = Gateway::start(config()).await.unwrap();
         let get = async |path: &str| reqwest::Client::new().get(format!("{}{path}", gateway.http_url()))
             .bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
@@ -603,6 +603,7 @@ mod listing_tests {
         hermes_engine::restore_conversation(&damaged.directory, broken).unwrap();
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
             base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+            ..Default::default()
         })).await.unwrap();
         let url = format!("{}/api/sessions/{}/messages", gateway.http_url(), restored.id);
         let rows = reqwest::Client::new().get(url).bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
@@ -624,6 +625,8 @@ mod listing_tests {
             ids.push(chat.id);
         }
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let get = |path: &str| {

@@ -16,8 +16,12 @@ pub struct ToolCall {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderContinuation {
+    #[serde(alias = "scope")]
     pub(crate) route: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) reasoning_content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parts: Vec<crate::provider::ResponsePart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,7 +30,7 @@ pub enum Entry {
     User { text: String },
     Assistant {
         text: String, calls: Vec<ToolCall>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "response_reasoning", skip_serializing_if = "Option::is_none")]
         continuation: Option<ProviderContinuation>,
     },
     Tool {

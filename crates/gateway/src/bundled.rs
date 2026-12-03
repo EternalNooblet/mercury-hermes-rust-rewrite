@@ -38,3 +38,14 @@ pub mod owner {
         hermes_gateway_core::owner::serve(args, super::configure_stock_plugins).await
     }
 }
+
+pub fn run() -> anyhow::Result<()> {
+    if let Some(code) = owner::dispatch_role() {
+        std::process::exit(code);
+    }
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "gateway") {
+        args.next();
+    }
+    tokio::runtime::Runtime::new()?.block_on(owner::serve(args))
+}

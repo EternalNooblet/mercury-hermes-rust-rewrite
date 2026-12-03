@@ -126,6 +126,7 @@ async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() 
             base_url: format!("http://{model_addr}/v1"),
             model: "fixture".into(),
             api_key: String::new(),
+            ..Default::default()
         },
     );
     config.oauth_fixture = Some(fixture);

@@ -140,7 +140,11 @@ pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, ti
         command.args(&argv[1..]).current_dir(directory).env("HERMES_HOME", profile)
             // The app's own provider credential is not the script's.
             .env_remove("HERMES_RUST_API_KEY")
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            .env_remove(crate::cliproxyapi::SETTINGS_ENV);
+        for key in crate::models::cliproxyapi_credential_variables(profile) {
+            command.env_remove(key);
+        }
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     });
     processes::wrap_process_group(&mut command);
     let mut child = command.spawn().context("Could not start the script")?;
@@ -354,7 +358,7 @@ mod tests {
         let claim = store.claim_now(&job.id, chrono::Utc::now()).unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let config = crate::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = crate::Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let (events, _receiver) = async_channel::unbounded();
         let outcome = crate::cron::execute(store, claim, config, events, cancel).await.unwrap();
         assert!(matches!(outcome, Outcome::Cancelled { .. }));

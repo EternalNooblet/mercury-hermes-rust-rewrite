@@ -1116,6 +1116,7 @@ mod tests {
                 base_url: format!("http://{endpoint}/v1"),
                 model: "fixture".into(),
                 api_key: "local-fixture".into(),
+                ..Default::default()
             },
         );
         config.teams_plugin = Some(stock_plugins::TEST_TEAMS);

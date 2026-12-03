@@ -291,6 +291,7 @@ mod tests {
                 base_url: "http://127.0.0.1:1/v1".into(),
                 api_key: String::new(),
                 model: "fixture".into(),
+                ..Default::default()
             },
         );
         config.teams_plugin = Some(stock_plugins::TEST_TEAMS);

@@ -345,6 +345,8 @@ mod tests {
     async fn http_upload_requires_the_profile_token_and_returns_a_redeemable_receipt() {
         let root = tempfile::tempdir().unwrap();
         let config = hermes_engine::Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
             api_key: String::new(),

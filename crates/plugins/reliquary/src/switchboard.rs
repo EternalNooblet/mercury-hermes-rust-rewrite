@@ -113,6 +113,8 @@ mod tests {
                 Some("old-embedding"),
                 "Old embedding",
                 &Config {
+                    kind: Default::default(),
+                    cliproxyapi: None,
                     base_url: "http://127.0.0.1:3150/v1".into(),
                     model: "old-model".into(),
                     api_key: "existing-hermes-fixture-key".into(),

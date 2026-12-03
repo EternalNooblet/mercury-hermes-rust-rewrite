@@ -182,6 +182,8 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = ModelFixture::default();
     let config = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture-model".into(),
         api_key: "local-gateway-fixture-secret".into(),
@@ -347,6 +349,8 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = ModelFixture::default();
     let config = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture-model".into(),
         api_key: String::new(),

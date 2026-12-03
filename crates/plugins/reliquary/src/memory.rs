@@ -1523,7 +1523,7 @@ mod tests {
                 wrong_project.project_id = Some("another project".into());
                 assert!(memory.copied_source_owner(&wrong_project).is_err());
             }
-            let config = Config {base_url:String::new(),model:String::new(),api_key:String::new()};
+            let config = Config {base_url:String::new(),model:String::new(),api_key:String::new(), ..Default::default() };
             let contacts = endpoint.0.load(Ordering::Relaxed);
             if persistent {
                 // A rejected Core operation must restore the knowledge reader before returning.
@@ -1606,7 +1606,7 @@ mod tests {
         let (temp,memory,binding,session,config,manager,owner)=tokio::task::spawn_blocking(move || {
             let temp=tempfile::tempdir().unwrap();
             let library=hermes_library::Library::open(temp.path().join("profile")).unwrap();
-            let config=Config {base_url:format!("http://{address}/v1"),model:"fixture".into(),api_key:String::new()};
+            let config=Config {base_url:format!("http://{address}/v1"),model:"fixture".into(),api_key:String::new(), ..Default::default() };
             let endpoint=EndpointStore::open(&library.root().join("providers")).unwrap().save(Some("embedding"),"Fixture",&config).unwrap();
             ProfileSettings::update(library.root(),json!({"memory_context_enabled":false,
                 "memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}}).as_object().unwrap()).unwrap();
@@ -1697,7 +1697,7 @@ mod tests {
                     phy.owner_id().to_string():{"kind":"phylactery","path":phy.path()}}});
             fs::write(dir.join("capture-enrollment-v1.json"), br#"{"version":1,"cutoff":1}"#).unwrap();
             fs::write(dir.join("topology-v1.json"), serde_json::to_vec(&topology).unwrap()).unwrap();
-            let config = Config { base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new() };
+            let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new() };
             let endpoint = hermes_engine::credentials::EndpointStore::open(&tmp.path().join("providers")).unwrap()
                 .save(Some("embedding"), "Embedding", &config).unwrap();
             let settings = json!({"memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}});
@@ -1833,6 +1833,8 @@ mod tests {
         );
         // The open import can delay acknowledgment while the explicit deletion fences capture.
         let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: String::new(),
             model: String::new(),
             api_key: String::new(),
