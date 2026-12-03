@@ -238,7 +238,7 @@ session.search {"query":"amber checklist","limit":20}
 - The default roles are `user` and `assistant`. Pass `roles: ["tool"]` to search saved tool results.
 - Results follow session activity, then newest matching turn, with messages in transcript order within each turn. A response contains `hits` and `next_offset`. Use the latter as `offset` to request the next page with the same query and filters. Queries are capped at 512 bytes, pages at 100 results and offsets at 10,000.
 
-The index is derived from saved transcript text. It follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
+The index is derived from saved transcript text. Opening a profile adds a missing index and backfills it from the transcript, including for profiles created by the version 2 skill preview. The index follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
 
 ## Verification
 

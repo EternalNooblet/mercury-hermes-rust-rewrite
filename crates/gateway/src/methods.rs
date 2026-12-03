@@ -63,8 +63,9 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    "session.search.rebuild",
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.delete", "session.search.rebuild", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     // The screen shows and takes what the bot is doing; its status alone is public.
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",

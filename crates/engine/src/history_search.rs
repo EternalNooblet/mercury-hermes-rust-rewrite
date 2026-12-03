@@ -95,9 +95,8 @@ INSERT INTO search_messages(conversation, turn_index, message_index, role, body)
  SELECT conversation, turn_index, message_index, role, body FROM search_projection;
 "#;
 
-pub(crate) fn install(db: &Connection) -> Result<()> {
-    db.execute_batch(SCHEMA)?;
-    Ok(())
+pub(crate) fn install(db: &mut Connection) -> Result<()> {
+    crate::db::ensure_extension(db, "search_messages", SCHEMA)
 }
 fn terms(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -204,6 +203,29 @@ pub fn rebuild(root: &Path, session_ids: &[String]) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::{Entry, History, Status, Turn};
+
+    #[test]
+    fn backfills_index_for_a_version_two_profile_without_search() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::open(root.path()).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER search_turn_insert;
+             DROP TRIGGER search_turn_update;
+             DROP VIEW search_projection;
+             DROP TABLE search_fts;
+             DROP TABLE search_messages;
+             PRAGMA user_version = 2;
+             INSERT INTO conversations (id, format) VALUES ('sessions/example', 1);
+             INSERT INTO turns VALUES ('sessions/example', 0, '{\"prompt\":\"migration beacon\"}');",
+        )
+        .unwrap();
+        drop(db);
+
+        let ids = vec!["example".to_owned()];
+        let expected = search(root.path(), &ids, &query("beacon")).unwrap();
+        assert_eq!(expected.hits.len(), 1);
+        assert_eq!(search(root.path(), &ids, &query("beacon")).unwrap(), expected);
+    }
     fn query(text: &str) -> Query {
         Query {
             text: text.into(),
