@@ -123,6 +123,7 @@ impl Provider {
             base_url: format!("http://{}/v1", self.address),
             model: "http-runs-fixture".into(),
             api_key: String::new(),
+            ..Default::default()
         }
     }
 }
