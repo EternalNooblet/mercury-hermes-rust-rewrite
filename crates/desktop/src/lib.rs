@@ -850,6 +850,7 @@ impl Hermes {
                     && self.tabs.hover.as_ref() != Some(target) && self.tabs.move_to(&dragged, target) { self.save_tabs(); }
                 self.tabs.hover = id;
             }
+            Action::Scroll(x) => self.tabs.scroll_x = x,
             Action::Release => self.tabs.dragging = None,
             Action::Dismiss => self.tabs.menu = None,
         }
