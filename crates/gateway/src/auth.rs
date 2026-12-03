@@ -15,7 +15,7 @@ use ring::{
 };
 use std::net::IpAddr;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Audience {
     Local,
     Remote,
@@ -42,6 +42,14 @@ impl Identity {
     }
 }
 
+impl Access {
+    /// The local owner and the deployment token may change gateway settings.
+    /// Password- or OAuth-derived sessions stay read-only.
+    pub(super) fn provider_admin(&self) -> bool {
+        matches!(self.identity.provider, "loopback" | "session-token")
+    }
+}
+
 impl FromRequestParts<Arc<Shared>> for Access {
     type Rejection = Response;
 
@@ -52,7 +60,12 @@ impl FromRequestParts<Arc<Shared>> for Access {
         let Some(ConnectInfo(peer)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() else {
             return Err(StatusCode::FORBIDDEN.into_response());
         };
-        shared.auth.authorize(shared, &parts.headers, *peer)
+        shared.auth.authorize(
+            &shared.token,
+            shared.address,
+            &parts.headers,
+            *peer,
+        )
     }
 }
 
@@ -245,6 +258,8 @@ pub(super) struct Auth {
     published: Option<Published>,
     deployment_token: Option<String>,
     password: Option<Arc<Password>>,
+    /// Explicit opt-in to serve non-loopback TCP peers (see `Audience::Remote`).
+    allow_remote: bool,
     cookie: String,
     sign_ins: StdMutex<SignIns>,
 }
@@ -254,7 +269,17 @@ impl Auth {
         self.deployment_token.as_deref()
     }
 
-    pub(super) fn load(root: &Path, local_token: &str, address: SocketAddr) -> Result<Self> {
+    /// Remote exposure requires a credential a remote client can present.
+    pub(super) fn has_remote_credential(&self) -> bool {
+        self.deployment_token.is_some() || self.password.is_some()
+    }
+
+    pub(super) fn load(
+        root: &Path,
+        local_token: &str,
+        address: SocketAddr,
+        allow_remote: bool,
+    ) -> Result<Self> {
         let config: ConfigFile = match File::open(root.join("config.yaml")) {
             Ok(file) => serde_yaml::from_reader::<_, Option<ConfigFile>>(file)
                 .map_err(|_| anyhow::anyhow!("Could not parse dashboard settings in config.yaml"))?
@@ -309,12 +334,20 @@ impl Auth {
                             .to_owned(),
                         None => token,
                     };
-                    ensure!(
-                        !token.is_empty()
-                            && token.len() <= 4096
-                            && token.bytes().all(|b| b.is_ascii_graphic()),
-                        "Invalid dashboard session token"
-                    );
+                    if allow_remote {
+                        ensure!(
+                            (32..=512).contains(&token.len())
+                                && token.bytes().all(|b| b.is_ascii_graphic()),
+                            "Invalid dashboard session token: remote mode requires 32-512 printable ASCII characters without spaces"
+                        );
+                    } else {
+                        ensure!(
+                            !token.is_empty()
+                                && token.len() <= 4096
+                                && token.bytes().all(|b| b.is_ascii_graphic()),
+                            "Invalid dashboard session token"
+                        );
+                    }
                     ensure!(
                         !same_secret(&token, local_token),
                         "Dashboard and native owner tokens must differ"
@@ -338,6 +371,7 @@ impl Auth {
             published,
             deployment_token,
             password,
+            allow_remote,
             cookie,
             sign_ins: StdMutex::new(SignIns::default()),
         })
@@ -345,13 +379,10 @@ impl Auth {
 
     pub(super) fn audience(
         &self,
-        shared: &Shared,
+        local_address: SocketAddr,
         headers: &HeaderMap,
         peer: SocketAddr,
     ) -> std::result::Result<Audience, StatusCode> {
-        if !peer.ip().is_loopback() {
-            return Err(StatusCode::FORBIDDEN);
-        }
         let host = one_header(headers, header::HOST)
             .filter(|s| !s.contains('@'))
             .and_then(|s| s.parse::<Authority>().ok())
@@ -361,6 +392,19 @@ impl Auth {
         } else {
             None
         };
+        if !peer.ip().is_loopback() {
+            // A non-loopback peer never reaches the local owner surface, even
+            // when it copies a local Host header.
+            if !self.allow_remote {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            // Browsers and WebSocket clients prove which authority they mean.
+            // Native clients send no Origin.
+            if origin.is_some_and(|origin| !remote_origin(origin, &host)) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            return Ok(Audience::Remote);
+        }
         if let Some(published) = &self.published
             && host.host().eq_ignore_ascii_case(published.host.host())
             && host.port_u16().unwrap_or(443) == published.host.port_u16().unwrap_or(443)
@@ -368,8 +412,8 @@ impl Auth {
             if origin.is_none_or(|origin| origin == published.origin) {
                 return Ok(Audience::Remote);
             }
-        } else if local_host(&host, shared.address)
-            && origin.is_none_or(|origin| local_origin(origin, shared.address))
+        } else if local_host(&host, local_address)
+            && origin.is_none_or(|origin| local_origin(origin, local_address))
         {
             // A proxy cannot use forwarded headers as proof of either audience.
             // Reject its claim to the local surface, even if its TCP peer is loopback.
@@ -389,21 +433,22 @@ impl Auth {
         Err(StatusCode::FORBIDDEN)
     }
 
-    fn authorize(
+    pub(super) fn authorize(
         &self,
-        shared: &Shared,
+        local_token: &str,
+        local_address: SocketAddr,
         headers: &HeaderMap,
         peer: SocketAddr,
     ) -> std::result::Result<Access, Response> {
         let audience = self
-            .audience(shared, headers, peer)
+            .audience(local_address, headers, peer)
             .map_err(IntoResponse::into_response)?;
         let credentials = credential_count(headers);
         if credentials > 1 {
             return Err(unauthorized());
         }
         if audience == Audience::Local {
-            if header_token(headers).is_some_and(|token| same_secret(token, &shared.token)) {
+            if header_token(headers).is_some_and(|token| same_secret(token, local_token)) {
                 return Ok(Access {
                     audience,
                     revoked: None,
@@ -419,6 +464,9 @@ impl Auth {
         }
         if credentials == 1 {
             if let Some(token) = header_token(headers) {
+                // The local owner token is deliberately not consulted here:
+                // a remote peer must present the deployment credential or a
+                // password-derived session.
                 if self
                     .deployment_token
                     .as_deref()
@@ -467,12 +515,17 @@ impl Auth {
 
     fn publication<'a>(
         &'a self,
-        shared: &Shared,
+        local_address: SocketAddr,
         headers: &HeaderMap,
         peer: SocketAddr,
     ) -> std::result::Result<&'a Published, Response> {
-        match self.audience(shared, headers, peer) {
-            Ok(Audience::Remote) => Ok(self.published.as_ref().expect("published audience")),
+        match self.audience(local_address, headers, peer) {
+            Ok(Audience::Remote) => self.published.as_ref().ok_or_else(|| {
+                error(
+                    StatusCode::NOT_FOUND,
+                    "Remote sign-in requires a configured Webapp public URL",
+                )
+            }),
             Ok(Audience::Local) => Err(error(
                 StatusCode::NOT_FOUND,
                 "No remote sign-in on this authority",
@@ -501,9 +554,37 @@ fn local_host(host: &Authority, address: SocketAddr) -> bool {
 fn local_origin(origin: &str, address: SocketAddr) -> bool {
     matches!(origin, "file://" | "app://hermes")
         || matches!(
-            origin.strip_prefix("http://").and_then(|s| s.parse::<Authority>().ok()), Some(host)
+            origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))
+                .and_then(|s| s.parse::<Authority>().ok()), Some(host)
                 if local_host(&host, address) && !host.as_str().contains('@')
         )
+}
+/// A remote browser or WebSocket client may only act on the authority it
+/// addressed. Native clients send no Origin at all.
+fn remote_origin(origin: &str, host: &Authority) -> bool {
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return false;
+    }
+    let Some(origin_host) = url.host_str() else {
+        return false;
+    };
+    let port = host.port_u16().unwrap_or(match url.scheme() {
+        "https" => 443,
+        _ => 80,
+    });
+    origin_host
+        .trim_matches(['[', ']'])
+        .eq_ignore_ascii_case(host.host().trim_matches(['[', ']']))
+        && url.port_or_known_default() == Some(port)
 }
 pub(super) fn credential_count(headers: &HeaderMap) -> usize {
     let authorization = headers.get_all(header::AUTHORIZATION);
@@ -566,7 +647,7 @@ pub(super) async fn status(
     headers: HeaderMap,
 ) -> Response {
     let auth = &shared.auth;
-    let audience = match auth.audience(&shared, &headers, peer) {
+    let audience = match auth.audience(shared.address, &headers, peer) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
@@ -588,7 +669,7 @@ pub(super) async fn status(
     let mut status = json!({"version":env!("CARGO_PKG_VERSION"),"implementation":"hermes-rust",
         "gateway_running":true,"gateway_state":"running","auth_required":gated,
         "auth_flows":flows,"auth_providers":providers,"peer_access":0});
-    if auth.authorize(&shared, &headers, peer).is_ok() {
+    if auth.authorize(&shared.token, shared.address, &headers, peer).is_ok() {
         let root = shared.library.root().to_owned();
         if let Ok(Ok(id)) = tokio::task::spawn_blocking(move || upload::install_id(&root)).await {
             status["install_id"] = json!(id);
@@ -603,11 +684,11 @@ pub(super) async fn landing(
     headers: HeaderMap,
 ) -> Response {
     let auth = &shared.auth;
-    let published = match auth.publication(&shared, &headers, peer) {
+    let published = match auth.publication(shared.address, &headers, peer) {
         Ok(published) => published,
         Err(response) => return response,
     };
-    match auth.authorize(&shared, &headers, peer) {
+    match auth.authorize(&shared.token, shared.address, &headers, peer) {
         Ok(_) => (
             [(header::CACHE_CONTROL, "no-store")],
             Html("<!doctype html><title>Hermes</title><h1>Signed in to Hermes</h1>"),
@@ -625,7 +706,7 @@ pub(super) async fn providers(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(status) = shared.auth.audience(&shared, &headers, peer) {
+    if let Err(status) = shared.auth.audience(shared.address, &headers, peer) {
         return status.into_response();
     }
     let providers = shared.auth.password.as_ref().map(
@@ -690,7 +771,7 @@ pub(super) async fn login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = shared.auth.publication(&shared, &headers, peer) {
+    if let Err(response) = shared.auth.publication(shared.address, &headers, peer) {
         return response;
     }
     if shared.auth.password.is_none() {
@@ -742,7 +823,7 @@ pub(super) async fn native_authorize(
     Query(query): Query<NativeAuthorize>,
 ) -> Response {
     let auth = &shared.auth;
-    let published = match auth.publication(&shared, &headers, peer) {
+    let published = match auth.publication(shared.address, &headers, peer) {
         Ok(published) => published,
         Err(response) => return response,
     };
@@ -836,7 +917,7 @@ pub(super) async fn password_login(
     Json(body): Json<PasswordLogin>,
 ) -> Response {
     let auth = &shared.auth;
-    let published = match auth.publication(&shared, &headers, peer) {
+    let published = match auth.publication(shared.address, &headers, peer) {
         Ok(published) => published,
         Err(response) => return response,
     };
@@ -972,7 +1053,7 @@ pub(super) async fn native_token(
     Json(body): Json<NativeToken>,
 ) -> Response {
     let auth = &shared.auth;
-    if let Err(response) = auth.publication(&shared, &headers, peer) {
+    if let Err(response) = auth.publication(shared.address, &headers, peer) {
         return response;
     }
     let Some(password) = auth.password.as_ref() else {
@@ -1007,7 +1088,7 @@ pub(super) async fn native_refresh(
     Json(body): Json<Refresh>,
 ) -> Response {
     let auth = &shared.auth;
-    if let Err(response) = auth.publication(&shared, &headers, peer) {
+    if let Err(response) = auth.publication(shared.address, &headers, peer) {
         return response;
     }
     let Some(password) = auth.password.as_ref() else {
@@ -1042,7 +1123,7 @@ pub(super) async fn logout(
     headers: HeaderMap,
 ) -> Response {
     let auth = &shared.auth;
-    let published = match auth.publication(&shared, &headers, peer) {
+    let published = match auth.publication(shared.address, &headers, peer) {
         Ok(published) => published,
         Err(response) => return response,
     };
@@ -1069,6 +1150,7 @@ pub(super) struct Ticket {
     issued: Instant,
     audience: Audience,
     local_native: bool,
+    provider_admin: bool,
     revoked: Option<CancellationToken>,
 }
 
@@ -1076,13 +1158,14 @@ pub(super) struct Ticket {
 pub(super) struct Tickets(StdMutex<HashMap<String, Ticket>>);
 impl Tickets {
     pub(super) fn issue_native(&self) -> Option<String> {
-        self.issue(Audience::Local, true, None)
+        self.issue(Audience::Local, true, true, None)
     }
 
     fn issue(
         &self,
         audience: Audience,
         local_native: bool,
+        provider_admin: bool,
         revoked: Option<CancellationToken>,
     ) -> Option<String> {
         let mut tickets = lock(&self.0);
@@ -1097,6 +1180,7 @@ impl Tickets {
                 issued: Instant::now(),
                 audience,
                 local_native,
+                provider_admin,
                 revoked,
             },
         );
@@ -1112,7 +1196,8 @@ impl Tickets {
     }
 
     pub(super) fn mint(&self, access: Access) -> Response {
-        match self.issue(access.audience, false, access.revoked) {
+        let provider_admin = access.provider_admin();
+        match self.issue(access.audience, false, provider_admin, access.revoked) {
             Some(ticket) => protected(json!({"ticket":ticket,"ttl_seconds":TICKET_TTL.as_secs()})),
             None => StatusCode::TOO_MANY_REQUESTS.into_response(),
         }
@@ -1132,7 +1217,283 @@ impl Ticket {
         self.local_native
     }
 
+    pub(super) fn provider_admin(&self) -> bool {
+        self.provider_admin
+    }
+
     pub(super) fn revocation(&self) -> CancellationToken {
         self.revoked.clone().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    const LOCAL_TOKEN: &str = "local-owner-token-0123456789abcdef";
+    const DEPLOYMENT_TOKEN: &str = "deployment-token-0123456789abcdef";
+
+    fn auth(allow_remote: bool, deployment_token: Option<&str>) -> Auth {
+        Auth {
+            published: None,
+            deployment_token: deployment_token.map(str::to_owned),
+            password: None,
+            allow_remote,
+            cookie: "__Secure-hermes_session_at_test".into(),
+            sign_ins: StdMutex::new(SignIns::default()),
+        }
+    }
+
+    fn headers(host: &str, token: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        if let Some(token) = token {
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn with_origin(mut headers: HeaderMap, origin: &str) -> HeaderMap {
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+        headers
+    }
+
+    fn loopback() -> SocketAddr {
+        "127.0.0.1:6969".parse().unwrap()
+    }
+    fn remote_peer() -> SocketAddr {
+        "203.0.113.7:41234".parse().unwrap()
+    }
+    fn status(result: std::result::Result<Access, Response>) -> StatusCode {
+        result.err().expect("request should be refused").status()
+    }
+
+    #[test]
+    fn non_loopback_peers_are_refused_unless_remote_mode_is_enabled() {
+        let headers = headers("192.168.1.10:6969", Some(DEPLOYMENT_TOKEN));
+        let disabled = auth(false, Some(DEPLOYMENT_TOKEN));
+        assert_eq!(
+            disabled
+                .audience(loopback(), &headers, remote_peer())
+                .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(disabled.authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers,
+                remote_peer()
+            )),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn remote_requests_without_a_token_are_refused() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        assert_eq!(
+            status(auth.authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("192.168.1.10:6969", None),
+                remote_peer()
+            )),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn remote_requests_with_the_local_owner_token_are_refused() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        assert_eq!(
+            status(auth.authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("192.168.1.10:6969", Some(LOCAL_TOKEN)),
+                remote_peer()
+            )),
+            StatusCode::UNAUTHORIZED
+        );
+        // Even a remote peer that copies a loopback Host and Origin is Remote.
+        let spoofed = with_origin(
+            headers("127.0.0.1:6969", Some(LOCAL_TOKEN)),
+            "http://127.0.0.1:6969",
+        );
+        assert_eq!(
+            auth.audience(loopback(), &spoofed, remote_peer()).unwrap(),
+            Audience::Remote
+        );
+        assert_eq!(
+            status(auth.authorize(LOCAL_TOKEN, loopback(), &spoofed, remote_peer())),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn remote_requests_with_the_deployment_token_succeed() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        let access = auth
+            .authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("192.168.1.10:6969", Some(DEPLOYMENT_TOKEN)),
+                remote_peer(),
+            )
+            .expect("deployment token authenticates a remote peer");
+        assert_eq!(access.audience, Audience::Remote);
+        assert_eq!(access.identity.provider, "session-token");
+    }
+
+    #[test]
+    fn remote_requests_accept_password_derived_sessions() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        let session = "native-session-token-0123456789";
+        lock(&auth.sign_ins).native.insert(
+            session.into(),
+            LoginSession {
+                identity: Identity {
+                    provider: "basic",
+                    user: "fixture".into(),
+                    label: "fixture".into(),
+                    expires_at: unix_seconds() + 3_600,
+                },
+                expires: Instant::now() + Duration::from_secs(3_600),
+                revoked: CancellationToken::new(),
+            },
+        );
+        let access = auth
+            .authorize(
+                LOCAL_TOKEN,
+                loopback(),
+                &headers("192.168.1.10:6969", Some(session)),
+                remote_peer(),
+            )
+            .expect("password-derived session authenticates a remote peer");
+        assert_eq!(access.audience, Audience::Remote);
+        assert_eq!(access.identity.provider, "basic");
+    }
+
+    #[test]
+    fn remote_origins_must_match_the_addressed_authority() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        let host = "192.168.1.10:6969";
+        let matching = with_origin(
+            headers(host, Some(DEPLOYMENT_TOKEN)),
+            "http://192.168.1.10:6969",
+        );
+        assert_eq!(
+            auth.audience(loopback(), &matching, remote_peer()).unwrap(),
+            Audience::Remote
+        );
+        for origin in [
+            "http://evil.example:6969",
+            "http://192.168.1.10:7000",
+            "null",
+        ] {
+            let mismatched = with_origin(headers(host, Some(DEPLOYMENT_TOKEN)), origin);
+            assert_eq!(
+                auth.audience(loopback(), &mismatched, remote_peer())
+                    .unwrap_err(),
+                StatusCode::FORBIDDEN,
+                "{origin} must not match {host}"
+            );
+        }
+        // Host carries no scheme; a same-authority HTTPS origin is still the
+        // same browser origin when TLS terminates in front of the gateway.
+        let tls = with_origin(
+            headers(host, Some(DEPLOYMENT_TOKEN)),
+            "https://192.168.1.10:6969",
+        );
+        assert_eq!(
+            auth.audience(loopback(), &tls, remote_peer()).unwrap(),
+            Audience::Remote
+        );
+    }
+
+    #[test]
+    fn loopback_local_token_behavior_is_unchanged() {
+        for allow_remote in [false, true] {
+            let auth = auth(allow_remote, Some(DEPLOYMENT_TOKEN));
+            let local = headers("127.0.0.1:6969", Some(LOCAL_TOKEN));
+            let access = auth
+                .authorize(LOCAL_TOKEN, loopback(), &local, loopback())
+                .expect("the local owner token still works over loopback");
+            assert_eq!(access.audience, Audience::Local);
+            assert_eq!(access.identity.provider, "loopback");
+            assert_eq!(
+                status(auth.authorize(
+                    LOCAL_TOKEN,
+                    loopback(),
+                    &headers("127.0.0.1:6969", None),
+                    loopback()
+                )),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                status(auth.authorize(
+                    LOCAL_TOKEN,
+                    loopback(),
+                    &headers("127.0.0.1:6969", Some(DEPLOYMENT_TOKEN)),
+                    loopback()
+                )),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_local_owner_and_deployment_token_can_change_providers() {
+        let access = |provider: &'static str| Access {
+            audience: Audience::Remote,
+            identity: Identity {
+                provider,
+                user: "fixture".into(),
+                label: "Fixture".into(),
+                expires_at: 0,
+            },
+            revoked: None,
+        };
+        assert!(access("loopback").provider_admin());
+        assert!(access("session-token").provider_admin());
+        assert!(!access("basic").provider_admin());
+    }
+
+    #[test]
+    fn tickets_carry_the_provider_admin_scope_of_their_credential() {
+        let tickets = Tickets::default();
+        let native = tickets.issue_native().unwrap();
+        assert!(
+            tickets
+                .redeem(&native, Audience::Local)
+                .unwrap()
+                .provider_admin()
+        );
+        let read_only = tickets
+            .issue(Audience::Remote, false, false, None)
+            .unwrap();
+        assert!(
+            !tickets
+                .redeem(&read_only, Audience::Remote)
+                .unwrap()
+                .provider_admin()
+        );
+    }
+
+    #[test]
+    fn remote_sign_in_without_a_public_url_is_refused_without_panicking() {
+        let auth = auth(true, Some(DEPLOYMENT_TOKEN));
+        let response = auth
+            .publication(
+                loopback(),
+                &headers("192.168.1.10:6969", None),
+                remote_peer(),
+            )
+            .err()
+            .expect("no published authority is configured");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

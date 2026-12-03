@@ -873,7 +873,7 @@ impl Shared {
             }
             let mut root = next.receipts[index].clone();
             root.status = "queued".into();
-            if root.model.is_empty() { root.model = self.provider.model.clone(); }
+            if root.model.is_empty() { root.model = self.provider().model.clone(); }
             let mut children = Vec::new();
             if let Some(group_id) = summary.bot.as_deref().and_then(|bot| bot.strip_prefix("group:"))
                 && root.group.is_none() {
@@ -1062,7 +1062,7 @@ mod publication_tests {
             base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
         })).await.unwrap();
         let (tx, _rx) = mpsc::channel(64);
-        let peer = Peer { id: "settings-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "settings-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
         let created = gateway.shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap();
         let session = gateway.shared.session(sid).await.unwrap_or_else(|e| panic!("{}", e.message));
@@ -1114,7 +1114,7 @@ mod publication_tests {
         let session = gateway.shared.session(&chat.id).await.unwrap();
         let id = lock(&session.view).authority.receipts[1].id.clone();
         let (tx, _rx) = mpsc::channel(4);
-        let peer = Peer { id: "legacy-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "legacy-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
         lock(&session.peers).insert(peer.id.clone(), peer.clone());
         library.delete_bot("grace").unwrap();
         // A group saved by an earlier version can still name a bot that is gone.

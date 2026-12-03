@@ -194,6 +194,7 @@ impl Hermes {
                 .push(container(models::picker(self)).width(Fill).height(Fill).center_x(Fill).center_y(Fill).padding(24));
         }
         if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(reasoning::overlay(self,anchor,false));}
+        if self.tls_prompt.is_some() { layers = layers.push(super::tls_prompt::view(self)); }
         layers.width(Fill).height(Fill).into()
     }
 
@@ -533,9 +534,25 @@ impl Hermes {
         let heading = |label: &'static str| container(text(label).size(11).font(medium()).color(p.muted)).padding([5, 8]);
         match menu {
             statusbar::Menu::Backend => {
-                content = content.push(heading("Backend")).push(rule::horizontal(1)).push(container(row![text("Local Rust backend").size(12), Space::new().width(Fill),
-                        text(if self.chat.ready { "Ready" } else { "Unavailable" }).size(12).color(p.muted)].spacing(10)).padding(8))
-                    .push(menu_action("settings-gear", "Provider settings", Message::SettingsView(settings::View::Models), p))
+                let route_origin = match self.chat.backend_route() {
+                    Some(remote::Route::Remote { origin, .. }) => Some(origin.as_str()),
+                    _ => None,
+                };
+                let (label, detail) = match self.connections.config.mode {
+                    connections::Mode::Ssh => ("SSH Rust backend", self.connections.config.ssh.host.trim()),
+                    connections::Mode::Cloud => ("Hermes Cloud backend", self.connections.config.url.trim()),
+                    connections::Mode::Remote => ("Remote Rust backend", route_origin.unwrap_or_else(|| self.connections.config.url.trim())),
+                    connections::Mode::Local => match route_origin {
+                        Some(origin) => ("Remote Rust backend", origin),
+                        None => ("Local Rust backend", ""),
+                    },
+                };
+                content = content.push(heading("Backend")).push(rule::horizontal(1)).push(container(row![text(label).size(12), Space::new().width(Fill),
+                        text(if self.chat.ready { "Ready" } else { "Unavailable" }).size(12).color(p.muted)].spacing(10)).padding(8));
+                if !detail.is_empty() {
+                    content = content.push(container(text(detail).size(11).color(p.muted)).padding(Padding { top: 0.0, right: 8.0, bottom: 6.0, left: 8.0 }));
+                }
+                content = content.push(menu_action("settings-gear", "Provider settings", Message::SettingsView(settings::View::Models), p))
                     .push(menu_action("folder", "Change workspace", Message::Navigate(Screen::Workspaces), p));
             }
             statusbar::Menu::Approval => {

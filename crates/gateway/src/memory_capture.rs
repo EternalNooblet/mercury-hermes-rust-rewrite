@@ -345,7 +345,7 @@ impl Shared {
                     if matches!(
                         owner
                             .memory
-                            .with_selected(|memory| memory.terminal_source(id, &owner.provider)),
+                            .with_selected(|memory| memory.terminal_source(id, &owner.provider())),
                         Some(Ok(true))
                     ) {
                         owner.library.acknowledge_memory_deletion(id)?;
@@ -364,7 +364,7 @@ impl Shared {
                     {
                         let _ = owner
                             .memory
-                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider));
+                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider()));
                     }
                 }
                 Ok(summaries)
@@ -384,7 +384,7 @@ impl Shared {
                     .await
                     .get(&summary.id)
                     .map(|session| lock(&session.config).clone())
-                    .unwrap_or_else(|| self.provider.clone());
+                    .unwrap_or_else(|| self.provider());
                 let owner = self.clone();
                 let library = self.library.clone();
                 let id = summary.id.clone();
@@ -700,7 +700,7 @@ impl Shared {
             }
             let synced = shared
                 .memory
-                .with_selected(|memory| memory.terminal_source(&session_id, &shared.provider))
+                .with_selected(|memory| memory.terminal_source(&session_id, &shared.provider()))
                 .transpose()?
                 .unwrap_or(false);
             if synced {
@@ -801,7 +801,7 @@ mod tests {
         })).await.unwrap();
         let shared = &gateway.shared;
         let (tx, _rx) = mpsc::channel(256);
-        let peer = Peer { id: "rewinder".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "rewinder".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
         let created = shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));

@@ -6,7 +6,7 @@ This report compares Mercury, the Rust rewrite in this repository, with stock He
 
 The stock OpenRPC file has two method lists. `methods` has **263** names, served by standalone `hermes serve`. `x-canonical-methods` has **54**, the wire of native sessions. **25** names are in both, so the file declares **292** unique names.
 
-Mercury's `rpc.discover` combines **48** gateway entries and **36** profile-level entries. Of those **84** names, **67** appear in the stock file and **17** are Mercury's own. Counts measure declared dispatch coverage. A shared name still needs checks for request fields, replies, events, and the client roles that can call it. [Gateway table and discovery](crates/gateway/src/lib.rs) · [Profile-level table and role checks](crates/gateway/src/methods.rs)
+Mercury's `rpc.discover` combines **50** gateway entries and **36** profile-level entries. Of those **86** names, **67** appear in the stock file and **19** are Mercury's own. Counts measure declared dispatch coverage. A shared name still needs checks for request fields, replies, events, and the client roles that can call it. [Gateway table and discovery](crates/gateway/src/lib.rs) · [Profile-level table and role checks](crates/gateway/src/methods.rs)
 
 | Stock list | Stock names | Advertised by Mercury | Absent |
 | --- | ---: | ---: | ---: |
