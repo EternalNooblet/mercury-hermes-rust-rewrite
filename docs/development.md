@@ -13,6 +13,9 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 ## What CI runs
 
 - [Build](../.github/workflows/build.yml) runs locked workspace tests on Linux, Windows and macOS, with a Linux Clippy job. It builds packages and runs install or startup smoke checks. The Windows job records the resolved default desktop dependency footprint.
+- The Build workflow's `rust-only` job runs [the Rust-only check](../scripts/check-rust-only.sh). It fails a change that adds source in another language, another ecosystem's package manifest, or a crate from a different UI or runtime stack. A non-Rust file that is genuinely needed goes in [the allowlist](../.github/rust-only-allow) with why. Run `scripts/check-rust-only.sh origin/main HEAD` to reproduce it.
+- A version tag publishes that release. Every merge to `main` also publishes a `v<version>-main.<run>` pre-release, which the app's update button offers. A release needs the build, Clippy and Rust-only jobs to pass.
+- [Upstream sync](../.github/workflows/upstream-sync.yml) opens one draft PR a day with the next batch of Hermes Agent commits and a porting brief from [the brief script](../scripts/upstream-brief.sh). The Rust-only check fails that PR until the port is in Rust or its brief starts a line with `Port: none needed` and why.
 - [Security](../.github/workflows/security.yml) checks dependency sources and licenses, credentials and workflows. See the [security policy](../SECURITY.md) for reporting.
 - [Standards](../.github/workflows/standards.yml) checks documentation policy and PR impact, section links and orphan pages with Demon Docs, Cargo dependency direction, and Rust source boundaries. See [documentation checks](documentation-procedure.md#verify-the-change) and [Pitlord operations](../tools/pitlord/README.md) to run these locally.
 
