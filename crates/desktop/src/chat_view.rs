@@ -135,7 +135,8 @@ impl Hermes {
         self.chat.tasks.push(conn.watch(sid, self.run_id, detach));
         Task::none()
     }
-    pub fn refresh_gateway_route(&mut self) {        let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {
+    pub fn refresh_gateway_route(&mut self) {
+        let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {
             return;
         };
         let route = remote::Route::selected(&root, &self.connections);
