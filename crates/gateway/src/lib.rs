@@ -20,6 +20,7 @@ mod ego_commands;
 mod methods;
 mod provider_catalog;
 mod skill_commands;
+mod skill_curator;
 mod skill_reviews;
 
 mod auth;
@@ -379,6 +380,7 @@ impl Gateway {
             gateway_tasks: tokio_util::task::TaskTracker::new(),
             scheduler: scheduler_store.clone(),
             scheduler_notify: tokio::sync::Notify::new(),
+            skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
         });
         let restored: Result<()> = async {
@@ -400,6 +402,8 @@ impl Gateway {
             return Err(error);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
+        shared.skill_curator.note_activity();
+        shared.gateway_tasks.spawn(skill_curator::run(shared.clone()));
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
@@ -512,13 +516,14 @@ struct Shared {
     messaging: messaging::Host,
     creates: Mutex<HashMap<String, (String, String)>>,
     catalog_edits: Mutex<()>,
-    // Serialize the final admission commit with an idle provider restart.
+    // Serialize admission with idle-only profile operations.
     admissions: StdMutex<()>,
     turns: Mutex<Vec<JoinHandle<()>>>,
     connections: AtomicUsize,
     gateway_tasks: tokio_util::task::TaskTracker,
     scheduler: hermes_engine::cron::Store,
     scheduler_notify: tokio::sync::Notify,
+    skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
@@ -732,6 +737,7 @@ impl Shared {
     }
 
     async fn stop_services(&self) {
+        self.shutdown.cancel();
         self.telegram.shutdown().await;
         self.messaging.shutdown().await;
         self.stop_turns().await;
@@ -2381,6 +2387,7 @@ impl Shared {
                 self.emit_locked(&session, &id, &mut view, "approval.cancelled",
                     json!({"session_id":id,"stored_session_id":id,"reason":status,"cancelled_count":cancelled.len(),"request_ids":cancelled}));
             }
+            self.skill_curator.note_activity();
             view.running = false;
             view.cancel = None;
             view.started = None;

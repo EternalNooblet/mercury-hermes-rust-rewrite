@@ -37,6 +37,13 @@ pub(super) const METHODS: &[&str] = &[
     "session.usage",
     "setup.runtime_check",
     "setup.status",
+    "skill.curator.configure",
+    "skill.curator.pause",
+    "skill.curator.pin",
+    "skill.curator.restore",
+    "skill.curator.resume",
+    "skill.curator.status",
+    "skill.learning.graph",
     "skill.protect",
     "skill.review.approve",
     "skill.review.get",
@@ -52,6 +59,8 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "skill.curator.configure", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
+    "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
 
@@ -397,6 +406,7 @@ impl Shared {
                 if input.is_empty() || input.len() + instructions.len() > 256 * 1024 {
                     return Err(RpcError::invalid("Enter up to 256 KiB of input"));
                 }
+                let _foreground = self.skill_foreground();
                 let text = hermes_engine::oneshot(self.provider.clone(), &instructions, &input).await.map_err(RpcError::internal)?;
                 Ok(json!({"text":text}))
             }
@@ -456,7 +466,9 @@ impl Shared {
             }
             "command.complete" => self.command_complete(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
-            "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject" => {
+            "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
+            | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
+            | "skill.curator.resume" | "skill.curator.status" | "skill.learning.graph" => {
                 self.skill_review(method, params).await
             }
             "skills.reload" => {
@@ -503,6 +515,7 @@ impl Shared {
 
     async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
+        let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
@@ -917,6 +930,23 @@ mod tests {
         assert_eq!(call("skill.review.approve", decision).await.unwrap()["status"], "approved");
         let protection = json!({"name":"method-fixture","expected_revision":1,"protected":true});
         assert_eq!(call("skill.protect", protection).await.unwrap()["protected"], true);
+        let pinned = json!({"name":"method-fixture","expected_revision":2,"pinned":true});
+        assert_eq!(call("skill.curator.pin", pinned).await.unwrap()["pinned"], true);
+        let policy = json!({"idle_seconds":30,"interval_seconds":60,"stale_days":14,"archive_days":30});
+        assert_eq!(call("skill.curator.configure", json!({"policy":policy})).await.unwrap()["policy"], policy);
+        let graph = call("skill.learning.graph", json!({"name":"method-fixture"})).await.unwrap();
+        assert_eq!(graph["skills"][0]["id"], "method-fixture");
+        assert_eq!(graph["skills"][0]["pinned"], true);
+        let restorable = propose("restore-fixture");
+        store.resolve(&restorable.id, &restorable.revision, true).unwrap();
+        let archive = store.propose(vec![Operation {
+            name: "restore-fixture".into(),
+            action: SkillAction::Archive,
+            expected_revision: Some(1),
+            files: vec![],
+        }]).unwrap();
+        store.resolve(&archive.id, &archive.revision, true).unwrap();
+        assert_eq!(call("skill.curator.restore", json!({"name":"restore-fixture","expected_revision":2})).await.unwrap()["archived"], false);
         let review = propose("rejection-fixture");
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
@@ -924,6 +954,7 @@ mod tests {
         let unanswered = ["llm.oneshot", "command.resolve"];
         let exercised_with_arguments = [
             "profiles.create", "projects.create", "projects.update", "projects.get",
+            "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
@@ -938,6 +969,8 @@ mod tests {
             assert!(shared.dispatch(method, &params, &other).await.is_err(), "{method}");
         }
         assert!(shared.dispatch("projects.list", &json!({}), &other).await.is_ok());
+        assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
+        assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
         assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
         gateway.shutdown().await.unwrap();
     }

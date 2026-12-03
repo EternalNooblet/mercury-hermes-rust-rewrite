@@ -682,6 +682,7 @@ impl Shared {
                 .map_err(RpcError::internal)?;
             view.authority = next;
             view.revision += 1;
+            self.skill_curator.note_activity();
             if let Some(receipt) = &claim {
                 if receipt.id == candidate.id {
                     candidate = receipt.clone();
@@ -720,6 +721,7 @@ impl Shared {
     }
 
     fn claim_pending(&self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>) -> Result<Option<Receipt>> {
+        let _admissions = lock(&self.admissions);
         let mut view = lock(&session.view);
         if view.running || self.shutdown.is_cancelled() {
             return Ok(None);
@@ -744,6 +746,7 @@ impl Shared {
         next.persist(&session.writer, None)?;
         view.authority = next;
         view.revision += 1;
+        self.skill_curator.note_activity();
         Self::begin(&mut view, &claim, self.shutdown.child_token());
         Ok(Some(claim))
     }

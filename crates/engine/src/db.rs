@@ -18,7 +18,7 @@ use std::{
 pub const FILE: &str = "mercury.db";
 /// Appended to a JSON file whose contents are now in the database.
 pub const MIGRATED: &str = "before-sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -50,6 +50,59 @@ CREATE TABLE records (
     position INTEGER NOT NULL,
     body TEXT NOT NULL,
     PRIMARY KEY (document, kind, id)
+);
+";
+
+const SKILL_SCHEMA: &str = "
+CREATE TABLE skill_proposal_sources (
+    review_id TEXT PRIMARY KEY NOT NULL,
+    origin TEXT NOT NULL,
+    session_id TEXT
+);
+CREATE TABLE skill_revision_history (
+    name TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    preceding_revision TEXT,
+    action TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    changed_ms INTEGER,
+    review_id TEXT,
+    session_id TEXT,
+    reason TEXT,
+    PRIMARY KEY (name, revision)
+);
+CREATE INDEX skill_revision_history_order ON skill_revision_history (name, length(revision), revision);
+CREATE TABLE skill_curation (
+    name TEXT PRIMARY KEY NOT NULL,
+    origin TEXT NOT NULL,
+    content_changed_ms INTEGER,
+    stale_since_ms INTEGER,
+    pinned INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE skill_usage (
+    source TEXT NOT NULL,
+    id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    name TEXT NOT NULL,
+    read_count INTEGER NOT NULL,
+    first_used_ms INTEGER NOT NULL,
+    last_used_ms INTEGER NOT NULL,
+    PRIMARY KEY (source, id, revision)
+);
+CREATE INDEX skill_usage_by_id_and_time ON skill_usage (source, id, last_used_ms DESC, revision);
+CREATE INDEX skill_usage_by_name ON skill_usage (name, source, id);
+CREATE TABLE skill_curator (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    paused INTEGER NOT NULL,
+    idle_seconds INTEGER NOT NULL,
+    interval_seconds INTEGER NOT NULL,
+    stale_days INTEGER NOT NULL,
+    archive_days INTEGER NOT NULL,
+    next_run_ms INTEGER NOT NULL,
+    last_run_ms INTEGER,
+    last_marked_stale INTEGER NOT NULL DEFAULT 0,
+    last_archived INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -116,7 +169,7 @@ fn connect(path: &Path) -> Result<Connection> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // A database from a newer version is refused before anything is written to it.
     let found = version(&db)?;
-    ensure!(found <= SCHEMA_VERSION, "The chat database was made by a newer version of Hermes (format {found})");
+    ensure!((0..=SCHEMA_VERSION).contains(&found), "The chat database was made by a newer version of Hermes (format {found})");
     // A copy made with VACUUM INTO, such as a restored profile's, starts in the rollback journal.
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     if found != SCHEMA_VERSION || !journal.eq_ignore_ascii_case("wal") {
@@ -126,13 +179,21 @@ fn connect(path: &Path) -> Result<Connection> {
         setup.lock_exclusive().context("Could not set up the chat database")?;
         db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
         let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match version(&change)? {
-            0 => {
-                change.execute_batch(SCHEMA).context("Could not set up the chat database")?;
-                change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            }
-            SCHEMA_VERSION => {}
-            newer => anyhow::bail!("The chat database was made by a newer version of Hermes (format {newer})"),
+        let found = version(&change)?;
+        ensure!(
+            (0..=SCHEMA_VERSION).contains(&found),
+            "The chat database was made by a newer version of Hermes (format {found})"
+        );
+        if found == 0 {
+            change
+                .execute_batch(SCHEMA)
+                .context("Could not set up the chat database")?;
+        }
+        if found < 2 {
+            change
+                .execute_batch(SKILL_SCHEMA)
+                .context("Could not set up managed skill history")?;
+            change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         change.commit()?;
     }
@@ -216,7 +277,7 @@ pub fn read_document(db: &mut Connection, name: &str) -> Result<Option<Document>
     read_document_in(&read, name)
 }
 
-fn read_document_in(db: &Connection, name: &str) -> Result<Option<Document>> {
+pub(crate) fn read_document_in(db: &Connection, name: &str) -> Result<Option<Document>> {
     let Some(body) = document_body(db, name)? else { return Ok(None) };
     let records = db
         .prepare("SELECT kind, id, body FROM records WHERE document = ?1 ORDER BY kind, position")?
@@ -235,7 +296,7 @@ pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>
     change.commit().context("Could not save to the chat database")
 }
 
-fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
+pub(crate) fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
     if before == Some(after) {
         return Ok(());
     }
@@ -280,12 +341,12 @@ fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Docum
 pub(crate) fn edit_document<T>(
     root: &Path,
     name: &str,
-    edit: impl FnOnce(Option<&Document>) -> Result<(Document, T)>,
+    edit: impl FnOnce(&Transaction<'_>, Option<&Document>) -> Result<(Document, T)>,
 ) -> Result<T> {
     let mut db = open(root)?;
     let change = writing(&mut db)?;
     let before = read_document_in(&change, name)?;
-    let (after, result) = edit(before.as_ref())?;
+    let (after, result) = edit(&change, before.as_ref())?;
     write_document_in(&change, name, before.as_ref(), &after)?;
     change.commit().context("Could not save to the chat database")?;
     Ok(result)

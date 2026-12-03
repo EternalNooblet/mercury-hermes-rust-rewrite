@@ -4,7 +4,7 @@
 //! owns the model-facing schema, bounded presentation, and the bridge into the
 //! existing `skills_list`/`skill_view` discovery surface.
 
-use crate::managed_skills::{Operation, Store};
+use crate::managed_skills::{Operation, Store, ProposalSource, ProposalOrigin};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ fn default_page() -> usize {
 
 /// Invoke the native managed-skill tool. Mutating operations only create a
 /// pending review in `mercury.db`; a private operator must resolve it later.
-pub(super) fn invoke(profile: &Path, args: &Value) -> Result<Value> {
+pub(super) fn invoke(profile: &Path, args: &Value, session_id: Option<String>) -> Result<Value> {
     let request: Request =
         serde_json::from_value(args.clone()).context("Invalid skill_manage arguments")?;
     let store = Store::new(profile);
@@ -104,7 +104,7 @@ pub(super) fn invoke(profile: &Path, args: &Value) -> Result<Value> {
                 !operations.is_empty(),
                 "operations must contain at least one change"
             );
-            Ok(serde_json::to_value(store.propose(operations)?)?)
+            Ok(serde_json::to_value(store.propose_from(operations, ProposalSource { origin: ProposalOrigin::AgentAuthored, session_id })?)?)
         }
     }
 }

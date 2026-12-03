@@ -432,10 +432,12 @@ impl Session {
                     "This skill is unavailable for the channel");
                 let arguments = json!({"name":name, "limit":300});
                 let local = tools::invoke("skill_view", &arguments, &self.tools);
-                let document = merge_skills(&self.profile_root, "skill_view", &arguments, local)?;
+                let mut document = merge_skills(&self.profile_root, "skill_view", &arguments, local)?;
                 let text = document["content"].as_str().context("Skill document has no text")?;
                 ensure!(text.len() <= 64 * 1024, "Skill document exceeds the channel turn limit");
-                Ok::<_, anyhow::Error>(text.to_owned())
+                let text = text.to_owned();
+                record_skill_read(&self.profile_root, &mut document)?;
+                Ok::<_, anyhow::Error>(text)
             }).transpose()?;
         let runtime = allow_tools.then(|| self.plugin_runtime.get_or_insert_with(|| {
             plugins::PluginRuntime::new(self.profile_root.clone(), Some(provider.turn_config()))
@@ -869,7 +871,13 @@ impl Session {
                     let value = subagents::delegate(&args, provider.turn_config(), provider.options().clone(), &self.profile_root, self.tools.workspace_root(), self.native_enrolled, self.processes.as_ref().map(processes::Registry::terminals), runtime.as_ref().expect("tool execution has a plugin runtime").clone(), events, cancel.clone()).await;
                     (true, value.to_string())
                 } else {
-                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings,&self.profile_root).await?;
+                    let conversation = db::place(&self.directory).1;
+                    let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
+                    let (approved, output) = handle_tool(
+                        &call, index, events, &self.tools, self.processes.as_mut(),
+                        self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root,
+                        session_id,
+                    ).await?;
                     if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
                         media_result = Some(output);
                         (approved, String::new())
@@ -924,7 +932,7 @@ impl Session {
     }
 }
 
-async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings:&settings::ProfileSettings,profile:&Path) -> Result<(bool, Value)> {
+async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings:&settings::ProfileSettings,profile:&Path, session_id: Option<String>) -> Result<(bool, Value)> {
     if !settings.tool_enabled(&call.name) {return Ok((false,json!({"error":"This toolset is disabled for this profile"})));}
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),
@@ -942,7 +950,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         {
             return Ok((false, denial_result()));
         }
-        let value = managed_skill_tool::invoke(profile, &args)
+        let value = managed_skill_tool::invoke(profile, &args, session_id)
             .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
         return Ok((true, value));
     }
@@ -981,7 +989,12 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         Some(mcp) => mcp.call(&call.name, &args).await,
         None => {
             let local=tools::invoke(&call.name,&args,&context.with_write_approval(mutates));
-            if matches!(call.name.as_str(),"skills_list"|"skill_view"){merge_skills(profile,&call.name,&args,local)}else{local}
+            if matches!(call.name.as_str(),"skills_list"|"skill_view"){
+                merge_skills(profile,&call.name,&args,local).and_then(|mut value| {
+                    if call.name == "skill_view" { record_skill_read(profile, &mut value)?; }
+                    Ok(value)
+                })
+            }else{local}
         },
     }.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
     if call.name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
@@ -1004,6 +1017,87 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
     }
     let value = skill_catalog::merge(profile, name, args, local)?;
     managed_skill_tool::merge(profile, name, args, value)
+}
+
+// Usage reflects successful content reads, never task outcomes. Do not expose
+// content if its usage record cannot be committed.
+fn record_skill_read(profile: &Path, value: &mut Value) -> Result<()> {
+    use managed_skills::{SkillSource, SkillUse, Store};
+    let qualified_id = value.as_object_mut().and_then(|v| v.remove("_skill_id"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let scope = value.as_object_mut().and_then(|v| v.remove("_skill_scope"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let fingerprint = value.as_object_mut().and_then(|v| v.remove("_skill_revision"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    if value["lines_returned"].as_u64() == Some(0) && value["total_lines"].as_u64().unwrap_or(0) > 0 { return Ok(()); }
+    let Some(id) = qualified_id.as_deref().or_else(|| value["id"].as_str()) else { return Ok(()); };
+    let name = value["name"].as_str().unwrap_or(id);
+    let (source, revision) = if id.starts_with("managed:") {
+        let Some(revision) = value["revision"].as_u64() else { return Ok(()); };
+        (SkillSource::Managed, revision.to_string())
+    } else if id.starts_with("catalog:") {
+        let Some(revision) = fingerprint else { return Ok(()); };
+        (SkillSource::Installed, revision)
+    } else {
+        let Some(revision) = fingerprint else { return Ok(()); };
+        (SkillSource::External, revision)
+    };
+    let id = if matches!(source, SkillSource::External) { format!("workspace:{}:{id}", scope.unwrap_or_default()) } else if matches!(source, SkillSource::Managed) { id.strip_prefix("managed:").unwrap_or(id).to_owned() } else { id.to_owned() };
+    Store::new(profile).record_use(SkillUse { source, id, name: name.to_owned(), revision })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod skill_usage_tests {
+    use super::*;
+
+    #[test]
+    fn managed_view_records_the_served_revision() {
+        use managed_skills::{FileEdit, Operation, SkillAction, Store};
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        let proposal = store.propose(vec![Operation {
+            name: "demo".into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: "---\nname: demo\ndescription: Example\n---\nInstructions\n".into() }],
+        }]).unwrap();
+        store.resolve(&proposal.id, &proposal.revision, true).unwrap();
+        let args = json!({"name":"managed:demo"});
+        let mut value = merge_skills(profile.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
+        let revision = value["revision"].as_u64().unwrap().to_string();
+        record_skill_read(profile.path(), &mut value).unwrap();
+        let graph = store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap();
+        let usage = graph["skills"][0]["usage"].as_array().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["revision"], revision);
+        assert_eq!(usage[0]["read_count"], 1);
+        let missing = json!({"name":"managed:missing"});
+        assert!(merge_skills(profile.path(), "skill_view", &missing, Err(anyhow::anyhow!("no local skill"))).is_err());
+    }
+
+    #[test]
+    fn workspace_reads_are_fingerprinted_and_failed_reads_do_not_count() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let skill_dir = workspace.path().join("skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(&path, "---\nname: demo\n---\nfirst\n").unwrap();
+        let context = tools::Context::new(workspace.path()).unwrap();
+        let args = json!({"name":"demo"});
+        let read = || merge_skills(profile.path(), "skill_view", &args, tools::invoke("skill_view", &args, &context));
+        let mut value = read().unwrap();
+        record_skill_read(profile.path(), &mut value).unwrap();
+        assert!(value.get("_skill_revision").is_none());
+        std::fs::write(&path, "---\nname: demo\n---\nsecond\n").unwrap();
+        let mut value = read().unwrap();
+        record_skill_read(profile.path(), &mut value).unwrap();
+        let missing = json!({"name":"missing"});
+        assert!(merge_skills(profile.path(), "skill_view", &missing, tools::invoke("skill_view", &missing, &context)).is_err());
+        let graph = managed_skills::Store::new(profile.path()).learning_graph(&[], None, 0, 100, 0, 8).unwrap();
+        let skills = graph["skills"].as_array().unwrap();
+        let observed = skills.iter().find(|skill| skill["source"] == "external").unwrap();
+        assert_eq!(observed["usage"].as_array().unwrap().len(), 2);
+    }
 }
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {

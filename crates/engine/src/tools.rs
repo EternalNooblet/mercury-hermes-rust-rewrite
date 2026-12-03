@@ -810,6 +810,10 @@ fn observed_version(context: &Context, path: &Path) -> Result<Vec<u8>> {
 }
 
 fn read_file(context: &Context, path: &Path, offset: usize, limit: usize) -> Result<Value> {
+    read_file_inner(context, path, offset, limit, false)
+}
+
+fn read_file_inner(context: &Context, path: &Path, offset: usize, limit: usize, fingerprint: bool) -> Result<Value> {
     let text = read_text(context, path)?;
     let total_lines = text.split_inclusive('\n').count();
     let mut output = String::new();
@@ -861,10 +865,12 @@ fn read_file(context: &Context, path: &Path, offset: usize, limit: usize) -> Res
     } else {
         None
     };
-    Ok(json!({
+    let mut result = json!({
         "path":display(path),"content":output,"offset":offset,"lines_returned":returned,
         "total_lines":total_lines,"next_offset":next_offset,"truncated":next_offset.is_some(),"bytes":text.len()
-    }))
+    });
+    if fingerprint { result["_skill_revision"] = json!(crate::skill_catalog::fingerprint(text.as_bytes())); }
+    Ok(result)
 }
 
 struct DirectoryEntries {
@@ -1457,9 +1463,10 @@ fn skill_view(
         Some(file) => parent.join(file),
         None => skill.path.clone(),
     };
-    let mut result = read_file(context, &path, offset, limit)?;
+    let mut result = read_file_inner(context, &path, offset, limit, true)?;
     result["name"] = json!(skill.name);
     result["id"] = json!(skill.id);
+    result["_skill_scope"] = json!(crate::skill_catalog::fingerprint(context.root.to_string_lossy().as_bytes()));
     if file_path.is_none() {
         let linked = walk(context, parent)?;
         let files: Vec<_> = linked

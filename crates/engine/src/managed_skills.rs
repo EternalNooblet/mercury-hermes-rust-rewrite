@@ -6,6 +6,7 @@
 
 use crate::db::{self, Document};
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as Yaml;
 use std::{
@@ -15,6 +16,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod curation;
+mod provenance;
+
+pub use curation::{CuratorPolicy, CuratorStatus};
+pub use provenance::{ProposalOrigin, ProposalSource, SkillSource, SkillUse};
 
 const DOCUMENT: &str = "managed-skills";
 const VERSION: &str = r#"{"format":1}"#;
@@ -42,13 +49,15 @@ impl Store {
     }
 
     pub fn list(&self, include_archived: bool) -> Result<Vec<SkillSummary>> {
-        let library = load(&self.root)?;
-        Ok(library
-            .skills
-            .into_iter()
-            .filter(|(_, skill)| include_archived || !skill.archived)
-            .map(|(name, skill)| summary(name, &skill))
-            .collect())
+        self.read_library(|library, db| {
+            let states = curation::load_states(db, None)?;
+            Ok(library
+                .skills
+                .iter()
+                .filter(|(_, skill)| include_archived || !skill.archived)
+                .map(|(name, skill)| summary(name, skill, states.get(name)))
+                .collect())
+        })
     }
 
     pub fn read(
@@ -60,36 +69,64 @@ impl Store {
         validate_name(name)?;
         let path = file_path.unwrap_or("SKILL.md");
         validate_path(path)?;
-        let library = load(&self.root)?;
-        let skill = library.skill(name, include_archived)?;
-        let content = skill
-            .files
-            .get(path)
-            .context("Managed skill file not found")?
-            .clone();
-        Ok(SkillFile {
-            skill: summary(name.to_owned(), skill),
-            path: path.into(),
-            content,
+        self.read_library(|library, db| {
+            let skill = library.skill(name, include_archived)?;
+            let content = skill
+                .files
+                .get(path)
+                .context("Managed skill file not found")?
+                .clone();
+            let state = curation::load_states(db, Some(name))?;
+            Ok(SkillFile {
+                skill: summary(name, skill, state.get(name)),
+                path: path.into(),
+                content,
+            })
         })
     }
 
     /// Read all files of one active skill from the same revision.
     pub fn read_snapshot(&self, name: &str) -> Result<SkillSnapshot> {
         validate_name(name)?;
-        let library = load(&self.root)?;
-        let skill = library.skill(name, false)?;
-        Ok(SkillSnapshot {
-            skill: summary(name.to_owned(), skill),
-            files: skill.files.clone(),
+        self.read_library(|library, db| {
+            let skill = library.skill(name, false)?;
+            let state = curation::load_states(db, Some(name))?;
+            Ok(SkillSnapshot {
+                skill: summary(name, skill, state.get(name)),
+                files: skill.files.clone(),
+            })
         })
+    }
+
+    fn read_library<T>(
+        &self,
+        read: impl FnOnce(&Library, Option<&Connection>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(mut db) = db::open_existing(&self.root)? else {
+            return read(&Library::default(), None);
+        };
+        let transaction = db.transaction()?;
+        let document = db::read_document_in(&transaction, DOCUMENT)?;
+        read(
+            &Library::from_document(document.as_ref())?,
+            Some(&transaction),
+        )
     }
 
     /// Validate a complete batch against its exact current target revisions, then retain an
     /// immutable review. Invalid batches leave no review behind.
     pub fn propose(&self, operations: Vec<Operation>) -> Result<ReviewSummary> {
         validate_operations(&operations)?;
-        self.propose_review(None, operations)
+        self.propose_review(None, operations, None)
+    }
+
+    pub fn propose_from(
+        &self,
+        operations: Vec<Operation>,
+        source: ProposalSource,
+    ) -> Result<ReviewSummary> {
+        validate_operations(&operations)?;
+        self.propose_review(None, operations, Some(source))
     }
 
     /// Find a retained review by its command key and input fingerprint.
@@ -105,6 +142,26 @@ impl Store {
         fingerprint: &str,
         operations: Vec<Operation>,
     ) -> Result<ReviewSummary> {
+        self.propose_command_review(key, fingerprint, operations, None)
+    }
+
+    pub fn propose_command_from(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        operations: Vec<Operation>,
+        source: ProposalSource,
+    ) -> Result<ReviewSummary> {
+        self.propose_command_review(key, fingerprint, operations, Some(source))
+    }
+
+    fn propose_command_review(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        operations: Vec<Operation>,
+        source: Option<ProposalSource>,
+    ) -> Result<ReviewSummary> {
         validate_command_hashes(key, fingerprint)?;
         self.propose_review(
             Some(CommandRequest {
@@ -112,6 +169,7 @@ impl Store {
                 fingerprint: fingerprint.into(),
             }),
             operations,
+            source,
         )
     }
 
@@ -119,9 +177,10 @@ impl Store {
         &self,
         command: Option<CommandRequest>,
         operations: Vec<Operation>,
+        source: Option<ProposalSource>,
     ) -> Result<ReviewSummary> {
         let id = review_id();
-        db::edit_document(&self.root, DOCUMENT, |document| {
+        db::edit_document(&self.root, DOCUMENT, |change, document| {
             let mut library = Library::from_document(document)?;
             if let Some(command) = &command {
                 if let Some(review) = library.command_review(&command.key, &command.fingerprint)? {
@@ -162,6 +221,7 @@ impl Store {
             let mut approved = library.clone();
             approved.skills = proposed;
             approved.into_document()?;
+            provenance::record_proposal(change, &id, source.as_ref())?;
             let result = review.summary();
             Ok((library.into_document()?, result))
         })
@@ -200,7 +260,7 @@ impl Store {
             !expected_revision.is_empty() && expected_revision.len() <= 160,
             "Invalid managed skill review revision"
         );
-        db::edit_document(&self.root, DOCUMENT, |document| {
+        db::edit_document(&self.root, DOCUMENT, |change, document| {
             let mut library = Library::from_document(document)?;
             let stored = library
                 .reviews
@@ -214,6 +274,7 @@ impl Store {
             if stored.review.revision != expected_revision {
                 return Err(SkillConflict::StaleRevision.into());
             }
+            let source = provenance::resolve_proposal(change, id)?;
             if approve {
                 let before = library.skills.clone();
                 apply(&mut library.skills, &stored.operations)?;
@@ -225,6 +286,24 @@ impl Store {
                     changes(&before, &library.skills, &stored.operations)? == stored.review.changes,
                     "Managed skill review changed; inspect it again"
                 );
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                for operation in &stored.operations {
+                    let name = &operation.name;
+                    let prior = before.get(name);
+                    let skill = &library.skills[name];
+                    provenance::record_revision(
+                        change,
+                        name,
+                        prior.map(|skill| skill.revision),
+                        skill.revision,
+                        provenance::RevisionEvent::approved(operation.action, &source, id, now_ms),
+                    )?;
+                    if prior.is_none_or(|old| old.files != skill.files)
+                        || matches!(operation.action, SkillAction::Restore)
+                    {
+                        curation::touch(change, name, &source.origin, prior.is_none(), now_ms)?;
+                    }
+                }
             }
             let review = library.reviews.get_mut(id).expect("review was loaded");
             review.review.status = if approve {
@@ -244,7 +323,7 @@ impl Store {
         protected: bool,
     ) -> Result<SkillSummary> {
         validate_name(name)?;
-        db::edit_document(&self.root, DOCUMENT, |document| {
+        db::edit_document(&self.root, DOCUMENT, |change, document| {
             let mut library = Library::from_document(document)?;
             let skill = library
                 .skills
@@ -256,8 +335,19 @@ impl Store {
             if skill.protected != protected {
                 skill.protected = protected;
                 skill.revision = next_revision(skill.revision)?;
+                provenance::record_revision(
+                    change,
+                    name,
+                    Some(expected_revision),
+                    skill.revision,
+                    provenance::RevisionEvent::operator(
+                        if protected { "protect" } else { "unprotect" },
+                        chrono::Utc::now().timestamp_millis(),
+                    ),
+                )?;
             }
-            let result = summary(name.to_owned(), skill);
+            let state = curation::load_states(Some(change), Some(name))?;
+            let result = summary(name, skill, state.get(name));
             Ok((library.into_document()?, result))
         })
     }
@@ -270,6 +360,8 @@ pub struct SkillSummary {
     pub revision: u64,
     pub archived: bool,
     pub protected: bool,
+    pub pinned: bool,
+    pub stale: bool,
     pub files: Vec<String>,
 }
 
@@ -564,13 +656,15 @@ fn load(root: &Path) -> Result<Library> {
     Library::from_document(db::read_document(&mut db, DOCUMENT)?.as_ref())
 }
 
-fn summary(name: String, skill: &Skill) -> SkillSummary {
+fn summary(name: &str, skill: &Skill, state: Option<&curation::State>) -> SkillSummary {
     SkillSummary {
-        name,
+        name: name.to_owned(),
         description: skill.description.clone(),
         revision: skill.revision,
         archived: skill.archived,
         protected: skill.protected,
+        pinned: state.is_some_and(|state| state.pinned),
+        stale: !skill.archived && state.is_some_and(curation::State::is_stale),
         files: skill.files.keys().cloned().collect(),
     }
 }
@@ -981,6 +1075,417 @@ mod tests {
                 content: doc(name, "test skill", "Follow the procedure."),
             }],
         }
+    }
+
+    fn approve(store: &Store, operations: Vec<Operation>, origin: ProposalOrigin) -> ReviewSummary {
+        let pending = store
+            .propose_from(
+                operations,
+                ProposalSource {
+                    origin,
+                    session_id: Some("sessions/source".into()),
+                },
+            )
+            .unwrap();
+        store.resolve(&pending.id, &pending.revision, true).unwrap()
+    }
+
+    fn usage(source: SkillSource, id: &str, name: &str, revision: &str) -> SkillUse {
+        SkillUse {
+            source,
+            id: id.into(),
+            name: name.into(),
+            revision: revision.into(),
+        }
+    }
+
+    #[test]
+    fn provenance_and_exact_read_counts_survive_reopen_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let seed = approve(&store, vec![create("learned")], ProposalOrigin::UserTaught);
+        let base = store.read_snapshot("learned").unwrap();
+        let refine = approve(
+            &store,
+            vec![Operation {
+                name: base.skill.name,
+                expected_revision: Some(base.skill.revision),
+                action: SkillAction::Edit,
+                files: vec![FileEdit::Put {
+                    path: "references/notes.md".into(),
+                    content: "Additional procedure.".into(),
+                }],
+            }],
+            ProposalOrigin::Refined,
+        );
+        store.set_protected("learned", 2, true).unwrap();
+        let installed = usage(
+            SkillSource::Installed,
+            "catalog:qa/learned",
+            "learned",
+            "hash",
+        );
+        let idle_installed = usage(
+            SkillSource::Installed,
+            "catalog:qa/other",
+            "other",
+            "unused",
+        );
+        let external = usage(
+            SkillSource::External,
+            "workspace:root:learned",
+            "learned",
+            "hash",
+        );
+        for used in [
+            usage(SkillSource::Managed, "learned", "learned", "1"),
+            usage(SkillSource::Managed, "learned", "learned", "1"),
+            usage(SkillSource::Managed, "learned", "learned", "2"),
+            external,
+            installed.clone(),
+        ] {
+            store.record_use(used).unwrap();
+        }
+
+        let copy = tempfile::tempdir().unwrap();
+        assert!(db::snapshot(dir.path(), &copy.path().join(db::FILE)).unwrap());
+        for dir in [dir.path(), copy.path()] {
+            let store = Store::new(dir);
+            let installed = [installed.clone(), idle_installed.clone()];
+            let graph = store
+                .learning_graph(&installed, Some("learned"), 0, 1, 0, 32)
+                .unwrap();
+            assert_eq!(graph["total"], 3);
+            assert_eq!(graph["next_offset"], 1);
+            let managed = &graph["skills"][0];
+            assert_eq!(managed["source"], "managed");
+            assert_eq!(managed["origin"], "user_taught");
+            assert_eq!(managed["revisions"][0]["review_id"], seed.id);
+            assert_eq!(managed["revisions"][0]["session_id"], "sessions/source");
+            assert_eq!(managed["revisions"][1]["review_id"], refine.id);
+            assert_eq!(managed["revisions"][1]["origin"], "refined");
+            assert_eq!(managed["revisions"][1]["actor"], "operator");
+            assert_eq!(managed["revisions"][1]["preceding_revision"], "1");
+            assert_eq!(managed["revisions"][2]["origin"], "operator");
+            assert_eq!(managed["revisions"][2]["action"], "protect");
+            assert_eq!(
+                managed["revisions"][2]["review_id"],
+                serde_json::Value::Null
+            );
+            let count: BTreeMap<_, _> = managed["usage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|usage| {
+                    (
+                        usage["revision"].as_str().unwrap(),
+                        usage["read_count"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(count, BTreeMap::from([("1", 2), ("2", 1)]));
+            let first = store
+                .learning_graph(&installed, Some("learned"), 0, 1, 0, 1)
+                .unwrap();
+            assert_eq!(first["skills"][0]["revisions"].as_array().unwrap().len(), 1);
+            assert_eq!(first["skills"][0]["usage"].as_array().unwrap().len(), 1);
+            assert_eq!(first["skills"][0]["next_history_offset"], 1);
+            let middle = store
+                .learning_graph(&installed, Some("learned"), 0, 1, 1, 1)
+                .unwrap();
+            assert_eq!(middle["skills"][0]["revisions"][0]["revision"], "2");
+            assert_eq!(middle["skills"][0]["next_history_offset"], 2);
+            let final_page = store
+                .learning_graph(&installed, Some("learned"), 0, 1, 2, 1)
+                .unwrap();
+            assert_eq!(final_page["skills"][0]["revisions"][0]["revision"], "3");
+            assert!(
+                final_page["skills"][0]["usage"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(final_page["skills"][0]["next_history_offset"].is_null());
+            let rest = store
+                .learning_graph(&installed, Some("learned"), 1, 5, 0, 32)
+                .unwrap();
+            assert_eq!(rest["skills"][0]["source"], "installed");
+            assert_eq!(rest["skills"][1]["source"], "external");
+            assert_eq!(rest["skills"][1]["usage"][0]["read_count"], 1);
+            let unused = store
+                .learning_graph(&installed, Some("other"), 0, 1, 0, 32)
+                .unwrap();
+            assert_eq!(unused["skills"][0]["source"], "installed");
+            assert!(unused["skills"][0]["usage"].as_array().unwrap().is_empty());
+            assert!(!graph.to_string().contains("Additional procedure."));
+        }
+    }
+
+    #[test]
+    fn version_one_managed_data_and_pending_reviews_keep_unknown_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        approve(
+            &store,
+            vec![create("legacy")],
+            ProposalOrigin::AgentAuthored,
+        );
+        let key = "1".repeat(64);
+        let fingerprint = "a".repeat(64);
+        let pending = store
+            .propose_command(&key, &fingerprint, vec![create("queued")])
+            .unwrap();
+        // Reproduce the v1 schema after writing the unchanged managed document format.
+        db::open(dir.path())
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE skill_proposal_sources;
+             DROP TABLE skill_revision_history;
+             DROP TABLE skill_curation;
+             DROP TABLE skill_usage;
+             DROP TABLE skill_curator;
+             PRAGMA user_version = 1;",
+            )
+            .unwrap();
+
+        let legacy = store
+            .learning_graph(&[], Some("legacy"), 0, 1, 0, 32)
+            .unwrap();
+        assert_eq!(legacy["skills"][0]["origin"], "unknown");
+        assert_eq!(legacy["skills"][0]["revisions"][0]["origin"], "unknown");
+        assert_eq!(
+            legacy["skills"][0]["revisions"][0]["changed_ms"],
+            serde_json::Value::Null
+        );
+        let beyond_unknown = store
+            .learning_graph(&[], Some("legacy"), 0, 1, 1, 1)
+            .unwrap();
+        assert!(
+            beyond_unknown["skills"][0]["revisions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let replay = store
+            .propose_command_from(
+                &key,
+                &fingerprint,
+                Vec::new(),
+                ProposalSource {
+                    origin: ProposalOrigin::AgentAuthored,
+                    session_id: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(replay.id, pending.id);
+        store.resolve(&pending.id, &pending.revision, true).unwrap();
+        store.set_protected("legacy", 1, true).unwrap();
+        let legacy = store
+            .learning_graph(&[], Some("legacy"), 0, 1, 0, 32)
+            .unwrap();
+        assert_eq!(legacy["skills"][0]["revisions"][0]["origin"], "unknown");
+        assert_eq!(
+            legacy["skills"][0]["revisions"][1]["preceding_revision"],
+            "1"
+        );
+        let queued = store
+            .learning_graph(&[], Some("queued"), 0, 1, 0, 32)
+            .unwrap();
+        assert_eq!(queued["skills"][0]["origin"], "unknown");
+        assert_eq!(queued["skills"][0]["revisions"][0]["review_id"], pending.id);
+        assert_eq!(queued["skills"][0]["revisions"][0]["origin"], "unknown");
+    }
+
+    const TEST_DAY_MS: i64 = 86_400_000;
+
+    fn curator_policy() -> CuratorPolicy {
+        CuratorPolicy {
+            idle_seconds: 1,
+            interval_seconds: 1,
+            stale_days: 1,
+            archive_days: 2,
+        }
+    }
+
+    #[test]
+    fn curator_skips_protected_pinned_pending_and_non_agent_skills_and_restarts_aging() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        approve(
+            &store,
+            [
+                "quiet",
+                "reused",
+                "pinned",
+                "locked",
+                "pending",
+                "read-once",
+            ]
+            .into_iter()
+            .map(create)
+            .collect(),
+            ProposalOrigin::AgentAuthored,
+        );
+        approve(&store, vec![create("taught")], ProposalOrigin::UserTaught);
+        let operator = store.propose(vec![create("operator")]).unwrap();
+        store
+            .resolve(&operator.id, &operator.revision, true)
+            .unwrap();
+        let original = store.read_snapshot("quiet").unwrap();
+        store.set_pinned("pinned", 1, true).unwrap();
+        assert!(
+            store
+                .set_pinned("pinned", 1, false)
+                .unwrap_err()
+                .is::<SkillConflict>()
+        );
+        store.set_protected("locked", 1, true).unwrap();
+        store
+            .propose(vec![Operation {
+                name: "pending".into(),
+                action: SkillAction::Archive,
+                expected_revision: Some(1),
+                files: Vec::new(),
+            }])
+            .unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let initial = store.curator_status(now).unwrap();
+        assert_eq!(initial.policy, CuratorPolicy::default());
+        assert_eq!(initial.next_run_ms, now + 7 * TEST_DAY_MS);
+        assert_eq!(
+            store
+                .configure_curator(curator_policy(), now)
+                .unwrap()
+                .next_run_ms,
+            now + 1_000
+        );
+        let first_pass = now + TEST_DAY_MS + 1_000;
+        store
+            .record_use_at(
+                usage(SkillSource::Managed, "read-once", "read-once", "1"),
+                now + TEST_DAY_MS,
+            )
+            .unwrap();
+        store
+            .record_use_at(
+                usage(SkillSource::External, "quiet", "quiet", "hash"),
+                first_pass,
+            )
+            .unwrap();
+        assert!(
+            store
+                .curate_if_idle(first_pass, 0)
+                .unwrap()
+                .last_run_ms
+                .is_none()
+        );
+        store.pause_curator(true, first_pass).unwrap();
+        let store = Store::new(dir.path());
+        assert!(store.curate_due(first_pass).unwrap().last_run_ms.is_none());
+        store.pause_curator(false, first_pass).unwrap();
+        let marked = store.curate_due(first_pass).unwrap();
+        assert_eq!(marked.last_marked_stale, 2);
+        assert_eq!(marked.last_archived, 0);
+        assert!(store.read_snapshot("quiet").unwrap().skill.stale);
+        assert_eq!(store.curate_due(first_pass + 999).unwrap(), marked);
+        store
+            .record_use_at(
+                usage(SkillSource::Managed, "reused", "reused", "2"),
+                first_pass + 1,
+            )
+            .unwrap();
+        assert!(!store.read_snapshot("reused").unwrap().skill.stale);
+        let second_pass = first_pass + TEST_DAY_MS;
+        let status = store.curate_due(second_pass).unwrap();
+        assert_eq!(status.last_archived, 1);
+        assert_eq!(status.last_marked_stale, 1);
+        assert!(!store.read_snapshot("reused").unwrap().skill.stale);
+        assert!(store.read_snapshot("quiet").is_err());
+        let archive = store.read("quiet", None, true).unwrap();
+        assert_eq!(archive.skill.revision, 3);
+        assert_eq!(archive.content, original.files["SKILL.md"]);
+        assert!(
+            store
+                .restore_archived("quiet", 2, second_pass)
+                .unwrap_err()
+                .is::<SkillConflict>()
+        );
+        let restored = store.restore_archived("quiet", 3, second_pass).unwrap();
+        assert_eq!(restored.revision, 4);
+        assert!(!restored.stale);
+        assert_eq!(store.read_snapshot("quiet").unwrap().files, original.files);
+        store.curate_due(second_pass + 1_000).unwrap();
+        let graph = store
+            .learning_graph(&[], Some("quiet"), 0, 1, 0, 32)
+            .unwrap();
+        let history = &graph["skills"][0]["revisions"];
+        assert_eq!(history[1]["reason"], "stale_age_reached");
+        assert_eq!(history[2]["origin"], "curator");
+        assert_eq!(history[2]["reason"], "archive_age_reached");
+        assert_eq!(history[3]["origin"], "operator");
+        for name in ["quiet", "taught", "operator", "locked", "pinned", "pending"] {
+            assert!(!store.read_snapshot(name).unwrap().skill.stale, "{name}");
+        }
+    }
+
+    #[test]
+    fn due_pass_caps_mutations_and_continues_in_stable_name_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let targets = (0..34)
+            .rev()
+            .map(|i| create(&format!("target-{i:02}")))
+            .collect::<Vec<_>>();
+        for group in targets.chunks(MAX_OPERATIONS) {
+            approve(&store, group.to_vec(), ProposalOrigin::AgentAuthored);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        store.configure_curator(curator_policy(), now).unwrap();
+        let due = now + TEST_DAY_MS + 1_000;
+        assert_eq!(store.curate_due(due).unwrap().last_marked_stale, 32);
+        let skills = store.list(false).unwrap();
+        assert_eq!(skills.iter().filter(|skill| skill.stale).count(), 32);
+        assert!(skills[31].stale);
+        assert!(!skills[32].stale);
+        assert_eq!(store.curate_due(due + 1_000).unwrap().last_marked_stale, 2);
+    }
+
+    #[test]
+    fn failed_pass_rolls_back_archive_provenance_content_and_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        approve(
+            &store,
+            vec![create("rollback")],
+            ProposalOrigin::AgentAuthored,
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        store.configure_curator(curator_policy(), now).unwrap();
+        let stale = store.curate_due(now + TEST_DAY_MS + 1_000).unwrap();
+        let graph = store
+            .learning_graph(&[], Some("rollback"), 0, 1, 0, 32)
+            .unwrap();
+        let db = db::open(dir.path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_curator_archive BEFORE UPDATE ON skill_curator
+             WHEN NEW.last_archived > 0 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+        let due = now + 2 * TEST_DAY_MS + 1_000;
+        assert!(store.curate_due(due).is_err());
+        assert_eq!(store.curator_status(due).unwrap(), stale);
+        assert_eq!(
+            store
+                .learning_graph(&[], Some("rollback"), 0, 1, 0, 32)
+                .unwrap(),
+            graph
+        );
+        assert_eq!(store.read_snapshot("rollback").unwrap().skill.revision, 2);
+        db.execute_batch("DROP TRIGGER fail_curator_archive")
+            .unwrap();
+        assert_eq!(store.curate_due(due).unwrap().last_archived, 1);
+        assert!(store.read("rollback", None, true).unwrap().skill.archived);
     }
 
     #[test]
