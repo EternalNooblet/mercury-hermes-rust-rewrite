@@ -7,6 +7,7 @@ pub enum Target {
     Admission,
     Profile,
     ProviderAdministration,
+    UnscopedProfile,
     Session,
     SessionCreate,
     SessionCollection,
@@ -127,6 +128,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
         "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list"
+        | "skill.review.reject" => on(UnscopedProfile, &[]),
         "insights.get" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
