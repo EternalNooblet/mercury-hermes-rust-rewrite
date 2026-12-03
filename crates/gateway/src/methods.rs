@@ -38,6 +38,7 @@ pub(super) const METHODS: &[&str] = &[
     "setup.runtime_check",
     "setup.status",
     "skill.curator.configure",
+    "skill.curator.consolidate",
     "skill.curator.pause",
     "skill.curator.pin",
     "skill.curator.restore",
@@ -59,7 +60,7 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
-    "skill.curator.configure", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
+    "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
@@ -466,6 +467,7 @@ impl Shared {
             }
             "command.complete" => self.command_complete(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
+            "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
             | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
             | "skill.curator.resume" | "skill.curator.status" | "skill.learning.graph" => {
@@ -951,7 +953,7 @@ mod tests {
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
 
-        let unanswered = ["llm.oneshot", "command.resolve"];
+        let unanswered = ["llm.oneshot", "command.resolve", "skill.curator.consolidate"];
         let exercised_with_arguments = [
             "profiles.create", "projects.create", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",

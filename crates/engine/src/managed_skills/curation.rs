@@ -2,16 +2,13 @@
 use super::provenance::{ProposalOrigin, RevisionEvent, record_revision};
 use super::{
     DOCUMENT, Library, Operation, SkillAction, SkillConflict, SkillSummary, Store, apply,
-    next_revision, summary, validate_name,
+    next_revision, pending_skills, summary, validate_name,
 };
 use crate::db;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 const DAY_MS: i64 = 86_400_000;
 const MAX_TRANSITIONS: usize = 32;
@@ -304,12 +301,7 @@ fn run_pass(
 ) -> Result<(usize, usize)> {
     let stale_before = now_ms.saturating_sub((policy.stale_days as i64).saturating_mul(DAY_MS));
     let archive_before = now_ms.saturating_sub((policy.archive_days as i64).saturating_mul(DAY_MS));
-    let pending: BTreeSet<_> = library
-        .reviews
-        .values()
-        .filter(|review| review.review.status == super::ReviewStatus::Pending)
-        .flat_map(|review| review.review.skills.iter().map(String::as_str))
-        .collect();
+    let pending = pending_skills(&library.reviews, None);
     let states = load_states(Some(change), None)?;
     let mut marked_stale = 0;
     let mut archived = 0;

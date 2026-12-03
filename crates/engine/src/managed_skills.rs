@@ -17,6 +17,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod consolidation;
 mod curation;
 mod provenance;
 
@@ -117,7 +118,7 @@ impl Store {
     /// immutable review. Invalid batches leave no review behind.
     pub fn propose(&self, operations: Vec<Operation>) -> Result<ReviewSummary> {
         validate_operations(&operations)?;
-        self.propose_review(None, operations, None)
+        self.propose_review(None, operations, None, None)
     }
 
     pub fn propose_from(
@@ -126,7 +127,7 @@ impl Store {
         source: ProposalSource,
     ) -> Result<ReviewSummary> {
         validate_operations(&operations)?;
-        self.propose_review(None, operations, Some(source))
+        self.propose_review(None, operations, Some(source), None)
     }
 
     /// Find a retained review by its command key and input fingerprint.
@@ -170,14 +171,16 @@ impl Store {
             }),
             operations,
             source,
+            None,
         )
     }
 
     fn propose_review(
         &self,
         command: Option<CommandRequest>,
-        operations: Vec<Operation>,
+        mut operations: Vec<Operation>,
         source: Option<ProposalSource>,
+        consolidation: Option<consolidation::Scope>,
     ) -> Result<ReviewSummary> {
         let id = review_id();
         db::edit_document(&self.root, DOCUMENT, |change, document| {
@@ -187,6 +190,10 @@ impl Store {
                     return Ok((document.expect("review was loaded").clone(), review));
                 }
                 validate_operations(&operations)?;
+            }
+            if let Some(scope) = &consolidation {
+                scope.bind_operations(&mut operations)?;
+                scope.check_current(&library, change, None)?;
             }
             ensure!(
                 !library.reviews.contains_key(&id),
@@ -213,6 +220,7 @@ impl Store {
                     review: review.clone(),
                     operations,
                     command,
+                    consolidation,
                 },
             );
             // A review contains its exact diff as well as the immutable operations. Check the
@@ -276,6 +284,9 @@ impl Store {
             }
             let source = provenance::resolve_proposal(change, id)?;
             if approve {
+                if let Some(scope) = &stored.consolidation {
+                    scope.check_current(&library, change, Some(id))?;
+                }
                 let before = library.skills.clone();
                 apply(&mut library.skills, &stored.operations)?;
                 ensure!(
@@ -489,6 +500,8 @@ struct StoredReview {
     operations: Vec<Operation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<CommandRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    consolidation: Option<consolidation::Scope>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -626,6 +639,26 @@ impl Library {
             .map(|(id, _)| id.clone());
         oldest.is_some_and(|id| self.reviews.remove(&id).is_some())
     }
+}
+
+fn pending_skills<'a>(
+    reviews: &'a BTreeMap<String, StoredReview>,
+    except_review: Option<&str>,
+) -> BTreeSet<&'a str> {
+    reviews
+        .iter()
+        .filter(|(id, stored)| {
+            Some(id.as_str()) != except_review && stored.review.status == ReviewStatus::Pending
+        })
+        .flat_map(|(_, stored)| {
+            stored.review.skills.iter().map(String::as_str).chain(
+                stored
+                    .consolidation
+                    .iter()
+                    .flat_map(|scope| scope.revisions.iter().map(|(name, _)| name.as_str())),
+            )
+        })
+        .collect()
 }
 
 fn document_bytes(document: &Document) -> Result<usize> {
@@ -1542,6 +1575,160 @@ mod tests {
         assert_eq!(replayed.status, ReviewStatus::Approved);
         assert!(reopened.reviews().unwrap().is_empty());
         assert_eq!(reopened.list(false).unwrap()[0].name, "original");
+    }
+
+    fn consolidation_draft() -> Vec<Operation> {
+        vec![
+            Operation {
+                name: "target".into(),
+                action: SkillAction::Edit,
+                expected_revision: None,
+                files: vec![FileEdit::Put {
+                    path: "references/merged.md".into(),
+                    content: "Combined instructions.".into(),
+                }],
+            },
+            Operation {
+                name: "member".into(),
+                action: SkillAction::Archive,
+                expected_revision: None,
+                files: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn consolidation_rechecks_selected_skills_that_the_draft_leaves_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        approve(
+            &store,
+            vec![
+                create("target"),
+                create("member"),
+                create("context"),
+                create("other"),
+            ],
+            ProposalOrigin::AgentAuthored,
+        );
+        let members = ["member".to_owned(), "context".to_owned()];
+        let revisions = || {
+            store
+                .consolidation_inputs("target", &members)
+                .unwrap()
+                .into_iter()
+                .map(|snapshot| (snapshot.skill.name, snapshot.skill.revision))
+                .collect::<Vec<_>>()
+        };
+        let original = revisions();
+        store.set_protected("context", 1, true).unwrap();
+        assert_eq!(
+            store
+                .consolidation_inputs("target", &members)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&SkillConflict::Protected)
+        );
+        assert_eq!(
+            store
+                .propose_consolidation("target", &original, consolidation_draft(), None)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&SkillConflict::StaleRevision)
+        );
+        store.set_protected("context", 2, false).unwrap();
+
+        let review = store
+            .propose_consolidation("target", &revisions(), consolidation_draft(), None)
+            .unwrap();
+        assert!(
+            store
+                .consolidation_inputs("context", &["other".into()])
+                .unwrap_err()
+                .to_string()
+                .contains("pending review")
+        );
+        let competing = store
+            .propose(vec![Operation {
+                name: "context".into(),
+                action: SkillAction::Archive,
+                expected_revision: Some(3),
+                files: vec![],
+            }])
+            .unwrap();
+        assert!(
+            store
+                .resolve(&review.id, &review.revision, true)
+                .unwrap_err()
+                .to_string()
+                .contains("pending review")
+        );
+        store
+            .resolve(&competing.id, &competing.revision, false)
+            .unwrap();
+
+        store.set_pinned("context", 3, true).unwrap();
+        assert_eq!(
+            store
+                .resolve(&review.id, &review.revision, true)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(&SkillConflict::StaleRevision)
+        );
+        assert_eq!(store.read_snapshot("target").unwrap().skill.revision, 1);
+        assert_eq!(store.read_snapshot("member").unwrap().skill.revision, 1);
+    }
+
+    #[test]
+    fn approved_consolidation_preserves_ownership_and_restores_archived_files() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let mut member = create("member");
+        member.files.push(FileEdit::Put {
+            path: "references/details.md".into(),
+            content: "Member-specific details.".into(),
+        });
+        approve(
+            &store,
+            vec![create("target"), member],
+            ProposalOrigin::AgentAuthored,
+        );
+        let snapshots = store
+            .consolidation_inputs("target", &["member".into()])
+            .unwrap();
+        assert_eq!(snapshots[0].skill.name, "target");
+        let revisions: Vec<_> = snapshots
+            .iter()
+            .map(|snapshot| (snapshot.skill.name.clone(), snapshot.skill.revision))
+            .collect();
+        let key = "a".repeat(64);
+        let fingerprint = "b".repeat(64);
+        let review = store
+            .propose_consolidation(
+                "target",
+                &revisions,
+                consolidation_draft(),
+                Some((&key, &fingerprint)),
+            )
+            .unwrap();
+        store.resolve(&review.id, &review.revision, true).unwrap();
+        let replay = store
+            .propose_consolidation("target", &[], vec![], Some((&key, &fingerprint)))
+            .unwrap();
+        assert_eq!(replay.id, review.id);
+        assert_eq!(replay.status, ReviewStatus::Approved);
+        assert!(store.read_snapshot("member").is_err());
+        for name in ["target", "member"] {
+            let graph = store.learning_graph(&[], Some(name), 0, 10, 0, 10).unwrap();
+            let record = &graph["skills"][0];
+            assert_eq!(record["origin"], "agent_authored");
+            assert_eq!(record["revisions"][1]["origin"], "consolidation");
+        }
+        store.restore_archived("member", 2, 0).unwrap();
+        let restored = store
+            .consolidation_inputs("target", &["member".into()])
+            .unwrap();
+        assert_eq!(restored[1].files, snapshots[1].files);
     }
 
     #[test]

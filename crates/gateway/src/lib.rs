@@ -20,6 +20,7 @@ mod ego_commands;
 mod methods;
 mod provider_catalog;
 mod skill_commands;
+mod skill_consolidation;
 mod skill_curator;
 mod skill_reviews;
 

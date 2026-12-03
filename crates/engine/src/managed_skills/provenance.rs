@@ -16,6 +16,7 @@ pub enum ProposalOrigin {
     AgentAuthored,
     UserTaught,
     Refined,
+    Consolidation,
 }
 
 impl ProposalOrigin {
@@ -24,6 +25,7 @@ impl ProposalOrigin {
             Self::AgentAuthored => "agent_authored",
             Self::UserTaught => "user_taught",
             Self::Refined => "refined",
+            Self::Consolidation => "consolidation",
         }
     }
 }
