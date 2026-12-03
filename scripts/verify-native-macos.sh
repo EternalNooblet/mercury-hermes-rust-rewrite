@@ -10,6 +10,7 @@ test ! -e "$app/Contents/MacOS/hermes-gateway"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 test "$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" = hermes-desktop
 test "$(plutil -extract CFBundleDisplayName raw -o - "$app/Contents/Info.plist")" = Hermes
+test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw -o - "$app/Contents/Info.plist")" = mercury
 cmp "$app/Contents/Resources/Hermes.icns" "$root/assets/icon.icns"
 codesign --verify --deep --strict "$app"
 

@@ -257,6 +257,7 @@ impl Hermes {
         if let Some(pane) = super::bot_screen::pane(self) { layers = layers.push(pane); }
         // The Library's full-window image view covers the whole window, rails included.
         if portal && self.screen == Screen::Artifacts && let Some(lightbox) = self.artifacts.portal_lightbox() { layers = layers.push(lightbox.map(Message::Artifacts)); }
+        if self.tls_prompt.is_some() { layers = layers.push(super::tls_prompt::view(self)); }
         layers.width(Fill).height(Fill).into()
     }
 
@@ -383,13 +384,14 @@ impl Hermes {
             pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text("Shift-click a chat to pin").size(12).color(p.muted)].spacing(7)).padding([4, 8]));
         }
         let count = format!("{}", self.sessions.iter().filter(|s| !s.pinned && self.visible_session(s)).count());
+        let projects_label = if self.chat.is_remote() { "Gateway scopes" } else { "New project" };
         let sessions_header = row![section_label(if self.search.is_empty() { "SESSIONS" } else { "RESULTS" }, Some(count), p),
-            Space::new().width(Fill), icon_button("add", "New project", Message::Navigate(Screen::Workspaces), p),
+            Space::new().width(Fill), icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
             icon_button("list-filter", "Session filters", Message::ToggleSessionFilter, p)].align_y(Alignment::Center);
         let rail = row![
-            button(icon("home", 14, p.foreground)).on_press(Message::SelectWorkspace(None)).padding(4).style(move |theme, status| nav_button(theme, status, true)),
+            button(icon("home", 14, p.foreground)).on_press(if self.connections.config.mode == super::connections::Mode::Local { Message::SelectWorkspace(None) } else { Message::GatewayScope(None) }).padding(4).style(move |theme, status| nav_button(theme, status, true)),
             Space::new().width(Fill),
-            icon_button("add", "New project", Message::Navigate(Screen::Workspaces), p),
+            icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
             icon_button("cloud", "Gateways", Message::SettingsView(settings::View::Gateways), p),
             icon_button("ellipsis", "Import sessions", Message::Navigate(Screen::Import), p),
             icon_button("plug", "Backend", Message::Statusbar(statusbar::Action::Backend), p),
@@ -608,9 +610,25 @@ impl Hermes {
         let heading = |label: &'static str| container(text(label).size(11).font(medium()).color(p.muted)).padding([5, 8]);
         match menu {
             statusbar::Menu::Backend => {
-                content = content.push(heading("Backend")).push(rule::horizontal(1)).push(container(row![text("Local Rust backend").size(12), Space::new().width(Fill),
-                        text(if self.chat.ready { "Ready" } else { "Unavailable" }).size(12).color(p.muted)].spacing(10)).padding(8))
-                    .push(menu_action("settings-gear", "Provider settings", Message::SettingsView(settings::View::Models), p))
+                let route_origin = match self.chat.backend_route() {
+                    Some(remote::Route::Remote { origin, .. }) => Some(origin.as_str()),
+                    _ => None,
+                };
+                let (label, detail) = match self.connections.config.mode {
+                    connections::Mode::Ssh => ("SSH Rust backend", self.connections.config.ssh.host.trim()),
+                    connections::Mode::Cloud => ("Hermes Cloud backend", self.connections.config.url.trim()),
+                    connections::Mode::Remote => ("Remote Rust backend", route_origin.unwrap_or_else(|| self.connections.config.url.trim())),
+                    connections::Mode::Local => match route_origin {
+                        Some(origin) => ("Remote Rust backend", origin),
+                        None => ("Local Rust backend", ""),
+                    },
+                };
+                content = content.push(heading("Backend")).push(rule::horizontal(1)).push(container(row![text(label).size(12), Space::new().width(Fill),
+                        text(if self.chat.ready { "Ready" } else { "Unavailable" }).size(12).color(p.muted)].spacing(10)).padding(8));
+                if !detail.is_empty() {
+                    content = content.push(container(text(detail).size(11).color(p.muted)).padding(Padding { top: 0.0, right: 8.0, bottom: 6.0, left: 8.0 }));
+                }
+                content = content.push(menu_action("settings-gear", "Provider settings", Message::SettingsView(settings::View::Models), p))
                     .push(menu_action("folder", "Change workspace", Message::Navigate(Screen::Workspaces), p));
             }
             statusbar::Menu::Approval => {
@@ -961,6 +979,8 @@ impl Hermes {
         } else {
             controls = controls.push(tooltip(action, text(if show_stop { "Stop" } else if self.running { "Queue message" } else { "Send" }).size(11), tooltip::Position::Top));
         }
+        let has_selection = self.composer.selection().is_some();
+        let editor = mouse_area(editor).on_right_press(Message::ComposerMenu);
         let surface: Element<'_, Message> = if self.artwork.is_some() {
             self.portal_composer(editor.into(), has_payload, show_stop)
         } else {
@@ -1001,6 +1021,15 @@ impl Hermes {
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
+        if self.composer_menu {
+            let has_text = !self.composer.is_empty();
+            let mut menu = column![];
+            if has_selection { menu = menu.push(menu_action("content-cut", "Cut", Message::ComposerCut, p)); }
+            if has_selection { menu = menu.push(menu_action("copy", "Copy", Message::ComposerCopy, p)); }
+            menu = menu.push(menu_action("clipboard", "Paste", Message::ComposerPaste, p));
+            if has_text { menu = menu.push(menu_action("select-all", "Select all", Message::ComposerSelectAll, p)); }
+            dock = dock.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+        }
         dock = dock.push(surface);
         container(dock).padding(Padding { top: 8.0, right: 16.0, bottom: 10.0, left: 16.0 }).width(Fill).into()
     }
@@ -1018,6 +1047,20 @@ impl Hermes {
 
     fn workspaces(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
+        if self.connections.config.mode != super::connections::Mode::Local {
+            let mut scopes = column![text("Gateway scopes").size(18).font(medium())].spacing(8);
+            if self.chat.scopes_available {
+                scopes = scopes.push(button(text(if self.chat.scope.is_none() { "General · selected" } else { "General" }).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then_some(Message::GatewayScope(None))));
+                for (id, name) in &self.chat.remote_projects {
+                    let label = if self.chat.scope.as_ref() == Some(id) { format!("{name} · selected") } else { name.clone() };
+                    scopes = scopes.push(button(text(label).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then(|| Message::GatewayScope(Some(id.clone())))));
+                }
+            } else {
+                scopes = scopes.push(text("This gateway does not advertise project-scoped chat lists.").size(13).color(p.muted));
+            }
+            scopes = scopes.push(button(text("Close").size(12)).style(quiet_button).on_press(Message::Navigate(Screen::Chat)));
+            return container(container(scopes).padding(24).width(560).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into();
+        }
         let mut list = column![].spacing(6);
         for project in &self.projects {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {

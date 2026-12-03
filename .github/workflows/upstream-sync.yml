@@ -29,8 +29,7 @@ jobs:
   sync:
     runs-on: ubuntu-24.04
     env:
-      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
-      BATCH: ${{ inputs.batch || 100 }}
+      BATCH: ${{ github.event.inputs.batch || '100' }}
     steps:
       # No credentials are left in .git; the push below passes the token for that one command.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -38,9 +37,11 @@ jobs:
           persist-credentials: false
       - name: Wait while a sync PR is open
         id: open
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json headRefName,url \
-            --jq '[.[] | select(.headRefName | startswith("upstream-sync/"))][0].url // ""')
+          open=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --paginate \
+            --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and (.head.ref | startswith("upstream-sync/"))) | .html_url')
           if [[ -n "$open" ]]; then echo "Still porting $open"; echo "busy=true" >> "$GITHUB_OUTPUT"; fi
       - if: steps.open.outputs.busy != 'true'
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -52,10 +53,20 @@ jobs:
           persist-credentials: false
       - if: steps.open.outputs.busy != 'true'
         name: Open the next port PR
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
         run: |
           from=$(tr -d '[:space:]' < upstream/UPSTREAM_REF)
-          git -C .upstream cat-file -e "$from^{commit}" || { echo "upstream/UPSTREAM_REF ($from) is not an upstream commit" >&2; exit 1; }
-          to=$(git -C .upstream rev-list --first-parent --reverse "$from..HEAD" | head -n "$BATCH" | tail -n 1)
+          if ! [[ "$BATCH" =~ ^[1-9][0-9]*$ ]]; then
+            echo "The batch size must be a positive integer." >&2
+            exit 1
+          fi
+          if ! [[ "$from" =~ ^[0-9a-f]{40}$ ]] || ! git -C .upstream merge-base --is-ancestor "$from" HEAD; then
+            echo "upstream/UPSTREAM_REF must be a commit on the upstream main history." >&2
+            exit 1
+          fi
+          to=$(git -C .upstream rev-list --first-parent --reverse "$from..HEAD" |
+            awk -v batch="$BATCH" 'NR <= batch { last = $0 } END { print last }')
           if [[ -z "$to" ]]; then echo "Up to date with upstream at $from"; exit 0; fi
           branch="upstream-sync/${to:0:10}"
           brief="upstream/ports/$(date -u +%F)-${to:0:10}.md"

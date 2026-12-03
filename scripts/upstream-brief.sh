@@ -31,7 +31,7 @@ $count upstream commits ([compare]($repo/compare/$from...$to)).
 Port each change that matters to Mercury into Rust, in the crate named below, with a Rust test for
 the behaviour. Mercury's UI is iced, so desktop changes are re-made in \`crates/desktop\`, not
 copied: keep upstream's behaviour and copy, adjust what iced cannot do and note it in
-\`crates/desktop/FEATURE_PARITY.md\`. The Rust-only check fails this PR until it carries Rust,
+\`FEATURE_PARITY.md\`. The Rust-only check fails this PR until it carries Rust,
 unless nothing here applies: then replace this line with \`Port: none needed\` and why.
 
 ## Commits

@@ -117,12 +117,15 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     let (mut app, boot) = Hermes::new();
     assert!(app.chat.has_startup_provider(&config), "the gateway captures the restored credential");
     drop(boot);
-    app.chat = chat_view::View::default();
+    let root = app.library.as_ref().unwrap().root().to_owned();
     app.connections.config.mode = connections::Mode::Remote;
     let origin = "http://127.0.0.1:1";
     app.connections.config.url = origin.into();
-    let a = remote::remote_summary(&root, origin, &json!({"id":"remote-a","title":"A"})).unwrap();
-    let b = remote::remote_summary(&root, origin, &json!({"id":"remote-b","title":"B"})).unwrap();
+    connections::save_test_token(&root, origin, "test-token").unwrap();
+    app.refresh_gateway_route();
+    let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
+    let a = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a","title":"A"})).unwrap();
+    let b = remote::remote_summary(&root, &view_key, &json!({"id":"remote-b","title":"B"})).unwrap();
     app.open_gateway_chat(a);
     app.open_gateway_chat(b);
     app.sessions.clear(); // A search/filter can omit either tab from the sidebar.
@@ -132,7 +135,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert_eq!(app.current.as_ref().unwrap().id, "remote-b");
     let _ = app.tab_action(tabs::Action::Reopen);
     assert_eq!(app.current.as_ref().unwrap().id, "remote-a");
-    let c = remote::remote_summary(&root, origin, &json!({"id":"remote-c","title":"C"})).unwrap();
+    let c = remote::remote_summary(&root, &view_key, &json!({"id":"remote-c","title":"C"})).unwrap();
     app.open_gateway_chat(c);
     let order = |app: &Hermes| app.tabs.entries.iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
     assert_eq!(order(&app), ["remote-b", "remote-a", "remote-c"]);
@@ -152,6 +155,23 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert_eq!(app.current.as_ref().unwrap().id, "remote-b");
     let _ = app.tab_action(tabs::Action::Reopen);
     assert_eq!(app.current.as_ref().unwrap().id, "remote-c");
+    let route = remote::Route::remote(&root, origin, "").unwrap();
+    let directory = app.current.as_ref().unwrap().directory.clone();
+    std::fs::create_dir_all(&directory).unwrap();
+    app.chat.ready = true;
+    let scope = app.archive_scope().unwrap();
+    let results = json!({"hits":[{"rel":"General","text":"Previous search result"}]});
+    let _ = app.update(Message::ArchiveResults(scope.clone(), Ok(results.clone())));
+    assert!(app.archive_results.is_some());
+    app.composer = text_editor::Content::with_text("Unsent draft owned by this login");
+    let _ = app.gateway_policy(route.clone(), false);
+    assert!(app.current.is_none());
+    assert!(app.composer.text().is_empty());
+    let _ = app.update(Message::ArchiveResults(scope, Ok(results)));
+    assert!(app.archive_results.is_none());
+    assert_eq!(std::fs::read_to_string(directory.join("draft.txt")).unwrap(), "Unsent draft owned by this login");
+    let _ = app.gateway_policy(route, true);
+    assert!(!directory.exists());
     app.connections.config.mode = connections::Mode::Local;
     app.refresh_gateway_route();
     assert!(app.tabs.entries.iter().all(|tab| !tab.id.starts_with("remote-")));
@@ -501,17 +521,26 @@ fn releasing_a_pinned_drag_off_any_row_keeps_the_order_and_ends_the_drag() {
             .list_sessions(&SessionQuery { pinned: Some(true), ..Default::default() }).unwrap()
             .into_iter().map(|s| s.id).collect::<Vec<_>>();
         let before = order(&app);
-        for target in [None, Some(PinSlot::Before(ids[1].clone()))] {
+        let own_slot = PinSlot::Before(ids[1].clone());
+        for action in [PinDrag::Leave(PinSlot::End), PinDrag::Over(own_slot.clone())] {
             let _ = app.update(Message::PinDrag(PinDrag::Start(ids[1].clone())));
-            let _ = app.update(Message::PinDrag(PinDrag::Over(Some(PinSlot::End))));
-            assert_eq!(app.pin_drag.as_ref().unwrap().1, Some(PinSlot::End));
-            let _ = app.update(Message::PinDrag(PinDrag::Over(target)));
+            let _ = app.update(Message::PinDrag(PinDrag::Over(PinSlot::End)));
+            let _ = app.update(Message::PinDrag(PinDrag::Leave(own_slot.clone())));
+            assert_eq!(app.pin_drag.as_ref().unwrap().target, Some(PinSlot::End));
+            let _ = app.update(Message::PinDrag(action));
             assert!(app.pin_drag.is_some());
             let _ = app.update(Message::PinDrag(PinDrag::Drop));
             assert!(app.pin_drag.is_none());
             assert!(app.banner.is_none());
             assert_eq!(order(&app), before);
         }
+        let _ = app.update(Message::PinDrag(PinDrag::Start(ids[1].clone())));
+        let _ = app.update(Message::PinDrag(PinDrag::Over(PinSlot::End)));
+        let old_epoch = app.run_id;
+        app.run_id += 1;
+        let _ = app.update(Message::PinDrag(PinDrag::Drop));
+        let _ = app.update(Message::PinMoved(old_epoch, Err("previous gateway replied".into())));
+        assert_eq!(order(&app), before);
         // A stray release with no drag in flight is ignored.
         let _ = app.update(Message::PinDrag(PinDrag::Drop));
         assert!(app.pin_drag.is_none() && app.banner.is_none());
@@ -801,11 +830,37 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
 
         let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::Voice))));
         let _ = app.update(prefs(agent_prefs::Action::AutoRead(true)));
+        credential_files::update_json(&work.join("voice-settings.json"), |saved: &mut voice::Preferences| {
+            saved.voice_id = "selected-in-agent-window".into();
+        }).unwrap();
         let _ = app.update(prefs(agent_prefs::Action::Speed(1.5)));
         let voice = read(work.join("voice-settings.json")).unwrap();
         assert_eq!((voice["auto_read"].as_bool(), voice["speed"].as_f64()), (Some(true), Some(1.5)));
+        assert_eq!(voice["voice_id"], "selected-in-agent-window");
         assert!(!app.voice.preferences.auto_read, "this window's voice is untouched");
 
+        let endpoint_store = hermes_engine::credentials::EndpointStore::open(&work.join("providers")).unwrap();
+        let proxy = endpoint_store.save(None, "Proxy", &Config {
+            base_url: "http://127.0.0.1:8317/v1".into(),
+            model: "initial-proxy-model".into(),
+            kind: ProviderKind::CliProxyApi,
+            cliproxyapi: None,
+            api_key: "proxy-fixture-key".into(),
+        }).unwrap();
+        let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::Model))));
+        let _ = app.update(prefs(agent_prefs::Action::Route(Some(proxy.id.clone()))));
+        let path = work.join("desktop-preferences.json");
+        Preferences::update_at(&path, |saved| { saved.extra.insert("future_setting".into(), json!(true)); }).unwrap();
+        let _ = app.update(prefs(agent_prefs::Action::ModelId("replacement-proxy-model".into())));
+        let _ = app.update(prefs(agent_prefs::Action::SaveModel));
+        let model = read(path).unwrap();
+        assert_eq!(model["model"], "replacement-proxy-model");
+        assert_eq!(model["kind"], "cliproxyapi");
+        assert_eq!(model["endpoint"], proxy.id);
+        assert_eq!(model["future_setting"], true);
+        assert!(model.get("api_key").is_none());
+
+        let _ = app.update(prefs(agent_prefs::Action::Route(Some(saved[0].id.clone()))));
         let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::Providers))));
         let _ = app.update(prefs(agent_prefs::Action::Remove(saved[0].id.clone())));
         let model = read(work.join("desktop-preferences.json")).unwrap();
@@ -901,4 +956,36 @@ fn keys_reach_the_screen_as_x_keysyms() {
     assert_eq!(bot_screen::keysym(&Key::Character("a".into())), Some(0x61));
     assert_eq!(bot_screen::keysym(&Key::Character("é".into())), Some(0xe9));
     assert_eq!(bot_screen::keysym(&Key::Character("€".into())), Some(0x0100_20ac));
+}
+
+/// The composer context menu toggles, Select all selects the buffer, and Cut
+/// removes the selection (the text side; the clipboard write is fire-and-forget).
+#[tokio::test]
+#[ignore = "needs an empty scratch profile"]
+async fn composer_context_menu_actions() {
+    let root = test_root();
+    let mut window = Window::new();
+    window.until(|app| app.library.is_some()).await;
+
+    window.app.composer = text_editor::Content::with_text("hello world");
+    assert!(!window.app.composer_menu, "menu starts closed");
+    window.dispatch(Message::ComposerMenu);
+    assert!(window.app.composer_menu, "right-click opens the menu");
+    window.dispatch(Message::ComposerMenu);
+    assert!(!window.app.composer_menu, "second right-click closes it");
+
+    window.dispatch(Message::ComposerSelectAll);
+    assert!(!window.app.composer_menu, "action closes the menu");
+    assert_eq!(window.app.composer.selection().as_deref(), Some("hello world"), "select all covers the buffer");
+
+    window.dispatch(Message::ComposerCut);
+    assert!(window.app.composer.text().is_empty(), "cut removes the selection");
+
+    let epoch = window.app.run_id;
+    window.dispatch(Message::PasteIntoComposer(epoch.wrapping_sub(1), Some("old chat".into())));
+    assert!(window.app.composer.text().is_empty(), "a stale clipboard result leaves the new chat alone");
+    window.dispatch(Message::PasteIntoComposer(epoch, Some("current chat".into())));
+    assert_eq!(window.app.composer.text().trim_end(), "current chat");
+
+    let _ = root;
 }

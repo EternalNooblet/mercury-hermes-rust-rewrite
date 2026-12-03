@@ -1,5 +1,5 @@
 #[allow(dead_code)]
-#[path = "../../telegram/tests/fixtures/mod.rs"]
+#[path = "../../../plugins/telegram/tests/fixtures/mod.rs"]
 mod fixtures;
 
 use axum::{Json, Router, extract::Path, http::StatusCode, routing::{get, post}};

@@ -47,7 +47,7 @@ impl Selection {
                 .ok()?
                 .config(id)
                 .ok()?,
-            None => owner.provider.clone(),
+            None => owner.provider(),
         };
         self.scope
             .as_ref()

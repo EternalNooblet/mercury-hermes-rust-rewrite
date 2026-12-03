@@ -44,8 +44,7 @@
         "crates/plugins"
       ],
       "exclude_paths": [
-        "crates/plugins/reliquary",
-        "crates/plugins/cliproxyapi"
+        "crates/plugins/reliquary"
       ]
     },
     {
@@ -55,9 +54,18 @@
       ]
     },
     {
+      "id": "provider-plugins",
+      "paths": [
+        "crates/providers"
+      ],
+      "exclude_paths": [
+        "crates/providers/cliproxyapi-launcher"
+      ]
+    },
+    {
       "id": "plugin-assembly",
       "paths": [
-        "crates/plugins/cliproxyapi"
+        "crates/providers/cliproxyapi-launcher"
       ]
     },
     {
@@ -83,6 +91,7 @@
         "crates/library",
         "crates/gateway",
         "crates/plugins",
+        "crates/providers",
         "crates/telegram",
         "crates/python-host"
       ]
@@ -113,6 +122,7 @@
         "gateway-assembly",
         "stock-adapters",
         "memory-adapter",
+        "provider-plugins",
         "plugin-assembly",
         "telegram-transport",
         "python-host"
@@ -137,7 +147,7 @@
         "crates/gateway/src/owner",
         "crates/gateway/src/bundled.rs",
         "crates/gateway/src/main.rs",
-        "crates/plugins/cliproxyapi"
+        "crates/providers"
       ],
       "relations": [
         "imports",
@@ -156,6 +166,7 @@
         "gateway-assembly",
         "stock-adapters",
         "memory-adapter",
+        "provider-plugins",
         "plugin-assembly",
         "telegram-transport",
         "python-host",

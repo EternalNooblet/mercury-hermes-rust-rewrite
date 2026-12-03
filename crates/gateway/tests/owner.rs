@@ -354,6 +354,27 @@ async fn native_command_manifest_resolution_completion_and_execution_are_consist
 }
 
 #[tokio::test]
+async fn bundled_owner_has_teams_before_oauth_enrollment() {
+    let dir = tempfile::tempdir().unwrap();
+    let _gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+
+    let status = client.request("teams.status", json!({})).await.unwrap();
+    assert_eq!(status["initialized"], false);
+    let error = client
+        .request("teams.initialize", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Set up the Mercury OAuth owner first");
+    assert!(!dir.path().join("governance.sqlite3").exists());
+
+    client.close();
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn private_catalog_controls_coordinate_viewers_and_preserve_user_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let _gateway = launch(dir.path());

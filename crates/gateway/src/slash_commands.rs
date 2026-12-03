@@ -258,7 +258,7 @@ impl Shared {
         peer: &Peer,
     ) -> Result<CommandCatalog, RpcError> {
         let mut catalog = CommandCatalog::default();
-        if !peer.canonical {
+        if !peer.canonical || peer.member.is_some() {
             return Ok(catalog);
         }
         let selected = optional_string(params, "session_id")?;
@@ -598,6 +598,8 @@ mod tests {
             stop: crate::CancellationToken::new(),
             canonical: true,
             local_native: true,
+            verified_identity: None, member: None,
+            provider_admin: true,
         }
     }
 

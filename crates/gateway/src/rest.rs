@@ -13,21 +13,56 @@ pub(super) fn profile_matches(shared: &Shared, profile: Option<&str>, allow_all:
     })
 }
 
-pub(super) async fn profiles(_: Access, State(shared): State<Arc<Shared>>) -> Response {
+pub(super) async fn profiles(access: Access, State(shared): State<Arc<Shared>>) -> Response {
+    let revision = match profile_admission(&shared, &access) {
+        Ok(revision) => revision,
+        Err(response) => return response,
+    };
     // Counted as the profile list counts it: installed skills that are not turned off.
     let skill_count = hermes_engine::skill_catalog::status(shared.library.root())
         .map_or(0, |skills| skills.installed.difference(&skills.disabled).count());
-    protected(json!({"profiles":[{
+    let provider = shared.provider();
+    protected_read(&shared, access.member(), revision, json!({"profiles":[{
         "name":shared.profile_name,"path":shared.library.root(),"is_default":shared.profile_name=="default",
-        "model":shared.provider.model,"provider":provider_label(&shared.provider),
-        "has_env":!shared.provider.api_key.is_empty(),"skill_count":skill_count,"gateway_running":true,
+        "model":provider.model,"provider":provider_label(&provider),
+        "has_env":!provider.api_key.is_empty(),"skill_count":skill_count,"gateway_running":true,
         "description":"","description_auto":false,"display_name":"","bot_title":"","ui_meta":{},
         "distribution_name":null,"distribution_version":null,"distribution_source":null,"has_alias":false
     }]}))
 }
 
-pub(super) async fn active(_: Access, State(shared): State<Arc<Shared>>) -> Response {
-    protected(json!({"active":shared.profile_name,"current":shared.profile_name}))
+pub(super) async fn active(access: Access, State(shared): State<Arc<Shared>>) -> Response {
+    let revision = match profile_admission(&shared, &access) {
+        Ok(revision) => revision,
+        Err(response) => return response,
+    };
+    protected_read(&shared, access.member(), revision, json!({"active":shared.profile_name,"current":shared.profile_name}))
+}
+
+fn refusal() -> Response {
+    error(StatusCode::FORBIDDEN, "This account cannot access that operation")
+}
+
+use crate::teams::general_scope;
+use reliquary_governance::PolicyRevision;
+
+fn profile_admission(shared: &Shared, access: &Access) -> Result<Option<PolicyRevision>, Response> {
+    access.member().map(|actor| shared.member_scope_access(
+        &actor, general_scope(actor.profile()), &["view_profile"],
+    ).map_err(|_| refusal())).transpose()
+}
+
+fn member_revision(shared: &Shared, access: &Access) -> Result<Option<PolicyRevision>, Response> {
+    access.member().map(|actor| shared.auth.teams.current(&actor).map_err(|_| refusal())).transpose()
+}
+
+fn protected_read(
+    shared: &Shared, actor: Option<teams::PolicyActor>, revision: Option<PolicyRevision>, value: Value,
+) -> Response {
+    let Some(actor) = actor else { return protected(value) };
+    shared.auth.teams.publish(&actor, &[], |current| {
+        if Some(current) == revision { protected(value) } else { refusal() }
+    }).unwrap_or_else(|_| refusal())
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -86,6 +121,7 @@ async fn with_candidates(
     query: &ListQuery,
     archive: ArchiveFilter,
     recent: bool,
+    member: Option<teams::PolicyActor>,
     render: impl FnOnce(&Shared, Vec<Candidate>) -> Value + Send + 'static,
 ) -> Result<Value> {
     let live: HashMap<_, _> = shared.sessions.lock().await.iter()
@@ -94,7 +130,7 @@ async fn with_candidates(
     let shared = Arc::clone(shared);
     let query = query.clone();
     tokio::task::spawn_blocking(move || {
-        let candidates = candidates(&shared, &query, archive, recent, live)?;
+        let candidates = candidates(&shared, &query, archive, recent, live, member)?;
         Ok(render(&shared, candidates))
     }).await?
 }
@@ -105,6 +141,7 @@ fn candidates(
     archive: ArchiveFilter,
     recent: bool,
     mut live: HashMap<String, std::sync::Weak<LiveSession>>,
+    member: Option<teams::PolicyActor>,
 ) -> Result<Vec<Candidate>> {
     let project_paths: HashMap<_, _> = shared
         .library
@@ -133,6 +170,9 @@ fn candidates(
     let min_messages = query.min_messages.unwrap_or(0).max(0) as usize;
     let mut rows = Vec::new();
     for summary in catalog {
+        if member.is_some_and(|actor| !shared.member_views_session(&actor, &summary)) {
+            continue;
+        }
         // One unreadable conversation is left out rather than failing the whole listing.
         let Ok(settings) = Settings::read(&summary.directory) else {
             continue;
@@ -219,7 +259,7 @@ fn row(shared: &Shared, candidate: &Candidate) -> Value {
         "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
         "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
         "ended_at":null,"message_count":message_count(&history),"tool_call_count":tool_call_count,
-        "preview":preview,"last_reply_preview":last_reply,"model":settings.model.as_ref().unwrap_or(&shared.provider.model),
+        "preview":preview,"last_reply_preview":last_reply,"model":settings.model.clone().unwrap_or_else(|| shared.provider().model),
         "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
     })
 }
@@ -228,7 +268,12 @@ fn rows<'a>(shared: &Shared, page: impl IntoIterator<Item = &'a Candidate>) -> V
     page.into_iter().map(|candidate| row(shared, candidate)).collect()
 }
 
-async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Response {
+async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool, access: Access) -> Response {
+    let revision = match member_revision(&shared, &access) {
+        Ok(revision) => revision,
+        Err(response) => return response,
+    };
+    let member = access.member();
     if !profile_matches(&shared, query.profile.as_deref(), aggregated) {
         return error(
             StatusCode::FORBIDDEN,
@@ -269,7 +314,7 @@ async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Respon
                 );
             }
         };
-    let listed = with_candidates(&shared, &query, archive, recent, move |shared, candidates| {
+    let listed = with_candidates(&shared, &query, archive, recent, member, move |shared, candidates| {
         let all: Vec<_> = candidates.iter().collect();
         json!({"total":all.len(),"sessions":rows(shared, pinned_page(&all, offset, limit))})
     }).await;
@@ -279,7 +324,7 @@ async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Respon
     let total = listed["total"].clone();
     let mut page = listed["sessions"].as_array().cloned().unwrap_or_default();
     if archive == ArchiveFilter::Archived {
-        let pins = with_candidates(&shared, &query, ArchiveFilter::Active, recent, |shared, candidates| {
+        let pins = with_candidates(&shared, &query, ArchiveFilter::Active, recent, member, |shared, candidates| {
             json!(rows(shared, candidates.iter().filter(|candidate| candidate.summary.pinned)))
         }).await;
         let Ok(pins) = pins else {
@@ -293,7 +338,7 @@ async fn list(shared: Arc<Shared>, query: ListQuery, aggregated: bool) -> Respon
         result["profile_totals"] = json!({&shared.profile_name:total});
         result["errors"] = json!([]);
     }
-    protected(result)
+    protected_read(&shared, member, revision, result)
 }
 
 /// A page, plus the pinned rows just past its end on the first page.
@@ -310,19 +355,19 @@ fn pinned_page<'a>(rows: &[&'a Candidate], offset: usize, limit: usize) -> Vec<&
     page
 }
 pub(super) async fn sessions(
-    _: Access,
+    access: Access,
     State(shared): State<Arc<Shared>>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    list(shared, query, false).await
+    list(shared, query, false, access).await
 }
 
 pub(super) async fn profile_sessions(
-    _: Access,
+    access: Access,
     State(shared): State<Arc<Shared>>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    list(shared, query, true).await
+    list(shared, query, true, access).await
 }
 
 #[derive(Deserialize)]
@@ -337,7 +382,7 @@ pub(super) struct SidebarQuery {
 }
 
 pub(super) async fn sidebar(
-    _: Access,
+    access: Access,
     State(shared): State<Arc<Shared>>,
     Query(query): Query<SidebarQuery>,
 ) -> Response {
@@ -358,7 +403,12 @@ pub(super) async fn sidebar(
     let recents_limit = query.recents_limit.unwrap_or(20).clamp(1, 500) as usize;
     let cron_limit = query.cron_limit.unwrap_or(50).clamp(1, 500) as usize;
     let messaging_limit = query.messaging_limit.unwrap_or(100).clamp(1, 500) as usize;
-    let sidebar = with_candidates(&shared, &q, ArchiveFilter::Active, true, move |shared, candidates| {
+    let revision = match member_revision(&shared, &access) {
+        Ok(revision) => revision,
+        Err(response) => return response,
+    };
+    let member = access.member();
+    let sidebar = with_candidates(&shared, &q, ArchiveFilter::Active, true, member, move |shared, candidates| {
         let bucket = |keep: &dyn Fn(&str) -> bool| -> Vec<&Candidate> {
             candidates.iter().filter(|c| keep(&c.source)).collect()
         };
@@ -386,7 +436,7 @@ pub(super) async fn sidebar(
         })
     }).await;
     match sidebar {
-        Ok(sidebar) => protected(sidebar),
+        Ok(sidebar) => protected_read(&shared, member, revision, sidebar),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "Session store unavailable"),
     }
 }
@@ -400,7 +450,7 @@ pub(super) struct HistoryQuery {
 }
 
 pub(super) async fn history(
-    _: Access,
+    access: Access,
     State(shared): State<Arc<Shared>>,
     RoutePath(requested): RoutePath<String>,
     Query(query): Query<HistoryQuery>,
@@ -422,6 +472,7 @@ pub(super) async fn history(
             "order must be one of: oldest, latest",
         );
     }
+    let member = access.member();
     let summary = if let Ok(summary) = shared.library.session(&requested) {
         summary
     } else {
@@ -433,12 +484,18 @@ pub(super) async fn history(
         };
         let mut matches = rows
             .into_iter()
-            .filter(|row| row.id.starts_with(&requested));
+            .filter(|row| row.id.starts_with(&requested) && member.is_none_or(|actor| shared.member_views_session(&actor, row)));
         match (matches.next(), matches.next()) {
             (Some(row), None) => row,
             _ => return error(StatusCode::NOT_FOUND, "Session not found"),
         }
     };
+    let revision = if let Some(actor) = member {
+        match shared.authorize_member_session(&actor, &summary, &["view_session"]) {
+            Ok(revision) => Some(revision),
+            Err(_) => return error(StatusCode::NOT_FOUND, "Session not found"),
+        }
+    } else { None };
     let id = summary.id;
     let live = shared.sessions.lock().await.get(&id).cloned();
     let messages = if let Some(session) = live {
@@ -481,8 +538,8 @@ pub(super) async fn history(
             message
         })
         .collect();
-    protected(
-        json!({"session_id":id,"profile":shared.profile_name,"messages":page,
+    protected_read(
+        &shared, member, revision, json!({"session_id":id,"profile":shared.profile_name,"messages":page,
         "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start}}),
     )
 }
