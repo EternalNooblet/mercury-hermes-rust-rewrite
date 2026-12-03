@@ -262,6 +262,7 @@ enum Message {
     DraftIdle(u64), IntroSize(iced::Size),
     QueueCurrent, QueueResume, QueuePause,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
+    MessageMenu(u64, usize, usize), Resend(u64, usize),
     ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, Option<String>),
     CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
     CatalogSessionChanged(u64, String, bool, Result<serde_json::Value, String>),
@@ -308,8 +309,8 @@ impl fmt::Debug for Message {
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
             Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
-
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
+            Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
             Self::CatalogPinned(..) => "CatalogPinned", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ArchiveFilter(_) => "ArchiveFilter",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
@@ -357,7 +358,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, composer_menu: bool, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
+    session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -410,7 +411,7 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, composer_menu: false, session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
+            session_menu: None, composer_menu: false, message_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(),
             appearance: appearance::State::default(), system_dark: false,
@@ -1047,6 +1048,7 @@ impl Hermes {
             Message::Shortcuts(message) => return self.shortcuts.update(message).map(Message::Shortcuts),
             Message::Vault(message) => return vault::update(self, message),
             Message::OpenCommands => {
+                self.message_menu = None;
                 if self.commands.is_open() { self.commands.close(); return widget::operation::focus(COMPOSER_ID); }
                 self.models.picker = false; self.models.return_focus = None;
                 self.layout_menu = false; self.attach_menu = false; self.session_menu = None; self.session_filter_menu = false;
@@ -1145,8 +1147,28 @@ impl Hermes {
                 }
                 return widget::operation::snap_to_end(SCROLL_ID);
             }
-            Message::SessionMenu(id) => { self.session_menu = if self.session_menu.as_ref() == Some(&id) { None } else { Some(id) }; self.session_filter_menu = false; }
-            Message::ComposerMenu => { self.composer_menu = !self.composer_menu; }
+            Message::SessionMenu(id) => {
+                self.message_menu = None;
+                self.session_menu = if self.session_menu.as_ref() == Some(&id) { None } else { Some(id) };
+                self.session_filter_menu = false;
+            }
+            Message::MessageMenu(epoch, turn, entry) if epoch == self.run_id => {
+                self.session_menu = None;
+                self.composer_menu = false;
+                let target = (epoch, turn, entry);
+                self.message_menu = if self.message_menu == Some(target) { None } else { Some(target) };
+            }
+            Message::Resend(epoch, turn) if epoch == self.run_id => {
+                self.message_menu = None;
+                let prompt = self.history.turns.get(turn).map(|t| t.prompt.clone()).unwrap_or_default();
+                if prompt.trim().is_empty() { return Task::none(); }
+                return self.submit_gateway_prompt(prompt, false);
+            }
+            Message::MessageMenu(..) | Message::Resend(..) => {}
+            Message::ComposerMenu => {
+                self.message_menu = None;
+                self.composer_menu = !self.composer_menu;
+            }
             Message::ComposerCopy => {
                 self.composer_menu = false;
                 if let Some(selection) = self.composer.selection() { return iced::clipboard::write(selection); }
