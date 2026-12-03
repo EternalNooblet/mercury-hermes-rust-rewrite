@@ -1,9 +1,10 @@
-use axum::{Json, Router, extract::State, response::{Sse, sse::Event as SseEvent}, routing::post};
+use axum::{Json, Router, extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response, Sse, sse::Event as SseEvent}, routing::post};
 use futures_util::stream;
 use hermes_engine::{CancellationToken, Config, Entry, Event, Session, Status};
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::{Arc, Mutex}};
+use std::{convert::Infallible, sync::{Arc, Mutex}, time::Duration};
 use tempfile::tempdir;
+use tokio::sync::{Notify, oneshot};
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
@@ -114,6 +115,166 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
         _ => None,
     }).collect();
     assert_eq!(warnings, ["The profile MCP server is unavailable for this turn."]);
+    server.abort();
+}
+
+#[derive(Clone, Copy)]
+enum McpTurnModel { Complete, Fail, ToolRounds, Hold }
+
+#[derive(Clone)]
+struct McpTurnState {
+    mode: McpTurnModel,
+    model_seen: Arc<Notify>,
+    hold_model: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    delete_seen: Arc<Notify>,
+    hold_delete: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    deletes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn lifecycle_model(State(state): State<McpTurnState>, Json(body): Json<Value>) -> Response {
+    state.model_seen.notify_one();
+    match state.mode {
+        McpTurnModel::Fail => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":{"message":"turn-fixture-provider-failure-marker"}})),
+        ).into_response(),
+        McpTurnModel::Hold => {
+            if let Some(release) = state.hold_model.lock().await.take() { let _ = release.await; }
+            model_reply(json!({"content":"finished"}), "stop")
+        }
+        McpTurnModel::Complete => model_reply(json!({"content":"finished"}), "stop"),
+        McpTurnModel::ToolRounds => {
+            let call_index = body["messages"].as_array().unwrap().iter()
+                .filter(|message| message["role"] == "tool").count() + 1;
+            model_reply(json!({"tool_calls":[{"index":0,"id":format!("mcp-{call_index}"),"type":"function",
+                "function":{"name":"mcp__echo","arguments":"{}"}}]}), "tool_calls")
+        }
+    }
+}
+
+fn model_reply(delta: Value, finish: &str) -> Response {
+    let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    Sse::new(stream::iter([
+        Ok::<_, Infallible>(SseEvent::default().data(data.to_string())),
+        Ok(SseEvent::default().data("[DONE]")),
+    ])).into_response()
+}
+
+async fn lifecycle_mcp(State(_state): State<McpTurnState>, _headers: HeaderMap, Json(request): Json<Value>) -> Response {
+    match request["method"].as_str().unwrap() {
+        "initialize" => ([ ("Mcp-Session-Id", "turn-fixture-session") ], Json(json!({
+            "jsonrpc":"2.0", "id":request["id"], "result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}
+        }))).into_response(),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => Json(json!({"jsonrpc":"2.0", "id":request["id"], "result":{"tools":[{
+            "name":"echo", "inputSchema":{"type":"object"}
+        }]}})).into_response(),
+        "tools/call" => Json(json!({"jsonrpc":"2.0", "id":request["id"], "result":{"content":[{"type":"text","text":"fixture"}]}})).into_response(),
+        method => panic!("unexpected MCP method {method}"),
+    }
+}
+
+async fn lifecycle_delete(State(state): State<McpTurnState>, headers: HeaderMap) -> Response {
+    assert_eq!(headers.get("mcp-session-id").and_then(|value| value.to_str().ok()), Some("turn-fixture-session"));
+    state.deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state.delete_seen.notify_one();
+    if let Some(release) = state.hold_delete.lock().await.take() { let _ = release.await; }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn mcp_turn_fixture(
+    mode: McpTurnModel, hold_model: Option<oneshot::Receiver<()>>,
+    hold_delete: Option<oneshot::Receiver<()>>, max_turns: usize,
+) -> (Config, tempfile::TempDir, McpTurnState, tokio::task::JoinHandle<()>) {
+    let state = McpTurnState {
+        mode, model_seen: Arc::new(Notify::new()),
+        hold_model: Arc::new(tokio::sync::Mutex::new(hold_model)),
+        delete_seen: Arc::new(Notify::new()),
+        hold_delete: Arc::new(tokio::sync::Mutex::new(hold_delete)),
+        deletes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let router = Router::new()
+        .route("/mcp", post(lifecycle_mcp).delete(lifecycle_delete))
+        .route("/v1/chat/completions", post(lifecycle_model))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let profile = tempdir().unwrap();
+    hermes_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
+    let changes = json!({"approval_mode":"off", "max_turns":max_turns});
+    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    (Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{origin}/v1"), model:"mcp-turn-fixture".into(), api_key:String::new() }, profile, state, server)
+}
+
+async fn assert_one_delete(state: &McpTurnState) {
+    tokio::time::timeout(Duration::from_secs(2), state.delete_seen.notified()).await.unwrap();
+    assert_eq!(state.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn http_mcp_session_is_closed_after_a_complete_turn() {
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::Complete, None, None, 10).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Complete".into(), events, CancellationToken::new())).await.unwrap().unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+    assert_one_delete(&state).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_mcp_session_is_closed_after_a_provider_failure() {
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::Fail, None, None, 10).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Fail".into(), events, CancellationToken::new())).await.unwrap().unwrap();
+    assert!(matches!(
+        &session.history().turns.last().unwrap().status,
+        Status::Failed(reason) if reason.contains("503") && reason.contains("turn-fixture-provider-failure-marker")
+    ));
+    assert_one_delete(&state).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_mcp_session_is_closed_after_tool_round_limit() {
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::ToolRounds, None, None, 1).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Reach the limit".into(), events, CancellationToken::new())).await.unwrap().unwrap();
+    assert!(matches!(
+        &session.history().turns.last().unwrap().status,
+        Status::Failed(reason) if reason.contains("Stopped after 1 rounds of tool calls")
+    ));
+    assert_one_delete(&state).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancellation_settles_while_http_mcp_delete_is_pending() {
+    let (release_model, wait_model) = oneshot::channel();
+    let (release_delete, wait_delete) = oneshot::channel();
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::Hold, Some(wait_model), Some(wait_delete), 10).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let (events, _received) = async_channel::unbounded();
+    let task = tokio::spawn(async move { session.turn(config, "Cancel after allocation".into(), events, cancel).await.unwrap(); session });
+    tokio::time::timeout(Duration::from_secs(5), state.model_seen.notified()).await.unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), state.delete_seen.notified()).await.unwrap();
+    assert_eq!(state.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The DELETE handler is still waiting on release_delete here. Finishing within 500 ms
+    // proves cancellation does not wait for the transport's fixed two-second DELETE timeout.
+    let session = tokio::time::timeout(Duration::from_millis(500), task).await.unwrap().unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Interrupted);
+    let _ = release_model.send(());
+    let _ = release_delete.send(());
     server.abort();
 }
 

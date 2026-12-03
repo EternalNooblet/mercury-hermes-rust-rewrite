@@ -16,7 +16,7 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 enum Transport {
-    Http { client: Client, url: Url, token: Option<String>, headers: Vec<(String, String)>, session: Option<String> },
+    Http { client: Client, url: Url, token: Option<String>, headers: Vec<(String, String)>, session: Option<String>, runtime: tokio::runtime::Handle },
     Stdio { child: tokio::process::Child, stdin: tokio::process::ChildStdin, lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>> },
     Plugin(Worker),
 }
@@ -65,7 +65,7 @@ impl Mcp {
     ) -> Result<Self> {
         let url=crate::connector::validated(url)?;
         let client = Client::builder().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Self { transport: Transport::Http { client, url, token, headers, session: None }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
+        Self { transport: Transport::Http { client, url, token, headers, session: None, runtime: tokio::runtime::Handle::current() }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
     }
 
     pub(crate) async fn connect_stdio(spec: Stdio, prefix: &str) -> Result<Self> {
@@ -128,8 +128,8 @@ impl Mcp {
         let hello = tokio::time::timeout(Duration::from_secs(30), self.request("initialize", json!({"protocolVersion":VERSION, "capabilities":{}, "clientInfo":{"name":"hermes-desktop-rust","version":env!("CARGO_PKG_VERSION")}}))).await.context("MCP server did not answer initialize")??;
         let protocol = hello["protocolVersion"].as_str().context("No MCP protocol version")?;
         ensure!([VERSION, "2025-03-26", "2024-11-05"].contains(&protocol), "Unsupported MCP protocol version {protocol}");
-        ensure!(hello.pointer("/capabilities/tools").is_some(), "MCP server does not offer tools");
         self.version = protocol.to_owned();
+        ensure!(hello.pointer("/capabilities/tools").is_some(), "MCP server does not offer tools");
         self.hooks = hello.pointer("/capabilities/experimental/hermes/hooks").and_then(Value::as_array).map(|h| h.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
         self.notify(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await?;
         self.list_tools().await?;
@@ -160,7 +160,7 @@ impl Mcp {
     }
 
     fn http_request(&self, method: reqwest::Method, initialized: bool) -> Option<reqwest::RequestBuilder> {
-        let Transport::Http { client, url, token, headers, session } = &self.transport else { return None };
+        let Transport::Http { client, url, token, headers, session, .. } = &self.transport else { return None };
         let mut req = client.request(method, url.clone()).header(ACCEPT, "application/json, text/event-stream");
         if initialized { req = req.header("MCP-Protocol-Version", &self.version); }
         for (name, value) in headers { req = req.header(name.as_str(), value.as_str()); }
@@ -238,7 +238,7 @@ impl Mcp {
             let response = self.http(body).context("No transport")?.send().await?;
             ensure!(response.status().is_success(), "MCP {method} returned HTTP {}", response.status());
             if method == "initialize" && let Transport::Http { session, .. } = &mut self.transport {
-                *session = response.headers().get("Mcp-Session-Id").map(|h| h.to_str().map(str::to_owned)).transpose()?;
+                *session = response.headers().get("Mcp-Session-Id").map(|h| h.to_str().map(str::to_owned)).transpose()?.filter(|s| !s.is_empty());
             }
             let sse = response.headers().get("Content-Type").and_then(|h| h.to_str().ok()).is_some_and(|v| v.starts_with("text/event-stream"));
             if sse {
@@ -288,15 +288,24 @@ impl Mcp {
         self.request("tools/call", json!({"name":tool["name"],"arguments":args})).await
     }
 
-    pub async fn close(&mut self) {
-        let admitted = !matches!(self.transport, Transport::Http { session: Some(_), .. })
-            || self.verify_admission().await.is_ok();
-        match &mut self.transport {
-            Transport::Http { session: Some(_), .. } if admitted => {
-                if let Some(req) = self.http_request(reqwest::Method::DELETE, true) {
-                    let _ = req.timeout(Duration::from_secs(2)).send().await;
-                }
+    // Schedule before awaiting: dropping a close waiter must not cancel the DELETE.
+    fn close_http(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if !matches!(&self.transport, Transport::Http { session: Some(_), .. }) { return None; }
+        let req = self.http_request(reqwest::Method::DELETE, true)?;
+        let Transport::Http { session, runtime, .. } = &mut self.transport else { return None };
+        session.take()?;
+        let admission = self.admission.clone();
+        Some(runtime.spawn(async move {
+            if let Some(admission) = admission && admission.verify_for_dispatch().await.is_err() {
+                return;
             }
+            let _ = req.timeout(Duration::from_secs(2)).send().await;
+        }))
+    }
+
+    pub async fn close(&mut self) {
+        if let Some(task) = self.close_http() { let _ = task.await; }
+        match &mut self.transport {
             Transport::Stdio { child, .. } => { let _ = child.kill().await; }
             _ => {}
         }
@@ -318,6 +327,10 @@ impl Mcp {
         }
         self.check_admission()
     }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) { drop(self.close_http()); } // Dropping a JoinHandle detaches the task.
 }
 
 #[cfg(test)]
@@ -418,6 +431,81 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
             ("mcp-session-id", "session-a"), ("mcp-protocol-version", VERSION)] {
             assert_eq!(headers.get(name).unwrap(), value);
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_handshake_closes_an_allocated_session_but_not_a_stateless_one() {
+        let (deleted, mut requests) = tokio::sync::mpsc::unbounded_channel::<HeaderMap>();
+        // Return headers with the session before the invalid response body is parsed.
+        let route = post(|headers: HeaderMap| async move {
+            if headers.contains_key("x-stateless") { "invalid json".into_response() }
+            else if headers.contains_key("x-old") {
+                ([("Mcp-Session-Id", "session-a")], Json(json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}))).into_response()
+            }
+            else { ([("Mcp-Session-Id", "session-a")], "invalid json").into_response() }
+        }).delete(move |headers: HeaderMap| {
+            let deleted = deleted.clone();
+            async move {
+                let _ = deleted.send(headers);
+                StatusCode::NO_CONTENT
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        assert!(Mcp::connect_http(&url, Some("fixture-token".into()), vec![("x-session-key".into(), "fixture".into())], "mcp").await.is_err());
+        let first = tokio::time::timeout(Duration::from_secs(2), requests.recv()).await.unwrap().unwrap();
+        for (name, value) in [("mcp-session-id", "session-a"), ("mcp-protocol-version", VERSION),
+            ("authorization", "Bearer fixture-token"), ("x-session-key", "fixture")] {
+            assert_eq!(first[name], value);
+        }
+        assert!(Mcp::connect_http(&url, None, vec![("x-stateless".into(), "yes".into())], "mcp").await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), requests.recv()).await.is_err(), "stateless connection sent DELETE");
+        assert!(Mcp::connect_http(&url, Some("fixture-token".into()), vec![("x-session-key".into(), "fixture".into()), ("x-old".into(), "yes".into())], "mcp").await.is_err());
+        let old = tokio::time::timeout(Duration::from_secs(2), requests.recv()).await.unwrap().unwrap();
+        for (name, value) in [("mcp-session-id", "session-a"), ("mcp-protocol-version", "2024-11-05"),
+            ("authorization", "Bearer fixture-token"), ("x-session-key", "fixture"), ("x-old", "yes")] {
+            assert_eq!(old[name], value);
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), requests.recv()).await.is_err(), "unexpected additional DELETE");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_waiter_does_not_cancel_or_duplicate_delete() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let count = deletes.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let notified = started.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let wait = release.clone();
+        let completed = Arc::new(tokio::sync::Notify::new());
+        let finished = completed.clone();
+        let route = post(endpoint).delete(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            notified.notify_one();
+            wait.notified().await;
+            finished.notify_one();
+            StatusCode::NO_CONTENT
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        let mut client = Mcp::connect(&url, Some("fixture-token".into())).await.unwrap();
+        {
+            let close = client.close();
+            tokio::pin!(close);
+            assert!(futures_util::poll!(&mut close).is_pending());
+        }
+        tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), completed.notified()).await.unwrap();
+        client.close().await;
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
         server.abort();
     }
 
