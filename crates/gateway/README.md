@@ -122,6 +122,8 @@ In a private native conversation, `/learn <material>` drafts a skill from suppli
 
 Review changes from the CLI while the profile gateway is running. `show` prints the exact changes and the revision to pass to `approve` or `reject`.
 
+Profiles created by the version 2 history-search preview gain the skill history tables on open. Existing transcripts and search data are preserved.
+
 ```sh
 hermes-gateway gateway skills list --data-dir /path/to/profile
 hermes-gateway gateway skills show PROPOSAL --data-dir /path/to/profile
