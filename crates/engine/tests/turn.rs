@@ -274,6 +274,9 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert!(approved);
     let session=task.await.unwrap();
     assert_eq!(session.history().turns[0].status,Status::Complete);
+    let mut changes = serde_json::Map::new();
+    changes.insert("skill_tools".into(), serde_json::json!(false));
+    hermes_engine::settings::ProfileSettings::update(profile.path(), &changes).unwrap();
     let mut reopened=Session::open_for_profile(second.path(),None,profile.path()).unwrap();
     let (tx,_rx)=async_channel::unbounded();
     reopened.turn(config,"Recall my preference".into(),tx,CancellationToken::new()).await.unwrap();
@@ -281,6 +284,23 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert_eq!(req.len(),3);
     assert!(!req[1]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
     assert!(req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
+    for (request, skills_enabled) in [(&req[0], true), (&req[1], true), (&req[2], false)] {
+        let tools = request["tools"].as_array().unwrap();
+        let description = tools.iter()
+            .find(|tool| tool["function"]["name"] == "memory")
+            .expect("memory remains available")["function"]["description"]
+            .as_str().expect("memory has a description");
+
+        assert!(!description.contains("skill_manage"));
+        assert!(!description.contains("session_search"));
+        let expected_hint_count = if skills_enabled { 1 } else { 0 };
+        for hint in ["skills_list", "skill_view"] {
+            let tool_is_available = tools.iter().any(|tool| tool["function"]["name"] == hint);
+            assert_eq!(tool_is_available, skills_enabled, "unexpected availability for {hint}");
+            assert_eq!(description.matches(hint).count(), expected_hint_count,
+                "memory guidance should mention {hint} exactly when the tool is available");
+        }
+    }
 }
 
 /// These tests exercise the approval prompt, so they pin the Manual mode.
