@@ -2,7 +2,7 @@ use crate::messaging::{
     Advance, Command, ConnectionFailure, Control, DeliveryBody, DeliveryIntent, Disposition,
     GatewayError, InboundBody, InboundEvent, InvocationOutcome, Prompt, Response, Room, Sender,
     SpokenReplyChange, SpokenReplyMode,
-    commands::{COMMANDS, RequesterCommand, RequesterInvocation},
+    commands::{COMMANDS, RequesterCommand, RequesterInvocation, format_cpa_report},
     runtime::{db, now, valid_id},
     storage as store,
 };
@@ -87,6 +87,7 @@ enum Presentation {
         input: String,
         room: Room,
         sender: Sender,
+        cpa: bool,
     },
     Modal {
         id: String,
@@ -331,7 +332,8 @@ impl DiscordAdapter {
                     )
                 }
                 Action::Thread(_) => unreachable!("thread command uses its dedicated receipt"),
-                Action::Native(_) => Presentation::Deferred {
+                Action::Native(body) => Presentation::Deferred {
+                    cpa: matches!(body, InboundBody::Command(Command::Cpa { .. })),
                     input: event_id,
                     room: route.room,
                     sender,
@@ -386,6 +388,7 @@ impl DiscordAdapter {
             "status" => command(Command::Status),
             "queue" => command(Command::Queue),
             "history" => command(Command::History),
+            "cpa" => command(Command::Cpa { args: option("args").unwrap_or_default(), private: true }),
             "reset" => command(Command::Reset),
             "model" => command(match option("model") {
                 Some(model) => Command::SelectProfileModel { model },
@@ -708,17 +711,19 @@ impl DiscordAdapter {
                     return;
                 }
             }
-            let (event, room, sender, thread) = match presentation {
-                Presentation::Deferred { input, room, sender } => (input, room, sender, None),
+            let (event, room, sender, thread, cpa) = match presentation {
+                Presentation::Deferred { input, room, sender, cpa } => (input, room, sender, None, cpa),
                 Presentation::ManualThread(request) => (
-                    request.event.clone(), request.room.clone(), request.sender.clone(), Some(request),
+                    request.event.clone(), request.room.clone(), request.sender.clone(), Some(request), false
                 ),
                 _ => return,
             };
             let Some(expires_ms) = deadline(&input.id, CALLBACK_MS) else {
                 return;
             };
-            let until = Instant::now() + Duration::from_secs(12);
+            // Quota checks queue behind earlier checks, so they use the provider's callback lifetime.
+            let until = Instant::now() + Duration::from_secs(if cpa { 14 * 60 } else { 12 });
+            let poll = Duration::from_millis(if cpa { 500 } else { 40 });
             loop {
                 if now() >= expires_ms || cancel.is_cancelled() {
                     return;
@@ -748,7 +753,7 @@ impl DiscordAdapter {
                     Ok(None) if Instant::now() < until => {
                         tokio::select! {
                             _ = cancel.cancelled() => return,
-                            _ = tokio::time::sleep(Duration::from_millis(40)) => {},
+                            _ = tokio::time::sleep(poll) => {},
                         }
                         continue;
                     }
@@ -849,6 +854,7 @@ fn outcome_text(outcome: InvocationOutcome) -> String {
             format!("**You**\n{}\n**Mercury**\n{}", turn.prompt, turn.reply)
         }).collect::<Vec<_>>().join("\n\n"),
         InvocationOutcome::HistoryCursor(_) => "The history is unavailable.".into(),
+        InvocationOutcome::CpaReport { text } => format_cpa_report(&text, 2000),
         InvocationOutcome::SpokenReplies { mode } => match mode {
             SpokenReplyMode::Off => "Voice replies are off.",
             SpokenReplyMode::VoiceNotes => "Voice replies follow incoming voice notes.",
@@ -877,6 +883,7 @@ pub(super) async fn synchronize(
     guild: Option<&str>,
     voice: bool,
     voice_notes: bool,
+    cpa: bool,
 ) -> Result<(), RestFailure> {
     let mut collection = vec!["applications", application];
     if let Some(guild) = guild {
@@ -887,6 +894,7 @@ pub(super) async fn synchronize(
     let mut names = BTreeSet::new();
     let mut catalogue = COMMANDS
         .iter()
+        .filter(|command| command.name != "cpa" || cpa)
         .map(|command| {
             let name = if command.name == "set-home" {
                 "sethome"
@@ -898,8 +906,12 @@ pub(super) async fn synchronize(
                 .iter()
                 .map(|argument| {
                     let mut field = option(argument.name);
-                    if name == "model" {
+                    if matches!(name, "model" | "cpa") {
                         field["required"] = json!(false);
+                    }
+                    if name == "cpa" {
+                        field["description"] = json!("Optional quota, endpoint, and provider");
+                        field["max_length"] = json!(400);
                     }
                     field
                 })
@@ -935,7 +947,8 @@ pub(super) async fn synchronize(
         if !names.insert(name) {
             continue;
         }
-        let mut desired = json!({"name":name,"type":1,"description":format!("Mercury {name}"),
+        let description = if name == "cpa" { "Show CLIProxyAPI account health or live quota".into() } else { format!("Mercury {name}") };
+        let mut desired = json!({"name":name,"type":1,"description":description,
             "options":options,"default_member_permissions":if operator { Some("0") } else { None }});
         if guild.is_none() {
             desired["contexts"] = if name == "thread" { json!([0]) } else { json!([0, 1]) };

@@ -673,7 +673,7 @@ async fn render_message(
         DeliveryBody::Progress { text, .. } => {
             payload["content"] = json!(limit(text, CONTENT_LIMIT))
         }
-        DeliveryBody::Retire { .. } => return Err(DeliveryResult::Rejected),
+        DeliveryBody::Retire { .. } | DeliveryBody::ModelMenu { .. } => return Err(DeliveryResult::Rejected),
     }
     if !uploads.is_empty() {
         payload["attachments"] = Value::Array(

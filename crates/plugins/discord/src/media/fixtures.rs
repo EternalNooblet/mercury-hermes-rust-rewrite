@@ -104,6 +104,7 @@ pub(super) async fn profile_with_model(base_url: String, tools: bool) -> Profile
             base_url,
             model: "fixture".into(),
             api_key: String::new(),
+            ..Default::default()
         },
     );
     config.messaging_audio = Some(Arc::new(Speech(audio)));

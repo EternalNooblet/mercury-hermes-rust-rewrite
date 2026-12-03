@@ -82,6 +82,9 @@ impl std::fmt::Display for MemoryProvider {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
+    pub delegation_fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
     pub memory_provider: MemoryProvider,
     pub memory_provider_revision: u64,
     /// Reserve this profile's HTTP MCP connector for the External memory setting.
@@ -144,7 +147,7 @@ pub struct MemoryEmbedding {
     pub dimensions: u32,
 }
 impl Default for ProfileSettings {
-    fn default()->Self {Self {memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
+    fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
@@ -165,6 +168,12 @@ impl ProfileSettings {
         }
     }
     pub fn validate(&self)->Result<()>{
+        if let Some(routes) = &self.fallback_providers {
+            crate::fallback::validate(routes)?;
+        }
+        if let Some(routes) = &self.delegation_fallback_providers {
+            crate::fallback::validate(routes)?;
+        }
         ensure!((1..=100).contains(&self.checkpoint_max_snapshots),"Checkpoint retention must be between 1 and 100 snapshots");
         ensure!(self.personality=="default" || PERSONALITIES.contains_key(&self.personality),"Unknown assistant personality");
         ensure!(self.timezone.is_empty() || self.timezone.parse::<chrono_tz::Tz>().is_ok(),"Enter an IANA timezone, for example Australia/Sydney");
@@ -184,7 +193,7 @@ impl ProfileSettings {
             let mut current=serde_json::to_value(previous)?;
             let fields=current.as_object_mut().context("Invalid profile settings")?;
             for (key,value) in changes {
-                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && fields.contains_key(key),"Unknown profile setting {key}");
+                ensure!(!matches!(key.as_str(),"memory_provider_revision"|"settings_version") && (key == "fallback_providers" || fields.contains_key(key)),"Unknown profile setting {key}");
                 fields.insert(key.clone(),value.clone());
             }
             let mut next:Self=serde_json::from_value(current)?;
@@ -243,7 +252,7 @@ impl ProfileSettings {
             "get_current_time"=>self.clock_tools,
             "terminal"|"process_manage"=>self.terminal_tools,
             "list_directory"|"read_file"|"write_file"|"search_files"|crate::channel_attachments::TOOL=>self.file_tools,
-            "skills_list"|"skill_view"=>self.skill_tools,
+            "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,
             "memory"|"memory_query"|"refine_query"|"traverse_graph"|"archive_search"|"archive_read"|"echo_read"|"create_memory"|"memory_context_retrieval"|"memory_read"|"memory_traverse"|"list_pins"|"pin_anchor"|"modify_anchor"|"delete_anchor"=>self.memory_tool,
             "delegate_task"=>true,
             _=>self.mcp_tools,

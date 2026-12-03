@@ -92,6 +92,16 @@ A minimal native conversation is:
 
 Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","session_id":"…","seq":3,"replay_epoch":"…","execution_generation":1,"payload":{"text":"hello","turn_id":"…","segment":0,"offset":0}}}`. Delta offsets count UTF-16 code units, matching the first-party renderer; interim segments have independent offsets. Complete events use upstream statuses `complete`, `error` or `interrupted`. Approval events expose both canonical `prompt_id` and legacy `request_id`.
 
+## Native slash commands
+
+Use `commands.catalog` to discover commands, aliases and argument hints for the current connection. `command.complete` accepts a `prefix` such as `"/cron "`. `command.resolve` accepts an exact `name` and returns its canonical name and metadata. All three accept an optional `session_id` to filter commands by the socket’s current attachment and session source.
+
+Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to describe one action. Pass `session_id` to run a chat command against an attached session. Use `/new` to create and attach a conversation. Chat commands include `/title`, `/model [name] [--provider <provider>]`, `/queue`, `/steer`, `/stop`, and `/approve [id]` or `/deny [id]`. With no ID, approval commands require exactly one pending tool request. Edits with a caller-supplied `request_id` also use the original `expected_revision` and, for model changes, `expected_generation` on retries.
+
+`/cron list` is available to native callers. Adding a routine with `/cron add <schedule> -- <prompt>` and changing routines require the private profile connection, as do changes to `/approvals`. Checkpoint commands require the profile’s checkpoint setting. Restoring checkpoints and compressing history require an idle chat. `/cpa` and `/identity` require their profile features and a private connection with an active local chat. Existing plugin commands use that same attachment policy.
+
+`/heartbeat` and `/hb` return a migration hint for `/loop … --later --forever`. Check the catalog for commands available in this build.
+
 ## Persistence and limits
 
 Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
@@ -101,6 +111,24 @@ Replay is at most 512 events and 512 KiB per loaded session; admissions and muta
 At most 64 sessions are loaded and 32 sockets connected. WebSocket frames/messages are capped at 1 MiB and prompts at 256 KiB; a slow client is disconnected when its bounded outgoing queue fills and can reconcile from history/replay. Closing a socket leaves its active turn running, so a short transport failure does not abandon an approval. The approval deadline and explicit interruption still apply. Stop the gateway gracefully to persist shutdown interruption.
 
 Unsupported: queued/steered/redirected inputs, multimodal attachments, edit/regenerate/rewind/branch/reset mutations, cross-profile routing, legacy server-to-client request RPCs, tool and plugin management, process/control-socket discovery, bot/room transports, billing, voice, screen/browser control, dashboard settings REST and automatic handoff to a Python gateway. Any optional MCP server is external to Rust; it is connected through the engine, not a fallback to Python.
+
+## Managed skills
+
+The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
+
+Review changes from the CLI while the profile gateway is running. `show` prints the exact changes and the revision to pass to `approve` or `reject`.
+
+```sh
+hermes-gateway gateway skills list --data-dir /path/to/profile
+hermes-gateway gateway skills show PROPOSAL --data-dir /path/to/profile
+hermes-gateway gateway skills approve PROPOSAL REVISION --data-dir /path/to/profile
+```
+
+Run `hermes-gateway gateway skills --help` for rejection and protection commands. Pass `--bot NAME` to review changes for a bot in the current profile.
+
+Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
+
+`skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
 ## Headless Telegram
 
@@ -187,6 +215,20 @@ In Desktop, `/archive <query>` searches the current General or project Archive. 
 
 Archiving or restoring a chat keeps its accepted knowledge available. The private profile client's `session.mutate` rewind and `catalog.session.delete` report committed removals to Reliquary. A rewind retires the copied suffix and leaves the surviving prefix available for further capture. Delete retires the whole copy. The response's `memory_synced` indicates acknowledgment by Core. Pending work survives restart in the native chat authority or the catalog deletion journal. While a source is syncing, saved copy references for that source are fenced. A chat can be deleted at any time, including while memory is off or a copy was interrupted. Removing a chat or turns never sends their text to a model: an import that was not extracted yet is stopped, and the removal stays pending until Core can close that import. Core cannot cancel an import at the pinned revision, and until it can, that General or project REL takes no new copies. A rewind still waits for a copy that is being staged. During upgrade, the adapter clears a legacy archive fence after it verifies that the chat still exists and that Core's accepted copy remains live, or that no copy was ever accepted. Current delete notices have their own durable fence.
 
+
+## Search saved session history
+
+Use `session.search` on a native WebSocket to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
+
+```text
+session.search {"query":"amber checklist","limit":20}
+```
+
+- `project_id` limits search to one project in the current profile. `archive` takes `active` (default), `archived` or `all`.
+- The default roles are `user` and `assistant`. Pass `roles: ["tool"]` to search saved tool results.
+- Results follow session activity, then newest matching turn, with messages in transcript order within each turn. A response contains `hits` and `next_offset`. Use the latter as `offset` to request the next page with the same query and filters. Queries are capped at 512 bytes, pages at 100 results and offsets at 10,000.
+
+The index is derived from saved transcript text. It follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
 
 ## Verification
 

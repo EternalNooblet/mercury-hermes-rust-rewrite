@@ -355,6 +355,22 @@ impl Store {
         })
     }
 
+    pub(super) fn conversation_busy(&self, route: &Route, command: &str) -> Result<bool> {
+        self.read(|db| {
+            let binding = super::routes::conversation(db, route)?;
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messaging_ingress turn
+                 WHERE turn.control = 0 AND
+                   (turn.route = ?2 OR turn.route IN (SELECT destination FROM messaging_route_bindings WHERE binding = ?2))
+                   AND (turn.stage IN ('admitting','admitted','uncertain')
+                        OR (turn.stage IN ('pending','preparing') AND turn.position <
+                            (SELECT position FROM messaging_ingress WHERE connection = ?1 AND event = ?3))))",
+                params![route.connection, binding.id, command],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(super) fn inputs(&self, connection: &str) -> Result<Vec<PendingInput>> {
         let db = crate::lock(&self.0);
         let mut query = db.prepare(
@@ -423,9 +439,7 @@ impl Store {
                  WHERE id = ?1 AND route = ?2 AND stage = 'pending'",
                 params![progress, route.id],
             )?;
-            enqueue(tx, route, Some(&event.sender), intent)?;
-            effect_store::source(tx, intent, &event.id)?;
-            super::profile::link_resource_delivery(tx, &route.connection, &event.id, &intent.id)?;
+            enqueue_reply(tx, route, event, intent)?;
             set_input(tx, route, &event.id, "done", None)
         })
     }
@@ -1104,6 +1118,12 @@ pub fn install_plan(
         effect_store::register_operation(tx, connection, id, u32::try_from(index)?, part)?;
     }
     Ok(true)
+}
+
+pub(super) fn enqueue_reply(tx: &rusqlite::Transaction<'_>, route: &Route, event: &InboundEvent, intent: &DeliveryIntent) -> Result<()> {
+    enqueue(tx, route, Some(&event.sender), intent)?;
+    effect_store::source(tx, intent, &event.id)?;
+    super::profile::link_resource_delivery(tx, &route.connection, &event.id, &intent.id)
 }
 
 pub fn enqueue(

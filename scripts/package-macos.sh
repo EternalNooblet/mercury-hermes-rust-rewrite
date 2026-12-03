@@ -20,11 +20,11 @@ if [ -z "${PYO3_CONFIG_FILE:-}" ]; then
 $python_settings
 EOF
 fi
-cargo build --locked --release --features embedded-herdr -p hermes-desktop
+cargo build --locked --release -p hermes-cliproxyapi-plugin --features embedded-herdr --bin hermes-cliproxyapi-desktop
 cargo build --locked --release -p hermes-python-host
 target_dir=$(cargo metadata --no-deps --format-version 1 | plutil -extract target_directory raw -o - -)
 mkdir -p "$destination/Contents/MacOS" "$destination/Contents/Resources"
-install -m 755 "$target_dir/release/hermes-desktop" "$destination/Contents/MacOS/hermes-desktop"
+install -m 755 "$target_dir/release/hermes-cliproxyapi-desktop" "$destination/Contents/MacOS/hermes-desktop"
 if [ -f "$destination/Contents/MacOS/hermes-gateway" ]; then
     rm "$destination/Contents/MacOS/hermes-gateway"
 fi

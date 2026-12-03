@@ -5,6 +5,7 @@ use hermes_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, set
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
+    "command.complete",
     "command.resolve",
     "complete.path",
     "config.show",
@@ -44,22 +45,30 @@ pub(super) const METHODS: &[&str] = &[
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
+    "session.search",
+    "session.search.rebuild",
     "session.usage",
     "setup.runtime_check",
     "setup.status",
+    "skill.protect",
+    "skill.review.approve",
+    "skill.review.get",
+    "skill.review.list",
+    "skill.review.reject",
     "skills.reload",
     "system.battery",
     "tools.list",
     "toolsets.list",
 ];
 
-/// Methods that change the profile or the computer's files.
+/// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.delete", "session.search.rebuild", "llm.oneshot", "complete.path", "rollback.diff",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     // The screen shows and takes what the bot is doing; its status alone is public.
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
+    "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
 
 /// Languages with a translation in the desktop app.
@@ -90,22 +99,22 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
     tokio::task::spawn_blocking(work).await.map_err(RpcError::internal)?.map_err(RpcError::internal)
 }
 
-pub(super) async fn model_choices(config: hermes_engine::Config) -> (Vec<String>, Option<String>) {
-    let (models, warning, _) = model_catalog(config).await;
-    (models, warning)
+fn plugin_records(root: &Path) -> Result<Vec<(plugins::Installed, plugins::ProvenanceStatus)>> {
+    Ok(plugins::installed(root)?.into_iter().map(|plugin| {
+        let status = plugins::provenance_status(root, &plugin);
+        (plugin, status)
+    }).collect())
 }
 
-/// The models to offer, a warning when the catalog could not be read, and whether the provider
-/// accepted the credentials: `Some(false)` when it refused them, `None` when it could not tell.
-async fn model_catalog(config: hermes_engine::Config) -> (Vec<String>, Option<String>, Option<bool>) {
-    match hermes_engine::models::discover(config.clone()).await {
-        Ok(models) => (models.into_iter().map(|model| model.id).collect(), None, Some(true)),
-        Err(error) => {
-            let message = format!("{error:#}");
-            let refused = ["HTTP 401", "HTTP 403"].iter().any(|status| message.contains(status));
-            (vec![config.model], Some(message), refused.then_some(false))
-        }
+pub(super) async fn model_choices(config: hermes_engine::Config) -> (Vec<String>, Option<String>) {
+    match listed_models(config.clone(), false).await {
+        Ok(models) => (models.into_iter().filter(|model| !model.group_only).map(|model| model.id).collect(), None),
+        Err(error) => (vec![config.model], Some(format!("{error:#}"))),
     }
+}
+
+async fn listed_models(config: hermes_engine::Config, refresh: bool) -> Result<Vec<hermes_engine::models::Model>> {
+    hermes_engine::models::list_catalog(config, refresh).await
 }
 
 fn epoch(stamp: &str) -> f64 {
@@ -124,6 +133,128 @@ fn tokens(bytes: usize) -> usize {
 }
 
 impl Shared {
+    async fn model_catalog_options(&self, params: &Value, peer: &Peer) -> RpcResult {
+        use futures_util::{StreamExt, stream};
+        let refresh = params["refresh"].as_bool().unwrap_or(false);
+        let current = self.profile_model();
+        let default_model = current.config.model.clone();
+        let current = provider_catalog::Entry { id: "current".into(), name: String::new(), config: current.config };
+        let root = self.library.root().to_owned();
+        let mut entries = vec![current];
+        if peer.local_native {
+            entries.extend(blocking(move || provider_catalog::entries(&root)).await?);
+        }
+        let mut selected_group = None;
+        let endpoint_ids: std::collections::HashSet<_> = entries.iter().map(|entry| entry.id.clone()).collect();
+        if let Some(selected) = optional_string(params, "provider")? {
+            let route = self.select_model_provider(selected, peer.local_native)?;
+            selected_group = route.group;
+            let is_current = selected.is_empty() || matches!(selected, "current" | "cpa-current")
+                || selected.starts_with("cpa-current-") || selected == provider_label(&entries[0].config);
+            let id = route.endpoint.as_ref().filter(|_| !is_current)
+                .and_then(|endpoint| endpoint.id.as_deref()).unwrap_or("current");
+            entries.retain(|entry| entry.id == id);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(32);
+        let selection = selected_group.as_deref();
+        let endpoint_ids = &endpoint_ids;
+        let mut providers: Vec<_> = stream::iter(entries.into_iter().enumerate()).map(|(index, entry)| async move {
+            let config = entry.config;
+            let current = entry.id == "current";
+            let discovery = tokio::time::timeout_at(deadline, listed_models(config.clone(), refresh)).await;
+            let (catalog, warning, authenticated) = match discovery {
+                Ok(Ok(catalog)) => (Some(catalog), None, Some(true)),
+                result => {
+                    let error = match result {
+                        Ok(Err(error)) => format!("{error:#}"),
+                        Err(_) => "Model discovery timed out".into(),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    let cached = config.clone();
+                    let models = tokio::task::spawn_blocking(move || hermes_engine::models::cached_catalog(&cached)).await.ok().flatten();
+                    let refused = ["HTTP 401", "HTTP 403"].iter().any(|status| error.contains(status));
+                    (models, Some(error), refused.then_some(false))
+                }
+            };
+            let listed: Vec<_> = catalog.as_ref().map_or_else(
+                || (!config.model.is_empty()).then_some(config.model.as_str()).into_iter().collect(),
+                |models| models.iter().filter(|model| match selection {
+                    Some(group) => model.provider_groups.iter().any(|id| id == group),
+                    None => !model.group_only,
+                }).map(|model| model.id.as_str()).collect(),
+            );
+            let name = if !entry.name.is_empty() && !config.contains_credential(&entry.name) {
+                entry.name
+            } else if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+                "CLIProxyAPI".into()
+            } else {
+                config.base_url.clone()
+            };
+            let mut validation = config.clone();
+            if validation.model.is_empty() {
+                validation.model = "catalog".into();
+            }
+            let validation = validation.validate_model_route(selection);
+            let warning = warning.or_else(|| validation.as_ref().err().map(ToString::to_string));
+            let authenticated = if validation.is_ok() { authenticated } else { Some(false) };
+            let mut provider = json!({
+                "slug":entry.id,"name":name,"total_models":listed.len(),"models":listed,
+                "is_current":current,"api_url":config.base_url,"authenticated":authenticated,"warning":warning,
+            });
+            if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+                let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+                for model in catalog.iter().flatten() {
+                    for group in &model.provider_groups {
+                        groups.entry(group.as_str()).or_default().push(&model.id);
+                    }
+                }
+                let slug = if current { "cpa-current" } else { &entry.id };
+                provider["groups"] = json!(groups.into_iter().map(|(group, models)| {
+                    let name = config.cliproxyapi.as_ref().map_or_else(
+                        || hermes_engine::models::provider_group_label(group),
+                        |settings| settings.group_label(group),
+                    );
+                    let alias = format!("{slug}-{group}");
+                    let provider = if current || !endpoint_ids.contains(&alias) {
+                        alias
+                    } else {
+                        format!("endpoint:{}:{group}", entry.id)
+                    };
+                    json!({"slug":group,"provider":provider,"name":name,"models":models})
+                }).collect::<Vec<_>>());
+                let details = catalog.into_iter().flatten().filter(|model| {
+                    selection.is_none_or(|group| model.provider_groups.iter().any(|id| id == group))
+                }).map(|model| model.for_provider_group(selection)).collect::<Vec<_>>();
+                provider["model_details"] = json!(details);
+            }
+            (index, provider)
+        }).buffer_unordered(8).collect().await;
+        providers.sort_by_key(|(index, _)| *index);
+        let mut aliases = std::collections::BTreeMap::<String, usize>::new();
+        for (_, provider) in &providers {
+            for group in provider["groups"].as_array().into_iter().flatten() {
+                if let Some(alias) = group["provider"].as_str() {
+                    *aliases.entry(alias.to_owned()).or_default() += 1;
+                }
+            }
+        }
+        for (_, provider) in &mut providers {
+            let id = provider["slug"].as_str().unwrap_or_default().to_owned();
+            if id == "current" {
+                continue;
+            }
+            for group in provider["groups"].as_array_mut().into_iter().flatten() {
+                if group["provider"].as_str().is_some_and(|alias| aliases.get(alias).copied().unwrap_or_default() > 1)
+                    && let Some(group_id) = group["slug"].as_str()
+                {
+                    group["provider"] = json!(format!("endpoint:{id}:{group_id}"));
+                }
+            }
+        }
+        Ok(json!({"providers":providers.into_iter().map(|(_, provider)| provider).collect::<Vec<_>>(),
+            "model":default_model,"provider":"current"}))
+    }
+
     pub(super) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
         let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
         // Clients on any connection read -32601 as a missing method, so the name is checked before access.
@@ -139,6 +270,64 @@ impl Shared {
         }
         let library = self.library.clone();
         match method {
+            "session.search" => {
+                use hermes_engine::history_search::{Query, Role};
+                let text = required_string(params, "query")?.to_owned();
+                let roles = match params.get("roles") {
+                    None => vec![Role::User, Role::Assistant],
+                    Some(Value::Array(values)) if !(1..=3).contains(&values.len()) => {
+                        return Err(RpcError::invalid("roles must contain one to three entries"));
+                    }
+                    Some(Value::Array(values)) => values.iter().map(|value| match value.as_str() {
+                        Some("user") => Ok(Role::User),
+                        Some("assistant") => Ok(Role::Assistant),
+                        Some("tool") => Ok(Role::Tool),
+                        _ => Err(RpcError::invalid("roles must contain user, assistant, or tool")),
+                    }).collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err(RpcError::invalid("roles must be an array")),
+                };
+                let number = |name: &str, default: usize| -> Result<usize, RpcError> {
+                    match params.get(name) {
+                        None => Ok(default),
+                        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| RpcError::invalid(format!("{name} must be a nonnegative integer"))),
+                    }
+                };
+                let query = Query { text, roles, limit: number("limit", 20)?, offset: number("offset", 0)? };
+                query.validate().map_err(|error| RpcError::invalid(error.to_string()))?;
+                let archive = match optional_string(params, "archive")? {
+                    None | Some("active") => hermes_library::ArchiveFilter::Active,
+                    Some("archived") => hermes_library::ArchiveFilter::Archived,
+                    Some("all") => hermes_library::ArchiveFilter::All,
+                    Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
+                };
+                let filter = hermes_library::SessionQuery {
+                    project_id: optional_string(params, "project_id")?.map(str::to_owned),
+                    archive,
+                    ..Default::default()
+                };
+                let page = tokio::task::spawn_blocking(move || library.search_history(&filter, &query))
+                    .await
+                    .map_err(|_| RpcError::internal("History search failed"))?
+                    .map_err(|error| {
+                        if error.is::<hermes_library::UnknownSearchProject>() {
+                            RpcError::invalid("Project is not in this profile")
+                        } else {
+                            RpcError::internal("History search failed")
+                        }
+                    })?;
+                Ok(json!(page))
+            }
+            "session.search.rebuild" => {
+                if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "profile" | "profile_id" | "ref"))) {
+                    return Err(RpcError::invalid("Rebuild accepts only profile scope"));
+                }
+                let indexed_messages = tokio::task::spawn_blocking(move || library.rebuild_history_search())
+                    .await
+                    .map_err(|_| RpcError::internal("History search rebuild failed"))?
+                    .map_err(|_| RpcError::internal("History search rebuild failed"))?;
+                Ok(json!({"indexed_messages":indexed_messages}))
+            }
             "session.archive" => {
                 let id = optional_string(params, "session_id")?.or(optional_string(params, "session_key")?).ok_or_else(|| RpcError::invalid("session_id is required"))?;
                 let archived = params["archived"].as_bool().unwrap_or(true);
@@ -267,13 +456,18 @@ impl Shared {
                 Ok(json!({"toolsets":toolsets(&settings)}))
             }
             "plugins.list" => {
-                let installed = blocking(move || plugins::installed(library.root())).await?;
+                let installed = blocking(move || plugin_records(library.root())).await?;
                 let inventory = self.plugins.inventory().await;
-                Ok(json!({"plugins":installed.iter().map(|plugin| {
+                Ok(json!({"plugins":installed.iter().map(|(plugin, provenance)| {
                     let live = inventory.iter().find(|status| status.id == plugin.name);
                     json!({"name":plugin.name,"version":plugin.version,"enabled":plugin.enabled,"key":plugin.name,
-                        "commands":live.map_or(0, |status| status.commands.len()),"error":live.and_then(|status| status.issue.clone())})
-                }).collect::<Vec<_>>(),"toolsets":[],"portable_mcp_servers":installed.iter().filter(|p| p.enabled).flat_map(|p| p.servers.clone()).filter(|kind| kind != "python").collect::<Vec<_>>()}))
+                        "commands":if provenance.state == plugins::ProvenanceState::Trusted { live.map_or(0, |status| status.commands.len()) } else { 0 },
+                        "error":provenance.reason.clone().or_else(|| live.and_then(|status| status.issue.clone())),
+                        "source_pin":plugin.provenance.as_ref().map(|evidence| &evidence.source),
+                        "provenance":provenance})
+                }).collect::<Vec<_>>(),"toolsets":[],"portable_mcp_servers":installed.iter()
+                    .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
+                    .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
@@ -282,18 +476,16 @@ impl Shared {
                 if !summary.url.is_empty() {
                     servers.push(json!({"name":"mcp","transport":"http","url":summary.url,"args":[],"env":[],"auth":if summary.has_token {"bearer"} else {"none"},"enabled":true,"source":"profile"}));
                 }
-                for plugin in blocking(move || plugins::installed(library.root())).await? {
+                for (plugin, provenance) in blocking(move || plugin_records(library.root())).await? {
                     for server in plugin.servers.iter().filter(|kind| *kind != "python") {
-                        servers.push(json!({"name":server,"transport":"plugin","args":[],"env":[],"enabled":plugin.enabled,"source":"plugin","plugin":plugin.name}));
+                        let enabled = plugin.enabled && provenance.state == plugins::ProvenanceState::Trusted;
+                        servers.push(json!({"name":server,"transport":"plugin","args":[],"env":[],"enabled":enabled,
+                            "source":"plugin","plugin":plugin.name,"provenance":provenance}));
                     }
                 }
                 Ok(json!({"servers":servers}))
             }
-            "model.options" => {
-                let config = self.provider.clone();
-                let (listed, warning, authenticated) = model_catalog(config.clone()).await;
-                Ok(json!({"providers":[{"slug":"current","name":config.base_url,"total_models":listed.len(),"models":listed,"is_current":true,"api_url":config.base_url,"authenticated":authenticated,"warning":warning}],"model":config.model,"provider":"current"}))
-            }
+            "model.options" => self.model_catalog_options(params, peer).await,
             // Bot Desktop (tui_gateway/methods_display.py): this profile's own screen.
             "display.status" => {
                 let desktop = self.desktop();
@@ -388,10 +580,27 @@ impl Shared {
             "cron.manage" => self.manage_cron(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
                 let session = self.attached(params, peer).await?;
+                // A newly admitted turn cannot run tools while the restore is writing the workspace.
+                let idle_engine = if method == "rollback.restore" {
+                    let engine = session.engine.clone().try_lock_owned().map_err(|_| {
+                        RpcError::new(4001, "session_busy", "Wait for the current response")
+                    })?;
+                    {
+                        let view = lock(&session.view);
+                        if view.running {
+                            return Err(RpcError::fenced("session_busy", "Finish the active turn before restoring a checkpoint", &view));
+                        }
+                    }
+                    Some(engine)
+                } else {
+                    None
+                };
                 let workspace = lock(&session.settings).cwd.clone();
                 let (method, hash) = (method.to_owned(), optional_string(params, "hash")?.map(str::to_owned));
                 let whole = params["file_path"].is_null();
                 blocking(move || {
+                    let _session = session;
+                    let _engine = idle_engine;
                     let settings = ProfileSettings::load(library.root())?;
                     if !settings.checkpoints_enabled {
                         return Ok(json!({"enabled":false,"checkpoints":[],"success":false,"reason":"Checkpoints are off for this profile"}));
@@ -422,13 +631,10 @@ impl Shared {
                 let items = blocking(move || Ok(complete_path(&base, &word))).await?;
                 Ok(json!({"items":items}))
             }
-            "command.resolve" => {
-                let name = required_string(params, "name")?;
-                let catalog = self.commands_catalog(params, peer).await?;
-                let path = format!("/{}", name.trim_start_matches('/').to_ascii_lowercase().replace('_', "-"));
-                let found = &catalog["commands"][&path];
-                if found.is_null() { return Err(RpcError::new(4004, "unknown_command", "No such command")); }
-                Ok(json!({"canonical":path,"description":found["description"],"category":"Plugin commands"}))
+            "command.complete" => self.command_complete(params, peer).await,
+            "command.resolve" => self.command_resolve(params, peer).await,
+            "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject" => {
+                self.skill_review(method, params).await
             }
             "skills.reload" => {
                 let status = blocking(move || skill_catalog::status(library.root())).await?;
@@ -478,7 +684,9 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
-        let changed = hermes_engine::compress_history_in(&mut history, config, self.library.root(), &session.dir).await.map_err(RpcError::internal)?;
+        let provider_group = lock(&session.settings).generation_options.provider_group.clone();
+        let changed = hermes_engine::compress_history_with_group(&mut history, config, self.library.root(), &session.dir, provider_group)
+            .await.map_err(RpcError::internal)?;
         if changed {
             let mut view = lock(&session.view);
             if view.running || view.history.turns != history.turns {
@@ -571,7 +779,7 @@ fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
     let groups: [(&str, &str, &[&str]); 4] = [
         ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "search_files"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
-        ("skills", "Use installed skills", &["skills_list", "skill_view"]),
+        ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
     ];
     groups.iter().map(|(name, description, names)| json!({"name":name,"description":description,"tool_count":names.len(),
@@ -645,7 +853,7 @@ mod tests {
     async fn profile_project_and_usage_responses_match_the_stored_state() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profiles/work");
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(&profile, config)).await.unwrap();
         let shared = &gateway.shared;
         let local = peer(true);
@@ -687,7 +895,7 @@ mod tests {
     #[tokio::test]
     async fn streamed_snapshot_and_replay_cover_every_delta_once() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let shared = &gateway.shared;
         let id = shared.library.create_session(None, None).unwrap().id;
@@ -720,7 +928,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_info_and_revision_describe_the_same_state() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let id = gateway.shared.library.create_session(None, None).unwrap().id;
         let session = gateway.shared.session(&id).await.unwrap();
@@ -758,7 +966,7 @@ mod tests {
             .route("/unavailable/models", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         for (route, authenticated) in [("accepted", Some(true)), ("refused", Some(false)), ("unavailable", None)] {
-            let config = Config { base_url: format!("http://{address}/{route}"), model: "fixture".into(), api_key: "fixture".into() };
+            let config = Config { base_url: format!("http://{address}/{route}"), model: "fixture".into(), api_key: "fixture".into(), ..Default::default() };
             let profile = tempfile::tempdir().unwrap();
             let gateway = Gateway::start(GatewayConfig::new(profile.path(), config)).await.unwrap();
             let options = gateway.shared.dispatch("model.options", &json!({}), &peer(true)).await.unwrap();
@@ -776,7 +984,7 @@ mod tests {
     #[tokio::test]
     async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let call = |params: Value| { let shared = gateway.shared.clone(); async move { shared.dispatch("cron.manage", &params, &peer(true)).await } };
         let error = call(json!({"action":"create","name":"finite","prompt":"sample","repeat":4_294_967_296_u64})).await.unwrap_err();
@@ -798,7 +1006,7 @@ mod tests {
     #[tokio::test]
     async fn cron_manage_refuses_a_new_run_after_the_owner_starts_draining() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let job = gateway.shared.scheduler.create(cron::Draft {
             prompt: "report".into(), paused: true, ..Default::default()
@@ -815,11 +1023,13 @@ mod tests {
 
     #[tokio::test]
     async fn every_advertised_method_answers_in_its_published_shape() {
+        use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("Design");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("notes.md"), "x").unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
         let shared = &gateway.shared;
         let local = peer(true);
@@ -865,9 +1075,46 @@ mod tests {
         assert_eq!(call("display.thumbnail", json!({})).await.unwrap()["available"], false);
         assert_eq!(call("display.lease.release", json!({"viewer_id":"viewer-a"})).await.unwrap()["lease"]["holder"], "agent");
         // Starting needs a Linux host with Xvnc and Xfce, which this test does not assume.
+        let store = Store::new(shared.library.root());
+        let propose = |name: &str| {
+            store
+                .propose(vec![Operation {
+                    name: name.into(),
+                    action: SkillAction::Create,
+                    expected_revision: None,
+                    files: vec![FileEdit::Put {
+                        path: "SKILL.md".into(),
+                        content: format!(
+                            "---\nname: {name}\ndescription: Method fixture\n---\nReview this procedure.\n"
+                        ),
+                    }],
+                }])
+                .unwrap()
+        };
+        let review = propose("method-fixture");
+        assert_eq!(
+            call("skill.review.list", json!({})).await.unwrap()["reviews"][0]["id"],
+            review.id
+        );
+        assert_eq!(
+            call("skill.review.get", json!({"proposal_id":review.id})).await.unwrap()["revision"],
+            review.revision
+        );
+        let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
+        assert_eq!(call("skill.review.approve", decision).await.unwrap()["status"], "approved");
+        let protection = json!({"name":"method-fixture","expected_revision":1,"protected":true});
+        assert_eq!(call("skill.protect", protection).await.unwrap()["protected"], true);
+        let review = propose("rejection-fixture");
+        let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
+        assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
+
         let unanswered = ["llm.oneshot", "command.resolve", "free_tier.challenge_result", "display.start", "display.lease.acquire"];
+        let exercised_with_arguments = [
+            "profiles.create", "projects.create", "projects.update", "projects.get",
+            "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
+        ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
-            && !["profiles.create", "projects.create", "projects.update", "projects.get"].contains(name))
+            && !exercised_with_arguments.contains(name))
         {
             call(method, json!({})).await.unwrap_or_else(|error| panic!("{method}: {}", error.message));
         }
@@ -892,6 +1139,8 @@ mod tests {
     async fn an_unreadable_conversation_is_left_out_of_the_session_list() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
             api_key: String::new(),

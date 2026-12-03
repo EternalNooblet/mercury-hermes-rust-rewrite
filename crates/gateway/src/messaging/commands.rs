@@ -15,7 +15,7 @@ pub use history::{HistoryCursor, HistoryTurn};
 #[path = "profile_models.rs"]
 mod profile_models;
 pub use profile_models::ModelPicker;
-pub(super) use profile_models::apply_profile_model;
+pub(super) use profile_models::{apply_model, apply_profile_model};
 
 #[path = "requester_commands.rs"]
 mod requester;
@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS messaging_route_models (
 );
 CREATE TABLE IF NOT EXISTS messaging_route_model_scopes (
     route TEXT PRIMARY KEY REFERENCES messaging_route_models(route), provider TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messaging_route_model_choices (
+    route TEXT PRIMARY KEY REFERENCES messaging_route_models(route), choice TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messaging_home_routes (
     connection TEXT PRIMARY KEY, route TEXT NOT NULL REFERENCES messaging_routes(id)
@@ -55,9 +58,11 @@ pub enum Command {
     Status,
     Queue,
     History,
+    Cpa { args: String, #[serde(default)] private: bool },
     SpokenReplies { change: SpokenReplyChange },
     Reset,
     SelectModel { model: String },
+    ChannelModel { args: String },
     SelectProfileModel { model: String },
     ModelPicker,
     ChooseProfileModel { picker: String, message: String, option: usize },
@@ -130,6 +135,12 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         audience: InvocationAudience::Requester,
     },
     CommandDescriptor {
+        name: "cpa",
+        arguments: &[CommandArgument { name: "args", kind: ArgumentKind::Text }],
+        operator: true,
+        audience: InvocationAudience::Requester,
+    },
+    CommandDescriptor {
         name: "reset",
         arguments: &[],
         operator: true,
@@ -192,8 +203,8 @@ impl Command {
 
     pub(super) fn operator(&self) -> bool {
         matches!(self, Self::SelectModel { .. } | Self::SelectProfileModel { .. }
-            | Self::ModelPicker | Self::ChooseProfileModel { .. } | Self::SetHome | Self::Reset
-            | Self::SpokenReplies { change: SpokenReplyChange::Toggle | SpokenReplyChange::Set(_) })
+            | Self::ModelPicker | Self::ChooseProfileModel { .. } | Self::ChannelModel { .. } | Self::SetHome | Self::Reset
+            | Self::Cpa { .. } | Self::SpokenReplies { change: SpokenReplyChange::Toggle | SpokenReplyChange::Set(_) })
     }
 
     pub(super) fn uses_profile_model(&self) -> bool {
@@ -215,6 +226,8 @@ impl Command {
                 !text.trim().is_empty() && text.len() <= super::runtime::MAX_TEXT
             }
             Self::FetchResult { action } => valid_id(action),
+            Self::Cpa { args, .. } => args.len() <= 400 && !args.chars().any(char::is_control),
+            Self::ChannelModel { args } => args.len() < 1024 && !args.chars().any(char::is_control),
             _ => true,
         }
     }
@@ -228,6 +241,7 @@ pub enum InvocationOutcome {
     Queue { pending: usize, running: bool },
     HistoryCursor(HistoryCursor),
     History { turns: Vec<HistoryTurn> },
+    CpaReport { text: String },
     SpokenReplies { mode: SpokenReplyMode },
     Applied,
     PendingResult,
@@ -248,6 +262,11 @@ pub struct FetchAction {
 }
 
 impl Ingress {
+    /// Whether this profile advertises and accepts the CPA operator command.
+    pub fn cpa_command_enabled(&self) -> bool {
+        hermes_engine::models::cliproxyapi_command_enabled(self.root())
+    }
+
     pub fn commands(
         &self,
         room: Room,
@@ -276,12 +295,14 @@ impl Ingress {
                 .policy
                 .room_policy(&event.room)
                 .is_some_and(|policy| policy.tools);
+            let cpa = self.cpa_command_enabled();
             Ok(COMMANDS
                 .iter()
                 .copied()
                 .filter(|item| {
                     (individual || item.name == "status")
                         && (!item.operator || operator)
+                        && (item.name != "cpa" || cpa)
                         && (item.name != "skill"
                             || tools
                                 && turn
@@ -364,6 +385,12 @@ impl Ingress {
                     &outcome,
                     Some(InvocationOutcome::HistoryCursor(_) | InvocationOutcome::SpokenReplies { .. })
                 ) && !scope.authorize_scoped_command(&state.policy, &event.room, &event.sender)?
+                {
+                    return Ok(Some(InvocationOutcome::Forbidden));
+                }
+                if matches!(&outcome, Some(InvocationOutcome::CpaReport { .. }))
+                    && (!scope.cpa_command_enabled()
+                        || !scope.authorize_operator(&state.policy, &event.room, &event.sender)?)
                 {
                     return Ok(Some(InvocationOutcome::Forbidden));
                 }
@@ -519,13 +546,49 @@ pub(super) fn execute(
             Command::SetHome => Operation::Home(scope.transport_scope()?),
             Command::FetchResult { action } => Operation::Fetch(action),
             Command::UseSkill { .. } | Command::Background { .. } | Command::SelectProfileModel { .. }
-            | Command::ModelPicker | Command::ChooseProfileModel { .. } =>
+            | Command::ModelPicker | Command::ChooseProfileModel { .. } | Command::ChannelModel { .. } | Command::Cpa { .. } =>
                 Operation::Output(InvocationOutcome::Unsupported),
         }
     };
     db(scope
         .store
         .complete_command(&work.route, &work.event, operation))
+}
+
+
+pub(super) const CPA_REPLY_PREFIX: &str = "cpa-reply";
+
+/// Persist a private callback result or publish a reply to the verified source conversation.
+pub(super) fn complete_cpa(
+    scope: &Ingress, work: &PendingInput, private: bool, output: Option<String>,
+) -> Result<(), GatewayError> {
+    let Some(text) = output else {
+        return db(scope.store.complete_command(&work.route, &work.event, Operation::Output(InvocationOutcome::Forbidden)));
+    };
+    if private {
+        return db(scope.store.complete_command(&work.route, &work.event, Operation::Output(InvocationOutcome::CpaReport { text })));
+    }
+    let intent = DeliveryIntent {
+        id: db(store::key(CPA_REPLY_PREFIX, &(&work.route.connection, &work.event.id)))?,
+        room: work.route.room.clone(),
+        reply_anchor: work.event.reply_anchor.clone(),
+        edit_target: None,
+        body: DeliveryBody::Reply(Message::text(text)),
+    };
+    db(scope.store.publish_reply(&work.route, &work.event, &intent))
+}
+
+/// Format a private report within a platform's message budget.
+pub fn format_cpa_report(text: &str, max_bytes: usize) -> String {
+    let body = text.replace('`', "′");
+    let allowance = max_bytes.saturating_sub(8);
+    if body.len() <= allowance {
+        return format!("```\n{body}\n```");
+    }
+    let notice = "\nSelect an endpoint or provider for more detail.";
+    let limit = body.floor_char_boundary(allowance.saturating_sub(notice.len()));
+    let cut = body[..limit].rfind('\n').filter(|cut| *cut > limit / 2).unwrap_or(limit);
+    format!("```\n{}{notice}\n```", &body[..cut])
 }
 
 enum Operation<'a> {
@@ -570,13 +633,17 @@ fn record_requester_invocation(
 }
 
 impl Store {
-    pub(super) fn route_model(&self, route: &str, provider: &str) -> Result<Option<String>> {
+    pub(super) fn route_model(&self, route: &str, provider: &str) -> Result<Option<super::channel_models::Selection>> {
         self.read(|db| {
             Ok(db.query_row(
-                "SELECT m.model FROM messaging_route_models m
+                "SELECT m.model,c.choice FROM messaging_route_models m
                  LEFT JOIN messaging_route_model_scopes s USING(route)
+                 LEFT JOIN messaging_route_model_choices c USING(route)
                  WHERE m.route = ?1 AND (s.provider IS NULL OR s.provider = ?2)",
-                params![route, provider], |r| r.get(0),
+                params![route, provider], |r| match r.get::<_, Option<String>>(1)? {
+                    Some(_) => store::decode(r, 1),
+                    None => Ok(super::channel_models::Selection::legacy(r.get(0)?)),
+                },
             ).optional()?)
         })
     }
@@ -627,6 +694,7 @@ impl Store {
                     tx.execute("INSERT INTO messaging_route_models(route,model) VALUES (?1,?2)
                                 ON CONFLICT(route) DO UPDATE SET model = excluded.model", params![route.id,model])?;
                     tx.execute("DELETE FROM messaging_route_model_scopes WHERE route = ?1", [&route.id])?;
+                    tx.execute("DELETE FROM messaging_route_model_choices WHERE route = ?1", [&route.id])?;
                     InvocationOutcome::Applied
                 }
                 Operation::Home(scope) => {
