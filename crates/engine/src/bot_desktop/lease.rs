@@ -71,8 +71,19 @@ fn write(path: &Path, lease: &Lease) -> Result<()> {
     super::private_dir(folder)?;
     let mut file = tempfile::NamedTempFile::new_in(folder)?;
     file.write_all(&serde_json::to_vec(lease)?)?;
-    file.persist(path)?;
-    Ok(())
+    // Windows refuses a replace for a moment while another reader or a scanner has the old file
+    // open; the change is under the lock, so trying again is safe.
+    for _ in 0..40 {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.error.kind() == std::io::ErrorKind::PermissionDenied && cfg!(windows) => {
+                file = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    bail!("the lease file stayed locked")
 }
 
 /// Runs `change` under the cross-process lock and writes what it returns.

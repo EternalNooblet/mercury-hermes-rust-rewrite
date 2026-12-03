@@ -76,10 +76,12 @@ fn private_dir(dir: &Path) -> Result<()> {
 }
 
 /// The process's start time in clock ticks since boot (field 22 of /proc/<pid>/stat), which a
-/// reused pid does not share.
+/// reused pid does not share. A process that has exited but not been reaped (state Z) is gone.
 fn started(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if fields.next()? == "Z" { return None; }
+    fields.nth(18)?.parse().ok()
 }
 
 /// One agent's screen.
@@ -170,7 +172,11 @@ impl Desktop {
                 let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(2000)..]).into_owned();
                 bail!("The screen's launcher exited with {code}:\n{tail}");
             }
-            if dir.join("env").exists() && self.socket_path().exists() { return Ok(self.status()); }
+            if dir.join("env").exists() && self.socket_path().exists() {
+                // Reaped whenever it ends, by stop() or on its own, so it never lingers as a zombie.
+                std::thread::spawn(move || child.wait());
+                return Ok(self.status());
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
         // Giving up takes the launch down, or it would come up later as a screen whose start failed.
