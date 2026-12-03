@@ -1,39 +1,18 @@
 # Hermes gateway and storage parity report
 
-This report compares Mercury, the Rust rewrite in this repository, with stock Hermes Agent v0.23.3 for existing profiles and Desktop, Webapp, TUI, and headless clients. The source baseline is Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and stock Hermes `caafe5389ae585ef77387a962aee05b1bcf17029`. See [the full method inventory](FEATURE_PARITY.md#gateway-contract-inventory) and [the stock OpenRPC registry](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json).
+The method inventory compares Mercury's scoped roster and Teams with the pinned stock Hermes Agent v0.23.5 contract. The historical storage and profile comparison below uses Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and upstream `caafe5389ae585ef77387a962aee05b1bcf17029`. [Full method inventory](FEATURE_PARITY.md#gateway-contract-inventory) · [Pinned stock OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json)
 
 ## Advertised methods
 
-The stock OpenRPC file has two method lists. `methods` has **263** names, served by standalone `hermes serve`. `x-canonical-methods` has **54**, the wire of native sessions. **25** names are in both, so the file declares **292** unique names.
-
-Mercury's `rpc.discover` combines **48** gateway entries and **36** profile-level entries. Of those **84** names, **67** appear in the stock file and **17** are Mercury's own. Counts measure declared dispatch coverage. A shared name still needs checks for request fields, replies, events, and the client roles that can call it. [Gateway table and discovery](crates/gateway/src/lib.rs) · [Profile-level table and role checks](crates/gateway/src/methods.rs)
+Mercury declares **120** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
 | Stock list | Stock names | Advertised by Mercury | Absent |
 | --- | ---: | ---: | ---: |
-| `methods` | 263 | 61 | 202 |
-| `x-canonical-methods` | 54 | 15 | 39 |
-| Either list | 292 | 67 | 225 |
+| `methods` | 265 | 65 | 200 |
+| `x-canonical-methods` | 54 | 20 | 34 |
+| Either list | 294 | 73 | 221 |
 
-Mercury advertises these native names: `approval.respond`, `profiles.list`, `prompt.cancel`, `prompt.receipt`, `prompt.resolve_unknown`, `prompt.submit`, `runtime.describe`, `session.create`, `session.events.since`, `session.info`, `session.interrupt`, `session.list`, `session.mutate`, `session.resume`, `shell.exec`.
-
-These native names are absent: `a2a.forward`, `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.settle`, `clarify.lock`, `clarify.respond`, `command.observe`, `config.get`, `config.set`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.create`, `groups.discard`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.retry`, `image.attach_bytes`, `kanban.run`, `prompt.replace_queued`, `prompt.steer_queued`, `rollback.session_diff`, `session.account_usage`, `session.automation`, `session.detach`, `session.export`, `session.prune`, `session.redirect`, `session.stats`, `session.steer`, `session.transcript`, `worker.adopt`, `worker.persist`, `worker.register`. The file also declares one native method prefix, `plugin.{plugin_id}.{name}`, which Mercury does not serve.
-
-This table counts the 263 names under `methods`.
-
-| Stock namespace | Advertised by Mercury | Stock methods | Example to verify or add |
-| --- | ---: | ---: | --- |
-| `session` | 17 | 33 | Verify create, list, and history. Stock rewinds through the native `session.mutate`; Mercury's accepts `rename` and `model` only. |
-| `prompt` | 1 | 3 | Verify `prompt.submit` admission and add coverage for `prompt.background` and `prompt.btw`. |
-| `approval` | 3 | 3 | Verify offered decisions, retry, and pending state after reconnect. |
-| `profiles` | 3 | 6 | Verify `profiles.list` and profile selection through the expected client roles. |
-| `projects` | 6 | 15 | Verify project selection, workspace routing, and session assignment. |
-| `groups` | 0 | 23 | Exercise group lifecycle, messaging, and session recovery through stock clients. |
-| `mcp` | 1 | 11 | Verify `mcp.servers.list`, then cover management and OAuth workflows. |
-| `plugins` | 1 | 3 | Verify `plugins.list` and stock management operations. |
-| `cron` | 1 | 1 | Verify the actions and replies behind `cron.manage`. |
-| `process`, `file`, and `shell` | 5 | 5 | Verify process control, attachment retrieval, and `shell.exec` through stock clients. |
-
-`rpc.discover` returns the same list on every connection, so a name in it can still be refused. The profile-level methods, `cron.chat`, and `cron.trigger` need a native session. Selected operations also need the private profile client. On a legacy connection they answer `4001` (`unsupported_control`). At `1ac307f` an unknown method also got `4001` there. Since `7386ebb` it gets the `-32601` that the gateway README documents and stock clients expect. Check discovery and both connection modes for each method. [Profile-level handlers](crates/gateway/src/methods.rs) · [Documented errors](crates/gateway/README.md)
+`rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. Scoped team members cannot use the gateway provider settings methods. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
 
 ## Storage and profile compatibility
 

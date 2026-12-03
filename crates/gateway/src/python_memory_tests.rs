@@ -96,6 +96,8 @@ fn peer() -> (Peer, Arc<socket_events::SocketEvents>) {
             stop: CancellationToken::new(),
             canonical: true,
             local_native: true,
+            verified_identity: None, member: None,
+            provider_admin: true,
         },
         events,
     )

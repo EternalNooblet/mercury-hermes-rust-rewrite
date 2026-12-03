@@ -156,7 +156,7 @@ mod tests {
             cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
-        let peer = Peer { id: "desktop".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "desktop".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         let created = gateway.shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = gateway.shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));
@@ -189,7 +189,7 @@ mod tests {
             expires_ms: chrono::Utc::now().timestamp_millis() + 300_000, timeout: CancellationToken::new(),
             action: ApprovalAction::Tool(answer),
         });
-        let legacy = Peer { id: "legacy".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: false, local_native: false };
+        let legacy = Peer { id: "legacy".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: false, local_native: false, provider_admin: false, verified_identity: None, member: None };
         legacy.subscribe(&session, &sid);
         assert_eq!(gateway.shared.snapshot(&session, &legacy, false)["pending_approval"]["prompt_id"], "1-tool");
         let reply = gateway.shared.respond(&json!({"session_id":sid,"choice":"once"}), &legacy)

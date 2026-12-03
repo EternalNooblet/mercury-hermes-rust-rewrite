@@ -8,7 +8,11 @@ impl Shared {
         params: &Value,
         peer: &Peer,
     ) -> RpcResult {
-        if !peer.local_native {
+        let scoped_member = peer.member.is_some()
+            && matches!(method, "catalog.session.set" | "catalog.session.delete");
+        let protected_owner = method == "catalog.session.delete"
+            && peer.verified_identity.as_ref().is_some_and(|login| self.auth.is_oauth_owner(login.identity()));
+        if !(peer.local_native || scoped_member || protected_owner) {
             return Err(RpcError::new(
                 4403,
                 "permission_denied",
@@ -64,15 +68,20 @@ impl Shared {
                 }
                 // Recover the terminal fence if an earlier owner stopped between
                 // committing the archive and handing it off to memory.
-                if archived == Some(false) && self.library.session(&id).is_ok_and(|s| s.archived) {
+                if peer.member.is_none() && archived == Some(false) && self.library.session(&id).is_ok_and(|s| s.archived) {
                     self.fence_python_source(&id, python_memory::TerminalReason::Archive).await.map_err(RpcError::internal)?;
                 }
+                let owner = self.clone();
+                let member = peer.member;
                 let summary = tokio::task::spawn_blocking(move || {
-                    library.set_session_flags(&selected, archived, pinned)
-                })
-                .await
-                .map_err(RpcError::internal)?
-                .map_err(RpcError::internal)?;
+                    let mut actions = Vec::new();
+                    if pinned.is_some() { actions.push("pin_session"); }
+                    if archived.is_some() { actions.push("archive_session"); }
+                    let existing = library.session(&selected).map_err(RpcError::internal)?;
+                    owner.member_session_publication(member, &existing, &actions, || {
+                        library.set_session_flags(&selected, archived, pinned).map_err(RpcError::internal)
+                    })
+                }).await.map_err(RpcError::internal)??;
                 if archived == Some(true) {
                     self.fence_python_source(&id, python_memory::TerminalReason::Archive).await.map_err(RpcError::internal)?;
                 }
@@ -84,6 +93,13 @@ impl Shared {
                 Ok(json!({"session":summary}))
             }
             "catalog.session.delete" => {
+                let summary = self.library.session(&id).ok();
+                let protected = summary.as_ref()
+                    .map(|summary| self.plan_protected_deletion(summary, peer))
+                    .transpose()?.flatten();
+                if !peer.local_native && peer.member.is_none() && protected.is_none() {
+                    return Err(teams::denied());
+                }
                 {
                     let mut sessions = self.sessions.lock().await;
                     if let Some(s) = sessions.get(&id)
@@ -97,15 +113,22 @@ impl Shared {
                     }
                     sessions.remove(&id);
                 }
-                if self.library.session(&id).is_ok_and(|s| s.archived) {
-                    // Save the destinations before deleting the record that
-                    // identifies which providers received its history.
+                if summary.as_ref().is_some_and(|summary| summary.archived) {
                     self.fence_python_source(&id, python_memory::TerminalReason::Archive).await.map_err(RpcError::internal)?;
                 }
-                tokio::task::spawn_blocking(move || library.delete_archived_if_present(&selected))
-                    .await
-                    .map_err(RpcError::internal)?
-                    .map_err(RpcError::internal)?;
+                let owner = self.clone();
+                let member = peer.member;
+                tokio::task::spawn_blocking(move || {
+                    if let Some(summary) = summary {
+                        let receipt = protected.as_ref().map(serde_json::to_value)
+                            .transpose().map_err(RpcError::internal)?;
+                        owner.publish_deletion(member, &summary, protected.as_ref(), || {
+                            library.delete_archived_with_memory(&selected, receipt).map_err(RpcError::internal)
+                        })
+                    } else {
+                        library.delete_archived_if_present(&selected).map_err(RpcError::internal)
+                    }
+                }).await.map_err(RpcError::internal)??;
                 self.fence_python_source(&id, python_memory::TerminalReason::Delete).await.map_err(RpcError::internal)?;
                 self.memory.wake.notify_one();
                 let memory_synced = self.deliver_memory_deletion(&id).await.unwrap_or(false);
@@ -136,7 +159,7 @@ mod bot_deletion_tests {
         let chat = gateway.shared.library.bot_chat(&ada.name).unwrap();
         let live = gateway.shared.session(&chat.id).await.unwrap();
         lock(&live.view).running = true;
-        let peer = Peer { id: "bot-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "bot-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
 
         let refused = gateway.shared.dispatch("catalog.bot.delete", &json!({"name":ada.name}), &peer).await;
         assert!(refused.is_err());
@@ -164,9 +187,9 @@ mod bot_deletion_tests {
         let bot = gateway.shared.library.create_bot("Ada", "", "", "").unwrap();
         let chat = gateway.shared.library.bot_chat(&bot.name).unwrap();
         let live = gateway.shared.session(&chat.id).await.unwrap();
-        let viewer = Peer { id: "viewer".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
+        let viewer = Peer { id: "viewer".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         viewer.subscribe(&live, &chat.id);
-        let caller = Peer { id: "caller".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
+        let caller = Peer { id: "caller".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &caller).await.unwrap();
         assert!(!viewer.stop.is_cancelled(), "the viewer's connection still serves its other chats");
         assert!(lock(&live.peers).is_empty(), "the deleted bot's chat has no viewers left");
@@ -186,7 +209,7 @@ mod bot_deletion_tests {
         };
         let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
         let bot = gateway.shared.library.create_bot("Ada", "", "", "🤖").unwrap();
-        let mut peer = Peer { id: "remote-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: false };
+        let mut peer = Peer { id: "remote-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: false, provider_admin: false, verified_identity: None, member: None };
         assert!(gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &peer).await.is_err());
         assert!(gateway.shared.library.bots().unwrap().iter().any(|candidate| candidate.name == bot.name));
         peer.local_native = true;
@@ -219,7 +242,7 @@ mod bot_deletion_tests {
         // An invalid locator would fail any attempted plugin purge.
         std::fs::write(&locator, b"legacy data must be retained").unwrap();
         std::fs::write(profile.join("important.txt"), b"ordinary profile data").unwrap();
-        let peer = Peer { id: "legacy-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "legacy-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
 
         let reply = gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &peer).await.unwrap();
         assert_eq!(reply["deleted"], true);
@@ -337,6 +360,10 @@ impl Shared {
             lock(&session.member_controls).remove(name);
         }
 
+        let memory = self.memory.clone();
+        let bot_profile = name.to_owned();
+        tokio::task::spawn_blocking(move || memory.drop_bot(&bot_profile))
+            .await.map_err(RpcError::internal)?;
         let library_for_delete = self.library.clone();
         let name_for_delete = name.to_owned();
         let outcome = tokio::task::spawn_blocking(move || {

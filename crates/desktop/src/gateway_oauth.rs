@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, io, path::{Path, PathBuf}, time::Duration};
 
 const SKEW: i64 = 60;
 const EXPIRED: &str = "The gateway session expired. Sign in again in Settings › Gateways.";
+pub(super) fn expired(error: &str) -> bool { error == EXPIRED }
 type SignIns = BTreeMap<String, Value>;
 
 fn store(root: &Path) -> PathBuf { root.join("gateway-oauth.json") }
@@ -72,12 +73,19 @@ pub(super) fn status(root: &Path, base: &str) -> Status {
     }
 }
 
-pub(super) fn sign_out(root: &Path, base: &str) -> Result<(), String> {
-    secret::prepare(root);
-    let _lock = credential_files::lock(&store(root))?;
-    let mut all = read(root).map_err(ReadError::message)?;
-    all.remove(&key(base));
-    write(root, &all)
+pub(super) async fn sign_out(root: &Path, base: &str) -> Result<(), String> {
+    let base = key(base);
+    let refresh_path = root.join("gateway-oauth-refresh");
+    let _refresh_lock = tokio::task::spawn_blocking(move || credential_files::lock_for(&refresh_path, Duration::from_secs(20))).await.map_err(|e| e.to_string())??;
+    let tokens = stored_tokens(root, &base)?;
+    if tokens["mercury"].as_bool() == Some(true) {
+        let refresh = tokens["refresh_token"].as_str().filter(|s| !s.is_empty()).ok_or("No refresh token to revoke.")?;
+        let response = client()?.post(format!("{base}/auth/mercury/revoke"))
+            .json(&json!({"refresh_token": refresh})).send().await.map_err(|e| e.to_string())?;
+        if !response.status().is_success() { return Err(format!("Could not revoke the gateway session ({}).", response.status())); }
+    }
+    // Do not erase a newer sign-in that arrived while revocation was in flight.
+    finish_refresh(root, &base, &tokens, None)
 }
 
 pub(super) fn reset_unreadable(root: &Path) -> Result<(), String> {
@@ -91,10 +99,74 @@ pub(super) fn reset_unreadable(root: &Path) -> Result<(), String> {
 }
 
 /// Whether the gateway offers the native PKCE flow (`/api/status` → auth_flows).
-pub(super) async fn supports_native(base: &str) -> Result<bool, String> {
+pub(super) async fn flows(base: &str) -> Result<Value, String> {
     let response = client()?.get(format!("{}/api/status", key(base))).send().await
         .map_err(|_| "The gateway is not answering. A Hermes Cloud agent may be waking up — try again in a minute.".to_owned())?;
-    Ok(response.json::<Value>().await.ok().and_then(|s| s["auth_flows"].as_array().map(|f| f.iter().any(|v| v == "native_pkce"))).unwrap_or(false))
+    if !response.status().is_success() { return Err(format!("Could not discover gateway sign-in ({}).", response.status())); }
+    response.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+pub(super) async fn supports_native(base: &str) -> Result<bool, String> {
+    Ok(flows(base).await?["auth_flows"].as_array().is_some_and(|f| f.iter().any(|v| v == "native_pkce")))
+}
+
+pub(super) async fn mercury_sign_in(root: PathBuf, base: String, local_token: Option<String>, enroll: bool) -> Result<(), String> {
+    mercury_sign_in_with(root, base, local_token, enroll, super::open_url).await
+}
+
+async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<String>, enroll: bool, open: impl Fn(&str) -> Result<(), String>) -> Result<(), String> {
+    read(&root).map_err(ReadError::message)?;
+    let base = key(&base);
+    let url = reqwest::Url::parse(&base).map_err(|_| "Invalid gateway URL".to_owned())?;
+    if url.scheme() != "https" && !matches!(url.host_str(), Some("127.0.0.1" | "localhost")) { return Err("Gateway sign-in needs an HTTPS address.".into()); }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let redirect = format!("http://127.0.0.1:{}/callback", listener.local_addr().map_err(|e| e.to_string())?.port());
+    let (verifier, state) = (random(32), random(32));
+    let mut start = client()?.post(format!("{base}/auth/mercury/start"))
+        .json(&json!({"redirect_uri": redirect, "state": state, "code_challenge": s256(&verifier), "enroll_owner": enroll}));
+    if let Some(token) = &local_token { start = start.bearer_auth(token); }
+    let response = start.send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() { return Err(format!("Could not start Mercury sign-in ({}).", response.status())); }
+    let body: Value = response.json().await.map_err(|e| e.to_string())?;
+    let request = body["request"].as_str().filter(|s| !s.is_empty()).ok_or("Missing sign-in request.")?.to_owned();
+    let authorization_url = body["authorization_url"].as_str().ok_or("Missing authorization URL.")?;
+    let provider_url = reqwest::Url::parse(authorization_url).map_err(|_| "Invalid authorization URL.")?;
+    if provider_url.scheme() != "https" { return Err("Authorization URL must use HTTPS.".into()); }
+    open(authorization_url)?;
+    let expected = state.clone();
+    let code = tokio::task::spawn_blocking(move || wait_for_code(listener, &expected)).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+    let mut exchange = client()?.post(format!("{base}/auth/mercury/token")).json(&json!({"request": request, "code": code, "state": state, "code_verifier": verifier}));
+    if let Some(token) = &local_token { exchange = exchange.bearer_auth(token); }
+    let response = exchange.send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        let status=response.status();
+        if status.as_u16()==403 && let Ok(body)=response.json::<Value>().await
+            && let Some(request)=body["team_request"].as_str().filter(|s| !s.is_empty() && s.len()<=256 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+            return Err(format!("TEAM_REQUEST:{request}"));
+        }
+        return Err(format!("The gateway refused the sign-in code ({status})."));
+    }
+    let mut tokens = parse(&response.json::<Value>().await.map_err(|e| e.to_string())?)?;
+    if tokens["provider"] != "google" || tokens["refresh_token"].as_str().is_none_or(str::is_empty) { return Err("Invalid Mercury token response.".into()); }
+    tokens["mercury"] = json!(true);
+    tokens["view_binding"] = json!(uuid::Uuid::new_v4().to_string());
+    secret::prepare(&root);
+    let _lock = credential_files::lock(&store(&root))?;
+    let mut all = read(&root).map_err(ReadError::message)?;
+    all.insert(base, tokens);
+    write(&root, &all)
+}
+
+pub(super) async fn approve_handoff(root: &Path, base: &str, request: &str) -> Result<(), String> {
+    let base = key(base);
+    let tokens = stored_tokens(root, &base)?;
+    if tokens["mercury"] != true || tokens["provider"] != "google" { return Err("Sign in to this gateway with Google first.".into()); }
+    let token = access_token(root, &base).await?;
+    let response = client()?.post(format!("{base}/auth/mercury/handoff/approve"))
+        .bearer_auth(token).json(&json!({"request": request})).send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() { return Err(format!("Could not approve browser sign-in ({}).", response.status())); }
+    Ok(())
 }
 
 /// Browser sign-in; returns once the gateway has issued tokens.
@@ -115,7 +187,8 @@ async fn sign_in_with(root: PathBuf, base: String, open: impl Fn(&str) -> Result
     let response = client()?.post(format!("{base}/auth/native/token")).json(&json!({"code": code, "code_verifier": verifier})).send().await.map_err(|e| format!("Could not reach {base}: {e}"))?;
     if !response.status().is_success() { return Err(format!("{base} refused the sign-in code ({}).", response.status())); }
     let body: Value = response.json().await.map_err(|e| e.to_string())?;
-    let tokens = parse(&body)?;
+    let mut tokens = parse(&body)?;
+    tokens["view_binding"] = json!(uuid::Uuid::new_v4().to_string());
     secret::prepare(&root);
     let _lock = credential_files::lock(&store(&root))?;
     let mut all = read(&root).map_err(ReadError::message)?;
@@ -131,6 +204,31 @@ fn parse(body: &Value) -> Result<Value, String> {
 fn stored_tokens(root: &Path, base: &str) -> Result<Value, String> {
     read(root).map_err(ReadError::message)?.remove(base)
         .ok_or_else(|| "Sign in to this gateway in Settings › Gateways.".into())
+}
+
+/// A non-secret, per-sign-in cache namespace. Old sign-ins are upgraded in place.
+pub(super) fn view_binding(root: &Path, base: &str) -> Result<String, String> {
+    let base = key(base);
+    secret::prepare(root);
+    let _lock = credential_files::lock(&store(root))?;
+    let mut all = read(root).map_err(ReadError::message)?;
+    let tokens = all.get_mut(&base).ok_or("Sign in to this gateway in Settings › Gateways.")?;
+    if let Some(binding) = tokens["view_binding"].as_str() { return Ok(binding.to_owned()); }
+    let binding = uuid::Uuid::new_v4().to_string();
+    tokens["view_binding"] = json!(binding);
+    write(root, &all)?;
+    Ok(binding)
+}
+
+pub(super) fn forget_withdrawn(root: &Path, base: &str, binding: &str) -> Result<(), String> {
+    let _lock = credential_files::lock(&store(root))?;
+    let mut all = read(root).map_err(ReadError::message)?;
+    let base = key(base);
+    if all.get(&base).and_then(|tokens| tokens["view_binding"].as_str()) == Some(binding) {
+        all.remove(&base);
+        write(root, &all)?;
+    }
+    Ok(())
 }
 
 fn needs_refresh(tokens: &Value) -> bool {
@@ -158,9 +256,15 @@ fn finish_refresh(root: &Path, base: &str, previous: &Value, fresh: Option<Value
 
 /// A current access token, refreshed through `/auth/native/refresh` when near expiry.
 pub(super) async fn access_token(root: &Path, base: &str) -> Result<String, String> {
+    access_token_inner(root, base, None).await
+}
+pub(super) async fn refresh_rejected(root: &Path, base: &str, rejected: &str) -> Result<String, String> {
+    access_token_inner(root, base, Some(rejected)).await
+}
+async fn access_token_inner(root: &Path, base: &str, rejected: Option<&str>) -> Result<String, String> {
     let base = key(base);
     let tokens = stored_tokens(root, &base)?;
-    if !needs_refresh(&tokens) {
+    if !needs_refresh(&tokens) && rejected.is_none_or(|token| tokens["access_token"] != token) {
         return get_access(&tokens);
     }
 
@@ -171,7 +275,7 @@ pub(super) async fn access_token(root: &Path, base: &str) -> Result<String, Stri
         credential_files::lock_for(&refresh_path, Duration::from_secs(20))
     }).await.map_err(|e| e.to_string())??;
     let tokens = stored_tokens(root, &base)?;
-    if !needs_refresh(&tokens) {
+    if !needs_refresh(&tokens) && rejected.is_none_or(|token| tokens["access_token"] != token) {
         return get_access(&tokens);
     }
     let refresh = tokens["refresh_token"].as_str().filter(|r| !r.is_empty()).ok_or(EXPIRED)?;
@@ -183,6 +287,9 @@ pub(super) async fn access_token(root: &Path, base: &str) -> Result<String, Stri
     if !response.status().is_success() { return Err(format!("Could not renew the gateway session ({}).", response.status())); }
     let mut fresh = parse(&response.json::<Value>().await.map_err(|e| e.to_string())?)?;
     if fresh["refresh_token"].as_str().is_some_and(str::is_empty) { fresh["refresh_token"] = tokens["refresh_token"].clone(); }
+    if tokens["mercury"] == true { fresh["mercury"] = json!(true); }
+    fresh["view_binding"] = tokens["view_binding"].clone();
+    if fresh["provider"].as_str().is_some_and(str::is_empty) { fresh["provider"] = tokens["provider"].clone(); }
     let access = get_access(&fresh)?;
     finish_refresh(root, &base, &tokens, Some(fresh))?;
     Ok(access)
@@ -193,6 +300,117 @@ mod tests {
     use super::*;
     use axum::{Json, Router, routing::{get, post}};
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    #[tokio::test]
+    async fn pending_enrollment_returns_a_copyable_code_without_saving_a_session() {
+        use std::sync::Mutex;
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let start=Arc::new(Mutex::new(Value::Null)); let captured=start.clone();
+        let app=Router::new().route("/auth/mercury/start",post(move |Json(body):Json<Value>|{*captured.lock().unwrap()=body; async{Json(json!({"request":"request","authorization_url":"https://provider.example"}))}}))
+            .route("/auth/mercury/token",post(||async{(axum::http::StatusCode::FORBIDDEN,Json(json!({"team_request":"pending-code_123"}))) }));
+        tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
+        let root=tempfile::tempdir().unwrap();
+        let open=|_:&str| { let body=start.lock().unwrap().clone(); let callback=reqwest::Url::parse(body["redirect_uri"].as_str().unwrap()).unwrap(); let state=body["state"].as_str().unwrap().to_owned();
+            std::thread::spawn(move || {use std::io::{Read,Write}; let mut stream=std::net::TcpStream::connect(("127.0.0.1",callback.port().unwrap())).unwrap(); write!(stream,"GET /callback?code=x&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap(); let mut out=String::new();let _=stream.read_to_string(&mut out);}); Ok(()) };
+        let result=mercury_sign_in_with(root.path().to_owned(),base.clone(),None,false,open).await;
+        assert_eq!(result.unwrap_err(),"TEAM_REQUEST:pending-code_123");
+        assert_eq!(status(root.path(),&base),Status::SignedOut);
+    }
+
+    #[test]
+    fn cache_binding_is_stable_for_one_login_and_cannot_forget_a_new_login() {
+        let root = tempfile::tempdir().unwrap();
+        let base = "https://gateway.example";
+        let first = json!({"access_token":"first", "view_binding":"first-login"});
+        write(root.path(), &SignIns::from([(base.into(), first.clone())])).unwrap();
+        assert_eq!(view_binding(root.path(), base).unwrap(), "first-login");
+        let second = json!({"access_token":"second", "view_binding":"second-login"});
+        write(root.path(), &SignIns::from([(base.into(), second)])).unwrap();
+        forget_withdrawn(root.path(), base, "first-login").unwrap();
+        assert_eq!(view_binding(root.path(), base).unwrap(), "second-login");
+        forget_withdrawn(root.path(), base, "second-login").unwrap();
+        assert_eq!(status(root.path(), base), Status::SignedOut);
+    }
+
+    #[tokio::test]
+    async fn rejected_access_is_refreshed_before_discarding_its_login() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/auth/native/refresh", post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["refresh_token"], "refresh");
+            Json(json!({"access_token":"renewed", "refresh_token":"next", "expires_at":now()+3600, "provider":"google"}))
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), &SignIns::from([(base.clone(), json!({"access_token":"old", "refresh_token":"refresh", "expires_at":now()+3600, "view_binding":"binding"}))])).unwrap();
+        assert_eq!(refresh_rejected(root.path(), &base, "old").await.unwrap(), "renewed");
+        assert_eq!(view_binding(root.path(), &base).unwrap(), "binding");
+        assert_eq!(refresh_rejected(root.path(), &base, "old").await.unwrap(), "renewed");
+    }
+
+    #[tokio::test]
+    async fn mercury_start_and_exchange_bind_state_and_pkce() {
+        use std::sync::Mutex;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let captured = Arc::new(Mutex::new(Value::Null));
+        let started = captured.clone();
+        let exchanged = captured.clone();
+        let app = Router::new()
+            .route("/auth/mercury/start", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                assert_eq!(headers["authorization"], "Bearer local");
+                *started.lock().unwrap() = body;
+                async { Json(json!({"request":"abcdefgh", "authorization_url":"https://provider.example/authorize"})) }
+            }))
+            .route("/auth/mercury/token", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                assert_eq!(headers["authorization"], "Bearer local");
+                let start = exchanged.lock().unwrap();
+                assert_eq!(body["request"], "abcdefgh");
+                assert_eq!(body["code"], "code");
+                assert_eq!(body["state"], start["state"]);
+                assert_eq!(s256(body["code_verifier"].as_str().unwrap()), start["code_challenge"].as_str().unwrap());
+                async { Json(json!({"access_token":"a1", "refresh_token":"r1", "expires_at":now()+3600, "provider":"google"})) }
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let root = tempfile::tempdir().unwrap();
+        let open = |_: &str| {
+            let start = captured.lock().unwrap().clone();
+            assert_eq!(start["enroll_owner"], true);
+            let state = start["state"].as_str().unwrap().to_owned();
+            assert!(state.len() >= 43);
+            let callback = reqwest::Url::parse(start["redirect_uri"].as_str().unwrap()).unwrap();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", callback.port().unwrap())).unwrap();
+                write!(stream, "GET /callback?code=code&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+                let mut output = String::new(); let _ = stream.read_to_string(&mut output);
+            });
+            Ok(())
+        };
+        mercury_sign_in_with(root.path().to_owned(), base.clone(), Some("local".into()), true, open).await.unwrap();
+        assert_eq!(access_token(root.path(), &base).await.unwrap(), "a1");
+    }
+
+    #[tokio::test]
+    async fn mercury_revocation_precedes_credential_removal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = Router::new().route("/auth/mercury/revoke", post(move |Json(body): Json<Value>| {
+            assert_eq!(body["refresh_token"], "r1");
+            seen.fetch_add(1, Ordering::Relaxed);
+            async { axum::http::StatusCode::NO_CONTENT }
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let root = tempfile::tempdir().unwrap();
+        let entries = SignIns::from([(base.clone(), json!({"access_token":"a1", "refresh_token":"r1", "provider":"google", "mercury":true}))]);
+        write(root.path(), &entries).unwrap();
+        sign_out(root.path(), &base).await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(status(root.path(), &base), Status::SignedOut);
+    }
 
     #[tokio::test]
     async fn native_sign_in_then_refresh_supplies_the_ws_ticket_bearer() {
@@ -216,7 +434,7 @@ mod tests {
         assert!(supports_native(&base).await.unwrap());
         std::fs::write(store(root.path()), "unreadable sign-in file").unwrap();
         assert_eq!(status(root.path(), &base), Status::ResetAvailable);
-        assert!(sign_out(root.path(), &base).is_err());
+        assert!(sign_out(root.path(), &base).await.is_err());
         reset_unreadable(root.path()).unwrap();
         let other = "https://other-gateway.example";
         let legacy = SignIns::from([(other.to_owned(), json!({"access_token":"other-token"}))]);
@@ -244,7 +462,7 @@ mod tests {
         assert_eq!(refreshes.load(Ordering::Relaxed), 1);
         assert_eq!(access_token(root.path(), &base).await.unwrap(), "a2", "and reused while fresh");
         let previous = stored_tokens(root.path(), &base).unwrap();
-        sign_out(root.path(), &base).unwrap();
+        sign_out(root.path(), &base).await.unwrap();
         assert!(finish_refresh(root.path(), &base, &previous, Some(previous.clone())).is_err());
         assert_eq!(status(root.path(), &base), Status::SignedOut);
         assert_eq!(status(root.path(), other), Status::SignedIn);

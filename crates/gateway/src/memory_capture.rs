@@ -30,6 +30,20 @@ pub(super) struct CommittedRewind {
     acknowledged: bool,
     #[serde(default)]
     resulting_head: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected: Option<ProtectedSourceActor>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ProtectedSourceActor {
+    route: governed_memory::ProtectedRoute,
+    login: auth::mercury::VerifiedLogin,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ProtectedDeletion {
+    actor: ProtectedSourceActor,
+    preceding_head: Option<[u8; 32]>,
 }
 
 pub(super) fn retention_handler(
@@ -78,13 +92,9 @@ impl Shared {
         params: &Value,
         peer: &Peer,
     ) -> RpcResult {
-        if !peer.local_native {
-            return Err(RpcError::new(
-                4403,
-                "permission_denied",
-                "Rewind requires the private profile client",
-            ));
-        }
+        let locality = peer.local_native || peer.member.is_some() || peer.verified_identity.as_ref()
+            .is_some_and(|login| self.auth.is_oauth_owner(login.identity()));
+        if !locality { return Err(teams::denied()); }
         let request = required_string(params, "request_id")?;
         if request.is_empty() || request.len() > 256 {
             return Err(RpcError::invalid("request_id must contain 1-256 bytes"));
@@ -94,16 +104,24 @@ impl Shared {
             .and_then(|count| usize::try_from(count).ok())
             .ok_or_else(|| RpcError::invalid("keep_turns is required"))?;
         let _order = self.catalog_edits.lock().await;
-        let id = {
-            let summary = lock(&session.summary);
-            if !matches!(summary.source, SessionSource::Native) {
-                return Err(RpcError::unsupported(
-                    "Rewind requires a native conversation",
-                ));
-            }
-            summary.id.clone()
-        };
-        let bound_source = lock(&session.settings).memory_binding.is_some();
+        let summary = lock(&session.summary).clone();
+        if !matches!(summary.source, SessionSource::Native) {
+            return Err(RpcError::unsupported("Rewind requires a native conversation"));
+        }
+        let id = summary.id.clone();
+        let mut settings = lock(&session.settings);
+        let protected = self.protected_source_actor(&summary, &settings, peer, false)?;
+        if !peer.local_native && peer.member.is_none() && protected.is_none() {
+            return Err(teams::denied());
+        }
+        if let Some(actor) = &protected && settings.governed_memory.as_ref() != Some(&actor.route) {
+            let mut planned = settings.clone();
+            planned.governed_memory = Some(actor.route.clone());
+            planned.save(&session.dir).map_err(RpcError::internal)?;
+            *settings = planned;
+        }
+        let bound_source = settings.memory_binding.is_some() || settings.governed_memory.is_some();
+        drop(settings);
         let response = {
             let mut view = lock(&session.view);
             let describe = |change: &CommittedRewind| {
@@ -196,6 +214,7 @@ impl Shared {
                 removed_message_uids: Vec::new(),
                 acknowledged: !bound_source,
                 resulting_head: None,
+                protected,
             };
             for admission in &mut authority.receipts {
                 let Some(index) = admission.turn_index else {
@@ -237,12 +256,13 @@ impl Shared {
             }
             authority.generation = generation;
             let response = describe(&change);
+            let protected = change.protected.clone();
             authority.source_rewinds.push(change);
             let mut history = view.history.clone();
             history.rewind(kept);
-            authority
-                .persist(&session.writer, Some(&history))
-                .map_err(RpcError::internal)?;
+            self.source_publication(peer.member, &summary, "rewind_session", protected.as_ref(), || {
+                authority.persist(&session.writer, Some(&history)).map_err(RpcError::internal)
+            })?;
             engine.accept_committed_history(history.clone());
             view.history = history;
             view.authority = authority;
@@ -257,6 +277,104 @@ impl Shared {
         self.emit(session, "session.updated", response.clone());
         self.emit(session, "session.info", self.info(session));
         Ok(response)
+    }
+
+    fn protected_source_actor(
+        &self, summary: &SessionSummary, settings: &Settings, peer: &Peer, delete: bool,
+    ) -> Result<Option<ProtectedSourceActor>, RpcError> {
+        let route = if let Some(saved) = &settings.governed_memory {
+            Some(saved.clone())
+        } else if self.requires_governed_memory().map_err(RpcError::internal)? && settings.memory_binding.is_some() {
+            Some(self.protected_route(summary, settings.memory_binding.as_ref()).map_err(|_| teams::denied())?
+                .ok_or_else(teams::denied)?)
+        } else {
+            None
+        };
+        let Some(route) = route else {
+            if !peer.local_native && settings.memory_binding.is_some() {
+                return Err(teams::denied());
+            }
+            return Ok(None);
+        };
+        let login = peer.verified_identity.clone().ok_or_else(teams::denied)?;
+        #[cfg(feature = "reliquary")]
+        {
+            use reliquary_governance::Permission;
+            let permission = if delete { Permission::WithdrawSource } else { Permission::RewindSource };
+            self.check_protected(&route, &login, permission).map_err(|_| teams::denied())?;
+            Ok(Some(ProtectedSourceActor { route, login }))
+        }
+        #[cfg(not(feature = "reliquary"))]
+        { let _ = (route, login, delete); Err(teams::denied()) }
+    }
+
+    fn source_publication<T>(
+        &self,
+        member: Option<teams::PolicyActor>,
+        summary: &SessionSummary,
+        action: &str,
+        protected: Option<&ProtectedSourceActor>,
+        commit: impl FnOnce() -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let Some(protected) = protected else {
+            return self.member_session_publication(member, summary, &[action], commit);
+        };
+        #[cfg(feature = "reliquary")]
+        {
+            use reliquary_governance::{AccessRequest, Permission};
+            let route = &protected.route;
+            let (catalog, actor) = self.governed_actor(route, &protected.login)
+                .map_err(|_| teams::denied())?;
+            let scope = route.scope;
+            if member.is_some() && self.member_session_scope(actor.profile(), summary)? != scope {
+                return Err(teams::denied());
+            }
+            let change = if action == "delete_session" {
+                Permission::WithdrawSource
+            } else {
+                Permission::RewindSource
+            };
+            let requests = [
+                AccessRequest::Scope { scope, permission: teams::permission(action)? },
+                AccessRequest::Rel { scope, owner: route.owner, permission: change },
+            ];
+            catalog.with_authorized_publication(&actor, &requests, |_| commit())
+                .map_err(|_| teams::denied())?
+        }
+        #[cfg(not(feature = "reliquary"))]
+        { let _ = protected; Err(teams::denied()) }
+    }
+
+    pub(super) fn publish_deletion<T>(
+        &self,
+        member: Option<teams::PolicyActor>,
+        summary: &SessionSummary,
+        protected: Option<&ProtectedDeletion>,
+        commit: impl FnOnce() -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        self.source_publication(member, summary, "delete_session", protected.map(|source| &source.actor), commit)
+    }
+
+    pub(super) fn plan_protected_deletion(
+        &self, summary: &SessionSummary, peer: &Peer,
+    ) -> Result<Option<ProtectedDeletion>, RpcError> {
+        let settings = Settings::read(&summary.directory).map_err(RpcError::internal)?;
+        let Some(actor) = self.protected_source_actor(summary, &settings, peer, true)? else {
+            return Ok(None);
+        };
+        let authority = read_record(&summary.directory).map_err(RpcError::internal)?.authority;
+        let preceding_head = if let Some(authority) = authority {
+            if authority.source_rewinds.iter().any(|change| !change.acknowledged)
+                || authority.receipts.iter().any(|receipt| receipt.capture.as_ref().is_some_and(|mark| mark.staging && mark.receipt.is_none()))
+            {
+                return Err(RpcError::new(4001, "memory_capture_pending", "Wait for the committed memory source update before deletion"));
+            }
+            let rewind = authority.source_rewinds.iter().rev().find(|change| change.acknowledged);
+            authority.receipts.iter().rev().filter(|receipt| rewind.is_none_or(|cut| receipt.generation > cut.surviving_capture_generation))
+                .find_map(|receipt| receipt.capture.as_ref()?.receipt.as_ref().map(|receipt| receipt.source_sha256))
+                .or_else(|| rewind.and_then(|change| change.resulting_head))
+        } else { None };
+        Ok(Some(ProtectedDeletion { actor, preceding_head }))
     }
 
     pub(super) fn pending_memory_capture(
@@ -281,7 +399,25 @@ impl Shared {
         if summary.archived {
             return None;
         }
-        let binding = lock(&session.settings).memory_binding.clone()?;
+        let settings = lock(&session.settings);
+        let binding = match &admission.governed_memory {
+            Some(route) => {
+                #[cfg(feature = "reliquary")]
+                {
+                    let login = admission.verified_login.as_ref()?;
+                    self.check_protected(route, login, reliquary_governance::Permission::CaptureTurn).ok()?;
+                    if settings.governed_memory.as_ref() != Some(route) { return None; }
+                    settings.memory_binding.clone().unwrap_or_else(|| CaptureBinding {
+                        profile_id: route.profile.to_string(), principal_id:"governed".into(),
+                        rel_id:route.owner.to_string(), phy_id:"governed".into(), project_id:summary.project_id.clone(),
+                    })
+                }
+                #[cfg(not(feature = "reliquary"))]
+                { let _ = route; return None; }
+            }
+            None => settings.memory_binding.clone()?,
+        };
+        drop(settings);
         let committed_ns = chrono::Utc::now()
             .timestamp_nanos_opt()?
             .max(admission.admitted_ns);
@@ -332,29 +468,28 @@ impl Shared {
                 biased;
                 _ = self.shutdown.cancelled() => break,
                 _ = self.memory.wake.notified() => {},
-                _ = interval.tick(), if self.memory.active() => {},
+                _ = interval.tick() => {},
             }
             let owner = self.clone();
             let summaries = match tokio::task::spawn_blocking(move || -> Result<_> {
-                owner.memory.refresh_projects(false)?;
-                if !owner.memory.active() {
-                    return Ok(Vec::new());
+                if owner.requires_governed_memory()? {
+                    if owner.memory.any_active() { owner.memory.shutdown(); }
+                    let pending = owner.library.pending_memory_deletions()?;
+                    for id in &pending {
+                        if owner.terminal_memory_source(id).unwrap_or(false) {
+                            owner.library.acknowledge_memory_deletion(id)?;
+                        }
+                    }
+                    return owner.library.authority_sessions();
                 }
+                owner.memory.refresh_projects(false)?;
                 let pending = owner.library.pending_memory_deletions()?;
                 for id in &pending {
-                    if matches!(
-                        owner
-                            .memory
-                            .with_selected(|memory| memory.terminal_source(id, &owner.provider)),
-                        Some(Ok(true))
-                    ) {
+                    if owner.terminal_memory_source(id).unwrap_or(false) {
                         owner.library.acknowledge_memory_deletion(id)?;
                     }
                 }
-                let summaries = owner.library.list_sessions(&hermes_library::SessionQuery {
-                    archive: hermes_library::ArchiveFilter::All,
-                    ..Default::default()
-                })?;
+                let summaries = owner.library.authority_sessions()?;
                 // Chats deleted before deletions were journaled have only their fence.
                 let unfinished = owner.memory.with_selected(|memory| memory.unfinished_removals());
                 for id in unfinished.transpose()?.unwrap_or_default() {
@@ -364,7 +499,7 @@ impl Shared {
                     {
                         let _ = owner
                             .memory
-                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider));
+                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider()));
                     }
                 }
                 Ok(summaries)
@@ -375,7 +510,7 @@ impl Shared {
                 _ => continue,
             };
             for summary in summaries {
-                if self.shutdown.is_cancelled() || !self.memory.active() {
+                if self.shutdown.is_cancelled() {
                     break;
                 }
                 let config = self
@@ -384,7 +519,7 @@ impl Shared {
                     .await
                     .get(&summary.id)
                     .map(|session| lock(&session.config).clone())
-                    .unwrap_or_else(|| self.provider.clone());
+                    .unwrap_or_else(|| self.provider());
                 let owner = self.clone();
                 let library = self.library.clone();
                 let id = summary.id.clone();
@@ -396,9 +531,12 @@ impl Shared {
                     let Some(authority) = record.authority.as_ref() else {
                         return Ok(None);
                     };
-                    Ok(owner
-                        .memory
-                        .with_selected(|memory| {
+                    #[cfg(feature = "reliquary")]
+                    if owner.governed_memory_selected()? {
+                        return owner.stage_protected_next(&summary, &record.history, authority);
+                    }
+                    let Some(slot) = owner.native_slot_for(&summary)? else { return Ok(None) };
+                    Ok(slot.with_selected(|memory| {
                             stage_next(
                                 memory.as_ref(),
                                 &summary,
@@ -412,13 +550,15 @@ impl Shared {
                 })
                 .await;
                 let Ok(Ok(Some(outcome))) = staged else {
+                    #[cfg(test)]
+                    if let Ok(Err(error)) = staged {
+                        eprintln!("Could not advance test memory capture: {error:#}");
+                    }
                     continue;
                 };
 
                 // Re-read the owner after staging. If it is live, the receipt
                 // merges into the latest authority under the same mutex as admission.
-                let staging_marked =
-                    matches!(&outcome, SourceUpdate::Capture(_, CaptureUpdate::Staging));
                 let sessions = self.sessions.lock().await;
                 let persisted = if let Some(session) = sessions.get(&summary.id).cloned() {
                     drop(sessions);
@@ -439,16 +579,16 @@ impl Shared {
                     };
                     drop(sessions);
                     tokio::task::spawn_blocking(move || -> Result<()> {
-                        let Some(value) = writer.authority() else {
-                            return Ok(());
-                        };
+                        let value = writer.authority().context("Committed memory authority was removed")?;
                         let mut authority: Authority = serde_json::from_value(value)?;
                         install_source_update(&mut authority, outcome)?;
                         authority.persist(&writer, None)
                     })
                     .await
                 };
-                if staging_marked && matches!(persisted, Ok(Ok(()))) {
+                if matches!(persisted, Ok(Ok(()))) {
+                    // A saved update can unblock the next transition or receipt.
+                    // Failed attempts still wait for an external wake or the retry poll.
                     self.memory.wake.notify_one();
                 }
             }
@@ -459,7 +599,8 @@ impl Shared {
 }
 
 pub(super) fn read_committed(summary: &SessionSummary) -> Result<Option<CommittedRecord>> {
-    if Settings::read(&summary.directory)?.memory_binding.is_none() {
+    let settings = Settings::read(&summary.directory)?;
+    if settings.memory_binding.is_none() && settings.governed_memory.is_none() {
         return Ok(None);
     }
     CommittedRecord::read(&summary.directory)
@@ -470,6 +611,172 @@ impl CommittedRecord {
         hermes_engine::saved_conversation(directory)?.map(|(history, authority)| {
             Ok(Self { history, authority: authority.map(serde_json::from_value).transpose()? })
         }).transpose()
+    }
+}
+
+#[cfg(feature = "reliquary")]
+impl Shared {
+    pub(super) async fn read_protected_source(
+        self: &Arc<Self>, params: &Value, peer: &Peer,
+    ) -> RpcResult {
+        use hermes_reliquary_plugin::GovernedRelOperation;
+        use reliquary_governance::{AccessRequest, Permission};
+        let id = required_string(params, "session_id")?.to_owned();
+        let admission = required_string(params, "admission_id")?.to_owned();
+        let login = peer.verified_identity.clone().ok_or_else(teams::denied)?;
+        let owner = self.clone();
+        let member = peer.member;
+        let _order = self.catalog_edits.lock().await;
+        tokio::task::spawn_blocking(move || {
+            let summary = owner.library.session(&id).map_err(|_| teams::denied())?;
+            if let Some(actor) = member {
+                owner.authorize_member_session(&actor, &summary, &["view_session"])?;
+            }
+            let settings = Settings::read(&summary.directory).map_err(RpcError::internal)?;
+            let current = owner.protected_route(&summary, settings.memory_binding.as_ref())
+                .map_err(|_| teams::denied())?.ok_or_else(teams::denied)?;
+            let record = read_record(&summary.directory).map_err(RpcError::internal)?;
+            let authority = record.authority.ok_or_else(teams::denied)?;
+            if authority.source_rewinds.iter().any(|change| !change.acknowledged) {
+                return Err(RpcError::new(4001, "memory_capture_pending", "The source change is awaiting protected publication"));
+            }
+            let receipt = authority.receipts.iter().find(|receipt| receipt.id == admission && receipt.status == "terminal")
+                .ok_or_else(teams::denied)?;
+            let marker = receipt.capture.as_ref().filter(|mark| mark.receipt.is_some() && Some(mark.turn_index) == receipt.turn_index)
+                .ok_or_else(teams::denied)?;
+            let relay = marker.binding.rel_id.parse::<reliquary_governance::RelOwnerId>().map_err(|_| teams::denied())?;
+            if relay != current.owner {
+                return Err(teams::denied());
+            }
+            let change = authority.source_rewinds.iter().rev().find(|rewind| rewind.acknowledged);
+            let head = authority.receipts.iter().rev().filter(|receipt| change.is_none_or(|rewind| receipt.generation > rewind.surviving_capture_generation))
+                .find_map(|receipt| receipt.capture.as_ref()?.receipt.as_ref().map(|receipt| receipt.source_sha256))
+                .or_else(|| change.and_then(|rewind| rewind.resulting_head)).ok_or_else(teams::denied)?;
+            let turn = record.history.turns.get(marker.turn_index).ok_or_else(teams::denied)?;
+            let rows = marker.verified_rows(turn).map_err(RpcError::internal)?;
+            let start = rows.first().ok_or_else(teams::denied)?.message_uid.clone();
+            let end = rows.last().ok_or_else(teams::denied)?.message_uid.clone();
+            let (catalog, actor) = owner.governed_actor(&current, &login).map_err(|_| teams::denied())?;
+            let mut requests = vec![current.request(Permission::ReadArchive), current.request(Permission::ReadEcho)];
+            if member.is_some() {
+                requests.push(AccessRequest::Scope { scope: current.scope, permission: Permission::ViewSession });
+            }
+            let revision = catalog.authorize(&actor, &requests).map_err(|_| teams::denied())?;
+            let result = owner.operate_protected(&current, &login, GovernedRelOperation::ReadCopiedSource {
+                conversation:id, source_identity:current.source_identity(), source_head:head,
+                start_message:start, end_message:end,
+            }).map_err(|_| teams::denied())?;
+            let sources = CaptureSources(owner.library.clone());
+            if sources.copied_source_change_pending(&summary.id).map_err(|_| teams::denied())?
+                || owner.library.session(&summary.id).is_err()
+                || !owner.auth.verified_login_is_live(&login)
+            {
+                return Err(teams::denied());
+            }
+            catalog.with_authorized_publication(&actor, &requests, |current| {
+                if current == revision { Ok(result) } else { Err(teams::denied()) }
+            }).map_err(|_| teams::denied())?
+        }).await.map_err(RpcError::internal)?
+    }
+
+    fn stage_protected_next(
+        &self,
+        summary: &SessionSummary,
+        history: &History,
+        authority: &Authority,
+    ) -> Result<Option<SourceUpdate>> {
+        use hermes_reliquary_plugin::{GovernedRelOperation, copied_turn_payload};
+        use reliquary_governance::{AccessRequest, Permission};
+        let settings = Settings::read(&summary.directory)?;
+        let Some(route) = settings.governed_memory.as_ref() else { return Ok(None) };
+        ensure!(self.protected_route(summary, settings.memory_binding.as_ref())?.as_ref() == Some(route),
+            "Committed source owner is unavailable");
+        let latest_rewind = authority.source_rewinds.iter().rev().find(|row| row.acknowledged);
+        if let Some(rewind) = authority.source_rewinds.iter().find(|row| !row.acknowledged) {
+            let protected = rewind.protected.as_ref().filter(|source| &source.route == route)
+                .context("Protected source rewind is waiting for a verified actor")?;
+            let head = rewind.preceding_head.or(latest_rewind.and_then(|row| row.resulting_head));
+            let resulting_head = match (head, rewind.removed_message_uids.is_empty()) {
+                (Some(head), false) => self.change_protected_source(protected, &summary.id, head,
+                    &rewind.event_id, rewind.last_surviving_message_uid.as_deref(), false)?,
+                _ => head,
+            };
+            return Ok(Some(SourceUpdate::Rewind { event_id:rewind.event_id.clone(), resulting_head }));
+        }
+        let mut previous = latest_rewind.and_then(|row| row.resulting_head);
+        let surviving_generation = latest_rewind.map_or(0, |row| row.surviving_capture_generation);
+        for admission in &authority.receipts {
+            let Some(marker) = admission.capture.as_ref() else { continue };
+            if marker.settled && latest_rewind.is_some() && admission.generation <= surviving_generation {
+                continue;
+            }
+            if let Some(receipt) = &marker.receipt {
+                previous = Some(receipt.source_sha256);
+                if admission.governed_memory.as_ref() == Some(route) && !marker.settled {
+                    return Ok(Some(SourceUpdate::Capture(marker.clone(), CaptureUpdate::Settled)));
+                }
+                continue;
+            }
+            ensure!(admission.governed_memory.as_ref() == Some(route)
+                && admission.status == "terminal" && marker.session_id == summary.id
+                && marker.admission_id == admission.id && marker.generation == admission.generation
+                && Some(marker.turn_index) == admission.turn_index
+                && marker.binding.rel_id.parse::<reliquary_governance::RelOwnerId>().ok() == Some(route.owner),
+                "Committed protected source marker changed");
+            let login = admission.verified_login.as_ref().and_then(|login| self.auth.current_verified_login(login))
+                .context("Protected source is waiting for its verified account")?;
+            if !marker.staging {
+                if summary.archived || source_ended(&summary.directory) { return Ok(None); }
+                return Ok(Some(SourceUpdate::Capture(marker.clone(), CaptureUpdate::Staging)));
+            }
+            let turn = history.turns.get(marker.turn_index).context("Captured turn no longer exists")?;
+            let (catalog, actor) = self.governed_actor(route, &login)?;
+            let can_attribute = actor.phy().is_some_and(|owner| {
+                catalog.authorize(&actor, &[AccessRequest::Phy {
+                    owner,
+                    permission: Permission::OperatePhy,
+                }]).is_ok()
+            });
+            let verified_user_message = if can_attribute
+                && admission.group.as_ref().is_none_or(|speaker| speaker.first)
+            {
+                marker.verified_rows(turn)?.into_iter()
+                    .find(|row| row.role == "user").map(|row| row.message_uid)
+            } else {
+                None
+            };
+            // Archive attribution uses the copy namespace's principal, including legacy Bot copies.
+            let source_principal = route.source_identity.as_ref().map_or_else(
+                || format!("governed:{}", route.profile),
+                |source| source.principal.clone(),
+            );
+            let (messages, echo) = copied_turn_payload(
+                marker, turn, verified_user_message.as_deref().map(|uid| (uid, source_principal.as_str())),
+            )?;
+            let result = self.operate_protected(route, &login, GovernedRelOperation::Capture {
+                conversation:summary.id.clone(), source_identity:route.source_identity(),
+                source_revision:Some(format!("generation-{}", marker.generation)), previous,
+                messages, echo, verified_user_message,
+            })?;
+            let receipt = serde_json::from_value(result).context("Invalid protected capture receipt")?;
+            return Ok(Some(SourceUpdate::Capture(marker.clone(), CaptureUpdate::Staged(receipt))));
+        }
+        Ok(None)
+    }
+
+    fn change_protected_source(
+        &self, actor: &ProtectedSourceActor, session: &str, head: [u8; 32],
+        event: &str, surviving: Option<&str>, delete: bool,
+    ) -> Result<Option<[u8; 32]>> {
+        use hermes_reliquary_plugin::GovernedRelOperation;
+        let login = self.auth.current_verified_login(&actor.login).context("Protected source is waiting for its verified account")?;
+        let result = self.operate_protected(&actor.route, &login, GovernedRelOperation::ChangeSource {
+            conversation:session.to_owned(), source_identity:actor.route.source_identity(),
+            preceding_head:head, event_id:event.to_owned(),
+            last_surviving_message:surviving.map(str::to_owned), delete,
+        })?;
+        ensure!(result["event_id"] == event, "Invalid protected source change receipt");
+        serde_json::from_value(result["resulting_head_sha256"].clone()).context("Invalid protected source head")
     }
 }
 
@@ -684,6 +991,24 @@ pub(super) fn source_ended(directory: &Path) -> bool {
 }
 
 impl Shared {
+    fn terminal_memory_source(&self, id: &str) -> Result<bool> {
+        let deletion = self.library.memory_deletion_source(id)?;
+        #[cfg(feature = "reliquary")]
+        if let Some(protected) = deletion.protected {
+            if !self.governed_memory_selected()? { return Ok(false); }
+            let deletion: ProtectedDeletion = serde_json::from_value(protected)?;
+            if let Some(head) = deletion.preceding_head {
+                self.change_protected_source(&deletion.actor, id, head, &format!("delete-{id}"), None, true)?;
+            }
+            return Ok(true);
+        }
+        if self.requires_governed_memory()? {
+            return Ok(false);
+        }
+        let Some(slot) = self.memory.slot_for_audience(deletion.roster.as_ref())? else { return Ok(false) };
+        Ok(slot.with_selected(|memory| memory.terminal_source(id, &self.provider())).transpose()?.unwrap_or(false))
+    }
+
     pub(super) async fn deliver_memory_deletion(
         self: &Arc<Self>,
         session_id: &str,
@@ -698,11 +1023,7 @@ impl Shared {
             {
                 return Ok(true);
             }
-            let synced = shared
-                .memory
-                .with_selected(|memory| memory.terminal_source(&session_id, &shared.provider))
-                .transpose()?
-                .unwrap_or(false);
+            let synced = shared.terminal_memory_source(&session_id)?;
             if synced {
                 shared.library.acknowledge_memory_deletion(&session_id)?;
             }
@@ -717,7 +1038,6 @@ pub(super) struct CaptureSources(pub Library);
 fn eligible_source(summary: &SessionSummary, binding: Option<&CaptureBinding>) -> bool {
     !summary.archived
         && !source_ended(&summary.directory)
-        && summary.bot.is_none()
         && matches!(summary.source, SessionSource::Native)
         && binding.is_none_or(|binding| summary.project_id == binding.project_id)
 }
@@ -725,13 +1045,18 @@ fn eligible_source(summary: &SessionSummary, binding: Option<&CaptureBinding>) -
 impl MemorySources for CaptureSources {
     fn check_session(&self, session_id: &str, binding: &CaptureBinding) -> Result<()> {
         use hermes_engine::settings::{MemoryProvider, ProfileSettings};
-        let settings = ProfileSettings::load(self.0.root())?;
+        let summary = self.0.session(session_id)?;
+        let profile = match self.0.active_roster_audience(&summary)? {
+            Some(hermes_library::RosterAudience::Bot { profile_name, .. }) => self.0.bot_profile(&profile_name)?,
+            Some(hermes_library::RosterAudience::Group { .. }) => anyhow::bail!("Group memory uses its registered protected owner"),
+            None => self.0.root().to_owned(),
+        };
+        let settings = ProfileSettings::load(&profile)?;
         ensure!(
             settings.memory_tool
                 && settings.memory_provider.resolve(true) == MemoryProvider::Reliquary,
             "Native memory is disabled"
         );
-        let summary = self.0.session(session_id)?;
         ensure!(
             eligible_source(&summary, Some(binding))
                 && Settings::read(&summary.directory)?.memory_binding.as_ref() == Some(binding),
@@ -743,7 +1068,7 @@ impl MemorySources for CaptureSources {
     fn check_ego_session(&self, session_id: &str, binding: Option<&CaptureBinding>) -> Result<()> {
         let summary = self.0.session(session_id)?;
         ensure!(
-            eligible_source(&summary, binding)
+            summary.bot.is_none() && eligible_source(&summary, binding)
                 && Settings::read(&summary.directory)?.memory_binding.as_ref() == binding,
             "Native Ego session binding is unavailable"
         );
@@ -800,7 +1125,7 @@ mod tests {
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let shared = &gateway.shared;
-        let peer = Peer { id: "rewinder".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "rewinder".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         let created = shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));

@@ -7,6 +7,12 @@ pub(super) struct View {
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
+    draft_loaded: bool,
+    pub remote_projects: Vec<(String, String)>,
+    pub scope: Option<String>,
+    pub scopes_available: bool,
+    pub roster_audience: Option<hermes_library::RosterAudience>,
+    audience_available: bool,
     generation: u64,
     pub pending_queue: Vec<Queued>,
     pending: Option<(String, Value)>,
@@ -40,6 +46,20 @@ impl Drop for View {
         }
     }
 }
+impl View {
+    pub fn is_remote(&self) -> bool { matches!(self.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) }
+    pub fn route_key(&self) -> Option<String> { self.connection.as_ref()?.route.view_key() }
+    pub(super) fn connection(&self) -> Option<Arc<remote::Connection>> { self.connection.clone() }
+    pub(super) fn connected(&self) -> bool { self.connection.as_ref().is_some_and(|connection|connection.is_open()) }
+    pub fn remote_not_ready(&self) -> bool {
+        !self.ready && self.is_remote()
+    }
+}
+impl View {
+    pub fn backend_route(&self) -> Option<&remote::Route> {
+        self.connection.as_ref().map(|conn| &conn.route)
+    }
+}
 #[cfg(test)]
 impl View {
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
@@ -48,6 +68,63 @@ impl View {
 }
 
 impl Hermes {
+    pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
+        if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
+            self.save_draft()?;
+            self.bots.clear_remote();
+            self.chat = View::default(); self.run_id = self.run_id.wrapping_add(1);
+            self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default();
+            self.history = History::default(); self.composer = text_editor::Content::new();
+            self.draft_files = attachments::DraftFiles::default(); self.approvals.clear(); self.subagents.clear();
+            self.running = false; self.stopping = false; self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
+        }
+        if let Some(connection) = self.gateway_pool.remove(route) { connection.close(); }
+        Ok(())
+    }
+    pub(super) fn discard_signed_out(&mut self, route: &remote::Route) {
+        if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
+            let _ = self.gateway_update(remote::Update::SignedOut);
+        }
+    }
+    pub(super) fn select_gateway_scope(&mut self, scope: Option<String>) -> Task<Message> {
+        if (!self.chat.scopes_available && self.chat.roster_audience.is_none()) || (self.chat.scope == scope && self.chat.roster_audience.is_none()) { return Task::none(); }
+        if scope.as_ref().is_some_and(|id| !self.chat.remote_projects.iter().any(|(known, _)| known == id)) { return Task::none(); }
+        if self.running { self.note("Wait for the current turn before changing scope."); return Task::none(); }
+        if let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
+        if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
+        self.run_id = self.run_id.wrapping_add(1);
+        self.bots.roster = false;
+        self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+        self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
+        self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.quick_prompt=None;
+        self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default(); self.fresh_draft = false;
+        self.history = History::default(); self.composer = text_editor::Content::new();
+        self.draft_files = attachments::DraftFiles::default(); self.approvals.clear(); self.rebuild_markdown(); self.terminal.clear_context();
+        self.slash.invalidate();
+        self.list_gateway_chats();
+        self.screen = Screen::Chat;
+        Task::none()
+    }
+    pub(super) fn gateway_policy(&mut self, route: remote::Route, withdrawn: bool) -> Task<Message> {
+        if !self.gateway_pool.contains_key(&route) { return Task::none(); }
+        let selected = self.chat.connection.as_ref().is_some_and(|connection| connection.route == route);
+        if withdrawn {
+            if let (Some(library), remote::Route::Remote { origin, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
+                if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), origin, binding) { self.error(error); }
+            }
+            if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
+        }
+        if selected {
+            return self.gateway_update(if withdrawn { remote::Update::AccessWithdrawn } else { remote::Update::PolicyChanged });
+        }
+        if withdrawn && let (Some(library), Some(key)) = (&self.library, route.view_key()) {
+            let path = remote::cache(&library.root().join("gateway-views"), &key);
+            if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
+                self.error(format!("Could not remove the revoked gateway cache: {error}"));
+            }
+        }
+        Task::none()
+    }
     pub(super) fn sync_selected_settings(&mut self) -> Task<Message> {
         self.chat.settings_explicit = true;
         if self.connections.config.mode != connections::Mode::Local || self.chat.submitting {
@@ -76,40 +153,59 @@ impl Hermes {
                 return;
             }
         };
-        if let remote::Route::Remote { origin, .. } = &conn.route {
+        if let remote::Route::Remote { .. } = &conn.route {
+            let view_key = conn.route.view_key().expect("remote view key");
             let Some(library) = &self.library else {
                 return;
             };
             let root = library.root();
-            let dir = remote::cache(&root.join("gateway-views"), origin);
+            let dir = remote::cache(&root.join("gateway-views"), &view_key);
             let selected = secondary_session().or_else(|| {
-                self.appearance
-                    .preferences
-                    .reopen_last_chat
-                    .then(|| std::fs::read_to_string(dir.join("last-session")).ok())
-                    .flatten()
-            });
-            let prior = existing.filter(|s| {
-                std::fs::read(s.directory.join("remote-session.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .is_some_and(|v| v["url"].as_str() == Some(origin))
+                self.appearance.preferences.reopen_last_chat
+                    .then(|| std::fs::read_to_string(dir.join("last-general-session")).ok()).flatten()
             });
             self.tabs = tabs::State::default();
             self.sessions.clear();
             if let Some(summary) = selected
-                .and_then(|id| remote::remote_summary(root, origin, &json!({"id":id})))
-                .or(prior)
+                .and_then(|id| remote::remote_summary(root, &view_key, &json!({"id":id})))
             {
                 self.open_gateway_chat(summary);
             } else {
-                self.create_gateway_chat();
+                self.list_gateway_chats();
             }
         } else if let Some(summary) = existing {
             self.open_gateway_chat(summary);
         } else {
             self.create_chat();
         }
+    }
+    /// Re-open the current remote session so its model label reflects a
+    /// provider change saved from Settings. The route itself is unchanged.
+    /// Drop the current remote connection so the selected route is rebuilt
+    /// with the newly accepted certificate pin.
+    pub fn reset_gateway_connection(&mut self) {
+        if let Some(detach) = self.chat.detach.take() {
+            detach.cancel();
+        }
+        self.chat.connection = None;
+        self.chat.ready = false;
+    }
+    pub fn refresh_gateway_chat(&mut self) -> Task<Message> {
+        let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.clone()) else {
+            return Task::none();
+        };
+        if !matches!(conn.route, remote::Route::Remote { .. }) {
+            return Task::none();
+        }
+        if let Some(detach) = self.chat.detach.take() {
+            detach.cancel();
+        }
+        self.run_id = self.run_id.wrapping_add(1);
+        self.chat.ready = false;
+        let detach = CancellationToken::new();
+        self.chat.detach = Some(detach.clone());
+        self.chat.tasks.push(conn.watch(sid, self.run_id, detach));
+        Task::none()
     }
     pub fn refresh_gateway_route(&mut self) {
         let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {
@@ -129,11 +225,17 @@ impl Hermes {
             self.error(e);
             return;
         }
+        self.bots.clear_remote();
         self.chat = View::default();
+        self.slash.invalidate();
         self.run_id = self.run_id.wrapping_add(1);
+        self.composer_menu = false;
         self.current = None;
         self.session = None;
+        self.sessions.clear(); self.tabs = tabs::State::default();
+        self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
         self.approvals.clear();
+        self.subagents.clear();
         self.running = false;
         self.history = History::default();
         self.rebuild_markdown();
@@ -152,8 +254,13 @@ impl Hermes {
             .and_then(|l| l.active_session().ok())
             .flatten();
         self.restore_gateway_chat(prior);
+        if self.bots.roster && self.chat.is_remote() {
+            let task = super::bots::update_remote(self, super::bots::Action::RemoteRefresh);
+            self.chat.tasks.push(task);
+        }
     }
     pub fn quick_chat(&mut self, prompt: String, new: bool) -> Task<Message> {
+        if new && self.chat.roster_audience.is_some() { self.note("Return to General or a project to create a new chat."); return Task::none(); }
         if new || self.current.is_none() {
             self.create_chat();
         }
@@ -163,6 +270,17 @@ impl Hermes {
         }
         self.composer = text_editor::Content::with_text(&prompt);
         self.send()
+    }
+    pub(super) fn pooled_gateway(&mut self, root: PathBuf, route: remote::Route) -> Arc<remote::Connection> {
+        if let remote::Route::Remote { origin, .. } = &route {
+            let stale: Vec<_> = self.gateway_pool.keys().filter(|key| matches!(key, remote::Route::Remote { origin: other, .. } if other == origin) && **key != route).cloned().collect();
+            for key in stale { if let Some(connection) = self.gateway_pool.remove(&key) { connection.close(); } }
+        }
+        if let Some(connection) = self.gateway_pool.get(&route) { return connection.clone(); }
+        let connection = remote::Connection::new(root, route.clone(), self.config.clone());
+        self.chat.tasks.push(connection.clone().watch_policy());
+        self.gateway_pool.insert(route, connection.clone());
+        connection
     }
     pub(super) fn chat_connection(&mut self) -> Result<Arc<remote::Connection>, String> {
         let root = self
@@ -180,10 +298,11 @@ impl Hermes {
         if let Some(detach) = self.chat.detach.take() {
             detach.cancel();
         }
-        let conn = remote::Connection::new(root, route, self.config.clone());
+        let conn = self.pooled_gateway(root, route);
         if self.chat.pending_plugin.as_ref().is_some_and(|pending|!Arc::ptr_eq(&pending.connection,&conn)){self.chat.pending_plugin=None;}
         self.chat.connection = Some(conn.clone());
         self.chat.ready = false;
+        self.chat.draft_loaded = false;
         Ok(conn)
     }
 
@@ -210,11 +329,11 @@ impl Hermes {
         dispatch_plugin_command(pending.connection,session_id.to_owned(),pending.epoch,pending.name,pending.args)
     }
     pub fn find_chat(&self, id: &str) -> Option<SessionSummary> {
-        if let Some(remote::Route::Remote { origin, .. }) = self.chat.connection.as_ref().map(|conn| &conn.route) {
+        if let Some(remote::Route::Remote { .. }) = self.chat.connection.as_ref().map(|conn| &conn.route) {
             return self.sessions.iter().find(|summary| summary.id == id).cloned().or_else(|| {
                 let library = self.library.as_ref()?;
                 let title = self.tabs.entries.iter().find(|tab| tab.id == id).map(|tab| tab.title.as_str()).unwrap_or("New chat");
-                remote::remote_summary(library.root(), origin, &json!({"id":id,"title":title}))
+                remote::remote_summary(library.root(), &self.chat.connection.as_ref()?.route.view_key()?, &json!({"id":id,"title":title,"project_id":self.chat.scope,"roster_audience":self.chat.roster_audience}))
             });
         }
         self.sessions
@@ -235,6 +354,18 @@ impl Hermes {
                 return;
             }
         };
+        if let Some(view_key) = conn.route.view_key() {
+            let Some(library) = &self.library else { return };
+            let expected = remote::remote_summary(library.root(), &view_key, &json!({"id":summary.id}));
+            if expected.as_ref().is_none_or(|item| item.directory != summary.directory) {
+                self.error("That chat belongs to another gateway or sign-in.");
+                return;
+            }
+            if summary.roster_audience != self.chat.roster_audience || (self.chat.scopes_available && summary.project_id != self.chat.scope) {
+                self.error("That chat belongs to another gateway scope.");
+                return;
+            }
+        }
         if self.chat.pending_plugin.as_ref().is_some_and(|pending|pending.session_id.as_deref()!=Some(summary.id.as_str()) || !Arc::ptr_eq(&pending.connection,&conn)) {self.chat.pending_plugin=None;}
         if self.current.as_ref().is_some_and(|s| s.id == summary.id) && self.chat.ready {
             self.screen = Screen::Chat;
@@ -269,6 +400,7 @@ impl Hermes {
         }
         self.run_id = self.run_id.wrapping_add(1);
         self.chat.ready = false;
+        self.chat.draft_loaded = false;
         self.chat.generation = 0;
         self.chat.terminal_status = None;
         self.chat.submitting = false;
@@ -283,15 +415,16 @@ impl Hermes {
         self.history = History::default();
         self.rebuild_markdown();
         self.session_menu = None;
+        self.composer_menu = false;
         self.rename = None;
         self.follow_stream = true;
         self.chat_scroll = None;
         self.chat_anchor = None;
         self.pending_scroll_restore = false;
-        let draft =
-            std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap_or_default();
+        let remote = matches!(&conn.route, remote::Route::Remote { .. });
+        let draft = if remote { String::new() } else { std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap_or_default() };
         self.composer = text_editor::Content::with_text(&draft);
-        self.draft_files = match attachments::DraftFiles::load(&summary.directory) {
+        self.draft_files = match if remote { Ok(attachments::DraftFiles::default()) } else { attachments::DraftFiles::load(&summary.directory) } {
             Ok(files) => files,
             Err(e) => {
                 self.error(e);
@@ -305,9 +438,9 @@ impl Hermes {
                         self.error(e.to_string());
                     }
                 }
-                remote::Route::Remote { origin, .. } => {
-                    let dir = remote::cache(&library.root().join("gateway-views"), origin);
-                    if let Err(e) = std::fs::write(dir.join("last-session"), &sid) {
+                remote::Route::Remote { .. } => {
+                    let dir = remote::cache(&library.root().join("gateway-views"), &conn.route.view_key().expect("remote view key"));
+                    if self.chat.scope.is_none() && self.chat.roster_audience.is_none() && let Err(e) = std::fs::write(dir.join("last-general-session"), &sid) {
                         self.error(e.to_string());
                     }
                 }
@@ -328,7 +461,36 @@ impl Hermes {
         self.chat.tasks.push(conn.watch(sid, self.run_id, detach));
         self.list_gateway_chats();
     }
+    pub(super) fn open_remote_roster(&mut self, summary: SessionSummary) {
+        if !self.chat.is_remote() || summary.roster_audience.is_none() { return; }
+        if self.running || self.draft_files.pending > 0 { self.note("Wait for the current work before switching chats."); return; }
+        if let Err(error) = self.save_draft() { self.error(error); return; }
+        if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
+        self.run_id = self.run_id.wrapping_add(1);
+        self.chat.scope = None; self.chat.roster_audience = summary.roster_audience.clone();
+        self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+        self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
+        self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.quick_prompt=None;
+        self.current = None; self.session = None; self.tabs = tabs::State::default(); self.history = History::default();
+        self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
+        self.approvals.clear(); self.subagents.clear(); self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
+        self.open_gateway_chat(summary);
+    }
+    pub(super) fn close_deleted_roster(&mut self) {
+        let directory=self.current.as_ref().map(|current|current.directory.clone());
+        if let Some(detach)=self.chat.detach.take(){detach.cancel();}
+        self.run_id=self.run_id.wrapping_add(1); self.bots.roster=false;
+        self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.ready=false; self.chat.draft_loaded=false;
+        self.chat.pending=None; self.chat.pending_plugin=None; self.chat.creating=false; self.chat.create_params=None;
+        self.chat.pending_queue.clear();self.chat.submitting=false;self.chat.generation=0;self.chat.terminal_status=None;self.chat.quick_prompt=None;self.fresh_draft=false;
+        self.current=None;self.session=None;self.sessions.clear();self.tabs=tabs::State::default();self.history=History::default();
+        self.composer=text_editor::Content::new();self.draft_files=attachments::DraftFiles::default();self.approvals.clear();self.subagents.clear();
+        self.running=false;self.stopping=false;self.rebuild_markdown();self.terminal.clear_context();self.slash.invalidate();
+        if let Some(directory)=directory && let Err(error)=std::fs::remove_dir_all(directory) && error.kind()!=std::io::ErrorKind::NotFound {self.error(format!("Could not remove the deleted chat cache: {error}"));}
+        self.list_gateway_chats();
+    }
     pub fn create_gateway_chat(&mut self) {
+        if self.chat.roster_audience.is_some() { self.note("Return to General or a project to create a new chat."); return; }
         if self.chat.creating {
             return;
         }
@@ -340,6 +502,9 @@ impl Hermes {
             }
         };
         let mut params = json!({"source":"gui","title":"New chat"});
+        if conn.route != remote::Route::Local && self.chat.scopes_available {
+            if let Some(project_id) = &self.chat.scope { params["project_id"] = json!(project_id); }
+        }
         if conn.route == remote::Route::Local {
             if let Some(project) = &self.project {
                 params["project_id"] = json!(project.id);
@@ -385,6 +550,10 @@ impl Hermes {
         };
         let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
         let epoch = self.run_id;
+        if matches!(&conn.route, remote::Route::Remote { .. }) {
+            let projects = conn.clone();
+            self.chat.tasks.push(Task::perform(async move { projects.request("projects.list", json!({})).await }, move |result| Message::Gateway(epoch, remote::Update::Projects(result))));
+        }
         self.chat.tasks.push(Task::perform(
             async move { conn.request("session.list", query).await },
             move |result| Message::Gateway(epoch, remote::Update::Listed(result)),
@@ -414,21 +583,23 @@ impl Hermes {
     pub fn set_gateway_pin(&mut self, id: String, pinned: bool) -> Result<Task<Message>, String> {
         let conn = self.chat_connection()?;
         let message_id = id.clone();
+        let epoch = self.run_id;
         Ok(Task::perform(
             async move {
                 conn.request("catalog.session.set", json!({"session_id":id,"pinned":pinned})).await
             },
-            move |result| Message::CatalogPinned(message_id, pinned, result),
+            move |result| Message::CatalogPinned(epoch, message_id, pinned, result),
         ))
     }
     pub fn set_gateway_archive(&mut self, id: String, archived: bool) -> Result<Task<Message>, String> {
         let conn = self.chat_connection()?;
         let message_id = id.clone();
+        let epoch = self.run_id;
         Ok(Task::perform(
             async move {
                 conn.request("catalog.session.set", json!({"session_id":id,"archived":archived})).await
             },
-            move |result| Message::CatalogSessionChanged(message_id, archived, result),
+            move |result| Message::CatalogSessionChanged(epoch, message_id, archived, result),
         ))
     }
     pub fn interrupt_gateway(&mut self) -> Task<Message> {
@@ -555,6 +726,42 @@ impl Hermes {
         use remote::Update;
         let mut followup = Task::none();
         match update {
+            Update::PolicyChanged | Update::AccessWithdrawn | Update::SignedOut => {
+                let signed_out = matches!(update, Update::SignedOut);
+                let withdrawn = matches!(update, Update::AccessWithdrawn | Update::SignedOut);
+                let draft_error = if withdrawn { None } else { self.save_draft().err() };
+                if withdrawn && let Some(route) = self.chat.connection.as_ref().map(|c| c.route.clone()) {
+                    if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
+                }
+                if withdrawn && let (Some(library), Some(key)) = (&self.library, self.chat.connection.as_ref().and_then(|c| c.route.view_key())) {
+                    let path = remote::cache(&library.root().join("gateway-views"), &key);
+                    if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
+                        self.error(format!("Could not remove the revoked gateway cache: {error}"));
+                    }
+                }
+                if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
+                self.run_id = self.run_id.wrapping_add(1);
+                self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
+                self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
+                self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.quick_prompt=None;
+                self.chat.scope = None; self.chat.roster_audience = None; self.chat.scopes_available = false; self.chat.audience_available = false; self.chat.remote_projects.clear();
+                self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default(); self.fresh_draft = false;
+                self.history = History::default(); self.composer = text_editor::Content::new(); self.archive_results = None;
+                self.draft_files = attachments::DraftFiles::default(); self.approvals.clear(); self.subagents.clear();
+                self.terminal.clear_context();
+                self.slash.invalidate();
+                self.running = false; self.stopping = false; self.rebuild_markdown();
+                if signed_out { self.note("Signed out of this gateway."); }
+                else if withdrawn { self.error("Gateway membership was withdrawn."); }
+                else {
+                    if let Some(error) = draft_error {
+                        self.error(format!("Gateway permissions changed. Could not save your draft: {error}"));
+                    } else {
+                        self.note("Gateway permissions changed. Select an available chat.");
+                    }
+                    self.list_gateway_chats();
+                }
+            }
             Update::Configured(revision, result) => {
                 if revision != self.chat.settings_revision { return Task::none(); }
                 match result {
@@ -575,8 +782,8 @@ impl Hermes {
                             return Task::none();
                         };
                         let summary = match self.chat.connection.as_ref().map(|c| &c.route) {
-                            Some(remote::Route::Remote { origin, .. }) => {
-                                remote::remote_summary(library.root(), origin, &json!({"id":id}))
+                            Some(remote::Route::Remote { .. }) => {
+                                remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), &json!({"id":id, "project_id":self.chat.scope}))
                             }
                             _ => library.session(&id).ok(),
                         };
@@ -589,6 +796,7 @@ impl Hermes {
                 }
             }
             Update::Listed(result) => {
+                if self.chat.is_remote() && !self.chat.connected() { return Task::none(); }
                 let Ok(rows) = result else {
                     if let Err(e) = result {
                         self.error(e);
@@ -598,19 +806,57 @@ impl Hermes {
                 let Some(library) = &self.library else {
                     return Task::none();
                 };
-                if let Some(remote::Route::Remote { origin, .. }) =
+                if let Some(remote::Route::Remote { .. }) =
                     self.chat.connection.as_ref().map(|c| &c.route)
                 {
-                    self.sessions = rows["sessions"]
+                    self.chat.audience_available = rows["audience_available"] == true;
+                    self.chat.scopes_available = rows["project_scope_available"] == true && self.chat.audience_available;
+                    let sessions: Vec<_> = rows["sessions"]
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|row| remote::remote_summary(library.root(), origin, row))
+                        .filter(|row| !self.chat.audience_available || remote::in_project_scope(row,None)
+                            || row["project_id"].as_str().is_some_and(|id| remote::in_project_scope(row,Some(id))))
+                        .filter_map(|row| remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), row))
                         .collect();
+                    if self.chat.scopes_available {
+                        for id in sessions.iter().filter_map(|s| s.project_id.as_ref()) {
+                            if !self.chat.remote_projects.iter().any(|(known, _)| known == id) { self.chat.remote_projects.push((id.clone(), format!("Project {}", id.chars().take(8).collect::<String>()))); }
+                        }
+                        self.sessions = remote::scoped_sessions(sessions, self.chat.scope.as_deref());
+                    } else { self.chat.scope = None; self.sessions = sessions; }
+                    if self.chat.ready && let Some(current) = &self.current
+                        && let Some(summary) = self.sessions.iter().find(|summary| summary.id == current.id).cloned() {
+                        self.tabs.activate(&summary, self.fresh_draft); self.current = Some(summary);
+                    }
+                }
+            }
+            Update::Projects(result) => {
+                if let Ok(rows) = result {
+                    for row in rows["projects"].as_array().into_iter().flatten() {
+                        if let (Some(id), Some(name)) = (row["id"].as_str(), row["name"].as_str()) {
+                            if let Some(project) = self.chat.remote_projects.iter_mut().find(|(known, _)| known == id) { project.1 = name.into(); }
+                            else { self.chat.remote_projects.push((id.into(), name.into())); }
+                        }
+                    }
                 }
             }
             Update::Snapshot(snapshot) => {
                 let was_running = self.running;
+                let was_ready = self.chat.ready;
+                if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
+                    if !remote::snapshot_in_scope(&snapshot,self.chat.scope.as_deref(),self.chat.roster_audience.as_ref(),self.chat.audience_available) {
+                        return self.gateway_update(Update::PolicyChanged);
+                    }
+                }
+                if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
+                    if let Some(current) = &self.current {
+                        let draft = std::fs::read_to_string(current.directory.join("draft.txt")).unwrap_or_default();
+                        self.composer = text_editor::Content::with_text(&draft);
+                        self.draft_files = attachments::DraftFiles::load(&current.directory).unwrap_or_default();
+                    }
+                    self.chat.draft_loaded = true;
+                }
                 let mut history = match remote::history(&snapshot) {
                     Ok(h) => h,
                     Err(e) => {
@@ -619,6 +865,11 @@ impl Hermes {
                     }
                 };
                 self.chat.ready = true;
+                if !was_ready { self.list_gateway_chats(); }
+                if !was_ready && self.bots.roster && self.chat.is_remote() {
+                    let task=super::bots::update_remote(self,super::bots::Action::RemoteRefresh); self.chat.tasks.push(task);
+                }
+                if !was_running { self.sync_terminal_context(); }
                 self.chat.generation = snapshot["execution_generation"]
                     .as_u64()
                     .or(snapshot["info"]["execution_generation"].as_u64())
@@ -791,6 +1042,18 @@ impl Hermes {
                 }
             }
             Update::Offline(e) => {
+                if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
+                    if self.chat.ready { let _ = self.save_draft(); }
+                    self.bots.clear_remote();
+                    self.history = History::default(); self.rebuild_markdown();
+                    self.approvals.clear(); self.subagents.clear(); self.sessions.clear();
+                    self.chat.pending_queue.clear(); self.chat.pending=None; self.chat.pending_plugin=None; self.chat.quick_prompt=None; self.chat.submitting=false;
+                    self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
+                    self.tabs = tabs::State::default();
+                    self.terminal.clear_context();
+                    if let Some(current) = &mut self.current { current.title = "New chat".into(); }
+                    self.chat.draft_loaded = false;
+                }
                 self.chat.ready = false;
                 self.error(e);
             }
