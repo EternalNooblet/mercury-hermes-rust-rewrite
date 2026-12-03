@@ -61,14 +61,7 @@ impl Store {
         let path = file_path.unwrap_or("SKILL.md");
         validate_path(path)?;
         let library = load(&self.root)?;
-        let skill = library
-            .skills
-            .get(name)
-            .context("Managed skill not found")?;
-        ensure!(
-            include_archived || !skill.archived,
-            "Managed skill is archived"
-        );
+        let skill = library.skill(name, include_archived)?;
         let content = skill
             .files
             .get(path)
@@ -81,13 +74,61 @@ impl Store {
         })
     }
 
+    /// Read all files of one active skill from the same revision.
+    pub fn read_snapshot(&self, name: &str) -> Result<SkillSnapshot> {
+        validate_name(name)?;
+        let library = load(&self.root)?;
+        let skill = library.skill(name, false)?;
+        Ok(SkillSnapshot {
+            skill: summary(name.to_owned(), skill),
+            files: skill.files.clone(),
+        })
+    }
+
     /// Validate a complete batch against its exact current target revisions, then retain an
     /// immutable review. Invalid batches leave no review behind.
     pub fn propose(&self, operations: Vec<Operation>) -> Result<ReviewSummary> {
         validate_operations(&operations)?;
+        self.propose_review(None, operations)
+    }
+
+    /// Find a retained review by its command key and input fingerprint.
+    pub fn command_review(&self, key: &str, fingerprint: &str) -> Result<Option<ReviewSummary>> {
+        validate_command_hashes(key, fingerprint)?;
+        load(&self.root)?.command_review(key, fingerprint)
+    }
+
+    /// Stage the command and its review together, or return the original review on replay.
+    pub fn propose_command(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        operations: Vec<Operation>,
+    ) -> Result<ReviewSummary> {
+        validate_command_hashes(key, fingerprint)?;
+        self.propose_review(
+            Some(CommandRequest {
+                key: key.into(),
+                fingerprint: fingerprint.into(),
+            }),
+            operations,
+        )
+    }
+
+    fn propose_review(
+        &self,
+        command: Option<CommandRequest>,
+        operations: Vec<Operation>,
+    ) -> Result<ReviewSummary> {
         let id = review_id();
         db::edit_document(&self.root, DOCUMENT, |document| {
             let mut library = Library::from_document(document)?;
+            if let Some(command) = &command {
+                if let Some(review) = library.command_review(&command.key, &command.fingerprint)? {
+                    return Ok((document.expect("review was loaded").clone(), review));
+                }
+                validate_operations(&operations)?;
+            }
             ensure!(
                 !library.reviews.contains_key(&id),
                 "Managed skill review ID collision"
@@ -111,7 +152,8 @@ impl Store {
                 id.clone(),
                 StoredReview {
                     review: review.clone(),
-                    operations: operations.clone(),
+                    operations,
+                    command,
                 },
             );
             // A review contains its exact diff as well as the immutable operations. Check the
@@ -238,6 +280,12 @@ pub struct SkillFile {
     pub content: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct SkillSnapshot {
+    pub skill: SkillSummary,
+    pub files: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillAction {
@@ -324,6 +372,16 @@ impl fmt::Display for SkillConflict {
 }
 impl std::error::Error for SkillConflict {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkillRequestConflict;
+
+impl fmt::Display for SkillRequestConflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Managed skill request key was already used for different input")
+    }
+}
+impl std::error::Error for SkillRequestConflict {}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Skill {
     description: String,
@@ -337,6 +395,24 @@ struct Skill {
 struct StoredReview {
     review: Review,
     operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<CommandRequest>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CommandRequest {
+    key: String,
+    fingerprint: String,
+}
+
+fn validate_command_hashes(key: &str, fingerprint: &str) -> Result<()> {
+    ensure!(
+        [key, fingerprint]
+            .iter()
+            .all(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())),
+        "Invalid managed skill request hash"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Default)]
@@ -346,6 +422,27 @@ struct Library {
 }
 
 impl Library {
+    fn skill(&self, name: &str, include_archived: bool) -> Result<&Skill> {
+        let skill = self.skills.get(name).context("Managed skill not found")?;
+        ensure!(
+            include_archived || !skill.archived,
+            "Managed skill is archived"
+        );
+        Ok(skill)
+    }
+
+    fn command_review(&self, key: &str, fingerprint: &str) -> Result<Option<ReviewSummary>> {
+        for stored in self.reviews.values() {
+            if let Some(command) = &stored.command
+                && command.key == key
+            {
+                ensure!(command.fingerprint == fingerprint, SkillRequestConflict);
+                return Ok(Some(stored.review.summary()));
+            }
+        }
+        Ok(None)
+    }
+
     fn from_document(document: Option<&Document>) -> Result<Self> {
         let Some(document) = document else {
             return Ok(Self::default());
@@ -884,6 +981,62 @@ mod tests {
                 content: doc(name, "test skill", "Follow the procedure."),
             }],
         }
+    }
+
+    #[test]
+    fn command_review_replays_the_retained_proposal_and_status() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let key = "a".repeat(64);
+        let fingerprint = "b".repeat(64);
+        let different = "c".repeat(64);
+        assert!(store.command_review(&key, &fingerprint).unwrap().is_none());
+        assert!(store.propose_command(&key, &fingerprint, vec![]).is_err());
+        assert!(store.command_review(&key, &fingerprint).unwrap().is_none());
+
+        let original = store
+            .propose_command(&key, &fingerprint, vec![create("original")])
+            .unwrap();
+        let document_revision = db::document_revision(root.path(), DOCUMENT).unwrap();
+        let replayed = store
+            .propose_command(&key, &fingerprint, vec![create("different")])
+            .unwrap();
+        assert_eq!(replayed.id, original.id);
+        assert_eq!(replayed.revision, original.revision);
+        assert_eq!(replayed.status, ReviewStatus::Pending);
+        assert_eq!(replayed.skills, ["original"]);
+        for error in [
+            store.command_review(&key, &different).unwrap_err(),
+            store
+                .propose_command(&key, &different, vec![create("different")])
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.downcast_ref(), Some(&SkillRequestConflict));
+        }
+        assert_eq!(
+            db::document_revision(root.path(), DOCUMENT).unwrap(),
+            document_revision
+        );
+        assert_eq!(store.reviews().unwrap().len(), 1);
+        assert!(store.list(false).unwrap().is_empty());
+        store
+            .resolve(&original.id, &original.revision, true)
+            .unwrap();
+
+        let reopened = Store::new(root.path());
+        let settled = reopened
+            .command_review(&key, &fingerprint)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.id, original.id);
+        assert_eq!(settled.status, ReviewStatus::Approved);
+        let replayed = reopened
+            .propose_command(&key, &fingerprint, vec![])
+            .unwrap();
+        assert_eq!(replayed.id, original.id);
+        assert_eq!(replayed.status, ReviewStatus::Approved);
+        assert!(reopened.reviews().unwrap().is_empty());
+        assert_eq!(reopened.list(false).unwrap()[0].name, "original");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Private profile review and protection controls for managed skills.
 use super::*;
-use hermes_engine::managed_skills::{SkillConflict, Store};
+use hermes_engine::managed_skills::{SkillConflict, SkillRequestConflict, Store};
 
 impl Shared {
     pub(super) async fn skill_review(&self, method: &str, params: &Value) -> RpcResult {
@@ -79,12 +79,19 @@ impl Shared {
 }
 
 fn render<T: Serialize>(result: Result<T>) -> RpcResult {
-    let value = result.map_err(|error| match error.downcast_ref::<SkillConflict>() {
+    let value = result.map_err(review_error)?;
+    serde_json::to_value(value).map_err(RpcError::internal)
+}
+
+pub(super) fn review_error(error: anyhow::Error) -> RpcError {
+    if error.is::<SkillRequestConflict>() {
+        return RpcError::new(4001, "admission_conflict", error.to_string());
+    }
+    match error.downcast_ref::<SkillConflict>() {
         Some(SkillConflict::StaleRevision) => {
             RpcError::new(4001, "stale_skill_revision", error.to_string())
         }
         Some(SkillConflict::Protected) => RpcError::new(4001, "protected_skill", error.to_string()),
         None => RpcError::internal(error),
-    })?;
-    serde_json::to_value(value).map_err(RpcError::internal)
+    }
 }

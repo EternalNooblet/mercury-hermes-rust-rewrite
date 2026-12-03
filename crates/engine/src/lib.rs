@@ -26,7 +26,7 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
-pub use context::{compress_history, compress_history_in, compress_history_with_group, endpoint_window, oneshot, window_for as context_window};
+pub use context::{compress_history, compress_history_in, compress_history_with_group, endpoint_window, oneshot, oneshot_with_options, window_for as context_window};
 pub mod settings;
 mod privacy;
 mod processes;

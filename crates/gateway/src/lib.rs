@@ -19,6 +19,7 @@ mod cpa_status;
 mod ego_commands;
 mod methods;
 mod provider_catalog;
+mod skill_commands;
 mod skill_reviews;
 
 mod auth;

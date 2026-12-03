@@ -186,11 +186,25 @@ pub async fn compress_history_with_group(
 
 /// One answer without tools, history or a saved conversation.
 pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<String> {
-    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, Default::default())?
+    oneshot_with_options(config, instructions, input, Default::default(), None).await
+}
+
+/// One tool-free answer on an explicit model route, optionally bounded by response bytes.
+pub async fn oneshot_with_options(
+    config: Config,
+    instructions: &str,
+    input: &str,
+    options: models::GenerationOptions,
+    response_byte_limit: Option<usize>,
+) -> Result<String> {
+    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, options)?
         .with_model_route().await?;
     let messages = vec![json!({"role":"system","content":instructions}), json!({"role":"user","content":input})];
     let mut text = String::new();
     provider.stream_with_evidence(messages, &[], |delta| {
+        if let Some(limit) = response_byte_limit {
+            anyhow::ensure!(delta.len() <= limit.saturating_sub(text.len()), "Model response exceeds the byte limit");
+        }
         text.push_str(delta);
         Ok(())
     }).await?;
