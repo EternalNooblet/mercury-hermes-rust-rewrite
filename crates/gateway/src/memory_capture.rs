@@ -550,13 +550,15 @@ impl Shared {
                 })
                 .await;
                 let Ok(Ok(Some(outcome))) = staged else {
+                    #[cfg(test)]
+                    if let Ok(Err(error)) = staged {
+                        eprintln!("Could not advance test memory capture: {error:#}");
+                    }
                     continue;
                 };
 
                 // Re-read the owner after staging. If it is live, the receipt
                 // merges into the latest authority under the same mutex as admission.
-                let staging_marked =
-                    matches!(&outcome, SourceUpdate::Capture(_, CaptureUpdate::Staging));
                 let sessions = self.sessions.lock().await;
                 let persisted = if let Some(session) = sessions.get(&summary.id).cloned() {
                     drop(sessions);
@@ -577,16 +579,16 @@ impl Shared {
                     };
                     drop(sessions);
                     tokio::task::spawn_blocking(move || -> Result<()> {
-                        let Some(value) = writer.authority() else {
-                            return Ok(());
-                        };
+                        let value = writer.authority().context("Committed memory authority was removed")?;
                         let mut authority: Authority = serde_json::from_value(value)?;
                         install_source_update(&mut authority, outcome)?;
                         authority.persist(&writer, None)
                     })
                     .await
                 };
-                if staging_marked && matches!(persisted, Ok(Ok(()))) {
+                if matches!(persisted, Ok(Ok(()))) {
+                    // A saved update can unblock the next transition or receipt.
+                    // Failed attempts still wait for an external wake or the retry poll.
                     self.memory.wake.notify_one();
                 }
             }

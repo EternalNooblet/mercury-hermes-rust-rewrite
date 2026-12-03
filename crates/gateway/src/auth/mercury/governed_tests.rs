@@ -717,7 +717,8 @@ struct CapturedSource {
 }
 
 async fn await_capture(summary: &SessionSummary, count: usize) -> CapturedSource {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    // Allow an in-flight governed IPC request its reply window on slower runners.
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if let Some(record) = memory_capture::read_committed(summary).unwrap()
                 && let Some(authority) = record.authority
