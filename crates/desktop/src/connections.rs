@@ -29,8 +29,8 @@ pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub sa
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
-    Save, TestRemote, TestSsh, ConnectSsh, SshConnected(u64, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
-    GatewaySignIn(String), GatewaySignedIn(String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
+    Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
+    GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String),
     ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
     ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
@@ -51,7 +51,16 @@ pub(super) struct ProviderForm {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub config: Config, token: String, has_token: bool, name: String, dirty: bool,
+    pub config: Config,
+    /// The tab currently viewed/edited in Settings › Gateways. Browsing Remote,
+    /// Hermes Cloud, or SSH updates this without changing the live `config.mode`
+    /// until the user saves, connects, or switches back to Local.
+    selected_mode: Mode,
+    draft_url: String,
+    draft_ssh: Ssh,
+    draft_tls_ca: String,
+    route_attempt: Option<uuid::Uuid>,
+    token: String, has_token: bool, name: String, dirty: bool,
     testing: bool, revision: u64, result: Option<Result<String, String>>, aliases: Vec<String>,
     /// The live SSH tunnel; chats run through it while it is up.
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
@@ -137,17 +146,78 @@ impl State {
             let _ = std::fs::rename(&legacy, root.join("connection-token.unmigrated"));
         }
         let has_token = token_path(root, &config.url).is_file();
-        Self { config, has_token, aliases: ssh_aliases(), handoff_uri: std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?")).unwrap_or_default(), ..Default::default() }
-    }
-    fn save(&mut self, root: &Path) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&self.config).map_err(|e| e.to_string())?;
-        std::fs::write(path(root), bytes).map_err(|e| e.to_string())?;
-        if !self.token.trim().is_empty() {
-            save_token(root, &self.config.url, self.token.trim())?;
-            self.token.clear(); self.has_token = true;
+        let selected_mode = config.mode;
+        let draft_url = config.url.clone();
+        let draft_ssh = config.ssh.clone();
+        let draft_tls_ca = config.tls_ca.clone();
+        Self {
+            config,
+            selected_mode,
+            draft_url,
+            draft_ssh,
+            draft_tls_ca,
+            has_token,
+            aliases: ssh_aliases(),
+            handoff_uri: std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?")).unwrap_or_default(),
+            ..Default::default()
         }
+    }
+    fn select_mode(&mut self, root: &Path, mode: Mode) {
+        self.cancel_attempt();
+        self.selected_mode = mode;
+        self.result = None;
+        if mode == Mode::Local {
+            if self.config.mode != Mode::Local {
+                let config = Config { mode: Mode::Local, ..self.config.clone() };
+                self.result = Some(self.install_config(root, config).map(|_| "Using local gateway on this computer.".into()));
+            } else {
+                self.dirty = false;
+            }
+        } else {
+            self.dirty = self.dirty || mode != self.config.mode;
+        }
+    }
+    fn save_selected(&mut self, root: &Path) -> Result<String, String> {
+        if self.selected_mode == Mode::Remote && self.draft_url.trim().is_empty() {
+            return Err("Enter a remote URL before saving.".into());
+        }
+        if !self.token.trim().is_empty() {
+            save_token(root, &self.draft_url, self.token.trim())?;
+            self.token.clear();
+            self.has_token = true;
+        }
+        let config = Config {
+            mode: self.selected_mode,
+            url: self.draft_url.clone(),
+            ssh: self.draft_ssh.clone(),
+            tls_ca: self.draft_tls_ca.clone(),
+            ..self.config.clone()
+        };
+        self.install_config(root, config)?;
         self.dirty = false;
+        Ok("Saved for the next restart.".into())
+    }
+    fn install_config(&mut self, root: &Path, config: Config) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
+        credential_files::replace(&path(root), &bytes)?;
+        if (config.mode != Mode::Ssh || config.ssh != self.config.ssh)
+            && let Some(tunnel) = self.tunnel.take()
+        {
+            std::thread::spawn(move || tunnel.close());
+        }
+        self.config = config;
         Ok(())
+    }
+    fn start_attempt(&mut self) -> uuid::Uuid {
+        self.cancel_attempt();
+        let id = uuid::Uuid::new_v4();
+        self.route_attempt = Some(id);
+        id
+    }
+    fn cancel_attempt(&mut self) {
+        self.route_attempt = None;
+        self.signing_in = false;
+        self.connecting = false;
     }
 }
 
@@ -286,7 +356,9 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let mut tls_origin: Option<String> = None;
     match action {
         Action::Mode(mode) => {
-            state.config.mode = mode; state.result = None; state.provider = ProviderForm::default();
+            changed = false;
+            state.provider = ProviderForm::default();
+            state.select_mode(&root, mode);
             if mode == Mode::Cloud && app.portal_connected && state.cloud.is_none() && !state.cloud_loading { let org = state.cloud_org.clone(); return update(app, Action::CloudDiscover(org)); }
         }
         Action::CloudDiscover(org) => {
@@ -296,15 +368,20 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 move |result| Message::Connection(Action::CloudLoaded(revision, result)));
         }
         Action::CloudLoaded(revision, result) if revision == state.revision => {
+            changed = false;
             state.cloud_loading = false;
             if let Ok(hermes_engine::portal::CloudDiscovery::Agents { org: Some(org), .. }) = &result { state.cloud_org = Some(org.clone()); }
             state.cloud = Some(result);
         }
-        Action::CloudLoaded(..) => {}
+        Action::CloudLoaded(..) => changed = false,
         Action::CloudConnect(url) | Action::GatewaySignIn(url) => {
             // An agent's gateway is a remote gateway: point Remote at it and sign in
             // with its native OAuth flow (one browser approval, then it is silent).
-            state.config.mode = Mode::Remote; state.config.url = url.clone(); state.signing_in = true; state.pending_enrollment=None;
+            let attempt = state.start_attempt();
+            state.selected_mode = Mode::Remote;
+            state.draft_url = url.clone();
+            state.signing_in = true;
+            state.pending_enrollment = None;
             state.result = Some(Ok("Approve the sign-in in your browser…".into()));
             let (root, target) = (root.clone(), url.clone());
             return Task::perform(async move {
@@ -313,17 +390,17 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 if flows.is_some_and(|f| f.iter().any(|v| v == "mercury_oauth")) { gateway_oauth::mercury_sign_in(root, target, None, false).await }
                 else if flows.is_some_and(|f| f.iter().any(|v| v == "native_pkce")) { gateway_oauth::sign_in(root, target).await }
                 else { Err("NO_NATIVE".to_owned()) }
-            }, move |r| Message::Connection(Action::GatewaySignedIn(url.clone(), r)));
+            }, move |r| Message::Connection(Action::GatewaySignedIn(attempt, url.clone(), r)));
         }
-        Action::GatewaySignedIn(url, result) => {
-            state.signing_in = false; changed = false;
+        Action::GatewaySignedIn(attempt, url, result) => {
+            if state.route_attempt != Some(attempt) { return Task::none(); }
+            state.cancel_attempt();
+            changed = false;
             state.result = Some(match result {
                 Ok(()) => delete_token(&root, &url).and_then(|()| {
-                    if state.config.url.trim().trim_end_matches('/') == url.trim().trim_end_matches('/') {
-                        state.token.clear(); state.has_token = false;
-                        state.save(&root)?;
-                    }
-                    Ok(format!("Signed in to {url}."))
+                    state.token.clear();
+                    state.has_token = false;
+                    state.save_selected(&root).map(|_| format!("Signed in to {url}."))
                 }),
                 Err(e) if e.starts_with("TEAM_REQUEST:") => {
                     state.pending_enrollment=Some((url.clone(), e["TEAM_REQUEST:".len()..].to_owned()));
@@ -335,7 +412,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             });
         }
         Action::GatewaySignOut => {
-            let url = state.config.url.clone();
+            let url = state.draft_url.clone();
             return Task::perform({ let url = url.clone(); async move { gateway_oauth::sign_out(&root, &url).await } }, move |r| Message::Connection(Action::GatewaySignedOut(url.clone(), r)));
         }
         Action::GatewaySignedOut(_, result) => { changed = false; state.result = Some(result.map(|_| "Signed out of this gateway.".into())); }
@@ -356,29 +433,43 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.result = Some(gateway_oauth::reset_unreadable(&root)
                 .map(|_| "Saved gateway sign-ins were reset. Sign in again with your browser.".into()));
         }
-        Action::Url(v) => { if state.config.url != v { state.token.clear(); } state.config.url = v; state.has_token = token_path(&root, &state.config.url).is_file(); },
+        Action::Url(v) => { if state.draft_url != v { state.token.clear(); } state.draft_url = v; state.has_token = token_path(&root, &state.draft_url).is_file(); }
         Action::Token(v) => state.token = v,
-        Action::TlsCa(v) => state.config.tls_ca = v,
-        Action::Host(v) => state.config.ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
-        Action::User(v) => state.config.ssh.user = v,
-        Action::Port(v) => state.config.ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
-        Action::Key(v) => state.config.ssh.key = v,
-        Action::HermesPath(v) => state.config.ssh.hermes_path = v,
+        Action::TlsCa(v) => state.draft_tls_ca = v,
+        Action::Host(v) => state.draft_ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
+        Action::User(v) => state.draft_ssh.user = v,
+        Action::Port(v) => state.draft_ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
+        Action::Key(v) => state.draft_ssh.key = v,
+        Action::HermesPath(v) => state.draft_ssh.hermes_path = v,
         Action::SaveAs(v) => { state.name = v; changed = false; }
-        Action::Save => { changed = false; state.result = Some(state.save(&root).map(|_| "Saved for the next restart.".into())); }
+        Action::Save => {
+            changed = false;
+            state.cancel_attempt();
+            state.result = Some(state.save_selected(&root));
+        }
         Action::SaveNamed => {
             changed = false;
             let name = state.name.trim().to_owned();
             if name.is_empty() { state.result = Some(Err("Name this connection first.".into())); return Task::none(); }
-            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone(), tls_ca: state.config.tls_ca.clone() };
-            state.config.saved.retain(|s| s.name != name); state.config.saved.push(entry); state.name.clear();
-            state.result = Some(state.save(&root).map(|_| format!("Saved “{name}”.")));
+            let entry = Saved { name: name.clone(), mode: state.selected_mode, url: state.draft_url.clone(), ssh: state.draft_ssh.clone(), tls_ca: state.draft_tls_ca.clone() };
+            let mut config = state.config.clone();
+            config.saved.retain(|s| s.name != name);
+            config.saved.push(entry);
+            state.result = Some(state.install_config(&root, config).map(|_| {
+                state.name.clear();
+                format!("Saved “{name}”.")
+            }));
         }
         Action::UseSaved(i) => if let Some(saved) = state.config.saved.get(i).cloned() {
-            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh; state.config.tls_ca = saved.tls_ca;
+            state.cancel_attempt();
+            state.selected_mode = saved.mode;
+            state.draft_url = saved.url;
+            state.draft_ssh = saved.ssh;
+            state.draft_tls_ca = saved.tls_ca;
             state.provider = ProviderForm::default();
-            state.token.clear(); state.has_token = token_path(&root, &state.config.url).is_file();
-            state.result = Some(state.save(&root).map(|_| format!("Using “{}”.", saved.name)));
+            state.token.clear();
+            state.has_token = token_path(&root, &state.draft_url).is_file();
+            state.result = Some(state.save_selected(&root).map(|_| format!("Using “{}”.", saved.name)));
             changed = false;
         },
         Action::ConnectedSaved(name, _, result) => {
@@ -391,10 +482,17 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.result = Some(result.map(|_| format!("Connected to “{name}”.")));
         }
         Action::ConnectSaved(_) | Action::DisconnectSaved(_) => unreachable!(),
-        Action::RemoveSaved(i) => { if i < state.config.saved.len() { state.config.saved.remove(i); } changed = false; state.result = Some(state.save(&root).map(|_| "Removed.".into())); }
+        Action::RemoveSaved(i) => {
+            changed = false;
+            let mut config = state.config.clone();
+            if i < config.saved.len() {
+                config.saved.remove(i);
+                state.result = Some(state.install_config(&root, config).map(|_| "Removed.".into()));
+            }
+        }
         Action::TestRemote => {
             let token = if state.token.trim().is_empty() {
-                match saved_token(&root, &state.config.url) {
+                match saved_token(&root, &state.draft_url) {
                     Ok(token) => token,
                     Err(error) => { state.result = Some(Err(error)); return Task::none(); }
                 }
@@ -402,37 +500,52 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 state.token.clone()
             };
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
-            let url = state.config.url.clone();
-            let tls_ca = state.config.tls_ca.clone();
+            let url = state.draft_url.clone();
+            let tls_ca = state.draft_tls_ca.clone();
             return Task::perform(test_remote(url, token, tls_ca), move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::TestSsh => {
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
-            let ssh = state.config.ssh.clone();
+            let ssh = state.draft_ssh.clone();
             return Task::perform(async move { tokio::task::spawn_blocking(move || test_ssh(ssh)).await.map_err(|e| e.to_string()).and_then(|r| r) },
                 move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::ConnectSsh => {
-            if state.dirty && let Err(e) = state.save(&root) { state.result = Some(Err(e)); return Task::none(); }
-            state.revision += 1; let rev = state.revision; state.connecting = true; state.result = Some(Ok("Starting Hermes on the remote machine…".into()));
-            let ssh = state.config.ssh.clone(); let root = root.clone();
+            let attempt = state.start_attempt();
+            state.selected_mode = Mode::Ssh;
+            state.connecting = true;
+            state.result = Some(Ok("Starting Hermes on the remote machine…".into()));
+            let ssh = state.draft_ssh.clone();
             return Task::perform(async move { tokio::task::spawn_blocking(move || super::ssh_tunnel::connect(&root, ssh)).await.map_err(|e| e.to_string()).and_then(|r| r) },
-                move |r| Message::Connection(Action::SshConnected(rev, r)));
+                move |r| Message::Connection(Action::SshConnected(attempt, r)));
         }
-        Action::SshConnected(rev, result) => {
+        Action::SshConnected(attempt, result) => {
             changed = false;
-            if rev == state.revision {
-                state.connecting = false;
-                match result {
-                    Ok(tunnel) => { state.result = Some(Ok(format!("Connected to {}. New messages run there.", tunnel.host))); state.tunnel = Some(tunnel); }
-                    Err(e) => state.result = Some(Err(e)),
-                }
-            } else if let Ok(tunnel) = result { tunnel.close(); }
+            if state.route_attempt == Some(attempt) {
+                state.cancel_attempt();
+                state.result = Some(match result {
+                    Ok(tunnel) => match state.save_selected(&root) {
+                        Ok(_) => {
+                            let message = format!("Connected to {}. New messages run there.", tunnel.host);
+                            if let Some(previous) = state.tunnel.replace(tunnel) {
+                                std::thread::spawn(move || previous.close());
+                            }
+                            Ok(message)
+                        }
+                        Err(error) => {
+                            std::thread::spawn(move || tunnel.close());
+                            Err(error)
+                        }
+                    },
+                    Err(error) => Err(error),
+                });
+            } else if let Ok(tunnel) = result {
+                std::thread::spawn(move || tunnel.close());
+            }
         }
         Action::DisconnectSsh => {
             changed = false;
-            if let Some(tunnel) = state.tunnel.take() { std::thread::spawn(move || tunnel.close()); }
-            state.result = Some(Ok("Disconnected. Chats run on this computer again.".into()));
+            state.select_mode(&root, Mode::Local);
         }
         Action::Tested(rev, result) => { changed = false; if rev == state.revision { state.testing = false; state.result = Some(result); } }
         Action::ProviderLoad => {
@@ -511,7 +624,10 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             if let Err(e) = std::process::Command::new(opener).arg(&root).spawn() { state.result = Some(Err(format!("Could not open the folder: {e}"))); }
         }
     }
-    if changed { state.dirty = true; }
+    if changed {
+        state.cancel_attempt();
+        state.dirty = true;
+    }
     if let Some(origin) = tls_origin {
         if let Some(prompt) = crate::tls_prompt::load(&root, &origin) {
             app.tls_prompt = Some(prompt);
@@ -571,7 +687,7 @@ fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
 }
 
 pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
-    let p = ui::palette(app.dark); let dark = app.dark; let state = &app.connections; let mode = state.config.mode;
+    let p = ui::palette(app.dark); let dark = app.dark; let state = &app.connections; let mode = state.selected_mode;
     let input = |placeholder: &'static str, value: &str, on: fn(String) -> Action| text_input(placeholder, value).size(13).padding([7, 10]).width(280)
         .style(settings::field_style(dark)).on_input(move |v| Message::Connection(on(v)));
     let modes = container(row![
@@ -596,14 +712,14 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             let token_hint = if state.has_token { "saved · paste to replace" } else { "Paste session token" };
             body = body.push(Space::new().height(8)).push(settings::card(vec![
                 settings::card_row("Remote URL", "Base URL for the remote dashboard backend. Path prefixes are supported, for example /hermes.",
-                    input("https://hermes.example.com", &state.config.url, Action::Url).into(), dark),
+                    input("https://hermes.example.com", &state.draft_url, Action::Url).into(), dark),
                 settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
                 settings::card_row("CA certificate", "Optional PEM file for a gateway signed by a private certificate authority.",
-                    input("Path to CA certificate", &state.config.tls_ca, Action::TlsCa).into(), dark),
+                    input("Path to CA certificate", &state.draft_tls_ca, Action::TlsCa).into(), dark),
             ], dark));
-            let url = state.config.url.trim().to_owned();
+            let url = state.draft_url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();
             let signed = status == Status::SignedIn;
             let mut oauth = row![text(if signed { "Signed in with the gateway's browser sign-in." } else { "Hosted gateways sign in with your browser; self-hosted ones may use a session token." }).size(12).color(p.muted).width(Fill)].spacing(8).align_y(Alignment::Center);
@@ -655,18 +771,18 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         }
         Mode::Ssh => {
             let mut hosts: Vec<String> = state.aliases.clone(); hosts.push("Custom (enter manually)…".into());
-            let selected = state.aliases.iter().find(|a| **a == state.config.ssh.host).cloned();
-            let host_control: Element<'_, Message> = if state.aliases.is_empty() || (selected.is_none() && !state.config.ssh.host.is_empty()) {
-                input("user@host or alias", &state.config.ssh.host, Action::Host).into()
+            let selected = state.aliases.iter().find(|a| **a == state.draft_ssh.host).cloned();
+            let host_control: Element<'_, Message> = if state.aliases.is_empty() || (selected.is_none() && !state.draft_ssh.host.is_empty()) {
+                input("user@host or alias", &state.draft_ssh.host, Action::Host).into()
             } else {
                 pick_list(hosts, selected, |h| Message::Connection(Action::Host(h))).placeholder("Select a host…").text_size(13).padding([7, 10]).width(280).into()
             };
             body = body.push(Space::new().height(8)).push(settings::card(vec![
                 settings::card_row("Host", "A Host alias from ~/.ssh/config, or Custom to type one.", host_control, dark),
-                settings::card_row("User", "Blank = ~/.ssh/config or your current user.", input("from ~/.ssh/config", &state.config.ssh.user, Action::User).into(), dark),
-                settings::card_row("Port", "Blank = 22 or the ~/.ssh/config port.", input("22", &state.config.ssh.port, Action::Port).into(), dark),
-                settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.config.ssh.key, Action::Key).into(), dark),
-                settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.config.ssh.hermes_path, Action::HermesPath).into(), dark),
+                settings::card_row("User", "Blank = ~/.ssh/config or your current user.", input("from ~/.ssh/config", &state.draft_ssh.user, Action::User).into(), dark),
+                settings::card_row("Port", "Blank = 22 or the ~/.ssh/config port.", input("22", &state.draft_ssh.port, Action::Port).into(), dark),
+                settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.draft_ssh.key, Action::Key).into(), dark),
+                settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.draft_ssh.hermes_path, Action::HermesPath).into(), dark),
             ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
             body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
@@ -686,7 +802,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 button(text("Disconnect").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Connection(Action::DisconnectSsh))
             } else {
                 button(text(if state.connecting { "Connecting…" } else { "Connect" }).size(13)).padding([7, 14])
-                    .on_press_maybe((!state.connecting && !state.config.ssh.host.trim().is_empty()).then_some(Message::Connection(Action::ConnectSsh)))
+                    .on_press_maybe((!state.connecting && !state.draft_ssh.host.trim().is_empty()).then_some(Message::Connection(Action::ConnectSsh)))
             });
         }
         actions = actions.push(Space::new().width(Fill)).push(button(text("Save for next restart").size(13)).padding([7, 14])
@@ -747,8 +863,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::load(dir.path());
         assert_eq!(state.config.mode, Mode::Local);
-        state.config.mode = Mode::Ssh; state.config.ssh.host = "box".into(); state.token = "secret".into();
-        state.config.url = "https://test.example".into(); state.save(dir.path()).unwrap();
+        state.selected_mode = Mode::Ssh;
+        state.draft_ssh.host = "box".into();
+        state.draft_url = "https://test.example".into();
+        state.token = "secret".into();
+        state.save_selected(dir.path()).unwrap();
         let reopened = State::load(dir.path());
         assert_eq!(reopened.config.mode, Mode::Ssh);
         assert_eq!(reopened.config.ssh.host, "box");
@@ -785,6 +904,60 @@ mod tests {
     fn ssh_rejects_option_injection() {
         assert!(test_ssh(Ssh { host: "-oProxyCommand=x".into(), ..Default::default() }).is_err());
         assert!(test_ssh(Ssh::default()).is_err());
+    }
+
+    #[test]
+    fn browsing_modes_preserves_live_route_and_local_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::load(dir.path());
+        assert_eq!(state.config.mode, Mode::Local);
+        assert_eq!(state.selected_mode, Mode::Local);
+
+        // Browsing Remote, Cloud, and SSH updates only the viewed tab, not the live route.
+        for tab in [Mode::Remote, Mode::Cloud, Mode::Ssh] {
+            state.select_mode(dir.path(), tab);
+            assert_eq!(state.selected_mode, tab);
+            assert_eq!(state.config.mode, Mode::Local);
+            assert!(matches!(super::super::remote::Route::selected(dir.path(), &state), Ok(super::super::remote::Route::Local)));
+        }
+
+        // Saving Remote with an empty URL fails without mutating the live Local route.
+        state.select_mode(dir.path(), Mode::Remote);
+        assert!(state.save_selected(dir.path()).is_err());
+        assert_eq!(state.config.mode, Mode::Local);
+
+        // Saving Remote with a URL commits and persists it.
+        state.draft_url = "https://hermes.example.com".into();
+        state.token = "test-token".into();
+        assert!(state.save_selected(dir.path()).is_ok());
+        assert_eq!(state.config.mode, Mode::Remote);
+        assert_eq!(State::load(dir.path()).config.mode, Mode::Remote);
+
+        state.draft_url = "https://another.example.com".into();
+        assert!(matches!(
+            super::super::remote::Route::selected(dir.path(), &state),
+            Ok(super::super::remote::Route::Remote { origin, .. }) if origin == "https://hermes.example.com"
+        ));
+        let attempt = state.start_attempt();
+
+        // Switching back to Local immediately persists Local across restarts.
+        state.select_mode(dir.path(), Mode::Local);
+        assert_eq!(state.config.mode, Mode::Local);
+        assert_eq!(state.selected_mode, Mode::Local);
+        assert_ne!(state.route_attempt, Some(attempt));
+        assert_eq!(State::load(dir.path()).config.mode, Mode::Local);
+    }
+
+    #[test]
+    fn a_failed_save_preserves_the_active_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(path(dir.path())).unwrap();
+        let mut state = State::load(dir.path());
+        state.select_mode(dir.path(), Mode::Remote);
+        state.draft_url = "https://hermes.example.com".into();
+        assert!(state.save_selected(dir.path()).is_err());
+        assert_eq!(state.config.mode, Mode::Local);
+        assert!(state.config.url.is_empty());
     }
 }
 

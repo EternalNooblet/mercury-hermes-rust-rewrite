@@ -579,6 +579,27 @@ fn texts(app: &Hermes) -> Vec<String> {
 }
 
 #[test]
+fn portal_tabs_show_the_context_menu_for_the_current_target() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.tabs.entries = ["First", "Second", "Third"].into_iter().map(|name| {
+            tabs::Tab { id: name.into(), title: name.into(), draft: false }
+        }).collect();
+        let _ = app.update(Message::Tab(tabs::Action::Menu("Second".into())));
+        let _ = app.update(Message::Tab(tabs::Action::PortalMenuMeasured("First".into(), Some(0.0))));
+        assert!(app.tabs.portal_menu_offset.is_none());
+        let _ = app.update(Message::Tab(tabs::Action::PortalMenuMeasured("Second".into(), Some(96.0))));
+        let visible = texts(&app);
+        assert!(visible.iter().any(|label| label == "Close others"));
+        assert!(visible.iter().any(|label| label == "Close to the right"));
+        let _ = app.update(Message::Tab(tabs::Action::Dismiss));
+        assert!(!texts(&app).iter().any(|label| label == "Close others"));
+    });
+}
+
+#[test]
 fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_section_in_place() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
@@ -964,6 +985,25 @@ fn keys_reach_the_screen_as_x_keysyms() {
     assert_eq!(bot_screen::keysym(&Key::Character("a".into())), Some(0x61));
     assert_eq!(bot_screen::keysym(&Key::Character("é".into())), Some(0xe9));
     assert_eq!(bot_screen::keysym(&Key::Character("€".into())), Some(0x0100_20ac));
+}
+
+/// A delayed action from the previous chat leaves the current message menu alone.
+#[tokio::test]
+#[ignore = "needs an empty scratch profile"]
+async fn message_context_menu_toggles_and_ignores_stale_actions() {
+    let _root = test_root();
+    let mut window = Window::new();
+    window.until(|app| app.library.is_some()).await;
+    let epoch = window.app.run_id;
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, usize::MAX)));
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
+    assert_eq!(window.app.message_menu, None);
+    window.dispatch(Message::MessageMenu(epoch, 0, 0));
+    window.dispatch(Message::Resend(epoch.wrapping_sub(1), 0));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, 0)));
+    window.dispatch(Message::Resend(epoch, 0));
+    assert_eq!(window.app.message_menu, None);
 }
 
 /// The composer context menu toggles, Select all selects the buffer, and Cut

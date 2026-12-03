@@ -440,7 +440,7 @@ impl Hermes {
             if self.tabs.entries.len() > 1 && (active || self.tabs.hover.as_ref() == Some(&tab.id)) {
                 pill = pill.push(button(icon("close", 11, muted)).padding(1).style(quiet_button).on_press(Message::Tab(tabs::Action::Close(tab.id.clone()))));
             }
-            let pill = container(pill).padding([5, 10]).style(move |_| container::Style {
+            let pill = container(pill).id(tabs::portal_tab_id(&tab.id)).padding([5, 10]).style(move |_| container::Style {
                 background: active.then(|| roles::ink(dark, 0.05).into()),
                 border: Border { color: if active { roles::ink(dark, 0.10) } else { Color::TRANSPARENT }, width: 1.0, radius: 6.0.into() }, ..Default::default() });
             strip = strip.push(mouse_area(pill).on_press(Message::Tab(tabs::Action::Press(tab.id.clone())))
@@ -460,10 +460,22 @@ impl Hermes {
             control("settings", "Chat settings", Message::SettingsView(settings::View::Chat)),
             view,
         ].spacing(10).align_y(Alignment::Center);
-        let bar = row![scrollable(strip).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1).scroller_width(1))).width(Length::Fill), right]
-            .spacing(12).align_y(Alignment::Center);
-        let bar = mouse_area(container(bar).padding([0, 14]).height(44).width(Fill).center_y(44)).on_press(Message::DragWindow);
-        column![bar, container(Space::new().height(1).width(Fill)).style(move |_| panel(roles::ink(dark, 0.06), 0.0, None))].into()
+        let tabs = scrollable(strip)
+            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1).scroller_width(1)))
+            .on_scroll(|viewport| Message::Tab(tabs::Action::PortalScroll(viewport.absolute_offset().x)))
+            .width(Length::Fill);
+        let bar = row![tabs, right].spacing(12).align_y(Alignment::Center);
+        let bar = mouse_area(container(bar).id(tabs::PORTAL_HEADER_ID)
+            .padding([0.0, tabs::PORTAL_HEADER_PADDING_X]).height(44).width(Fill).center_y(44))
+            .on_press(Message::DragWindow);
+        let mut header = column![bar, container(Space::new().height(1).width(Fill))
+            .style(move |_| panel(roles::ink(dark, 0.06), 0.0, None))];
+        if let (Some(id), Some(offset)) = (&self.tabs.menu, self.tabs.portal_menu_offset)
+            && let Some(index) = self.tabs.entries.iter().position(|tab| &tab.id == id)
+        {
+            header = header.push(ui::session_tab_menu(&self.tabs, id.clone(), index, offset, true, p));
+        }
+        header.into()
     }
 
     /// The redesigned composer (portal-composer.css, composer/controls.tsx ComposerModelRow): the
