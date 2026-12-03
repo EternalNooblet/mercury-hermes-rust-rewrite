@@ -46,8 +46,9 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods that change the profile or the computer's files.
 const PRIVATE: &[&str] = &[
+    "session.search.rebuild",
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.delete", "session.search.rebuild", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
 ];
 
 /// Languages with a translation in the desktop app.
