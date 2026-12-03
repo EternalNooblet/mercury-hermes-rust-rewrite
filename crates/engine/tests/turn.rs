@@ -291,7 +291,10 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
             .expect("memory remains available")["function"]["description"]
             .as_str().expect("memory has a description");
 
-        assert!(!description.contains("skill_manage"));
+        // Managed skills (#125) offer skill_manage on attended native turns; the memory guidance
+        // names it exactly when it is offered.
+        let manages_skills = tools.iter().any(|tool| tool["function"]["name"] == "skill_manage");
+        assert_eq!(description.matches("skill_manage").count(), usize::from(manages_skills));
         assert!(!description.contains("session_search"));
         let expected_hint_count = if skills_enabled { 1 } else { 0 };
         for hint in ["skills_list", "skill_view"] {
