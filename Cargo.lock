@@ -3470,7 +3470,7 @@ dependencies = [
  "libc",
  "ogg",
  "opus2",
- "reliquary-governance 0.2.3 (git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127)",
+ "reliquary-governance",
  "reqwest",
  "ring",
  "rusqlite",
@@ -3564,7 +3564,7 @@ name = "hermes-teams-plugin"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "reliquary-governance 0.2.3 (git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127)",
+ "reliquary-governance",
  "tempfile",
 ]
 
@@ -7262,19 +7262,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "reliquary-governance"
-version = "0.2.3"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
-dependencies = [
- "blake3",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
 name = "reliquary-graph"
 version = "0.1.0"
 source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
@@ -7327,7 +7314,7 @@ dependencies = [
  "reliquary-entity-resolution",
  "reliquary-freshness",
  "reliquary-freshness-store",
- "reliquary-governance 0.2.3 (git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb)",
+ "reliquary-governance",
  "reliquary-graph",
  "reliquary-insomnia",
  "reliquary-insomnia-store",
