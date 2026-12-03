@@ -1,14 +1,14 @@
 //! Gateway-owned scheduler. Durable claim, authority admission and publication
 //! are separately reconciled by the run identity after an owner restart.
 use super::*;
-use hermes_engine::cron::{self, Claim, Outcome, RunStatus, Store};
+use hermes_engine::cron::{self, Claim, DeliveryStatus, Outcome, RunStatus, Store};
 use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 
 pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
-        let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(String, bool)>();
         let mut active = HashSet::new();
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
         loop {
@@ -21,7 +21,12 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
                 _ = shared.shutdown.cancelled() => break,
                 // A finished run frees its job and a slot, so an occurrence that came due while it
                 // ran is claimed now: its time is past, so no wake below would fire for it.
-                Some(id) = done_rx.recv() => { active.remove(&id); claim_due(&shared, &store) },
+                Some((id, succeeded)) = done_rx.recv() => {
+                    active.remove(&id);
+                    // A later scheduler wake can retry a failed worker.
+                    if !succeeded { continue; }
+                    claim_due(&shared, &store)
+                },
                 _ = shared.scheduler_notify.notified() => Vec::new(),
                 _ = async { tokio::select! { _ = interval.tick() => {}, _ = due => {} } } => claim_due(&shared, &store),
             };
@@ -33,8 +38,9 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
                 workers.retain(|worker| !worker.is_finished());
                 workers.push(tokio::spawn(async move {
                     let id = claim.run.id.clone();
-                    if let Err(error) = run(shared, store, claim).await { eprintln!("scheduler {id}: {error:#}"); }
-                    let _ = done.send(id);
+                    let result = run(shared, store, claim).await;
+                    if let Err(error) = &result { eprintln!("scheduler {id}: {error:#}"); }
+                    let _ = done.send((id, result.is_ok()));
                 }));
             }
         }
@@ -219,6 +225,22 @@ fn chat_removed(shared: &Shared, id: &str) -> Result<bool> {
 }
 
 async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
+    if let Some(delivery) = claim.run.delivery.as_ref().filter(|delivery| delivery.status == DeliveryStatus::Pending) {
+        if shared.shutdown.is_cancelled() { return Ok(()); }
+        let notification = shared.messaging.notify_route(
+            &delivery.route,
+            &("cron", &claim.run.id),
+            claim.run.output.clone(),
+        )?;
+        let (status, intent_id) = match notification {
+            messaging::RouteNotification::Queued { intent_id } => (DeliveryStatus::Queued, Some(intent_id)),
+            messaging::RouteNotification::Held { intent_id } => (DeliveryStatus::Held, Some(intent_id)),
+            messaging::RouteNotification::MissingRoute => (DeliveryStatus::MissingRoute, None),
+            messaging::RouteNotification::NoOutput => anyhow::bail!("Scheduled publication has no saved output"),
+        };
+        return store.record_gateway_delivery(&claim.run.id, status, intent_id);
+    }
+
     let submission = format!("cron:{}", claim.run.id);
     // A run whose chat was deleted can neither be watched nor safely submitted again: it ends,
     // as stopped if the user asked for that, so it no longer holds a scheduler slot.
@@ -244,21 +266,20 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
             shared.session(claim.run.gateway_session.as_deref().expect("saved session")).await
                 .map_err(|error| anyhow::anyhow!(error.message))?
         } else {
-            if store.cancellation_requested(&claim.run.id)? {
-                store.finish(&claim, Outcome::Cancelled { reason: "Stopped by the user".into() }, chrono::Utc::now())?;
-                return Ok(());
-            }
             let outside_agent = cron::has_preflight(&claim.job);
             if outside_agent && claim.run.status != RunStatus::Claimed {
                 if let Some(route) = claim.job.deliver.strip_prefix("channel:")
                     && let Some(output) = shared.messaging.notification_text(route, &("cron", &claim.run.id))?
                 {
-                    store.finish(&claim, Outcome::Completed { output }, chrono::Utc::now())?;
-                    return Ok(());
+                    return store.finish_gateway_output(&claim, output, chrono::Utc::now());
                 }
                 // A started script can have effects without an agent receipt.
                 // Preserve its run identity and never execute it again after recovery.
                 fail_unadmitted(&store, &claim, "Hermes restarted while this job's script was running")?;
+                return Ok(());
+            }
+            if store.cancellation_requested(&claim.run.id)? {
+                store.finish(&claim, Outcome::Cancelled { reason: "Stopped by the user".into() }, chrono::Utc::now())?;
                 return Ok(());
             }
             let mut prompt = claim.job.prompt.clone();
@@ -275,11 +296,7 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                         return Ok(());
                     }
                     Ok(cron::Preflight::Done(output)) => {
-                        if let Some(route) = claim.job.deliver.strip_prefix("channel:") {
-                            shared.messaging.notify_route(route, &("cron", &claim.run.id), output.clone())?;
-                        }
-                        store.finish(&claim, Outcome::Completed { output }, chrono::Utc::now())?;
-                        return Ok(());
+                        return store.finish_gateway_output(&claim, output, chrono::Utc::now());
                     }
                     Err(error) => {
                         if shared.shutdown.is_cancelled() { return Ok(()); }
@@ -335,13 +352,10 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
         None if finished.receipt.outcome.as_deref() == Some("cancelled") => Outcome::Cancelled { reason: "Stopped by the user".into() },
         None => Outcome::Failed { error: "Run ended without a conversation turn".into() },
     };
-    if let Outcome::Completed { output } = &outcome
-        && let Some(route) = claim.job.deliver.strip_prefix("channel:")
-    {
-        shared.messaging.notify_route(route, &("cron", &claim.run.id), output.clone())?;
+    match outcome {
+        Outcome::Completed { output } => store.finish_gateway_output(&claim, output, chrono::Utc::now()),
+        outcome => store.finish(&claim, outcome, chrono::Utc::now()),
     }
-    store.finish(&claim, outcome, chrono::Utc::now())?;
-    Ok(())
 }
 
 #[cfg(test)]

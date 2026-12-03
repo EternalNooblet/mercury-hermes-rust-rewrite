@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "includes": [
+    "../../.standards/policies/documentation-core.json",
+    "../../.standards/policies/architecture-core.json",
+    "semantic.json"
+  ]
+}

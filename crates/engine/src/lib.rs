@@ -94,6 +94,8 @@ pub struct TurnControls {
     /// The caller cannot present a durable operator review. Managed skill
     /// proposals are deliberately unavailable on these executions.
     pub unattended: bool,
+    /// Receives the mode selected for the turn before the first tool can run.
+    pub on_approval_mode: Option<Box<dyn FnOnce(&str) + Send + Sync>>,
     pub channel_policy: ChannelTurnPolicy,
     pub model_route_pinned: bool,
 }
@@ -317,7 +319,7 @@ impl Session {
         self.execute(config, options, prompt, attachments, events, cancel, false, controls).await
     }
 
-    async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, controls: TurnControls) -> Result<()> {
+    async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         let python_memory = self.python_memory.take();
         options.validate()?;
         Attachment::validate_set(&attachments)?;
@@ -340,6 +342,9 @@ impl Session {
         }
         self.tools.configure(&latest);
         self.settings=latest;
+        if let Some(on_approval_mode) = controls.on_approval_mode.take() {
+            on_approval_mode(&self.settings.approval_mode);
+        }
         if let Some(memory) = &mut self.memory { memory.reset_turn(); }
         let model = config.model.clone();
         let index = self.history.turns.len();
@@ -488,6 +493,7 @@ impl Session {
             && !self.scheduled
             && !controls.unattended
             && self.settings.skill_tools;
+        let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
         let mut specs = Vec::new();
         if allow_tools {
             specs = tools::tool_specs();
@@ -497,7 +503,7 @@ impl Session {
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
             if self.delegates() { specs.push(subagents::spec()); }
-            if let Some(spec) = self.memory.as_ref().and_then(|memory| memory.tool_spec()) { specs.push(spec); }
+            if let Some(spec) = &memory_spec { specs.push(spec.clone()); }
             for server in &mcp {
                 specs.extend(server.specs().into_iter().filter(|spec| {
                     spec["function"]["name"] != "skill_manage"
@@ -660,6 +666,7 @@ impl Session {
                     }
                     native_memory::attach_context(query, &mut request, &mut attempt_tools, &provider, &self.settings).await
                 } else { None };
+                memory::add_tool_guidance(&mut attempt_tools, memory_spec.as_ref());
                 let request_size = context::estimate(&request, &attempt_tools);
                 let mut streamed = false;
                 let reply = provider.stream_with_evidence(request, &attempt_tools, |delta| {

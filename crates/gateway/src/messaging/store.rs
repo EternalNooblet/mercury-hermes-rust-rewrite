@@ -115,6 +115,13 @@ pub(super) struct PendingDelivery {
     pub planned: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RouteNotificationState {
+    Missing,
+    Queued,
+    Held,
+}
+
 #[derive(Serialize)]
 pub(super) struct DeliveryStatus {
     pub id: String,
@@ -510,6 +517,45 @@ impl Store {
             DeliveryBody::Reply(message) => Some(message.text),
             _ => None,
         }))
+    }
+
+    /// Stage a producer notification with the route lookup in one transaction.
+    /// Existing intents are authoritative: recovery may only have bounded output,
+    /// and must not rewrite a previously handed-off reply.
+    pub(super) fn enqueue_route_notification(
+        &self,
+        route_id: &str,
+        intent_id: &str,
+        text: String,
+    ) -> Result<RouteNotificationState> {
+        self.write(|tx| {
+            let existing: Option<(String, DeliveryIntent, String)> = tx.query_row(
+                "SELECT route,intent,stage FROM messaging_deliveries WHERE id = ?1",
+                [intent_id],
+                |row| Ok((row.get(0)?, decode(row, 1)?, row.get(2)?)),
+            ).optional()?;
+            if let Some((saved_route, intent, stage)) = existing {
+                ensure!(saved_route == route_id && intent.id == intent_id,
+                    "Messaging notification identity reused for another route");
+                ensure!(matches!(intent.body, DeliveryBody::Reply(_)),
+                    "Messaging notification identity reused for a non-reply");
+                let held = matches!(stage.as_str(), "pending" | "planned")
+                    && read_route(tx, route_id)?.is_some_and(|route| route.blocked);
+                return Ok(if held { RouteNotificationState::Held } else { RouteNotificationState::Queued });
+            }
+            let Some(route) = read_route(tx, route_id)? else {
+                return Ok(RouteNotificationState::Missing);
+            };
+            let intent = DeliveryIntent {
+                id: intent_id.to_owned(),
+                room: route.room.clone(),
+                reply_anchor: None,
+                edit_target: None,
+                body: DeliveryBody::Reply(Message::text(text)),
+            };
+            enqueue(tx, &route, None, &intent)?;
+            Ok(if route.blocked { RouteNotificationState::Held } else { RouteNotificationState::Queued })
+        })
     }
 
     pub fn enqueue(&self, route: &Route, intent: &DeliveryIntent) -> Result<()> {
@@ -1204,5 +1250,77 @@ mod closed_prompt_tests {
             .query_row("SELECT resolved IS NOT NULL FROM messaging_actions WHERE id = ?1", [id], |row| row.get::<_, bool>(0)).unwrap();
         assert!(decided("action-1"), "a click on the expired prompt is refused as already decided");
         assert!(!decided("action-2"), "another request's prompt still answers");
+    }
+}
+
+#[cfg(test)]
+mod route_notification_tests {
+    use super::*;
+
+    fn route(store: &Store, blocked: bool) -> Route {
+        let route = Route::new("connection", Room {
+            kind: RoomKind::Direct, chat: "scheduled-output".into(), thread: None,
+        }, None).unwrap();
+        store.write(|tx| {
+            super::super::routes::insert_route(tx, &route)?;
+            if blocked {
+                tx.execute("UPDATE messaging_routes SET blocked=1 WHERE id=?1", [&route.id])?;
+            }
+            Ok(())
+        }).unwrap();
+        route
+    }
+
+    #[test]
+    fn missing_notification_route_creates_no_outbox_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.enqueue_route_notification("missing", "notification-run", "output".into()).unwrap(),
+            RouteNotificationState::Missing,
+        );
+        let deliveries: i64 = crate::lock(&store.0)
+            .query_row("SELECT COUNT(*) FROM messaging_deliveries", [], |row| row.get(0)).unwrap();
+        assert_eq!(deliveries, 0);
+    }
+
+    #[test]
+    fn held_notification_keeps_the_first_saved_reply_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let route = route(&store, true);
+        assert_eq!(
+            store.enqueue_route_notification(&route.id, "notification-run", "original output".into()).unwrap(),
+            RouteNotificationState::Held,
+        );
+        assert_eq!(
+            store.enqueue_route_notification(&route.id, "notification-run", "bounded output".into()).unwrap(),
+            RouteNotificationState::Held,
+        );
+        crate::lock(&store.0).execute(
+            "UPDATE messaging_deliveries SET stage='sent' WHERE id='notification-run'", [],
+        ).unwrap();
+        assert_eq!(
+            store.enqueue_route_notification(&route.id, "notification-run", "bounded output".into()).unwrap(),
+            RouteNotificationState::Queued,
+        );
+        let intent: DeliveryIntent = crate::lock(&store.0).query_row(
+            "SELECT intent FROM messaging_deliveries WHERE id='notification-run'", [],
+            |row| decode(row, 0),
+        ).unwrap();
+        assert_eq!(intent.body, DeliveryBody::Reply(Message::text("original output")));
+    }
+
+    #[test]
+    fn notification_identity_cannot_be_redirected_to_another_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let first = route(&store, false);
+        let second = Route::new("connection", Room {
+            kind: RoomKind::Direct, chat: "other-scheduled-output".into(), thread: None,
+        }, None).unwrap();
+        store.write(|tx| super::super::routes::insert_route(tx, &second)).unwrap();
+        store.enqueue_route_notification(&first.id, "notification-run", "original output".into()).unwrap();
+        assert!(store.enqueue_route_notification(&second.id, "notification-run", "redirected output".into()).is_err());
     }
 }

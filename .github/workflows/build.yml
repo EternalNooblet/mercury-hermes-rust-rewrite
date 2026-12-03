@@ -87,6 +87,14 @@ jobs:
           Split-Path $python >> $env:GITHUB_PATH
       - run: cargo test --locked --workspace
         shell: bash
+      - name: Record the Windows desktop dependency footprint
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tree = cargo tree --locked -p hermes-desktop --target x86_64-pc-windows-msvc --edges normal,build --prefix none --format '{p}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packages = $tree | ForEach-Object { $_ -replace ' \(\*\)$','' } | Sort-Object -Unique
+          "Windows desktop with default features resolves $($packages.Count) distinct package versions (normal and build)." >> $env:GITHUB_STEP_SUMMARY
       - if: inputs.stock_composer
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
