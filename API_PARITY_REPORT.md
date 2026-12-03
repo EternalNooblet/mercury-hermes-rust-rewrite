@@ -2,6 +2,24 @@
 
 The method inventory compares Mercury's scoped roster and Teams with the pinned stock Hermes Agent v0.23.5 contract. The historical storage and profile comparison below uses Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and upstream `caafe5389ae585ef77387a962aee05b1bcf17029`. [Full method inventory](FEATURE_PARITY.md#gateway-contract-inventory) · [Pinned stock OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json)
 
+## Current headless contract
+
+The runtime behavior here describes Mercury `bbc9687ba529723997040aa1f94ac266d5e67b30`.
+
+`rpc.discover` lists registered names. `runtime.describe` reports the profile, owner epoch and runtime capabilities. Calls enforce the method's transport, attachment and private owner requirements. Profile-level methods require the native protocol, and selected profile operations require the private local client. Native session controls and receipt lookup require attachment to the session on that socket. Reconnect replay can be requested before resume. Legacy submission returns `status: "streaming"` and accepts idle sessions. An unknown method on an unscoped connection returns `-32601`. [Gateway dispatch and attachment](crates/gateway/src/lib.rs) · [Profile method roles](crates/gateway/src/methods.rs) · [Owner fixture](crates/gateway/tests/owner.rs)
+
+A native caller can submit with `queued: true` and a stable `submission_id` or `input_id`. The limit is 51 nonterminal receipts per session, including active work and each member of a group round. A submission without `queued: true` receives `session_busy` while work is pending. The owner persists the admission and any initial claim before spawning its worker. `prompt.receipt` retrieves the saved admission and can include its result. [Admission and recovery](crates/gateway/src/authority.rs) · [Receipt lookup](crates/gateway/src/lib.rs) · [Reconnect and retry fixture](crates/gateway/tests/websocket.rs)
+
+A retry with the same identity, originally submitted text, attachments and unattended setting returns the existing receipt, even after queued edits and restart. A queued or parked single-session prompt can be edited in place without changing its admission ID or sequence. The worker uses the latest edit. Resubmitting the edited text with the original identity returns `admission_conflict` if it differs from the original submission. [Admission matching](crates/gateway/src/authority.rs) · [Queued edit and restart fixture](crates/gateway/tests/websocket.rs)
+
+The owner marks a previously started receipt `unknown` when it loads the session after restart. The first nonterminal receipt controls queue progress, so an unknown or parked head holds later work. An attached native caller can resolve an unknown receipt with its execution generation. Resolution records an interrupted outcome with `unknown_execution` and permits the queue to advance. Startup recovers eligible queued heads through the owning producer's path. The general startup pass skips channel and Telegram sessions. Legacy in-flight queue entries import as unknown and waiting entries as parked, which need explicit native resume. A crash can leave the effect of a started turn uncertain. [Authority loading and queue recovery](crates/gateway/src/authority.rs) · [Recovery fixtures](crates/gateway/tests/websocket.rs)
+
+The transcript and gateway authority are committed in Mercury's SQLite store. Live event replay uses an in-memory buffer limited to 512 events and 512 KiB per loaded session. An oversized event can create a gap. An epoch mismatch, a cursor outside the retained range or a cursor ahead of the live sequence requires a snapshot. Reconcile using session history and retained receipts after a gap, restart or uncertain reconnect. The baseline has known races between replay and attachment and when reopening or switching a session. [Replay issue #75](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/75) · [Replay implementation](crates/gateway/src/lib.rs) · [Client replay vectors](crates/gateway/tests/replay_vectors.rs)
+
+Attached native callers can replace a queued prompt, steer or redirect an active turn, answer clarification and resolve or resume recovery items, subject to each operation's state and generation checks. Native approvals require a prompt identity and execution generation and offer `once` and `deny`. A pending approval can be recovered after a disconnect while the owner remains live. Restart recovery of a started turn follows the unknown-outcome path above. [Turn controls](crates/gateway/src/turn_control.rs) · [Approval handler](crates/gateway/src/lib.rs) · [Approval and reconnect fixture](crates/gateway/tests/websocket.rs)
+
+Mercury stores its own catalog, turns, receipts and routines in `mercury.db`. The manual Hermes importer reads a snapshot of the selected stock database and WAL and creates a native copy, leaving the source unchanged. Import covers conversation text and metadata. Native backup restore creates detached chats with new IDs and preserves queued work as inactive recovery copies. A restored chat starts without the original gateway receipts. [Manual import](crates/library/README.md#manual-hermes-import) · [Backup restore](crates/library/src/native_backup.rs)
+
 ## Advertised methods
 
 Mercury declares **141** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
@@ -14,11 +32,40 @@ Mercury declares **141** static methods in its gateway, profile, Teams, and rost
 
 `rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. Scoped team members cannot use the gateway provider settings methods. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
 
+## Historical dispatch comparison
+
+This comparison uses Mercury `1ac307f5427405a6ae571f188d6a7ea5c6bec4d0` and the older Hermes Agent contract. [Historical OpenRPC registry](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json)
+
+The stock OpenRPC file has two method lists. `methods` has **263** names, served by standalone `hermes serve`. `x-canonical-methods` has **54**, the wire of native sessions. **25** names are in both, so the file declares **292** unique names.
+
+At `1ac307f` Mercury's `rpc.discover` combined **48** gateway entries and **36** profile-level entries. Of those **84** names, **67** appear in the stock file and **17** are Mercury's own. Counts measure declared dispatch coverage. A shared name still needs checks for request fields, replies, events, and the client roles that can call it. [Gateway table and discovery](crates/gateway/src/lib.rs) · [Profile-level table and role checks](crates/gateway/src/methods.rs)
+
+At `1ac307f` Mercury advertised the following native names. `approval.respond`, `profiles.list`, `prompt.cancel`, `prompt.receipt`, `prompt.resolve_unknown`, `prompt.submit`, `runtime.describe`, `session.create`, `session.events.since`, `session.info`, `session.interrupt`, `session.list`, `session.mutate`, `session.resume`, `shell.exec`.
+
+The following native names were absent at `1ac307f`. `a2a.forward`, `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.settle`, `clarify.lock`, `clarify.respond`, `command.observe`, `config.get`, `config.set`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.create`, `groups.discard`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.retry`, `image.attach_bytes`, `kanban.run`, `prompt.replace_queued`, `prompt.steer_queued`, `rollback.session_diff`, `session.account_usage`, `session.automation`, `session.detach`, `session.export`, `session.prune`, `session.redirect`, `session.stats`, `session.steer`, `session.transcript`, `worker.adopt`, `worker.persist`, `worker.register`. The file also declares one native method prefix, `plugin.{plugin_id}.{name}`, which Mercury did not serve at that baseline.
+
+This historical table counts the 263 names under `methods` at the pinned comparison.
+
+| Stock namespace | Advertised by Mercury | Stock methods | Example to verify or add |
+| --- | ---: | ---: | --- |
+| `session` | 17 | 33 | Verify create, list, and history. Stock rewinds through the native `session.mutate`; Mercury's accepts `rename` and `model` only. |
+| `prompt` | 1 | 3 | Verify `prompt.submit` admission and add coverage for `prompt.background` and `prompt.btw`. |
+| `approval` | 3 | 3 | Verify offered decisions, retry, and pending state after reconnect. |
+| `profiles` | 3 | 6 | Verify `profiles.list` and profile selection through the expected client roles. |
+| `projects` | 6 | 15 | Verify project selection, workspace routing, and session assignment. |
+| `groups` | 0 | 23 | Exercise group lifecycle, messaging, and session recovery through stock clients. |
+| `mcp` | 1 | 11 | Verify `mcp.servers.list`, then cover management and OAuth workflows. |
+| `plugins` | 1 | 3 | Verify `plugins.list` and stock management operations. |
+| `cron` | 1 | 1 | Verify the actions and replies behind `cron.manage`. |
+| `process`, `file`, and `shell` | 5 | 5 | Verify process control, attachment retrieval, and `shell.exec` through stock clients. |
+
+At the historical baseline, discovery returned the same list on every connection. Profile methods, `cron.chat` and `cron.trigger` required the native protocol and returned `4001` (`unsupported_control`) on legacy connections. An unknown method also received `4001` there. Commit `7386ebb` changed that response to `-32601`. [Profile-level handlers](crates/gateway/src/methods.rs) · [Documented errors](crates/gateway/README.md)
+
 ## Storage and profile compatibility
 
 **Direction.** Mercury keeps its own data folder and does not write to a Hermes profile. Its chats, gateway turn records, catalog and routines are in Mercury's own SQLite database, `mercury.db`. Opening an existing Hermes profile under `HERMES_HOME` and writing the stock stores directly is an [option for later](#option-share-the-stock-stores), not a requirement. It would be off unless a user turned it on.
 
-This comparison describes the source revisions above. Paths are relative to the selected profile unless noted. Stock resolves its home through `HERMES_HOME`. Mercury's native data directory can be set with `HERMES_RUST_DATA_DIR`. [Stock profile paths](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/hermes_constants.py) · [Mercury library root](crates/library/README.md#storage-and-concurrency)
+The stock comparison in this section uses the historical pinned revisions above. Mercury storage descriptions reflect the current SQLite implementation. Paths are relative to the selected profile unless noted. Stock resolves its home through `HERMES_HOME`. Mercury's native data directory can be set with `HERMES_RUST_DATA_DIR`. [Stock profile paths](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/hermes_constants.py) · [Mercury library root](crates/library/README.md#storage-and-concurrency)
 
 | Data | Stock Hermes | Mercury |
 | --- | --- | --- |
@@ -67,9 +114,9 @@ Windows Application Control blocked Rust Anything v4.1.0 and a fresh local Mercu
 
 ## Drop-in acceptance checks
 
-1. **Launch and connect.** Run unchanged stock clients against the Mercury package. Mercury starts its gateway with `gateway run` and has no `serve` command. Check `hermes serve` invocation, readiness and shutdown, `/api/health`, `/api/status`, and configuration routes. Compare the required response fields and errors. Exercise both private local discovery and deployed HTTPS sign-in.
+1. **Launch and connect.** Run unchanged stock clients against Mercury's `gateway run`. Exercise private local discovery, `/health` listener liveness, published HTTPS sign-in and shutdown. Compare response fields and errors with the corresponding stock entry points.
 2. **Open and migrate sessions.** Run the import and storage checks on populated stock profiles without changing them, and migrate existing Mercury JSON chats once. Verify history order and pagination across restart with unchanged stock client decoders. The [shared-store checks](#checks-for-that-option) apply only if that option is built.
-3. **Run, approve, and recover turns.** Replay simultaneous submissions, implicit queueing, first receipts, approval after disconnect, cancellation, and restart boundaries. Verify that a retried request yields one committed outcome and the expected ordered events. [Gateway integration plan](ONE-GATEWAY-HERDR-PLAN.md#what-follows-the-first-demonstration)
+3. **Run, approve, and recover turns.** Exercise busy rejection, explicit queueing, admission retries, approval after disconnect and cancellation. Verify retained receipt identity and ordered events during live replay. Exercise unknown outcomes and snapshot reconciliation at restart boundaries. [Gateway integration plan](ONE-GATEWAY-HERDR-PLAN.md#what-follows-the-first-demonstration)
 4. **Exercise terminals and management APIs.** Run the existing stock browser-terminal and composer fixtures. Cover profile, project, group, MCP, plugin, and routine workflows using the stock method names and the appropriate client roles. [Browser-terminal fixture](scripts/verify_stock_browser_terminal.cjs) · [Composer fixture](scripts/verify_stock_composer_shell.py)
 5. **Exercise headless callers.** Stock's opt-in OpenAI-compatible adapter serves `/v1/models`, Chat Completions, and Responses. Those routes are absent from the audited Mercury gateway router. For deployments that use this adapter, include the HTTP, SSE, response retrieval, and retry behaviors in the acceptance suite. [Stock API adapter](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/gateway/platforms/api_server.py) · [Mercury router](crates/gateway/src/lib.rs)
 
