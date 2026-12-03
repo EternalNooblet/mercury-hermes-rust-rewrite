@@ -17,7 +17,7 @@ if [ -z "${PYO3_CONFIG_FILE:-}" ]; then
 $python_settings
 EOF
 fi
-cargo build --locked --release -p hermes-cliproxyapi-plugin --features embedded-herdr --bin hermes-cliproxyapi-desktop
+cargo build --locked --release -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
 cargo build --locked --release -p hermes-python-host
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 stage="$build/Hermes"

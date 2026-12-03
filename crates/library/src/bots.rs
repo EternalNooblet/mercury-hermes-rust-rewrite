@@ -20,6 +20,20 @@ pub struct Bot {
     pub created_at: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredBot {
+    pub id: String,
+    pub bot: Bot,
+}
+
+/// The authoritative scope that originally owned a canonical roster transcript.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RosterAudience {
+    Bot { registration_id: String, profile_name: String },
+    Group { group_id: String },
+}
+
 pub struct BotDeletion {
     pub retained_profile: Option<PathBuf>,
 }
@@ -31,6 +45,18 @@ struct Roster {
     profile_owners: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     profile_deletions: BTreeMap<String, String>,
+}
+
+impl Roster {
+    fn registration(&self, bot: &Bot) -> String {
+        self.profile_owners.get(&bot.name).cloned().unwrap_or_else(|| {
+            format!("legacy:{}:{}", bot.name, bot.created_at)
+        })
+    }
+
+    fn bot_by_registration(&self, id: &str) -> Option<&Bot> {
+        self.bots.iter().find(|bot| !self.profile_deletions.contains_key(&bot.name) && self.registration(bot) == id)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -175,6 +201,47 @@ impl Library {
     }
     pub fn bots(&self) -> Result<Vec<Bot>> { Ok(self.read_roster()?.bots) }
 
+    /// Registrations survive display-name edits and are never reused after deletion.
+    pub fn registered_bots(&self) -> Result<Vec<RegisteredBot>> {
+        let roster = self.read_roster()?;
+        Ok(roster.bots.iter().filter(|bot| !roster.profile_deletions.contains_key(&bot.name)).map(|bot| RegisteredBot {
+            id: roster.registration(bot),
+            bot: bot.clone(),
+        }).collect())
+    }
+
+    pub fn bot_registration(&self, name: &str) -> Result<String> {
+        let roster = self.read_roster()?;
+        let bot = roster.bots.iter().find(|bot| bot.name == name && !roster.profile_deletions.contains_key(name))
+            .context("This bot no longer exists")?;
+        Ok(roster.registration(bot))
+    }
+
+    /// Resolve the host-owned roster audience by its actual conversation ID.
+    /// A detached transcript retains its original value for source cleanup.
+    /// Existing active chats created before this metadata was recorded resolve
+    /// through the same current roster and receive a durable binding on open.
+    pub fn roster_audience(&self, session_id: &str) -> Result<Option<RosterAudience>> {
+        let session = self.session(session_id)?;
+        if session.bot.is_none() {
+            return Ok(session.roster_audience);
+        }
+        self.active_roster_audience(&session)
+    }
+
+    /// The current verified audience of a transcript that is still roster-owned.
+    pub fn active_roster_audience(&self, session: &SessionSummary) -> Result<Option<RosterAudience>> {
+        let Some(owner) = session.bot.as_deref() else { return Ok(None) };
+        let resolved = if let Some(id) = owner.strip_prefix("group:") {
+            ensure!(self.groups()?.iter().any(|group| group.id == id), "This group no longer exists");
+            RosterAudience::Group { group_id: id.to_owned() }
+        } else {
+            RosterAudience::Bot { registration_id: self.bot_registration(owner)?, profile_name: owner.to_owned() }
+        };
+        ensure!(session.roster_audience.as_ref().is_none_or(|stored| stored == &resolved), "The roster registration changed");
+        Ok(Some(resolved))
+    }
+
     pub fn create_bot(&self, display_name: &str, description: &str, instructions: &str, emoji: &str) -> Result<Bot> {
         let display_name = display_name.trim();
         ensure!(!display_name.is_empty(), "Give the bot a name");
@@ -287,8 +354,19 @@ impl Library {
             Some((profile, false)) => Some(profile),
             None => None,
         };
+        let removed = roster.bots.iter().find(|bot| bot.name == name).context("This bot no longer exists")?;
+        let audience = RosterAudience::Bot {
+            registration_id: roster.registration(removed),
+            profile_name: name.to_owned(),
+        };
         self.with_catalog(true, |catalog| {
-            for record in catalog.sessions.iter_mut().filter(|r| r.bot.as_deref() == Some(name)) { record.archived = true; record.bot = None; record.title = format!("{} (deleted bot)", record.title); }
+            for record in catalog.sessions.iter_mut().filter(|r| r.bot.as_deref() == Some(name)) {
+                record.archived = true;
+                record.bot = None;
+                record.member_readable = Some(false);
+                record.roster_audience.get_or_insert_with(|| audience.clone());
+                record.title = format!("{} (deleted bot)", record.title);
+            }
             Ok(())
         })?;
         let before = roster.bots.len();
@@ -312,35 +390,57 @@ impl Library {
         Ok(BotDeletion { retained_profile })
     }
 
-    /// Resolve the registry every time: the session this bot owns, whatever it has been renamed
-    /// to. Created (adopt-before-mint, under the catalog lock) when missing.
+    /// Resolve the registry every time, including the existing private Desktop flow.
     pub fn bot_chat(&self, name: &str) -> Result<SessionSummary> {
         let _lock = self.lock_roster()?;
         let roster = self.read_roster()?;
-        ensure!(roster.bots.iter().any(|bot| bot.name == name), "This bot no longer exists");
+        let bot = roster.bots.iter().find(|bot| bot.name == name).context("This bot no longer exists")?;
         ensure!(!roster.profile_deletions.contains_key(name), "Retry deleting this bot before opening it");
+        let audience = RosterAudience::Bot { registration_id: roster.registration(bot), profile_name: name.to_owned() };
+        self.open_roster_chat(name, BOT_CHAT_TITLE, audience, true, true)
+    }
+
+    /// Open by the stable bot registration and leave the owner's local selection unchanged.
+    pub fn registered_bot_chat(&self, registration: &str, allow_create: bool) -> Result<SessionSummary> {
+        let _lock = self.lock_roster()?;
+        let roster = self.read_roster()?;
+        let bot = roster.bot_by_registration(registration).context("This bot no longer exists")?;
+        let audience = RosterAudience::Bot { registration_id: registration.to_owned(), profile_name: bot.name.clone() };
+        self.open_roster_chat(&bot.name, BOT_CHAT_TITLE, audience, allow_create, false)
+    }
+
+    fn open_roster_chat(&self, owner: &str, title: &str, audience: RosterAudience, allow_create: bool, local: bool) -> Result<SessionSummary> {
         self.with_catalog(true, |catalog| {
-            // Only this function gives a session a bot owner, so the one it finds is the bot's chat
-            // even after `/title` renamed it.
-            if let Some(record) = catalog.sessions.iter_mut().find(|r| r.bot.as_deref() == Some(name)) {
-                record.archived = false;
+            if let Some(record) = catalog.sessions.iter_mut().find(|record| record.bot.as_deref() == Some(owner)) {
+                ensure!(record.roster_audience.as_ref().is_none_or(|stored| stored == &audience), "The roster registration changed");
+                record.roster_audience.get_or_insert(audience);
+                if local && !owner.starts_with("group:") {
+                    record.archived = false;
+                }
                 let summary = self.summary(record);
-                catalog.active_session = Some(summary.id.clone());
+                if local {
+                    catalog.active_session = Some(summary.id.clone());
+                }
                 return Ok(summary);
             }
-            let mut record = self.new_record(None, Some(BOT_CHAT_TITLE), SessionSource::Native);
-            record.bot = Some(name.to_owned());
+            ensure!(allow_create, "No conversation exists for this roster entry");
+            let mut record = self.new_record(None, Some(title), SessionSource::Native);
+            record.bot = Some(owner.to_owned());
+            record.roster_audience = Some(audience);
             let directory = self.create_directory(&record.id)?;
             if let Err(error) = hermes_engine::create_conversation(&directory, &History::default()) {
                 let _ = fs::remove_dir(&directory);
                 return Err(error);
             }
-            catalog.active_session = Some(record.id.clone());
+            if local {
+                catalog.active_session = Some(record.id.clone());
+            }
             let summary = self.summary(&record);
             catalog.sessions.push(record);
             Ok(summary)
         })
     }
+
 }
 
 #[cfg(test)]
@@ -563,18 +663,48 @@ impl Library {
         }
     }
     pub fn create_group(&self, name: &str, members: &[String]) -> Result<Group> {
+        self.save_group(None, name, members, false)
+    }
+
+    /// Use stable bot registrations supplied by a gateway roster.
+    pub fn create_registered_group(&self, name: &str, members: &[String]) -> Result<Group> {
+        self.save_group(None, name, members, true)
+    }
+
+    pub fn update_registered_group(&self, id: &str, name: &str, members: &[String]) -> Result<Group> {
+        self.save_group(Some(id), name, members, true)
+    }
+
+    fn save_group(&self, id: Option<&str>, name: &str, members: &[String], resolve_registrations: bool) -> Result<Group> {
         let name = name.trim();
         ensure!(!name.is_empty(), "Name the group chat");
-        let bots = self.bots()?;
+        let _roster = self.lock_roster()?;
+        let roster = self.read_roster()?;
         ensure!(members.len() >= 2, "A group chat needs at least two bots");
-        ensure!(members.iter().all(|m| bots.iter().any(|b| &b.name == m)), "A selected bot no longer exists");
-        let _lock = self.lock_groups()?;
+        let members = members.iter().map(|member| {
+            let bot = if resolve_registrations {
+                roster.bot_by_registration(member)
+            } else {
+                roster.bots.iter().find(|bot| &bot.name == member && !roster.profile_deletions.contains_key(member))
+            };
+            bot.map(|bot| bot.name.clone()).context("A selected bot no longer exists")
+        }).collect::<Result<Vec<_>>>()?;
+        let _groups = self.lock_groups()?;
         let mut all = self.groups()?;
-        let group = Group { id: new_id("group"), name: name.into(), members: members.to_vec() };
-        all.push(group.clone());
+        let group = if let Some(id) = id {
+            let group = all.iter_mut().find(|group| group.id == id).context("This group chat no longer exists")?;
+            group.name = name.into();
+            group.members = members;
+            group.clone()
+        } else {
+            let group = Group { id: new_id("group"), name: name.into(), members };
+            all.push(group.clone());
+            group
+        };
         atomic_json(&self.groups_path(), &Groups { groups: all })?;
         Ok(group)
     }
+
     pub fn delete_group(&self, id: &str) -> Result<()> {
         // The chat is released before the group is removed: stopped in between, the group is still
         // listed and deleting it again finishes, rather than its chat being left owned by nothing.
@@ -584,34 +714,33 @@ impl Library {
         self.with_catalog(true, |catalog| { release_group_chats(catalog, &all); Ok(()) })?;
         atomic_json(&self.groups_path(), &Groups { groups: all })
     }
-    /// The group's one chat, resolved by owner every time (created when missing).
+
+    /// The group's one chat, resolved by its durable group ID.
     pub fn group_chat(&self, id: &str) -> Result<SessionSummary> {
-        // Held while the chat is found or made, so a deletion cannot remove the group in between.
-        let _lock = self.lock_groups()?;
-        let group = self.groups()?.into_iter().find(|g| g.id == id).context("This group chat no longer exists")?;
-        let owner = format!("group:{id}");
-        self.with_catalog(true, |catalog| {
-            if let Some(record) = catalog.sessions.iter().find(|r| r.bot.as_deref() == Some(owner.as_str())) {
-                let summary = self.summary(record); catalog.active_session = Some(summary.id.clone()); return Ok(summary);
-            }
-            let mut record = self.new_record(None, Some(&group.name), SessionSource::Native);
-            record.bot = Some(owner.clone());
-            let directory = self.create_directory(&record.id)?;
-            if let Err(error) = hermes_engine::create_conversation(&directory, &History::default()) { let _ = fs::remove_dir(&directory); return Err(error); }
-            catalog.active_session = Some(record.id.clone());
-            let summary = self.summary(&record);
-            catalog.sessions.push(record);
-            Ok(summary)
-        })
+        self.open_group_chat(id, true, true)
     }
+
+    pub fn registered_group_chat(&self, id: &str, allow_create: bool) -> Result<SessionSummary> {
+        self.open_group_chat(id, allow_create, false)
+    }
+
+    fn open_group_chat(&self, id: &str, allow_create: bool, local: bool) -> Result<SessionSummary> {
+        let _lock = self.lock_groups()?;
+        let group = self.groups()?.into_iter().find(|group| group.id == id).context("This group chat no longer exists")?;
+        self.open_roster_chat(&format!("group:{id}"), &group.name, RosterAudience::Group { group_id: group.id }, allow_create, local)
+    }
+
 }
 
 /// Archive and release every chat whose group is not in `groups`, so it shows in the chat list.
 pub(crate) fn release_group_chats(catalog: &mut Catalog, groups: &[Group]) {
-    let orphaned = |owner: &str| owner.strip_prefix("group:").is_some_and(|id| !groups.iter().any(|group| group.id == id));
-    for record in catalog.sessions.iter_mut().filter(|record| record.bot.as_deref().is_some_and(orphaned)) {
+    for record in &mut catalog.sessions {
+        let Some(id) = record.bot.as_deref().and_then(|owner| owner.strip_prefix("group:")) else { continue };
+        if groups.iter().any(|group| group.id == id) { continue; }
+        record.roster_audience.get_or_insert_with(|| RosterAudience::Group { group_id: id.to_owned() });
         record.archived = true;
         record.bot = None;
+        record.member_readable = Some(false);
     }
 }
 
