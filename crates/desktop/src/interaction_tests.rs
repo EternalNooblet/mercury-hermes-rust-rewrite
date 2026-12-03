@@ -475,3 +475,35 @@ fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
         assert_eq!(app.draft_files.pending, 1);
     });
 }
+
+/// The composer context menu toggles, Select all selects the buffer, and Cut
+/// removes the selection (the text side; the clipboard write is fire-and-forget).
+#[tokio::test]
+#[ignore = "needs an empty scratch profile"]
+async fn composer_context_menu_actions() {
+    let root = test_root();
+    let mut window = Window::new();
+    window.until(|app| app.library.is_some()).await;
+
+    window.app.composer = text_editor::Content::with_text("hello world");
+    assert!(!window.app.composer_menu, "menu starts closed");
+    window.dispatch(Message::ComposerMenu);
+    assert!(window.app.composer_menu, "right-click opens the menu");
+    window.dispatch(Message::ComposerMenu);
+    assert!(!window.app.composer_menu, "second right-click closes it");
+
+    window.dispatch(Message::ComposerSelectAll);
+    assert!(!window.app.composer_menu, "action closes the menu");
+    assert_eq!(window.app.composer.selection().as_deref(), Some("hello world"), "select all covers the buffer");
+
+    window.dispatch(Message::ComposerCut);
+    assert!(window.app.composer.text().is_empty(), "cut removes the selection");
+
+    let epoch = window.app.run_id;
+    window.dispatch(Message::PasteIntoComposer(epoch.wrapping_sub(1), Some("old chat".into())));
+    assert!(window.app.composer.text().is_empty(), "a stale clipboard result leaves the new chat alone");
+    window.dispatch(Message::PasteIntoComposer(epoch, Some("current chat".into())));
+    assert_eq!(window.app.composer.text().trim_end(), "current chat");
+
+    let _ = root;
+}

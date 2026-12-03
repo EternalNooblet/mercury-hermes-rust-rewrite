@@ -831,6 +831,8 @@ impl Hermes {
         } else {
             controls = controls.push(tooltip(action, text(if show_stop { "Stop" } else if self.running { "Queue message" } else { "Send" }).size(11), tooltip::Position::Top));
         }
+        let has_selection = self.composer.selection().is_some();
+        let editor = mouse_area(editor).on_right_press(Message::ComposerMenu);
         let surface = container(row![
             icon_button("add", "Attach", Message::ToggleAttach, p), editor, controls,
         ].spacing(4).align_y(Alignment::Center)).padding([8, 10]).width(Fill).style(move |_| panel(p.card, 4.0,
@@ -867,6 +869,15 @@ impl Hermes {
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
+        if self.composer_menu {
+            let has_text = !self.composer.is_empty();
+            let mut menu = column![];
+            if has_selection { menu = menu.push(menu_action("content-cut", "Cut", Message::ComposerCut, p)); }
+            if has_selection { menu = menu.push(menu_action("copy", "Copy", Message::ComposerCopy, p)); }
+            menu = menu.push(menu_action("clipboard", "Paste", Message::ComposerPaste, p));
+            if has_text { menu = menu.push(menu_action("select-all", "Select all", Message::ComposerSelectAll, p)); }
+            dock = dock.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+        }
         dock = dock.push(surface);
         container(dock).padding(Padding { top: 8.0, right: 16.0, bottom: 10.0, left: 16.0 }).width(Fill).into()
     }
