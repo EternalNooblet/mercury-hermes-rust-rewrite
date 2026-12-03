@@ -366,6 +366,134 @@ fn prompt_id(attempt: &SendAttempt) -> &str {
 }
 
 #[tokio::test]
+async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
+    use futures_util::future::BoxFuture;
+    use hermes_engine::{Config, models::{ConfiguredEndpoint, Model as CatalogModel, ModelRoute, ProviderCatalog}};
+    use reqwest::Client;
+    use std::{path::Path, sync::atomic::{AtomicUsize, Ordering}};
+    use tokio::sync::Semaphore;
+
+    struct ReportFixture {
+        calls: AtomicUsize,
+        started: Semaphore,
+        release: Semaphore,
+    }
+
+    impl ProviderCatalog for ReportFixture {
+        fn cached(&self, _: &Config) -> Option<Vec<CatalogModel>> { None }
+        fn discover<'a>(&self, _: &'a Config, _: &'a Client, _: bool) -> BoxFuture<'a, anyhow::Result<Vec<CatalogModel>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn route<'a>(&self, _: &'a Config, _: &'a Client, _: Option<&'a str>) -> BoxFuture<'a, ModelRoute> {
+            Box::pin(async { ModelRoute::default() })
+        }
+        fn context_length(&self, _: &Config) -> Option<u64> { None }
+        fn identity(&self, _: &Config) -> Option<[u8; 32]> { None }
+        fn group_label<'a>(&self, group: &'a str) -> &'a str { group }
+        fn report<'a>(&self, _: &'a Config, _: &'a Client, _: Option<&'a str>, _: bool, _: bool)
+            -> BoxFuture<'a, anyhow::Result<String>> {
+            Box::pin(async { unreachable!("The gateway should dispatch the provider command") })
+        }
+        fn endpoints(&self, _: &Path) -> Vec<ConfiguredEndpoint> { Vec::new() }
+        fn credential_variables(&self, _: &Path) -> Vec<String> { Vec::new() }
+        fn command<'a>(&self, _: &'a Path, _: Config, args: &'a str) -> BoxFuture<'a, anyhow::Result<String>> {
+            Box::pin(async move {
+                assert_eq!(args, "quota lab devin");
+                if REPORT.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    REPORT.started.add_permits(1);
+                    REPORT.release.acquire().await.unwrap().forget();
+                }
+                Ok("Devin · day 41% used · wk 10% used".into())
+            })
+        }
+    }
+
+    static REPORT: ReportFixture = ReportFixture {
+        calls: AtomicUsize::new(0),
+        started: Semaphore::const_new(0),
+        release: Semaphore::const_new(0),
+    };
+    hermes_engine::models::register_cliproxyapi(&REPORT);
+
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "cpa-account", false);
+    let mut access = policy();
+    access.users.insert("bob".into());
+    let gateway = model.gateway(root.path(), vec![driver.config(access)]).await;
+    let ingress = driver.ready().await;
+    let report = |id, private| InboundEvent {
+        body: InboundBody::Command(Command::Cpa { args: "quota lab devin".into(), private }),
+        ..dm(id, "dm", "")
+    };
+
+    let mut denied = report("denied-cpa", false);
+    denied.sender.id = "bob".into();
+    assert_eq!(driver.push(denied).await.disposition, Disposition::Forbidden);
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 0);
+
+    let public = report("public-cpa", false);
+    assert_eq!(driver.push(public.clone()).await.disposition, Disposition::Accepted);
+    timeout(LIMIT, REPORT.started.acquire()).await.unwrap().unwrap().forget();
+    assert_eq!(driver.push(dm("independent-chat", "other-dm", "hello")).await.disposition, Disposition::Accepted);
+    assert_eq!(reply(&driver.sent().await.attempt), "answer hello");
+    assert_eq!(model.requests().len(), 1);
+
+    REPORT.release.add_permits(1);
+    let response = driver.sent().await.attempt;
+    assert_eq!(response.payload.room, public.room);
+    let quota = reply(&response);
+    assert!(quota.contains("day 41% used") && quota.contains("wk 10% used"));
+    assert!(driver.push(public).await.repeated);
+
+    let private = report("private-cpa", true);
+    assert_eq!(driver.push(private.clone()).await.disposition, Disposition::Accepted);
+    let outcome = timeout(LIMIT, async {
+        loop {
+            if let Some(outcome) = ingress.invocation_outcome(private.id.clone(), private.room.clone(), private.sender.clone()).await.unwrap() {
+                break outcome;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(matches!(outcome, InvocationOutcome::CpaReport { text } if text.contains("day 41% used")));
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(model.requests().len(), 1);
+    assert!(driver.sent.try_recv().is_err());
+
+    assert_eq!(driver.push(dm("active-turn", "dm", "steer wait")).await.disposition, Disposition::Accepted);
+    timeout(LIMIT, async {
+        while model.requests().len() < 2 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let busy = report("busy-cpa", true);
+    assert_eq!(driver.push(busy.clone()).await.disposition, Disposition::Accepted);
+    let outcome = timeout(LIMIT, async {
+        loop {
+            if let Some(outcome) = ingress.invocation_outcome(busy.id.clone(), busy.room.clone(), busy.sender.clone()).await.unwrap() {
+                break outcome;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(outcome, InvocationOutcome::CpaReport { text: crate::cpa_status::BUSY.into() });
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 2);
+
+    let mut idle = report("idle-cpa", false);
+    idle.room.chat = "other-dm".into();
+    assert_eq!(driver.push(idle).await.disposition, Disposition::Accepted);
+    let independent = driver.sent().await.attempt;
+    assert_eq!(independent.payload.room.chat, "other-dm");
+    assert!(reply(&independent).contains("day 41% used"));
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(model.requests().len(), 2);
+
+    model.release_waiting_turn();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn polling_checkpoint_deduplicates_and_routes_across_restart() {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -1657,7 +1785,7 @@ async fn restart_publishes_a_completed_webhook_outside_the_display_log() {
     let session = gateway.shared.session(&summary.id).await.unwrap();
     library.record_delivery_checked(&hook.name,&hook.secret,Delivery {id:Some("first".into()),status:"received".into(),..Default::default()},Some(summary.id)).unwrap();
     let id = "webhook:recover:first";
-    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true, false).await.unwrap();
     timeout(LIMIT, async {
         while !gateway.shared.submission_receipt(&session,id).is_some_and(|r| r["status"]=="terminal") {
             sleep(Duration::from_millis(20)).await;

@@ -47,6 +47,8 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
             Some("other-at-same-scope"),
             "Different account at same scope",
             &Config {
+                kind: Default::default(),
+                cliproxyapi: None,
                 base_url: format!("{base}/chat/v1"),
                 model: "other-saved-model".into(),
                 api_key: "other-secret".into(),
@@ -58,6 +60,8 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
             Some("completion"),
             "Completion fixture",
             &Config {
+                kind: Default::default(),
+                cliproxyapi: None,
                 base_url: format!("{base}/chat/v1"),
                 model: "saved-completion-model".into(),
                 api_key: "completion-secret".into(),
@@ -69,6 +73,8 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
             Some("embedding"),
             "Embedding fixture",
             &Config {
+                kind: Default::default(),
+                cliproxyapi: None,
                 base_url: format!("{base}/embed/v1"),
                 model: "saved-embedding-model".into(),
                 api_key: "embedding-secret".into(),
@@ -76,6 +82,8 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
         )
         .unwrap();
     let chat = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: format!("{base}/unexpected/v1"),
         model: "chat-fixture".into(),
         api_key: "chat-secret".into(),
@@ -177,6 +185,40 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
 }
 
 #[tokio::test]
+async fn saved_completion_becomes_stale_after_cliproxyapi_billing_key_rotation() {
+    let profile = tempfile::tempdir().unwrap();
+    let endpoints = EndpointStore::open(&profile.path().join("providers")).unwrap();
+    let mut settings = crate::cliproxyapi::CliproxyApiOptions::default();
+    settings.billing = Some(crate::cliproxyapi::BillingGateway {
+        base_url: "http://127.0.0.1:8318/v1".into(),
+        api_key: "original-billing-key".into(),
+    });
+    let mut config = Config {
+        kind: crate::ProviderKind::CliProxyApi,
+        base_url: "http://127.0.0.1:8317/v1".into(),
+        model: "fixture-model".into(),
+        api_key: "source-client-key".into(),
+        cliproxyapi: Some(std::sync::Arc::new(settings.clone())),
+    };
+    let saved = endpoints.save(None, "CLIProxyAPI", &config).unwrap();
+    let target = InferenceTarget::Endpoint(saved.id.clone());
+    let resolved = target.config(profile.path(), None, None).unwrap();
+    let completion = CompletionInference(
+        TaskProvider::open(resolved, Default::default()).await.unwrap(),
+    );
+    assert!(completion
+        .matches_saved_endpoint(profile.path(), &saved.id, None)
+        .unwrap());
+
+    settings.billing.as_mut().unwrap().api_key = "rotated-billing-key".into();
+    config.cliproxyapi = Some(std::sync::Arc::new(settings));
+    endpoints.save(Some(&saved.id), &saved.name, &config).unwrap();
+    assert!(!completion
+        .matches_saved_endpoint(profile.path(), &saved.id, None)
+        .unwrap());
+}
+
+#[tokio::test]
 async fn chat_and_managed_account_targets_use_hermes_defaults_without_auth_at_bind() {
     let (tx, rx) = mpsc::channel();
     let router = Router::new().route(
@@ -191,6 +233,8 @@ async fn chat_and_managed_account_targets_use_hermes_defaults_without_auth_at_bi
     let (base, server) = serve(router).await;
     let profile = tempfile::tempdir().unwrap();
     let chat = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: format!("{base}/v1"),
         model: "chat-default".into(),
         api_key: "chat-fixture-key".into(),

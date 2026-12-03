@@ -678,6 +678,35 @@ fn redact_value(value:&mut Value){
         _=>{}
     }
 }
+pub(crate) fn redact_known_credentials(messages: &mut [Value], keys: &[&str]) {
+    fn redact(value: &mut Value, keys: &[&str]) {
+        match value {
+            Value::String(text) => {
+                for key in keys {
+                    if text.contains(key) {
+                        *text = text.replace(key, HIDDEN);
+                    }
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(|value| redact(value, keys)),
+            Value::Object(fields) => fields.values_mut().for_each(|value| redact(value, keys)),
+            _ => {}
+        }
+    }
+    for message in messages {
+        if let Some(content) = message.get_mut("content") {
+            redact(content, keys);
+        }
+        if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for call in calls {
+                if let Some(args) = call["function"].get_mut("arguments") {
+                    redact(args, keys);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn redact_messages(messages:&mut [Value]){
     for message in messages {
         let tool=message["role"]=="tool";

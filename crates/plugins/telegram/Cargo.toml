@@ -21,5 +21,6 @@ unicode-segmentation = "1"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+hermes-engine = { path = "../../engine" }
 hermes-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
 tempfile = "3"

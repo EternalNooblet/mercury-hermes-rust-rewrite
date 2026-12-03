@@ -587,6 +587,8 @@ fn mock_ego_chat(count: usize) -> (hermes_engine::Config, std::thread::JoinHandl
     });
 
     let config = hermes_engine::Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: origin,
         model: "fixture".into(),
         api_key: String::new(),
