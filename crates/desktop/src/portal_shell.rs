@@ -478,7 +478,8 @@ impl Hermes {
             pill(ui::short(self.models.model_label(&self.config), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
         ].spacing(6).align_y(Alignment::Center);
         if self.models.current_model(&self.config).is_some_and(|m| m.supports("reasoning") || m.supports("reasoning_effort")) {
-            top = top.push(pill(self.models.reasoning_label().to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false));
+            // The menu opens at the element carrying this id; without it the pill did nothing.
+            top = top.push(container(pill(self.models.reasoning_label().to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
         }
         let dictating = self.voice.recording && !self.voice.wake_listening;
         let microphone = button(icon(if dictating { "primitive-square" } else { "mic" }, 15, if dictating { shell_art::accent().ink(dark) } else { muted })).padding(4).style(quiet_button)

@@ -447,7 +447,9 @@ impl Hermes {
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }
         let voice_events = iced::futures::stream::unfold(app.voice.events(), |receiver| async move { receiver.recv().await.ok().map(|event| (event, receiver)) });
         initial.push(Task::run(voice_events, |(epoch, signal)| Message::Voice(voice::Action::Signal(epoch, signal))));
-        if app.ready() {initial.push(Task::done(Message::Models(models::Action::Refresh)));}
+        // A free-tier guest is not signed in yet, but Portal still lists its models; without the list
+        // the composer cannot tell the model takes an effort level, so the reasoning control is hidden.
+        if app.ready() || app.is_portal() {initial.push(Task::done(Message::Models(models::Action::Refresh)));}
         if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); }
         let (main_window, open) = iced::window::open(window_settings());
         app.webview.window = Some(main_window);

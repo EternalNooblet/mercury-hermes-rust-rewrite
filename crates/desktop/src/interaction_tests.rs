@@ -812,3 +812,29 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
         assert_eq!(app.library.as_ref().unwrap().root(), own, "the window keeps its own library");
     });
 }
+
+#[test]
+fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
+    isolated_ui_test(|| {
+        use iced_core::{Rectangle, renderer::Headless, widget::{Id, Operation}};
+        struct Trigger(Option<Rectangle>);
+        impl Operation for Trigger {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
+            fn container(&mut self, id: Option<&Id>, bounds: Rectangle) { if id == Some(&Id::new(reasoning::TRIGGER)) { self.0 = Some(bounds); } }
+        }
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(), context_length: None,
+            max_output_tokens: None, supported_parameters: vec!["reasoning".into()], free: true }];
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
+        let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
+        let mut found = Trigger(None);
+        ui.operate(&renderer, &mut found);
+        drop(ui);
+        assert!(found.0.is_some(), "the pill carries the menu's anchor");
+        let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(format!("{}\n{}", app.config.base_url, app.config.model), found.0)));
+        let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
+        assert_eq!(app.models.reasoning_label(), "High", "a pick from the opened menu sticks");
+    });
+}
