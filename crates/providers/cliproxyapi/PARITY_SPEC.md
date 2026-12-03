@@ -1,6 +1,6 @@
 # CLIProxyAPI stock plugin parity specification
 
-The parity reference is the Python `cliproxyapi-provider` and its `cpa-status` companion at v0.9.0, commit `3db89b2f4529179f92c434401093cb246e6febe5`, for Hermes 0.23.2 and later. Mercury uses the stock Rust crate and its gateway and desktop launchers. [Python provider contract] · [Python status contract] · [Mercury setup]
+The parity reference is the Python `cliproxyapi-provider` and its `cpa-status` companion at v0.9.0, commit `3db89b2f4529179f92c434401093cb246e6febe5`, for Hermes 0.23.2 and later. Mercury uses the stock Rust provider crate and the separate launcher crate for its gateway and desktop entry points. [Python provider contract] · [Python status contract] · [Mercury setup]
 
 ## Problem and outcome
 
@@ -18,12 +18,12 @@ The local evidence below comes from the production Rust entry points exercised t
 | Billing and fallback | The plugin resolves source, management, default billing, and group billing credentials. Mercury's existing fallback chain consumes the routed endpoint and group. | Fixtures verify billing list isolation and direct, scheduled, channel, and delegated fallbacks. A real billing gateway still needs qualification. [Catalog fixtures] · [Inference fixtures] |
 | `/cpa` account health | `command.rs` and `status.rs` report pool and account health, recorded quota, cooldown, renewal, version, and management errors. | Fixtures verify alias and account scope, safe diagnostics, shared key rejection, and zero vendor calls for health. [Command scope] · [Status fixtures] · [Gateway fixtures] |
 | `/cpa quota` | `quota.rs` dispatches the six built-in adapter families and the CPA plugin quota family through the shared management and probe policy. | Rust fixtures and published CPA runs cover all seven families using synthetic accounts and a local dynamic quota plugin. [Quota requests] · [Quota decoding] · [Catalog fixtures] · [Status fixtures] |
-| Operator and channel commands | The optional launchers register `/cpa`. The gateway owns admission, authorization, reply routing, and formatting. | Loaded-plugin fixtures cover the native owner, Telegram, Discord, Slack, and both WhatsApp transports. [Gateway launcher] · [Desktop launcher] · [Gateway fixtures] · [Messaging fixtures] |
-| Optional crate and packaging | The plugin depends on Mercury and supplies composition binaries. The release scripts select those binaries. | Cargo's all-features inverse tree has no consumers. Windows and Ubuntu packages loaded the plugin. The stock hosts built without it. [Plugin manifest] · [Windows package] · [Linux package] |
+| Operator and channel commands | The optional launcher crate registers `/cpa`. The gateway owns admission, authorization, reply routing, and formatting. | Loaded-plugin fixtures cover the native owner, Telegram, Discord, Slack, and both WhatsApp transports. [Gateway launcher] · [Desktop launcher] · [Gateway fixtures] · [Messaging fixtures] |
+| Optional crate and packaging | The provider plugin depends on Mercury's engine; the launcher crate composes a host with the plugin and supplies the release binaries. The release scripts select those binaries. | Cargo's all-features inverse tree has no consumers. Windows and Ubuntu packages loaded the plugin. The stock hosts built without it. [Plugin manifest] · [Windows package] · [Linux package] |
 
 ## Target architecture
 
-The dependency direction stays **`hermes-cliproxyapi-plugin` → Mercury**. The plugin registers through the existing engine `ProviderCatalog` seam. Its optional gateway and desktop launcher binaries compose the host and plugin. No core or sibling adapter may import, link, or depend on the plugin crate through any Cargo feature, build dependency, or test dependency. Keep the launchers as the composition entry points. [Plugin manifest] · [Gateway launcher] · [Desktop launcher] · [Engine provider seam]
+The dependency direction stays **`hermes-cliproxyapi-launcher` → `hermes-cliproxyapi-plugin` → Mercury** and **`hermes-cliproxyapi-launcher` → Mercury's gateway and desktop**. The plugin registers through the existing engine `ProviderCatalog` seam and does not depend on either host. The launcher's optional gateway and desktop binaries compose the host and plugin. No core or sibling adapter may import, link, or depend on the plugin crate through any Cargo feature, build dependency, or test dependency. Keep the launchers as the composition entry points. [Plugin manifest] · [Gateway launcher] · [Desktop launcher] · [Engine provider seam]
 
 | Ownership | Current seam | Target responsibility |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ Keep the existing closed vendor probe allowlist. Preserve existing exact methods
 
 ## Host and packaging integration
 
-Use the stock plugin launchers to enable the provider and command. Native releases and gateway processes continue to use the existing package and owner entry points. Add a profile-local `cliproxyapi.status_enabled` boolean that defaults to true for an existing stock-plugin launch. A false value disables `/cpa` independently of provider discovery and inference. Missing or disabled command capability hides it where the host supplies command discovery and fails safely if invoked through a channel manifest. The activation setting belongs to the plugin profile. Mercury does not need a second crate or Python install manager to represent the companion. [Plugin manifest] · [Native slash dispatch] · [Mercury setup]
+Use the launcher crate to enable the provider and command. Native releases and gateway processes continue to use the existing package and owner entry points. Add a profile-local `cliproxyapi.status_enabled` boolean that defaults to true for an existing stock-plugin launch. A false value disables `/cpa` independently of provider discovery and inference. Missing or disabled command capability hides it where the host supplies command discovery and fails safely if invoked through a channel manifest. The activation setting belongs to the plugin profile. Mercury does not need a second crate or Python install manager to represent the companion. [Plugin manifest] · [Native slash dispatch] · [Mercury setup]
 
 Keep the gateway as the owner of operator authorization, admission, dispatch, durable reply and adapter formatting. For an active conversation, use the host's command admission to return an explicit busy result before issuing any CPA request. Keep management command arguments out of model turns. An operator action for a separate idle conversation can still proceed. Authorization and destination scope must hold at command execution and reply. Report details only to the authorized requester or permitted source room and thread. Where supported, use the existing gateway code-block formatter for platform-aligned quota output and keep adapter limits. [Channel command dispatch] · [Gateway report formatter]
 
@@ -134,7 +134,7 @@ Keep the gateway as the owner of operator authorization, admission, dispatch, du
 
 CLIProxyAPI messaging parity is evaluated through the shared gateway command interface and the stock adapters listed above. Matrix and Mattermost transport readiness is tracked in the gateway's adapter specs. Their adapters can use the shared command interface when implemented. [Gateway adapter contract] · [Matrix adapter spec] · [Mattermost adapter spec]
 
-The stock gateway and desktop remain independently buildable with all optional paths checked for reverse dependencies. Package scripts may choose the plugin launchers without adding an edge from either host to the plugin. [Plugin manifest] · [Gateway launcher] · [Desktop launcher]
+The stock gateway and desktop remain independently buildable with all optional paths checked for reverse dependencies. Package scripts may choose the launcher binaries without adding an edge from either host to the plugin. [Plugin manifest] · [Gateway launcher] · [Desktop launcher]
 
 ### Mercury release and gateway acceptance
 
@@ -169,8 +169,8 @@ Use the plugin's existing `src/tests.rs`, owner and gateway tests, `tests/turn.r
 
 ## Plugin completion gates
 
-1. Pass the production-path fixtures using the workspace's runtime prerequisites. The targeted Rust check is `cargo test --locked -p hermes-cliproxyapi-plugin --features gateway,desktop`. Follow it with `cargo test --locked --workspace --features hermes-cliproxyapi-plugin/gateway,hermes-cliproxyapi-plugin/desktop`.
-2. Run `cargo check --locked -p hermes-gateway -p hermes-desktop` and `cargo tree -i hermes-cliproxyapi-plugin --workspace --locked --all-features --edges normal,build,dev`. The inverse tree contains only the plugin. Exercise both plugin launchers and verify the standalone stock gateway starts. [Plugin manifest] · [Gateway launcher] · [Desktop launcher]
+1. Pass the production-path fixtures using the workspace's runtime prerequisites. The targeted Rust check is `cargo test --locked -p hermes-cliproxyapi-plugin`. Follow it with `cargo check --locked -p hermes-cliproxyapi-launcher --features gateway,desktop` and `cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway,hermes-cliproxyapi-launcher/desktop`.
+2. Run `cargo check --locked -p hermes-gateway -p hermes-desktop` and `cargo tree -i hermes-cliproxyapi-plugin --workspace --locked --all-features --edges normal,build,dev`. The inverse tree contains only the launcher crate. Exercise both launcher binaries and verify the standalone stock gateway starts. [Plugin manifest] · [Gateway launcher] · [Desktop launcher]
 3. Record supported CPA release compatibility separately from mocks. Cover public grouping (4.1.1+), legacy health (5.0.0+), version and update hints (6.3.36+ and 6.5.42+), built-in live quota (management API from 6.6.63+, Devin from 7.3.2+), management grouping (6.7.26+), recorded quota (reference floors 7.2.142+, Devin 7.3.0+), the v8 route family (8.0.0+), plugin quota (8.0.25+) and plugin definitions (8.0.34+). Exercise a legacy v0 deployment and a current qualified v8 release. Record which optional fields each published binary supplies. [Python release compatibility] · [CPA body token substitution]
 4. Complete the live CPA account and billing scenarios below. Record the CPA version, scenario, and outcome with account secrets omitted.
 
@@ -219,8 +219,8 @@ Cross-key cache borrowing and mixed-runtime lock interoperability remain deliber
 [CPA body token substitution]: https://github.com/router-for-me/CLIProxyAPI/commit/0719520f2aeddda2853dd1dde09ba28d9abde8c5
 [Mercury setup]: ../../../README.md#cliproxyapi
 [Plugin manifest]: Cargo.toml
-[Gateway launcher]: src/bin/gateway.rs
-[Desktop launcher]: src/bin/desktop.rs
+[Gateway launcher]: ../cliproxyapi-launcher/src/bin/gateway.rs
+[Desktop launcher]: ../cliproxyapi-launcher/src/bin/desktop.rs
 [Engine provider seam]: ../../engine/src/models/cliproxyapi.rs
 [Engine requests]: ../../engine/src/provider.rs
 [Engine transport options]: ../../engine/src/cliproxyapi.rs
