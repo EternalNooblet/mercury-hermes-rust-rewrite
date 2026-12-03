@@ -1,5 +1,6 @@
 //! Native Hermes client. Execution and durable transcripts belong to the engine.
 mod ui;
+mod wayland;
 mod chat_scroll;
 mod sync;
 mod hud_native;
@@ -120,6 +121,8 @@ pub fn run() -> iced::Result {
         if let Err(error) = result { eprintln!("Gateway startup failed: {error:#}"); std::process::exit(1); }
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    wayland::configure_renderer();
     let root = Session::default_dir().ok();
     let handoff_guard = root.as_deref().and_then(handoff_ipc::acquire);
     if handoff_guard.is_none() {
