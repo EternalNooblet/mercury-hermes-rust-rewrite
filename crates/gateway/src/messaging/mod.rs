@@ -1,6 +1,7 @@
 //! Native gateway contract for messaging adapters.
 mod acknowledgements;
 mod approvals;
+mod channel_models;
 pub mod commands;
 mod effects;
 mod input_aliases;

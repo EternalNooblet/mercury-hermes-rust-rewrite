@@ -17,6 +17,12 @@ pub(super) struct ChannelExecution {
     #[serde(skip)]
     pub model: Option<String>,
     #[serde(skip)]
+    pub provider: Option<Config>,
+    #[serde(skip)]
+    pub provider_group: Option<String>,
+    #[serde(skip)]
+    pub model_route_pinned: bool,
+    #[serde(skip)]
     pub policy: hermes_engine::ChannelTurnPolicy,
     #[serde(skip)]
     pub first_tool_feedback: Option<messaging::FirstToolFeedback>,
@@ -51,6 +57,8 @@ pub(super) struct Receipt {
     pub(super) python_delivery: Option<python_memory::PythonDelivery>,
     #[serde(default)]
     pub(super) unattended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_route_pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) channel: Option<ChannelExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +209,7 @@ impl Authority {
                 python_selection: None,
                 python_delivery: None,
                 unattended: false,
+                model_route_pinned: None,
                 channel: None,
                 ordinary_chat: false,
                 capture: None,
@@ -286,7 +295,7 @@ struct LegacyEntry {
 
 enum AdmissionOrigin {
     Chat,
-    Background { unattended: bool },
+    Background { unattended: bool, model_route_pinned: bool },
     Channel,
     Telegram,
 }
@@ -393,11 +402,11 @@ impl Shared {
         if peer.canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
     }
 
-    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool) -> RpcResult {
+    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, model_route_pinned: bool) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended }, None).await
+        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, model_route_pinned }, None).await
     }
 
     pub(super) async fn submit_channel(
@@ -417,7 +426,7 @@ impl Shared {
 
     /// Settle a withdrawn channel input without claiming a turn. A running
     /// receipt must settle through its own worker.
-    pub(super) fn retire_channel_submission(&self, session: &LiveSession, id: &str) -> Result<bool> {
+    pub(super) fn retire_channel_submission(&self, session: &LiveSession, id: &str, reason: &str) -> Result<bool> {
         ensure!(lock(&session.settings).channel_route.is_some(), "Expected a channel session");
         let mut view = lock(&session.view);
         let mut next = view.authority.clone();
@@ -428,7 +437,7 @@ impl Shared {
             "queued" => {
                 receipt.status = "terminal".into();
                 receipt.outcome = Some("cancelled".into());
-                receipt.result = Some(json!({"status":"cancelled","reason":"Channel source authorization changed"}));
+                receipt.result = Some(json!({"status":"cancelled","reason":reason}));
             }
             "terminal" => return Ok(true),
             _ => return Ok(false),
@@ -486,7 +495,7 @@ impl Shared {
             id: new_id(), input_id: Some(source), text: turn.prompt.clone(), attachments: turn.attachments.clone(),
             model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
-            result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, channel: None,
+            result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None,
         });
@@ -538,7 +547,7 @@ impl Shared {
             && attachments.is_empty()
             && hermes_engine::references::parse(&text).is_empty()
             && !hermes_engine::memory_capture::contains_inline_data(&text)
-            && (config.api_key.is_empty() || !text.contains(&config.api_key))
+            && !config.contains_credential(&text)
             && self.python_source_is_active(&summary, &lock(&session.settings))
         {
             self.python_selection_at_admission()
@@ -564,7 +573,11 @@ impl Shared {
             committed_ns: None,
             python_selection,
             python_delivery: None,
-            unattended: telegram || matches!(origin, AdmissionOrigin::Background { unattended: true }),
+            unattended: telegram || matches!(origin, AdmissionOrigin::Background { unattended: true, .. }),
+            model_route_pinned: match origin {
+                AdmissionOrigin::Background { model_route_pinned, .. } => Some(model_route_pinned),
+                _ => None,
+            },
             channel: None,
             // Freeze native memory admission at submission. REL access also checks the binding.
             ordinary_chat,
@@ -721,6 +734,7 @@ impl Shared {
             }
             if let Some(model) = &permissions.model {
                 head.model.clone_from(model);
+                head.options.provider_group.clone_from(&permissions.provider_group);
             }
             head.channel = Some(permissions);
         }
@@ -741,7 +755,8 @@ impl Shared {
         tasks.push(tokio::spawn(async move {
             let mut admission = first;
             loop {
-                let config = lock(&session.config).clone();
+                let config = admission.channel.as_ref().and_then(|channel| channel.provider.clone())
+                    .unwrap_or_else(|| lock(&session.config).clone());
                 let cancel = lock(&session.view)
                     .cancel
                     .clone()
@@ -986,6 +1001,8 @@ mod publication_tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
         })).await.unwrap();
         let (tx, _rx) = mpsc::channel(64);
@@ -1030,7 +1047,7 @@ mod publication_tests {
     #[tokio::test]
     async fn legacy_parked_group_expands_atomically_at_resume() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let library = Library::open(dir.path()).unwrap();
         let ada = library.create_bot("Ada", "", "", "").unwrap();
         let grace = library.create_bot("Grace", "", "", "").unwrap();
@@ -1071,7 +1088,7 @@ mod publication_tests {
     #[tokio::test]
     async fn producer_result_is_committed_once_across_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let config = || Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = || Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
         let chat = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&chat.id).await.unwrap();

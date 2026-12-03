@@ -1252,7 +1252,7 @@ mod trigger_tests {
     use serde_json::json;
 
     fn config() -> Config {
-        Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
+        Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
     }
 
     async fn refresh(scheduled: &mut Scheduled) {

@@ -933,7 +933,7 @@ impl Hermes {
         let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
             .on_press_maybe((!self.running).then_some(Message::Models(models::Action::Open))).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
         if self.models.current_model(&self.config).is_some_and(|model|model.supports("reasoning") || model.supports("reasoning_effort")) {
-            controls=controls.push(container(button(row![text(self.models.reasoning_label()).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
+            controls=controls.push(container(button(row![text(self.models.reasoning_label(self.config.kind)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
         if self.running && has_payload {
             controls = controls.push(icon_button(

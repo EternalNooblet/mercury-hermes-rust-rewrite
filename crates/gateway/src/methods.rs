@@ -5,6 +5,7 @@ use hermes_engine::{cron, free_tier::{self, FreeTier}, plugins, settings::Profil
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
+    "command.complete",
     "command.resolve",
     "complete.path",
     "config.show",
@@ -69,21 +70,14 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
 }
 
 pub(super) async fn model_choices(config: hermes_engine::Config) -> (Vec<String>, Option<String>) {
-    let (models, warning, _) = model_catalog(config).await;
-    (models, warning)
+    match listed_models(config.clone(), false).await {
+        Ok(models) => (models.into_iter().filter(|model| !model.group_only).map(|model| model.id).collect(), None),
+        Err(error) => (vec![config.model], Some(format!("{error:#}"))),
+    }
 }
 
-/// The models to offer, a warning when the catalog could not be read, and whether the provider
-/// accepted the credentials: `Some(false)` when it refused them, `None` when it could not tell.
-async fn model_catalog(config: hermes_engine::Config) -> (Vec<String>, Option<String>, Option<bool>) {
-    match hermes_engine::models::discover(config.clone()).await {
-        Ok(models) => (models.into_iter().map(|model| model.id).collect(), None, Some(true)),
-        Err(error) => {
-            let message = format!("{error:#}");
-            let refused = ["HTTP 401", "HTTP 403"].iter().any(|status| message.contains(status));
-            (vec![config.model], Some(message), refused.then_some(false))
-        }
-    }
+async fn listed_models(config: hermes_engine::Config, refresh: bool) -> Result<Vec<hermes_engine::models::Model>> {
+    hermes_engine::models::list_catalog(config, refresh).await
 }
 
 fn epoch(stamp: &str) -> f64 {
@@ -102,6 +96,128 @@ fn tokens(bytes: usize) -> usize {
 }
 
 impl Shared {
+    async fn model_catalog_options(&self, params: &Value, peer: &Peer) -> RpcResult {
+        use futures_util::{StreamExt, stream};
+        let refresh = params["refresh"].as_bool().unwrap_or(false);
+        let current = self.profile_model();
+        let default_model = current.config.model.clone();
+        let current = provider_catalog::Entry { id: "current".into(), name: String::new(), config: current.config };
+        let root = self.library.root().to_owned();
+        let mut entries = vec![current];
+        if peer.local_native {
+            entries.extend(blocking(move || provider_catalog::entries(&root)).await?);
+        }
+        let mut selected_group = None;
+        let endpoint_ids: std::collections::HashSet<_> = entries.iter().map(|entry| entry.id.clone()).collect();
+        if let Some(selected) = optional_string(params, "provider")? {
+            let route = self.select_model_provider(selected, peer.local_native)?;
+            selected_group = route.group;
+            let is_current = selected.is_empty() || matches!(selected, "current" | "cpa-current")
+                || selected.starts_with("cpa-current-") || selected == provider_label(&entries[0].config);
+            let id = route.endpoint.as_ref().filter(|_| !is_current)
+                .and_then(|endpoint| endpoint.id.as_deref()).unwrap_or("current");
+            entries.retain(|entry| entry.id == id);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(32);
+        let selection = selected_group.as_deref();
+        let endpoint_ids = &endpoint_ids;
+        let mut providers: Vec<_> = stream::iter(entries.into_iter().enumerate()).map(|(index, entry)| async move {
+            let config = entry.config;
+            let current = entry.id == "current";
+            let discovery = tokio::time::timeout_at(deadline, listed_models(config.clone(), refresh)).await;
+            let (catalog, warning, authenticated) = match discovery {
+                Ok(Ok(catalog)) => (Some(catalog), None, Some(true)),
+                result => {
+                    let error = match result {
+                        Ok(Err(error)) => format!("{error:#}"),
+                        Err(_) => "Model discovery timed out".into(),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    let cached = config.clone();
+                    let models = tokio::task::spawn_blocking(move || hermes_engine::models::cached_catalog(&cached)).await.ok().flatten();
+                    let refused = ["HTTP 401", "HTTP 403"].iter().any(|status| error.contains(status));
+                    (models, Some(error), refused.then_some(false))
+                }
+            };
+            let listed: Vec<_> = catalog.as_ref().map_or_else(
+                || (!config.model.is_empty()).then_some(config.model.as_str()).into_iter().collect(),
+                |models| models.iter().filter(|model| match selection {
+                    Some(group) => model.provider_groups.iter().any(|id| id == group),
+                    None => !model.group_only,
+                }).map(|model| model.id.as_str()).collect(),
+            );
+            let name = if !entry.name.is_empty() && !config.contains_credential(&entry.name) {
+                entry.name
+            } else if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+                "CLIProxyAPI".into()
+            } else {
+                config.base_url.clone()
+            };
+            let mut validation = config.clone();
+            if validation.model.is_empty() {
+                validation.model = "catalog".into();
+            }
+            let validation = validation.validate_model_route(selection);
+            let warning = warning.or_else(|| validation.as_ref().err().map(ToString::to_string));
+            let authenticated = if validation.is_ok() { authenticated } else { Some(false) };
+            let mut provider = json!({
+                "slug":entry.id,"name":name,"total_models":listed.len(),"models":listed,
+                "is_current":current,"api_url":config.base_url,"authenticated":authenticated,"warning":warning,
+            });
+            if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+                let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+                for model in catalog.iter().flatten() {
+                    for group in &model.provider_groups {
+                        groups.entry(group.as_str()).or_default().push(&model.id);
+                    }
+                }
+                let slug = if current { "cpa-current" } else { &entry.id };
+                provider["groups"] = json!(groups.into_iter().map(|(group, models)| {
+                    let name = config.cliproxyapi.as_ref().map_or_else(
+                        || hermes_engine::models::provider_group_label(group),
+                        |settings| settings.group_label(group),
+                    );
+                    let alias = format!("{slug}-{group}");
+                    let provider = if current || !endpoint_ids.contains(&alias) {
+                        alias
+                    } else {
+                        format!("endpoint:{}:{group}", entry.id)
+                    };
+                    json!({"slug":group,"provider":provider,"name":name,"models":models})
+                }).collect::<Vec<_>>());
+                let details = catalog.into_iter().flatten().filter(|model| {
+                    selection.is_none_or(|group| model.provider_groups.iter().any(|id| id == group))
+                }).map(|model| model.for_provider_group(selection)).collect::<Vec<_>>();
+                provider["model_details"] = json!(details);
+            }
+            (index, provider)
+        }).buffer_unordered(8).collect().await;
+        providers.sort_by_key(|(index, _)| *index);
+        let mut aliases = std::collections::BTreeMap::<String, usize>::new();
+        for (_, provider) in &providers {
+            for group in provider["groups"].as_array().into_iter().flatten() {
+                if let Some(alias) = group["provider"].as_str() {
+                    *aliases.entry(alias.to_owned()).or_default() += 1;
+                }
+            }
+        }
+        for (_, provider) in &mut providers {
+            let id = provider["slug"].as_str().unwrap_or_default().to_owned();
+            if id == "current" {
+                continue;
+            }
+            for group in provider["groups"].as_array_mut().into_iter().flatten() {
+                if group["provider"].as_str().is_some_and(|alias| aliases.get(alias).copied().unwrap_or_default() > 1)
+                    && let Some(group_id) = group["slug"].as_str()
+                {
+                    group["provider"] = json!(format!("endpoint:{id}:{group_id}"));
+                }
+            }
+        }
+        Ok(json!({"providers":providers.into_iter().map(|(_, provider)| provider).collect::<Vec<_>>(),
+            "model":default_model,"provider":"current"}))
+    }
+
     pub(super) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
         let unknown = || RpcError::new(-32601, "method_not_found", format!("Method not implemented by the Rust gateway: {method}"));
         // Clients on any connection read -32601 as a missing method, so the name is checked before access.
@@ -267,11 +383,7 @@ impl Shared {
                 }
                 Ok(json!({"servers":servers}))
             }
-            "model.options" => {
-                let config = self.provider.clone();
-                let (listed, warning, authenticated) = model_catalog(config.clone()).await;
-                Ok(json!({"providers":[{"slug":"current","name":config.base_url,"total_models":listed.len(),"models":listed,"is_current":true,"api_url":config.base_url,"authenticated":authenticated,"warning":warning}],"model":config.model,"provider":"current"}))
-            }
+            "model.options" => self.model_catalog_options(params, peer).await,
             // Nous free tier (tui_gateway/methods_free_tier.py): status is a pure local read.
             "free_tier.status" => {
                 let install = self.free_tier_install();
@@ -328,10 +440,27 @@ impl Shared {
             "cron.manage" => self.manage_cron(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
                 let session = self.attached(params, peer).await?;
+                // A newly admitted turn cannot run tools while the restore is writing the workspace.
+                let idle_engine = if method == "rollback.restore" {
+                    let engine = session.engine.clone().try_lock_owned().map_err(|_| {
+                        RpcError::new(4001, "session_busy", "Wait for the current response")
+                    })?;
+                    {
+                        let view = lock(&session.view);
+                        if view.running {
+                            return Err(RpcError::fenced("session_busy", "Finish the active turn before restoring a checkpoint", &view));
+                        }
+                    }
+                    Some(engine)
+                } else {
+                    None
+                };
                 let workspace = lock(&session.settings).cwd.clone();
                 let (method, hash) = (method.to_owned(), optional_string(params, "hash")?.map(str::to_owned));
                 let whole = params["file_path"].is_null();
                 blocking(move || {
+                    let _session = session;
+                    let _engine = idle_engine;
                     let settings = ProfileSettings::load(library.root())?;
                     if !settings.checkpoints_enabled {
                         return Ok(json!({"enabled":false,"checkpoints":[],"success":false,"reason":"Checkpoints are off for this profile"}));
@@ -362,14 +491,8 @@ impl Shared {
                 let items = blocking(move || Ok(complete_path(&base, &word))).await?;
                 Ok(json!({"items":items}))
             }
-            "command.resolve" => {
-                let name = required_string(params, "name")?;
-                let catalog = self.commands_catalog(params, peer).await?;
-                let path = format!("/{}", name.trim_start_matches('/').to_ascii_lowercase().replace('_', "-"));
-                let found = &catalog["commands"][&path];
-                if found.is_null() { return Err(RpcError::new(4004, "unknown_command", "No such command")); }
-                Ok(json!({"canonical":path,"description":found["description"],"category":"Plugin commands"}))
-            }
+            "command.complete" => self.command_complete(params, peer).await,
+            "command.resolve" => self.command_resolve(params, peer).await,
             "skills.reload" => {
                 let status = blocking(move || skill_catalog::status(library.root())).await?;
                 // Skills are read for every turn, so there is nothing cached to drop.
@@ -418,7 +541,9 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
-        let changed = hermes_engine::compress_history_in(&mut history, config, self.library.root(), &session.dir).await.map_err(RpcError::internal)?;
+        let provider_group = lock(&session.settings).generation_options.provider_group.clone();
+        let changed = hermes_engine::compress_history_with_group(&mut history, config, self.library.root(), &session.dir, provider_group)
+            .await.map_err(RpcError::internal)?;
         if changed {
             let mut view = lock(&session.view);
             if view.running || view.history.turns != history.turns {
@@ -585,7 +710,7 @@ mod tests {
     async fn profile_project_and_usage_responses_match_the_stored_state() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profiles/work");
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(&profile, config)).await.unwrap();
         let shared = &gateway.shared;
         let local = peer(true);
@@ -627,7 +752,7 @@ mod tests {
     #[tokio::test]
     async fn streamed_snapshot_and_replay_cover_every_delta_once() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let shared = &gateway.shared;
         let id = shared.library.create_session(None, None).unwrap().id;
@@ -660,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_info_and_revision_describe_the_same_state() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let id = gateway.shared.library.create_session(None, None).unwrap().id;
         let session = gateway.shared.session(&id).await.unwrap();
@@ -698,7 +823,7 @@ mod tests {
             .route("/unavailable/models", get(|| async { StatusCode::SERVICE_UNAVAILABLE }));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         for (route, authenticated) in [("accepted", Some(true)), ("refused", Some(false)), ("unavailable", None)] {
-            let config = Config { base_url: format!("http://{address}/{route}"), model: "fixture".into(), api_key: "fixture".into() };
+            let config = Config { base_url: format!("http://{address}/{route}"), model: "fixture".into(), api_key: "fixture".into(), ..Default::default() };
             let profile = tempfile::tempdir().unwrap();
             let gateway = Gateway::start(GatewayConfig::new(profile.path(), config)).await.unwrap();
             let options = gateway.shared.dispatch("model.options", &json!({}), &peer(true)).await.unwrap();
@@ -716,7 +841,7 @@ mod tests {
     #[tokio::test]
     async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let call = |params: Value| { let shared = gateway.shared.clone(); async move { shared.dispatch("cron.manage", &params, &peer(true)).await } };
         let error = call(json!({"action":"create","name":"finite","prompt":"sample","repeat":4_294_967_296_u64})).await.unwrap_err();
@@ -738,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn cron_manage_refuses_a_new_run_after_the_owner_starts_draining() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let job = gateway.shared.scheduler.create(cron::Draft {
             prompt: "report".into(), paused: true, ..Default::default()
@@ -759,7 +884,7 @@ mod tests {
         let folder = dir.path().join("Design");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("notes.md"), "x").unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
         let shared = &gateway.shared;
         let local = peer(true);
@@ -824,6 +949,8 @@ mod tests {
     async fn an_unreadable_conversation_is_left_out_of_the_session_list() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
             api_key: String::new(),

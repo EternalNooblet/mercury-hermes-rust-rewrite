@@ -72,6 +72,11 @@ fn local() -> String {
     "local".into()
 }
 impl Job {
+    pub fn provider_pinned(&self) -> bool {
+        self.provider.as_deref().is_some_and(|provider| !provider.is_empty())
+            || self.extra.get("base_url").and_then(serde_json::Value::as_str).is_some_and(|base| !base.is_empty())
+    }
+
     /// At most 180 bytes: chat titles built from it ("Run · …") must fit their 200-character limit,
     /// or every attempt to open the run's chat fails while the run stays live.
     pub fn title(&self) -> &str {
