@@ -102,11 +102,13 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     if model.is_empty() || model.len() > MAX_MODEL {
         return Err(invalid("Enter a model ID up to 512 characters"));
     }
-    let current = shared.provider();
     let supplied = body.api_key.unwrap_or_default().trim().to_owned();
     if supplied.len() > 4096 {
         return Err(invalid("Enter an API key up to 4096 characters"));
     }
+    let sessions = shared.sessions.lock().await;
+    let _admissions = lock(&shared.admissions);
+    let current = shared.provider();
     let same_endpoint = Some(base_url.clone()) == scope(&current.base_url).ok();
     let api_key = if supplied.is_empty() {
         if same_endpoint {
@@ -123,11 +125,10 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         base_url,
         model,
         api_key,
+        ..if same_endpoint { current } else { Config::default() }
     };
     config.validate().map_err(invalid)?;
 
-    let sessions = shared.sessions.lock().await;
-    let _admissions = lock(&shared.admissions);
     let busy = sessions.values().any(|session| {
         let view = lock(&session.view);
         view.running
@@ -191,6 +192,12 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         if view.running {
             continue;
         }
+        if let Some(endpoint) = &settings.model_endpoint {
+            if endpoint.id.is_none() && endpoint.load(shared.library.root(), &config).is_err() {
+                *session_config = super::provider_catalog::changed_provider(session_config.model.clone());
+            }
+            continue;
+        }
         if settings
             .model
             .as_deref()
@@ -199,12 +206,11 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
             settings.model = Some(config.model.clone());
         }
         *session_config = Config {
-            base_url: config.base_url.clone(),
-            api_key: config.api_key.clone(),
             model: settings
                 .model
                 .clone()
                 .unwrap_or_else(|| config.model.clone()),
+            ..config.clone()
         };
         if let Err(error) = settings.save(&session.dir) {
             eprintln!("Could not save the updated session provider: {error:#}");
@@ -222,6 +228,7 @@ mod tests {
             base_url: base_url.into(),
             model: model.into(),
             api_key: api_key.into(),
+            ..Default::default()
         }
     }
 

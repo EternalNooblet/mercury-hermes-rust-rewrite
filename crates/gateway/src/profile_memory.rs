@@ -6,14 +6,18 @@ use hermes_library::memory_plugin::{MemoryStore, MemoryTurn};
 pub(super) struct NativeSlot {
     library: Library,
     profile_name: String,
-    provider: Config,
+    provider: Arc<StdMutex<provider::ProviderState>>,
     mounted: StdMutex<Option<Arc<dyn MemoryStore>>>,
     active: std::sync::atomic::AtomicBool,
     pub(super) wake: tokio::sync::Notify,
 }
 
 impl NativeSlot {
-    pub(super) fn new(library: Library, profile: &str, provider: Config) -> Arc<Self> {
+    pub(super) fn new(
+        library: Library,
+        profile: &str,
+        provider: Arc<StdMutex<provider::ProviderState>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             library,
             profile_name: profile.to_owned(),
@@ -26,6 +30,10 @@ impl NativeSlot {
 
     pub(super) fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    fn provider(&self) -> Config {
+        lock(&self.provider).config.clone()
     }
 
     fn open_selected(
@@ -62,7 +70,7 @@ impl NativeSlot {
         }
         if (opening || refresh_runtime)
             && let Some(store) = mounted.as_ref()
-            && let Err(error) = store.configure_profile_runtime(&self.provider)
+            && let Err(error) = store.configure_profile_runtime(&self.provider())
         {
             if refresh_runtime {
                 return Err(error);
@@ -100,7 +108,7 @@ impl NativeSlot {
         }
         if !sync_inactive
             && let Some(store) = mounted.as_ref()
-            && let Err(error) = store.refresh_profile_runtime(&self.provider)
+            && let Err(error) = store.refresh_profile_runtime(&self.provider())
         {
             eprintln!("Could not refresh the profile's managed memory runtime: {error:#}");
         }

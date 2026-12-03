@@ -66,6 +66,7 @@ fn provider_config() -> Config {
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "first-model".into(),
         api_key: "local-key".into(),
+        ..Default::default()
     }
 }
 
@@ -74,6 +75,7 @@ fn provider(model: &str) -> Config {
         base_url: "http://127.0.0.1:1/v1".into(),
         model: model.into(),
         api_key: "local-key".into(),
+        ..Default::default()
     }
 }
 

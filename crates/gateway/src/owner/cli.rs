@@ -84,7 +84,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
                 );
                 return Ok(());
             }
@@ -116,7 +116,7 @@ pub async fn serve(
     if discover(&root).await?.is_some() {
         return Ok(());
     }
-    let mut config = GatewayConfig::new(&root, Config::from_env());
+    let mut config = GatewayConfig::new(&root, Config::from_profile_env(Some(&root)));
     config.stock_adapters = stock_adapters;
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;

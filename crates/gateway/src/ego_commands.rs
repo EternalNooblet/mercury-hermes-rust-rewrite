@@ -152,6 +152,8 @@ mod tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(64);

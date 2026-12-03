@@ -89,7 +89,9 @@ impl Connection {
     #[cfg(test)]
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
         let captured = self.provider.lock().unwrap();
-        captured.base_url == provider.base_url && captured.api_key == provider.api_key && captured.model == provider.model
+        captured.base_url == provider.base_url && captured.api_key == provider.api_key
+            && captured.kind == provider.kind && captured.cliproxyapi == provider.cliproxyapi
+            && captured.model == provider.model
     }
     pub fn select_settings(&self) -> u64 {
         self.selection.fetch_add(1, Ordering::SeqCst) + 1

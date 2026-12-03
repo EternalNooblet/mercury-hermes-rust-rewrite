@@ -503,6 +503,8 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
+                settings::card_row("CA certificate", "Optional PEM file for a gateway signed by a private certificate authority.",
+                    input("Path to CA certificate", &state.config.tls_ca, Action::TlsCa).into(), dark),
             ], dark));
             let url = state.config.url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();

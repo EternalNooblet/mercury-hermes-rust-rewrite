@@ -108,19 +108,18 @@ pub(super) async fn exec(shared: &Shared, params: &Value, peer: &Peer) -> RpcRes
         error.data["detail"] = json!(policy.backend);
         return Err(error);
     }
-    let provider_key = shared
+    let provider = shared
         .sessions
         .lock()
         .await
         .get(sid)
-        .map(|session| lock(&session.config).api_key.clone())
-        .unwrap_or_else(|| shared.provider().api_key.clone());
+        .map(|session| lock(&session.config).clone())
+        .unwrap_or_else(|| shared.provider());
     let core = Command::parse(command).map_err(map_error)?;
-    let protected = [
-        provider_key.as_str(),
+    let protected: Vec<_> = provider.credential_values().chain([
         shared.token.as_str(),
         shared.auth.deployment_secret().unwrap_or_default(),
-    ];
+    ]).collect();
     let result = core
         .capture(&policy.cwd, peer.stop.clone(), &protected)
         .await

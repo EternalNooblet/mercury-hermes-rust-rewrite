@@ -20,6 +20,20 @@ mod fixtures;
 
 pub use settings::DiscordSettings;
 
+#[cfg(feature = "test-support")]
+pub fn fixture_adapter(
+    root: &std::path::Path,
+    name: &str,
+    settings: DiscordSettings,
+    origin: reqwest::Url,
+) -> anyhow::Result<messaging::AdapterConfig> {
+    Ok(messaging::AdapterConfig {
+        name: name.into(),
+        policy: settings.host_policy(),
+        factory: Arc::new(settings::DiscordFactory::for_fixture(root.to_owned(), settings, origin)?),
+    })
+}
+
 use hermes_gateway_core::messaging;
 
 #[cfg(test)]
@@ -129,11 +143,12 @@ impl DiscordAdapter {
             let guild = self.settings.commands.test_guild.clone();
             let voice = self.settings.voice_enabled;
             let voice_notes = self.settings.sends_voice_notes();
+            let cpa = ingress.cpa_command_enabled();
             let cancel = cancel.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = cancel.cancelled() => {},
-                    _ = interactions::synchronize(&client, &application, guild.as_deref(), voice, voice_notes) => {}
+                    _ = interactions::synchronize(&client, &application, guild.as_deref(), voice, voice_notes, cpa) => {}
                 }
             });
         }

@@ -1100,6 +1100,7 @@ fn parse_command(text: &str) -> Option<Command> {
         "status" => Command::Status,
         "queue" => Command::Queue,
         "history" => Command::History,
+        "cpa" => Command::Cpa { args: argument.into(), private: false },
         "new" | "reset" => Command::Reset,
         "model" if argument.is_empty() => Command::ModelPicker,
         "model" => Command::SelectModel {
@@ -1149,6 +1150,25 @@ async fn slash(
         id: user.into(),
         roles: BTreeSet::new(),
     };
+    if payload["command"] == "/cpa" {
+        let Some(endpoint) = payload["response_url"].as_str().filter(|url| connection.api.validate_response(url).is_ok()) else {
+            return Ok(accepts_inline.then(|| Acknowledgement::ephemeral("Slack did not provide a private reply endpoint.".into())));
+        };
+        observe(ingress, &room, user).await?;
+        let event = InboundEvent {
+            id: wire.into(), room, sender, reply_anchor: None, mentioned: true,
+            body: InboundBody::Command(Command::Cpa {
+                args: payload["text"].as_str().unwrap_or_default().trim().into(), private: true,
+            }),
+        };
+        let result = ingress.submit(vec![event.clone()], None).await?;
+        let accepted = result.receipts.first().is_some_and(|receipt| receipt.disposition == Disposition::Accepted);
+        if accepted {
+            callbacks::stage_cpa(ingress, event, endpoint).await?;
+        }
+        let text = if accepted { "Checking CLIProxyAPI…" } else { "This Mercury command is unavailable here." };
+        return Ok(accepts_inline.then(|| Acknowledgement::ephemeral(text.into())));
+    }
     let command = match payload["command"].as_str() {
         Some("/mercury-status") => RequesterCommand::Status,
         Some("/mercury-help") => RequesterCommand::Help,
