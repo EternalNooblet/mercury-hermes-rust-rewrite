@@ -32,9 +32,10 @@ jobs:
       GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
       BATCH: ${{ inputs.batch || 100 }}
     steps:
+      # No credentials are left in .git; the push below passes the token for that one command.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
+          persist-credentials: false
       - name: Wait while a sync PR is open
         id: open
         run: |
@@ -65,7 +66,9 @@ jobs:
           git add upstream
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -q -m "chore(upstream): port Hermes Agent ${from:0:10}..${to:0:10}"
-          git push -u origin "$branch"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" push origin "$branch"
           head -c 60000 "$brief" > "$RUNNER_TEMP/body.md"
           gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$branch" \
             --title "Port upstream Hermes Agent ${from:0:10}..${to:0:10} to Rust" --body-file "$RUNNER_TEMP/body.md"
