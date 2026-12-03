@@ -230,6 +230,7 @@ enum Message {
     DraftIdle(u64), IntroSize(iced::Size),
     QueueCurrent, QueueResume, QueuePause,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
+    MessageMenu(usize, usize), Resend(usize), Regenerate(usize),
     CatalogPinned(String, bool, Result<serde_json::Value, String>),
     CatalogSessionChanged(String, bool, Result<serde_json::Value, String>),
     RenameFor(String),
@@ -276,7 +277,7 @@ impl fmt::Debug for Message {
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
             Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
            
-            Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
+            Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession", Self::MessageMenu(..) => "MessageMenu", Self::Resend(_) => "Resend", Self::Regenerate(_) => "Regenerate",
             Self::CatalogPinned(..) => "CatalogPinned", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ArchiveFilter(_) => "ArchiveFilter",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
             Self::Statusbar(_) => "Statusbar",
@@ -322,7 +323,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
+    session_menu: Option<String>, message_menu: Option<(usize, usize)>, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -373,7 +374,7 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
+            session_menu: None, message_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(),
             appearance: appearance::State::default(), system_dark: false,
@@ -1062,6 +1063,13 @@ impl Hermes {
                 return widget::operation::snap_to_end(SCROLL_ID);
             }
             Message::SessionMenu(id) => { self.session_menu = if self.session_menu.as_ref() == Some(&id) { None } else { Some(id) }; self.session_filter_menu = false; }
+            Message::MessageMenu(turn, entry) => { self.message_menu = if self.message_menu == Some((turn, entry)) { None } else { Some((turn, entry)) }; }
+            Message::Resend(turn) | Message::Regenerate(turn) => {
+                self.message_menu = None;
+                let prompt = self.history.turns.get(turn).map(|t| t.prompt.clone()).unwrap_or_default();
+                if prompt.trim().is_empty() { return Task::none(); }
+                return self.submit_gateway(prompt);
+            }
             Message::ToggleSessionFilter => { self.session_filter_menu = !self.session_filter_menu; self.session_menu = None; }
             Message::ArchiveFilter(filter) => { self.archive_filter = filter; self.session_filter_menu = false; self.refresh_sessions(); }
             Message::TogglePin(id) => {

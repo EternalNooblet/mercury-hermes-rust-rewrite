@@ -451,3 +451,28 @@ fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
         assert_eq!(app.draft_files.pending, 1);
     });
 }
+
+/// The message context menu opens on the right-clicked turn, toggles closed, and
+/// Resend/Regenerate dispatch the turn's prompt back through the gateway path.
+#[tokio::test]
+#[ignore = "needs an empty scratch profile"]
+async fn message_context_menu_toggles_and_resends() {
+    let root = test_root();
+    let mut window = Window::new();
+    window.until(|app| app.library.is_some()).await;
+
+    // Right-click a user bubble (entry == usize::MAX) then an assistant entry.
+    window.dispatch(Message::MessageMenu(0, usize::MAX));
+    assert_eq!(window.app.message_menu, Some((0, usize::MAX)), "user menu opens");
+    window.dispatch(Message::MessageMenu(0, usize::MAX));
+    assert_eq!(window.app.message_menu, None, "second right-click closes it");
+
+    window.dispatch(Message::MessageMenu(0, 0));
+    assert_eq!(window.app.message_menu, Some((0, 0)), "assistant menu opens");
+
+    // Resend closes the menu; with no turns it must be a no-op, not a panic.
+    window.dispatch(Message::Resend(0));
+    assert_eq!(window.app.message_menu, None, "resend closes the menu");
+
+    let _ = root;
+}

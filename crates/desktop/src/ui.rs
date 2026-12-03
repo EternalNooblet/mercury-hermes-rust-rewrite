@@ -666,7 +666,14 @@ impl Hermes {
                 for file in &turn.attachments { user_content=user_content.push(text(&file.name).size(12).color(p.muted)); }
                 let user = container(user_content).padding([9, 12]).width(Fill)
                     .style(move |_| panel(p.card, 4.0, Some(Color { a: 0.5, ..p.border })));
-                turn_block = turn_block.push(user);
+                let mut user_block = column![mouse_area(user).on_right_press(Message::MessageMenu(turn_index, usize::MAX))].spacing(4);
+                if self.message_menu == Some((turn_index, usize::MAX)) {
+                    let mut menu = column![];
+                    if !visible.is_empty() { menu = menu.push(menu_action("copy", "Copy", Message::Copy(visible.to_owned()), p)); }
+                    menu = menu.push(menu_action("arrow-up", "Resend", Message::Resend(turn_index), p));
+                    user_block = user_block.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+                }
+                turn_block = turn_block.push(user_block);
             }
             if let Some(name) = speaker {
                 turn_block = turn_block.push(row![icon("hubot", 12, p.accent), text(name).size(12).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center));
@@ -701,7 +708,14 @@ impl Hermes {
                             }
                             assistant = assistant.push(actions);
                         }
-                        turn_block = turn_block.push(container(assistant).padding([0, 12]));
+                        let mut assistant_block = column![mouse_area(container(assistant).padding([0, 12]).width(Fill)).on_right_press(Message::MessageMenu(turn_index, entry_index))].spacing(4);
+                        if self.message_menu == Some((turn_index, entry_index)) {
+                            let mut menu = column![];
+                            if !body.is_empty() { menu = menu.push(menu_action("copy", "Copy", Message::Copy(body.clone()), p)); }
+                            menu = menu.push(menu_action("refresh", "Regenerate", Message::Regenerate(turn_index), p));
+                            assistant_block = assistant_block.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+                        }
+                        turn_block = turn_block.push(assistant_block);
                     }
                     Entry::Tool { id, name, approved, result, .. } => {
                         let failed = serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some());
