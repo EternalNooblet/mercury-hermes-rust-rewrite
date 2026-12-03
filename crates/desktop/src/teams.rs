@@ -220,7 +220,7 @@ pub(super) fn update(app:&mut Hermes, action:Action)->Task<Message> {
         Action::Role(choice)=>{load_role(&mut app.teams,&choice); app.teams.role=Some(choice); app.teams.confirm_retire=false;}
         Action::RoleName(v)=>app.teams.name=v,
         Action::RoleTier(v)=>app.teams.tier=v,
-        Action::TogglePermissions=>app.teams.show_permissions=!app.teams.show_permissions,
+        Action::TogglePermissions => app.teams.show_permissions = !app.teams.show_permissions,
         Action::Permission(p,true)=>{app.teams.grants.insert(p);}
         Action::Permission(p,false)=>{app.teams.grants.remove(&p);}
         Action::RoleScope(id,true)=>{app.teams.role_scopes.insert(id);}
