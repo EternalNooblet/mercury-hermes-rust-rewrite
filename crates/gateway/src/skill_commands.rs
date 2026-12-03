@@ -160,6 +160,9 @@ impl Shared {
                 "No completed work is available in this conversation",
             ));
         }
+        config
+            .validate_model_route(options.provider_group.as_deref())
+            .map_err(|error| RpcError::new(4001, "provider_configuration", error.to_string()))?;
 
         let draft = tokio::time::timeout(DRAFT_TIMEOUT, async {
             let source = if learn {
