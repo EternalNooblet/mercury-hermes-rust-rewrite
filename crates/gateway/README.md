@@ -294,6 +294,10 @@ A member or OAuth owner must have an admitted, verified login and the operation'
 
 Mercury enqueues protected source capture after committing the verified transcript. Migrated captures keep the saved native profile and principal namespace. When a turn can attribute its user row, Mercury supplies that copy principal and Reliquary binds the admitted login's registered PHY. Rewind and deletion retain their scoped source records until the service acknowledges the change. A revoked or unavailable publisher leaves its durable work waiting until an authorized login can resume it. Archive preserves accepted knowledge.
 
+## Nous free tier
+
+A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
+
 ## Search saved session history
 
 Use `session.search` on a native WebSocket with profile-wide access to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
