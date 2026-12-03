@@ -44,13 +44,20 @@
         "crates/plugins"
       ],
       "exclude_paths": [
-        "crates/plugins/reliquary"
+        "crates/plugins/reliquary",
+        "crates/plugins/cliproxyapi"
       ]
     },
     {
       "id": "memory-adapter",
       "paths": [
         "crates/plugins/reliquary"
+      ]
+    },
+    {
+      "id": "plugin-assembly",
+      "paths": [
+        "crates/plugins/cliproxyapi"
       ]
     },
     {
@@ -106,6 +113,7 @@
         "gateway-assembly",
         "stock-adapters",
         "memory-adapter",
+        "plugin-assembly",
         "telegram-transport",
         "python-host"
       ],
@@ -128,7 +136,8 @@
         "crates/gateway/src/authority.rs",
         "crates/gateway/src/owner",
         "crates/gateway/src/bundled.rs",
-        "crates/gateway/src/main.rs"
+        "crates/gateway/src/main.rs",
+        "crates/plugins/cliproxyapi"
       ],
       "relations": [
         "imports",
@@ -147,6 +156,7 @@
         "gateway-assembly",
         "stock-adapters",
         "memory-adapter",
+        "plugin-assembly",
         "telegram-transport",
         "python-host",
         "support"
