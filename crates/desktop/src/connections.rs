@@ -220,6 +220,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let state = &mut app.connections;
     let mut changed = true;
     let mut refresh_chat = false;
+    let mut tls_origin: Option<String> = None;
     match action {
         Action::Mode(mode) => {
             state.config.mode = mode; state.result = None; state.provider = ProviderForm::default();
@@ -358,7 +359,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.provider.loading = false;
             match result {
                 Ok(value) => provider_status(&mut state.provider, &value, "Loaded the gateway provider."),
-                Err(error) => state.provider.result = Some(Err(error)),
+                Err(error) => {
+                    if let Some((_, origin)) = error.split_once("TLS_CERT_REQUIRED:") {
+                        tls_origin = Some(origin.trim().to_owned());
+                    }
+                    state.provider.result = Some(Err(error));
+                }
             }
         }
         Action::ProviderLoaded(..) => {}
@@ -396,7 +402,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                     provider_status(&mut state.provider, &value, "Provider saved. The next turn uses it.");
                     refresh_chat = true;
                 }
-                Err(error) => state.provider.result = Some(Err(error)),
+                Err(error) => {
+                    if let Some((_, origin)) = error.split_once("TLS_CERT_REQUIRED:") {
+                        tls_origin = Some(origin.trim().to_owned());
+                    }
+                    state.provider.result = Some(Err(error));
+                }
             }
         }
         Action::ProviderSaved(..) => {}
@@ -407,6 +418,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
     }
     if changed { state.dirty = true; }
+    if let Some(origin) = tls_origin {
+        if let Some(prompt) = crate::tls_prompt::load(&root, &origin) {
+            app.tls_prompt = Some(prompt);
+            state.provider.result = None;
+        }
+    }
     if refresh_chat { return app.refresh_gateway_chat(); }
     Task::none()
 }
