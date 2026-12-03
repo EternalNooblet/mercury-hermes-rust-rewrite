@@ -1,7 +1,7 @@
 //! Gateway-owned scheduler. Durable claim, authority admission and publication
 //! are separately reconciled by the run identity after an owner restart.
 use super::*;
-use hermes_engine::cron::{self, Claim, DeliveryStatus, Outcome, RunStatus, Store};
+use hermes_engine::cron::{self, Claim, DeliveryStatus, Outcome, RunDelivery, RunStatus, Store};
 use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 
@@ -205,17 +205,50 @@ pub(super) async fn routine_for(shared: &Arc<Shared>, job_id: &str, title: &str)
     shared.session(&summary.id).await.map_err(|error| anyhow::anyhow!(error.message))
 }
 
-async fn publish_routine_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim, turn: &hermes_engine::Turn) -> Result<bool> {
+enum RoutinePublication {
+    Deferred,
+    Settled(Option<RunDelivery>),
+    DeliveryHeld(&'static str),
+}
+
+fn delivery_checkpoint(route: &str, notification: messaging::RouteNotification) -> Result<RunDelivery> {
+    let (status, intent_id) = match notification {
+        messaging::RouteNotification::Queued { intent_id } => (DeliveryStatus::Queued, Some(intent_id)),
+        messaging::RouteNotification::Held { intent_id } => (DeliveryStatus::Held, Some(intent_id)),
+        messaging::RouteNotification::MissingRoute => (DeliveryStatus::MissingRoute, None),
+        messaging::RouteNotification::NoOutput => anyhow::bail!("Scheduled publication has no saved output"),
+    };
+    Ok(RunDelivery { route: route.to_owned(), status, intent_id })
+}
+
+async fn publish_routine_turn(
+    shared: &Arc<Shared>,
+    store: &Store,
+    claim: &Claim,
+    turn: &hermes_engine::Turn,
+    notification: Option<(&str, &str)>,
+) -> Result<RoutinePublication> {
+    let producer = ("cron", &claim.run.id);
     let source = format!("cron:{}", claim.run.id);
     loop {
-        if shared.shutdown.is_cancelled() { return Ok(false); }
+        if shared.shutdown.is_cancelled() { return Ok(RoutinePublication::Deferred); }
         {
             // Select and publish together with respect to catalog archive and delete operations.
             let _catalog = shared.catalog_edits.lock().await;
             let routine = if let Some(id) = &claim.run.gateway_routine_session {
                 match shared.session(id).await {
                     Ok(session) => session,
-                    Err(error) if error.data["reason"] == "not_found" => return Ok(true),
+                    Err(error) if error.data["reason"] == "not_found" => {
+                        let Some((route, _)) = notification else {
+                            return Ok(RoutinePublication::Settled(None));
+                        };
+                        let Some(saved) = shared.messaging.existing_route_notification(route, &producer)? else {
+                            return Ok(RoutinePublication::DeliveryHeld(
+                                "The result remains in the run conversation. Channel delivery was held because the routine conversation is unavailable.",
+                            ));
+                        };
+                        return Ok(RoutinePublication::Settled(Some(delivery_checkpoint(route, saved)?)));
+                    }
                     Err(error) => anyhow::bail!(error.message),
                 }
             } else {
@@ -229,8 +262,26 @@ async fn publish_routine_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim
                 }
                 Ok(())
             })? {
+                let delivery = if let Some((route, output)) = notification {
+                    // Handoff uses this same lock. Once it wins, any existing
+                    // outbox intent can drain but this run cannot create one.
+                    let view = lock(&routine.view);
+                    let sent = if view.authority.allows_background() {
+                        Some(shared.messaging.notify_route(route, &producer, output.to_owned())?)
+                    } else {
+                        shared.messaging.existing_route_notification(route, &producer)?
+                    };
+                    let Some(sent) = sent else {
+                        return Ok(RoutinePublication::DeliveryHeld(
+                            "The routine result was saved. Channel delivery was held because the routine conversation changed ownership.",
+                        ));
+                    };
+                    Some(delivery_checkpoint(route, sent)?)
+                } else {
+                    None
+                };
                 shared.emit(&routine, "session.info", shared.info(&routine));
-                return Ok(true);
+                return Ok(RoutinePublication::Settled(delivery));
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -253,13 +304,8 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
             &("cron", &claim.run.id),
             claim.run.output.clone(),
         )?;
-        let (status, intent_id) = match notification {
-            messaging::RouteNotification::Queued { intent_id } => (DeliveryStatus::Queued, Some(intent_id)),
-            messaging::RouteNotification::Held { intent_id } => (DeliveryStatus::Held, Some(intent_id)),
-            messaging::RouteNotification::MissingRoute => (DeliveryStatus::MissingRoute, None),
-            messaging::RouteNotification::NoOutput => anyhow::bail!("Scheduled publication has no saved output"),
-        };
-        return store.record_gateway_delivery(&claim.run.id, status, intent_id);
+        let checkpoint = delivery_checkpoint(&delivery.route, notification)?;
+        return store.record_gateway_delivery(&claim.run.id, checkpoint.status, checkpoint.intent_id);
     }
 
     let submission = format!("cron:{}", claim.run.id);
@@ -377,24 +423,46 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
         finished
     };
     let turn = finished.turn;
-    if let Some(turn) = &turn
-        && !publish_routine_turn(&shared, &store, &claim, turn).await?
-    {
-        return Ok(());
-    }
-    let outcome = match turn {
-        Some(turn) => match turn.status {
+    let mut outcome = match &turn {
+        Some(turn) => match &turn.status {
             hermes_engine::Status::Complete => Outcome::Completed { output: turn.entries.iter().filter_map(|entry| if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") },
             hermes_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
-            hermes_engine::Status::Failed(error) => Outcome::Failed { error },
+            hermes_engine::Status::Failed(error) => Outcome::Failed { error: error.clone() },
             hermes_engine::Status::Running => Outcome::Failed { error: "Run ended without a terminal status".into() },
         },
         None if finished.receipt.outcome.as_deref() == Some("cancelled") => Outcome::Cancelled { reason: "Stopped by the user".into() },
         None => Outcome::Failed { error: "Run ended without a conversation turn".into() },
     };
-    match outcome {
-        Outcome::Completed { output } => store.finish_gateway_output(&claim, output, chrono::Utc::now()),
-        outcome => store.finish(&claim, outcome, chrono::Utc::now()),
+    let notification = match &outcome {
+        Outcome::Completed { output } if !output.trim().is_empty() => claim.job.deliver.strip_prefix("channel:")
+            .filter(|route| !route.is_empty()).map(|route| (route, output.as_str())),
+        _ => None,
+    };
+    let delivery = if let Some(turn) = &turn {
+        match publish_routine_turn(&shared, &store, &claim, turn, notification).await {
+            Ok(RoutinePublication::Settled(delivery)) => delivery,
+            Ok(RoutinePublication::Deferred) => return Ok(()),
+            Ok(RoutinePublication::DeliveryHeld(reason)) => {
+                outcome = Outcome::Failed { error: reason.into() };
+                None
+            }
+            Err(error) if error.is::<crate::peer_routes::BackgroundRouteChanged>() => {
+                outcome = Outcome::Failed {
+                    error: "The routine conversation changed ownership before the result could be published".into(),
+                };
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let now = chrono::Utc::now();
+    match (outcome, delivery) {
+        (Outcome::Completed { output }, Some(delivery)) => {
+            store.finish_gateway_publication(&claim, output, delivery, now)
+        }
+        (outcome, _) => store.finish(&claim, outcome, now),
     }
 }
 
@@ -575,7 +643,10 @@ mod tests {
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         };
-        assert!(publish_routine_turn(&gateway.shared, store, &claim, &turn).await.unwrap());
+        assert!(matches!(
+            publish_routine_turn(&gateway.shared, store, &claim, &turn, None).await.unwrap(),
+            RoutinePublication::Settled(None)
+        ));
         let saved = store.gateway_claims().unwrap().into_iter()
             .find(|saved| saved.run.id == claim.run.id).unwrap();
         let archived_id = saved.run.gateway_routine_session.as_deref().unwrap();
@@ -583,7 +654,10 @@ mod tests {
         let replacement = routine_for(&gateway.shared, &claim.job.id, claim.job.title()).await.unwrap();
         assert_ne!(lock(&replacement.summary).id, archived_id);
 
-        assert!(publish_routine_turn(&gateway.shared, store, &saved, &turn).await.unwrap());
+        assert!(matches!(
+            publish_routine_turn(&gateway.shared, store, &saved, &turn, None).await.unwrap(),
+            RoutinePublication::Settled(None)
+        ));
         assert_eq!(read_record(&archived.directory).unwrap().history.turns.len(), 1);
         assert!(read_record(&replacement.dir).unwrap().history.turns.is_empty());
         server.abort();

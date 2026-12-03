@@ -17,7 +17,9 @@ mod cpa_status;
 mod ego_commands;
 mod methods;
 mod permissions;
+mod peer_routes;
 pub use permissions::{SessionGrant, SessionOperation};
+pub use peer_routes::{PeerIdentity, SessionRoute};
 use permissions::Principal;
 mod provider_catalog;
 
@@ -99,6 +101,10 @@ pub const METHODS: &[&str] = &[
     "gateway.capabilities",
     "client.capabilities",
     "session.create",
+    "session.route",
+    "session.handoff",
+    "peer.submit",
+    "peer.result",
     "session.resume",
     "session.activate",
     "session.list",
@@ -590,6 +596,23 @@ struct Peer {
 impl Peer {
     fn grant(&self) -> Option<&SessionGrant> {
         self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
+    }
+
+    fn peer_route(&self) -> Option<&crate::peer_routes::PeerRouteGrant> {
+        self.principal.as_ref().and_then(|principal| principal.peer_route.as_deref())
+    }
+
+    fn native_route_generation(&self) -> Option<u64> {
+        self.principal.as_ref().and_then(|principal| principal.native_route_generation)
+    }
+
+    fn check_native_route(&self, view: &View) -> Result<(), RpcError> {
+        if let Some(generation) = self.native_route_generation()
+            && (view.authority.route.peer.is_some() || view.authority.route.generation != generation)
+        {
+            return Err(RpcError::new(4001, "stale_route", "The scoped native route has changed"));
+        }
+        Ok(())
     }
 
     fn scoped(&self) -> bool {
@@ -1179,6 +1202,16 @@ impl Shared {
     }
 
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        if peer.peer_route().is_some() {
+            return permissions::handshake(method)
+                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");
+        }
+        if matches!(method, "peer.submit" | "peer.result") {
+            return false;
+        }
+        if matches!(method, "session.route" | "session.handoff") {
+            return peer.canonical && peer.local_native && !peer.scoped();
+        }
         (self.mount.is_empty() || method != "profiles.create")
             && peer.grant().is_none_or(|grant| {
                 permissions::handshake(method) || permissions::operation(method)
@@ -1272,6 +1305,10 @@ impl Shared {
                 Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error,
                     "delivery":run.delivery}))
             }
+            "peer.submit" => self.submit_peer(params, peer.peer_route().ok_or_else(denied)?).await,
+            "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
+            "session.route" => self.session_route_rpc(params).await,
+            "session.handoff" => self.handoff_route(params).await,
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
                 self.list(params, peer, method == "session.active_list")
@@ -1989,6 +2026,7 @@ impl Shared {
         let session = self.attached(params, peer).await?;
         let id = lock(&session.summary).id.clone();
         let mut view = lock(&session.view);
+        peer.check_native_route(&view)?;
         if admission {
             let admission_id = required_string(params, "admission_id")?;
             let receipt = view.authority
@@ -2078,6 +2116,7 @@ impl Shared {
         let mut identity = Vec::new();
         {
             let mut view = lock(&session.view);
+            peer.check_native_route(&view)?;
             if peer.canonical {
                 let generation = params["execution_generation"]
                     .as_u64()
@@ -2349,6 +2388,10 @@ impl Shared {
     ) -> bool {
         config.model.clone_from(&admission.model);
         let id = lock(&session.summary).id.clone();
+        if peer_routes::active_claim(&lock(&session.view), &admission).is_none() {
+            eprintln!("Cannot start stale turn {}", admission.id);
+            return false;
+        }
         let controls = hermes_engine::TurnControls {
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
@@ -2431,6 +2474,7 @@ impl Shared {
             } else { &mut *engine };
             let prompt = match &admission.group {
                 Some(member) if member.first => format!("{}\u{2063}{}\u{2063}\n\n(Group chat \"{}\": you are {}. Reply in your own voice; the other members answer after you.)", admission.text, member.display, member.title, member.display),
+                _ if admission.peer_admission.is_some() => hermes_engine::references::inert(&admission.text),
                 _ => admission.text.clone(),
             };
             if !lock(&session.settings).is_telegram_session() {
@@ -2506,24 +2550,22 @@ impl Shared {
         let has_python_capture = python_capture.is_some();
         {
             let mut view = lock(&session.view);
+            let Some(claim) = peer_routes::active_claim(&view, &admission) else {
+                eprintln!("Discarded completion for stale turn {}", admission.id);
+                return false;
+            };
             let mut authority = view.authority.clone();
             view.revision += 1;
-            let current = view.current_admission.clone();
-            if let Some(receipt) = authority
-                .receipts
-                .iter_mut()
-                .find(|r| Some(&r.id) == current.as_ref())
-            {
-                if let Some(channel) = &mut receipt.channel {
-                    channel.first_tool_feedback = None;
-                }
-                receipt.status = "terminal".into();
-                receipt.outcome = Some(status.into());
-                receipt.result = Some(payload.clone());
-                receipt.capture = capture;
-                receipt.committed_ns = committed_ns;
-                receipt.python_delivery = python_capture;
+            let receipt = &mut authority.receipts[claim];
+            if let Some(channel) = &mut receipt.channel {
+                channel.first_tool_feedback = None;
             }
+            receipt.status = "terminal".into();
+            receipt.outcome = Some(status.into());
+            receipt.result = Some(payload.clone());
+            receipt.capture = capture;
+            receipt.committed_ns = committed_ns;
+            receipt.python_delivery = python_capture;
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
             if let Err(error) = authority.persist(&session.writer, Some(&history)) {
                 // A failed commit leaves the on-disk claim uncertain. Fence this
@@ -2895,11 +2937,6 @@ async fn health(
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {
         self.tickets.issue_owner(&self.profile_id)
-    }
-
-    pub(crate) fn issue_scoped_ticket(&self, grant: SessionGrant) -> Option<String> {
-        if grant.validate().is_err() { return None; }
-        self.tickets.issue_scoped(Principal::scoped(self.profile_id.clone(), grant))
     }
 }
 
