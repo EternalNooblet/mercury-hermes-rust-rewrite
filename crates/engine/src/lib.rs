@@ -56,7 +56,7 @@ pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, rea
 pub mod cliproxyapi;
 pub mod fallback;
 pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI};
-pub use history::Store as ConversationWriter;
+pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::Store;
 use std::sync::Arc;
 use provider::Provider;

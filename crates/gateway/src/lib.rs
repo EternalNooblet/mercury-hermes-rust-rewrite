@@ -728,7 +728,7 @@ impl Settings {
         serde_json::to_writer_pretty(&mut file, self)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
-        file.persist(dir.join("gateway.json"))
+        hermes_engine::persist_with_retry(file, &dir.join("gateway.json"))
             .context("Could not save gateway settings")?;
         Ok(())
     }
