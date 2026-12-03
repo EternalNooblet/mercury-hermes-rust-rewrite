@@ -11,7 +11,7 @@ use std::{
 
 const HELP: &str = "Headless Telegram for a native profile
 
-hermes-gateway gateway telegram configure [--data-dir PATH] --bot-token-file PATH --allow-id ID [--allow-id ID ...]
+hermes-gateway gateway telegram configure [--data-dir PATH] --bot-token-file PATH --allow-id ID [--allow-id ID ...] [--cpa-operator-id ID ...]
 hermes-gateway gateway telegram status [--data-dir PATH]
 hermes-gateway gateway telegram resolve-delivery [--data-dir PATH] --bot-id ID --update-id ID --attempt N --resolution delivered|discard
 hermes-gateway gateway telegram resolve-execution [--data-dir PATH] --bot-id ID --update-id ID";
@@ -32,6 +32,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut root = None;
     let mut token_path = None;
     let mut allowed = Vec::new();
+    let mut cpa_operators = Vec::new();
     let mut bot = None;
     let mut update = None;
     let mut attempt = None;
@@ -48,6 +49,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             (_, "--data-dir") => root = Some(PathBuf::from(value)),
             ("configure", "--bot-token-file") => token_path = Some(PathBuf::from(value)),
             ("configure", "--allow-id") => allowed.push(value),
+            ("configure", "--cpa-operator-id") => cpa_operators.push(value),
             ("resolve-delivery" | "resolve-execution", "--bot-id") => {
                 bot = Some(value.parse::<i64>().context("Invalid bot ID")?)
             }
@@ -69,6 +71,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         let path = token_path.context("--bot-token-file is required")?;
         let token = credential(&path)?;
         let allowed = parse_allowlist(&allowed)?;
+        let cpa_operators = if cpa_operators.is_empty() { Default::default() } else { parse_allowlist(&cpa_operators)? };
         fs::create_dir_all(&root).context("Could not create the profile data directory")?;
         let root = fs::canonicalize(&root)?;
         let _owner = super::super::try_profile_lock(&root)?
@@ -87,6 +90,7 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 bot,
                 enabled: true,
                 agent_replies: true,
+                cpa_operators,
             })
             .map_err(anyhow::Error::msg)?;
         println!("{}", json!({"enabled":true,"agent_replies":true}));

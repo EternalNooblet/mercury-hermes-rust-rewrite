@@ -126,6 +126,7 @@ impl LocalModel {
                 base_url: format!("http://{}/v1", self.address),
                 model: "peer-handoff-fixture".into(),
                 api_key: String::new(),
+                ..Default::default()
             },
         )
     }

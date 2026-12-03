@@ -300,7 +300,8 @@ fn execute(
     }
 }
 
-fn apply_model(tx: &Connection, route: &Route, model: &str, provider: &str) -> Result<()> {
+pub(in crate::messaging) fn apply_model(tx: &Connection, route: &Route, model: &str, provider: &str) -> Result<()> {
+    tx.execute("DELETE FROM messaging_route_model_choices WHERE route = ?1", [&route.id])?;
     tx.execute(
         "INSERT INTO messaging_route_models(route, model) VALUES (?1, ?2)
          ON CONFLICT(route) DO UPDATE SET model = excluded.model",

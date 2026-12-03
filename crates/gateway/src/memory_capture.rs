@@ -303,20 +303,21 @@ impl Shared {
             .find(|row| row.id == admission.id && row.generation == admission.generation)
             .and_then(|row| row.memory_retention);
         let config = lock(&session.config);
-        if !config.api_key.is_empty()
+        let has_credentials = config.credential_values().next().is_some();
+        if has_credentials
             && capture
                 .verified_rows(turn)
                 .ok()?
                 .iter()
-                .any(|row| row.content.contains(&config.api_key))
+                .any(|row| config.contains_credential(&row.content))
         {
             return None;
         }
-        if !config.api_key.is_empty()
+        if has_credentials
             && capture.verified_echo(turn).ok()?.iter().any(|event| {
                 [&event.content, &event.name, &event.correlation_id]
                     .iter()
-                    .any(|value| value.contains(&config.api_key))
+                    .any(|value| config.contains_credential(value))
             })
         {
             return None;
@@ -795,6 +796,8 @@ mod tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let shared = &gateway.shared;

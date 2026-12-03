@@ -119,7 +119,8 @@ impl TurnMemory {
         settings: &ProfileSettings,
         reserved_tools: &[Value],
     ) -> Self {
-        let protected = &[config.api_key.as_str()];
+        let protected: Vec<_> = config.credential_values().collect();
+        let protected = protected.as_slice();
         // Use the raw user turn. @-expansion and attachments are model-side data, not provider input.
         let query = privacy::redact_capture(&turn.prompt, protected);
         let deadline = Instant::now() + PREPARE_TIMEOUT;
@@ -255,7 +256,8 @@ impl TurnMemory {
             ));
         };
         let mut args = Value::Object(args);
-        scrub(&mut args, &config.api_key);
+        let protected: Vec<_> = config.credential_values().collect();
+        scrub(&mut args, &protected);
         let review = ToolCall {
             arguments: args.to_string(),
             ..call.clone()
@@ -287,7 +289,7 @@ impl TurnMemory {
             Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
             value => value,
         };
-        scrub(&mut result, &config.api_key);
+        scrub(&mut result, &protected);
         let result = settings.bound_tool_result(result.to_string());
         Ok((true, json!({"returned":true}).to_string(), Some(result)))
     }
@@ -317,14 +319,12 @@ pub(crate) fn attach_tool_results(
     Ok(())
 }
 
-fn scrub(value: &mut Value, protected: &str) {
+fn scrub(value: &mut Value, protected: &[&str]) {
     match value {
-        Value::String(text) => *text = privacy::redact_capture(text, &[protected]),
+        Value::String(text) => *text = privacy::redact_capture(text, protected),
         Value::Array(items) => items.iter_mut().for_each(|item| scrub(item, protected)),
         Value::Object(fields) => {
-            if !protected.is_empty() {
-                fields.retain(|key, _| !key.contains(protected));
-            }
+            fields.retain(|key, _| !protected.iter().any(|secret| key.contains(secret)));
             fields.values_mut().for_each(|item| scrub(item, protected));
         }
         _ => {}
@@ -374,7 +374,7 @@ mod tests {
     fn provider_payload_scrubs_credentials_nested_in_values_and_keys() {
         let credential = "synthetic-opaque-provider-value";
         let mut payload = json!({"outer":[{(credential):"secret key name","query":credential}],"keep":"ordinary"});
-        scrub(&mut payload, credential);
+        scrub(&mut payload, &[credential]);
         assert_eq!(
             payload,
             json!({"outer":[{"query":"[REDACTED]"}],"keep":"ordinary"})

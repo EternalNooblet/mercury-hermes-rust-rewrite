@@ -76,6 +76,7 @@ impl Mcp {
     pub(crate) async fn connect_stdio(spec: Stdio, prefix: &str) -> Result<Self> {
         let mut command = tokio::process::Command::new(&spec.command);
         command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
+            .env_remove(crate::cliproxyapi::SETTINGS_ENV)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
         let mut child = command.spawn().with_context(|| format!("Could not start {}", spec.command))?;
         let stdin = child.stdin.take().context("No stdin")?;
