@@ -5,7 +5,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderValue},
 };
 use serde::de::DeserializeOwned;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::{
@@ -29,7 +29,7 @@ pub(super) struct DiscordClient {
     credential: EnrollmentCredential,
     api: Url,
     proxy: Option<Url>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fixture: bool,
 }
 
@@ -52,7 +52,7 @@ impl DiscordClient {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn for_fixture(credential: EnrollmentCredential, api: Url) -> Result<Self> {
         ensure!(
             api.scheme() == "http" && loopback(&api),
@@ -85,7 +85,7 @@ impl DiscordClient {
             credential,
             api,
             proxy,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             fixture: false,
         })
     }
@@ -137,7 +137,7 @@ impl DiscordClient {
             && url.password().is_none()
             && url.fragment().is_none()
             && url.path() == "/";
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.fixture
             && authority_ok
             && url.scheme() == "ws"
@@ -269,7 +269,7 @@ async fn proxy_connect(proxy: &Url, gateway: &Url) -> Result<TcpStream> {
     Ok(stream)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn loopback(url: &Url) -> bool {
     url.host_str().is_some_and(|host| {
         host.trim_matches(['[', ']'])

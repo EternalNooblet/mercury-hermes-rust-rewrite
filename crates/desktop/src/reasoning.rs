@@ -8,14 +8,34 @@ pub(super) const LEVELS:[(&str,&str);7]=[("minimal","Minimal"),("low","Low"),("m
 pub(super) enum Action{Open,Anchor(String,Option<Rectangle>),Close,Pick(&'static str),Toggle,Fast}
 #[derive(Default)]
 pub(super) struct State{pub anchor:Option<Rectangle>,cursor:usize}
-pub(super) fn effective(app:&Hermes)->&str{app.models.options.reasoning_effort.as_deref().unwrap_or("medium")}
+pub(super) fn effective(app:&Hermes)->&str{
+    app.models.options.reasoning_effort.as_deref().unwrap_or(
+        if app.config.kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+    )
+}
 pub(super) fn short(effort:Option<&str>)->&'static str{
-    match effort.unwrap_or("medium"){"none"=>"Off","minimal"=>"Min","low"=>"Low","medium"=>"Med","high"=>"High","xhigh"=>"XHigh","max"=>"Max","ultra"=>"Ultra→Max",_=>"Med"}
+    match effort.unwrap_or("medium"){"default"=>"Default","none"=>"Off","minimal"=>"Min","low"=>"Low","medium"=>"Med","high"=>"High","xhigh"=>"XHigh","max"=>"Max","ultra"=>"Ultra→Max",_=>"Med"}
 }
 fn supports(app:&Hermes)->bool{app.models.current_model(&app.config).is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
 fn fast(app:&Hermes)->bool{app.models.current_model(&app.config).is_some_and(|m|m.supports("service_tier"))}
-fn allows_off(app:&Hermes)->bool{!app.config.model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")}
-fn key(app:&Hermes)->String{format!("{}\n{}",app.config.base_url,app.config.model)}
+fn allows_off(app:&Hermes)->bool{
+    if let Some(model) = app.models.current_model(&app.config)
+        && !model.reasoning_efforts.is_empty() {
+        return model.reasoning_efforts.iter().any(|level| level == "none");
+    }
+    !app.config.model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
+}
+fn levels(app:&Hermes)->Vec<(&'static str, &'static str)> {
+    let model = app.models.current_model(&app.config);
+    let advertised = model.as_deref().map(|model| model.reasoning_efforts.as_slice()).unwrap_or_default();
+    let mut levels = Vec::new();
+    if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+        levels.push(("default", "Default"));
+    }
+    levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
+    levels
+}
+fn key(app:&Hermes)->String{format!("{}\n{}\n{}",app.config.base_url,app.config.model,app.models.options.provider_group.as_deref().unwrap_or_default())}
 struct FindTrigger(Option<Rectangle>);
 impl Operation<Option<Rectangle>> for FindTrigger{
     fn traverse(&mut self,f:&mut dyn FnMut(&mut dyn Operation<Option<Rectangle>>)){f(self)}
@@ -30,20 +50,23 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
             return widget::operate(FindTrigger(None)).map(move|bounds|Message::Reasoning(Action::Anchor(key.clone(),bounds)));
         }
         Action::Anchor(expected,bounds) if expected==key(app) && app.screen==Screen::Chat=>{
-            app.reasoning.anchor=bounds;app.reasoning.cursor=LEVELS.iter().position(|(v,_)|*v==effective(app)).unwrap_or(2);
+            app.reasoning.anchor=bounds;app.reasoning.cursor=levels(app).iter().position(|(v,_)|*v==effective(app)).unwrap_or(0);
         }
         Action::Close=>{app.reasoning.anchor=None;return iced::widget::operation::focus(super::COMPOSER_ID);}
         Action::Toggle if allows_off(app)=>{
-            let value=if effective(app)=="none"{"medium"}else{"none"};
+            let value=if effective(app)=="none"{
+                if app.config.kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+            }else{"none"};
             return update(app,Action::Pick(value));
         }
         action @ (Action::Pick(_)|Action::Fast) if supports(app) && !app.running && app.reasoning.anchor.is_some()=>{
             let old=app.models.options.clone();
             if let Action::Pick(level)=action{
-                if level!="none"&&!LEVELS.iter().any(|(v,_)|*v==level){return Task::none();}
-                app.models.options.reasoning_effort=Some(level.into());
+                let choices=levels(app);
+                if !(level=="none" && allows_off(app)) && !choices.iter().any(|(v,_)|*v==level){return Task::none();}
+                app.models.options.reasoning_effort=(level!="default").then(||level.into());
                 app.models.options.reasoning_object=app.models.current_model(&app.config).is_some_and(|m|m.supports("reasoning"));
-                app.reasoning.cursor=LEVELS.iter().position(|(v,_)|*v==level).unwrap_or(2);
+                app.reasoning.cursor=choices.iter().position(|(v,_)|*v==level).unwrap_or(0);
             }else if fast(app){app.models.options.fast = !old.fast;}else{return Task::none();}
             if let Err(error)=app.models.save_options(&app.config){
                 app.models.options=old;app.error(error);
@@ -56,12 +79,14 @@ pub(super) fn keyboard(app:&mut Hermes,event:&keyboard::Event)->Option<Task<Mess
     if app.reasoning.anchor.is_none(){return None}
     if let keyboard::Event::KeyPressed{key:keyboard::Key::Named(k),..}=event{
         use keyboard::key::Named;
+        let choices=levels(app);
+        let index=app.reasoning.cursor.min(choices.len()-1);
         match k{
             Named::Escape|Named::Tab=>return Some(update(app,Action::Close)),
-            Named::ArrowDown=>app.reasoning.cursor=(app.reasoning.cursor+1)%LEVELS.len(),
-            Named::ArrowUp=>app.reasoning.cursor=(app.reasoning.cursor+LEVELS.len()-1)%LEVELS.len(),
-            Named::Home=>app.reasoning.cursor=0,Named::End=>app.reasoning.cursor=LEVELS.len()-1,
-            Named::Enter|Named::Space=>return Some(update(app,Action::Pick(LEVELS[app.reasoning.cursor].0))),
+            Named::ArrowDown=>app.reasoning.cursor=(index+1)%choices.len(),
+            Named::ArrowUp=>app.reasoning.cursor=(index+choices.len()-1)%choices.len(),
+            Named::Home=>app.reasoning.cursor=0,Named::End=>app.reasoning.cursor=choices.len()-1,
+            Named::Enter|Named::Space=>return Some(update(app,Action::Pick(choices[index].0))),
             _=>{}
         }
     }Some(Task::none())
@@ -77,15 +102,16 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
         items=items.push(row![text("Fast").size(13).width(Fill),toggler(app.models.options.fast).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     items=items.push(rule::horizontal(1)).push(text("Effort").size(11).color(p.muted));
-    for (index,(id,label)) in LEVELS.iter().enumerate(){
+    let choices=levels(app);
+    for (index,(id,label)) in choices.iter().enumerate(){
         let selected=picked==*id;let hovered=index==app.reasoning.cursor;
-        let title=if selected && *id=="ultra"{"Ultra (sends Max on this route)"}else{label};
+        let title=if selected && *id=="ultra" && app.config.kind != hermes_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
         let item=row![text(if selected{"●"}else{""}).size(9).width(13),text(title).size(13),Space::new().width(Fill)].align_y(Alignment::Center);
         items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id))).style(move|_,status|{
             button::Style{background:(matches!(status,button::Status::Hovered|button::Status::Pressed)||hovered).then_some(p.secondary.into()),text_color:p.foreground,border:Border{radius:3.into(),..Default::default()},..Default::default()}
         }));
     }
-    let height=12.+14.+(if allows_off(app){28.}else{0.})+(if fast(app){28.}else{0.})+1.+15.+7.*27.+5.;
+    let height=12.+14.+(if allows_off(app){28.}else{0.})+(if fast(app){28.}else{0.})+1.+15.+choices.len() as f32*27.+5.;
     let panel=container(items).width(208).style(move |_|container::Style{background:Some(p.card.into()),text_color:Some(p.foreground),border:Border{radius:6.into(),width:1.,color:p.border},..Default::default()});
     stack![
         mouse_area(Space::new().width(Fill).height(Fill)).on_press(Message::Reasoning(Action::Close)),

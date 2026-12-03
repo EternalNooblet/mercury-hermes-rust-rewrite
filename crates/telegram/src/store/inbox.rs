@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS telegram_updates (
     sent_message_id INTEGER,
     UNIQUE (bot_id, update_id)
 );
+CREATE TABLE IF NOT EXISTS telegram_cpa_commands (
+    ingress_order INTEGER PRIMARY KEY REFERENCES telegram_updates(ingress_order) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS telegram_cpa_replies (
+    ingress_order INTEGER PRIMARY KEY REFERENCES telegram_updates(ingress_order) ON DELETE CASCADE,
+    operator_only INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS telegram_updates_outstanding
     ON telegram_updates(bot_id, chat_id, ingress_order)
     WHERE stage IN ('received','turn_unknown','blocked','pending','sending','unknown');
@@ -79,14 +86,23 @@ pub struct Work {
     pub update_id: i64,
     pub chat_id: i64,
     pub stage: WorkStage,
+    pub cpa_reply: Option<CpaReply>,
+    pub head: bool,
     pub text: String,
     /// Which message this is. Telegram reuses update IDs after an idle reset, so an update ID alone
     /// can name an earlier message and match its answer.
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpaReply {
+    Report,
+    Denied,
+}
+
 pub enum TurnOutcome {
     Reply(String),
+    CpaReply(String, CpaReply),
     Unknown,
     Blocked(&'static str),
     Failed(&'static str),
@@ -287,8 +303,10 @@ impl Store {
                     continue;
                 }
                 let hash = fingerprint(message.chat_id, message.message_id, &message.text);
-                let stage = if settings.agent_replies { "received" } else { "manual" };
-                let text = settings.agent_replies.then_some(message.text.as_str());
+                let cpa = bot.cpa_args(&message.text).is_some();
+                let auto = settings.agent_replies || cpa;
+                let stage = if auto { "received" } else { "manual" };
+                let text = auto.then_some(message.text.as_str());
                 if offset == 0 {
                     // Offset 0 follows an idle reset, after which Telegram may reuse an
                     // update ID. A settled row with a different message is a past epoch.
@@ -315,6 +333,13 @@ impl Store {
                         params![bot.id, message.update_id, hash.as_ref()],
                     )?;
                 } else {
+                    if cpa {
+                        tx.execute(
+                            "INSERT INTO telegram_cpa_commands (ingress_order)
+                             SELECT ingress_order FROM telegram_updates WHERE bot_id = ?1 AND update_id = ?2",
+                            params![bot.id, message.update_id],
+                        )?;
+                    }
                     append_message(tx, bot.id, &ChatMessage {
                         update_id: Some(message.update_id),
                         message_id: message.message_id,
@@ -376,16 +401,23 @@ impl Store {
     /// Only the oldest outstanding item for each chat can progress. Unknown
     /// sends and missing routes fence that chat even if it has more input.
     pub fn ready(&self, bot: &Identity, now: i64) -> Result<Vec<Work>, String> {
+        // CPA controls can report a busy chat while its turn retains the queue head.
         let sql = self.open_inbox(bot)?;
         sql.prepare(
             "WITH heads AS (
-                 SELECT MIN(ingress_order) AS id FROM telegram_updates
+                 SELECT chat_id, MIN(ingress_order) AS id FROM telegram_updates
                  WHERE bot_id = ?1 AND stage IN ('received','turn_unknown','blocked','pending','sending','unknown')
                  GROUP BY chat_id
              )
-             SELECT update_id,chat_id,stage,text,fingerprint FROM telegram_updates JOIN heads ON ingress_order = heads.id
-             WHERE stage IN ('received','turn_unknown','pending') AND (retry_at IS NULL OR retry_at <= ?2)
-             ORDER BY ingress_order",
+             SELECT u.update_id,u.chat_id,u.stage,u.text,u.fingerprint,c.operator_only,u.ingress_order = h.id
+             FROM telegram_updates u JOIN heads h ON h.chat_id = u.chat_id
+             LEFT JOIN telegram_cpa_commands cmd ON cmd.ingress_order = u.ingress_order
+             LEFT JOIN telegram_cpa_replies c ON c.ingress_order = u.ingress_order
+             WHERE u.bot_id = ?1 AND u.stage IN ('received','turn_unknown','pending')
+               AND (u.retry_at IS NULL OR u.retry_at <= ?2)
+               AND (u.ingress_order = h.id OR (cmd.ingress_order IS NOT NULL AND u.stage = 'received')
+                    OR c.ingress_order IS NOT NULL)
+             ORDER BY u.ingress_order",
         ).and_then(|mut query| {
             query.query_map(params![bot.id, now], |row| {
                 let stage = match row.get_ref(2)?.as_str()? {
@@ -394,7 +426,12 @@ impl Store {
                     "pending" => WorkStage::Pending,
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 };
-                Ok(Work { update_id: row.get(0)?, chat_id: row.get(1)?, stage, text: row.get(3)?, message: message_identity(&row.get::<_, Vec<u8>>(4)?) })
+                Ok(Work {
+                    update_id: row.get(0)?, chat_id: row.get(1)?, stage, text: row.get(3)?,
+                    message: message_identity(&row.get::<_, Vec<u8>>(4)?),
+                    cpa_reply: row.get::<_, Option<bool>>(5)?.map(|only| if only { CpaReply::Report } else { CpaReply::Denied }),
+                    head: row.get(6)?,
+                })
             })?.collect()
         }).map_err(storage)
     }
@@ -405,19 +442,27 @@ impl Store {
         update_id: i64,
         outcome: TurnOutcome,
     ) -> Result<(), String> {
-        let (stage, text, reason) = match outcome {
-            TurnOutcome::Reply(text) => ("pending", Some(text), None),
-            TurnOutcome::Unknown => ("turn_unknown", None, Some("execution_unknown")),
-            TurnOutcome::Blocked(reason) => ("blocked", None, Some(reason)),
-            TurnOutcome::Failed(reason) => ("failed", None, Some(reason)),
+        let (stage, text, reason, cpa) = match outcome {
+            TurnOutcome::Reply(text) => ("pending", Some(text), None, None),
+            TurnOutcome::CpaReply(text, reply) => ("pending", Some(text), None, Some(reply)),
+            TurnOutcome::Unknown => ("turn_unknown", None, Some("execution_unknown"), None),
+            TurnOutcome::Blocked(reason) => ("blocked", None, Some(reason), None),
+            TurnOutcome::Failed(reason) => ("failed", None, Some(reason), None),
         };
         self.write_inbox(bot, |tx| {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE telegram_updates SET stage = ?3,text = COALESCE(?4, CASE WHEN ?3 = 'turn_unknown' THEN text END),reason = ?5
                  WHERE bot_id = ?1 AND update_id = ?2
                      AND (stage IN ('received','turn_unknown') OR (stage = 'pending' AND ?3 = 'blocked'))",
                 params![bot.id, update_id, stage, text, reason],
             )?;
+            if changed != 0 && let Some(reply) = cpa {
+                tx.execute(
+                    "INSERT INTO telegram_cpa_replies (ingress_order,operator_only)
+                     SELECT ingress_order,?3 FROM telegram_updates WHERE bot_id=?1 AND update_id=?2",
+                    params![bot.id, update_id, reply == CpaReply::Report],
+                )?;
+            }
             Ok(())
         })
     }
@@ -441,7 +486,27 @@ impl Store {
         work: &Work,
         now: i64,
     ) -> Result<Option<i64>, String> {
-        self.with_agent_policy(bot, token, work.chat_id, || self.write_inbox(bot, |tx| {
+        let _lock = self.lock("settings.lock")?;
+        let settings = self.connection_settings(bot, token)?;
+        let allowed = settings.allowed.contains(&work.chat_id) && match work.cpa_reply {
+            Some(CpaReply::Report) => settings.cpa_operators.contains(&work.chat_id),
+            Some(CpaReply::Denied) => true,
+            None => settings.agent_replies,
+        };
+        if !allowed {
+            if work.cpa_reply.is_some() {
+                self.write_inbox(bot, |tx| {
+                    tx.execute(
+                        "UPDATE telegram_updates SET stage='failed',text=NULL,reason='operator_permission_changed'
+                         WHERE bot_id=?1 AND update_id=?2 AND stage='pending'",
+                        params![bot.id, work.update_id],
+                    )?;
+                    Ok(())
+                })?;
+            }
+            return Ok(None);
+        }
+        self.write_inbox(bot, |tx| {
             tx.query_row(
                 "UPDATE telegram_updates SET stage = 'sending',attempt = attempt + 1,retry_at = NULL,reason = NULL
                  WHERE bot_id = ?1 AND update_id = ?2 AND chat_id = ?3 AND stage = 'pending'
@@ -449,7 +514,7 @@ impl Store {
                  RETURNING attempt",
                 params![bot.id, work.update_id, work.chat_id, now], |row| row.get(0),
             ).optional()
-        })).map(Option::flatten)
+        })
     }
 
     pub fn record_delivery(
@@ -654,6 +719,7 @@ mod tests {
                 bot: Some(bot.clone()),
                 enabled: true,
                 agent_replies: true,
+                cpa_operators: Default::default(),
             })
             .unwrap();
         (store, bot, token)
@@ -670,6 +736,40 @@ mod tests {
             text: text.into(),
             timestamp: 10,
         }
+    }
+
+    #[test]
+    fn cpa_control_can_answer_while_the_conversation_queue_is_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, bot, token) = setup(root.path());
+        let mut settings = store.load_settings().unwrap().unwrap();
+        settings.cpa_operators.insert(42);
+        store.save_settings(&settings).unwrap();
+        let now = unix_time();
+        store.commit_poll(&bot, &token, &[
+            dm(&bot, 1, "Active turn"),
+            dm(&bot, 2, "A queued turn"),
+            dm(&bot, 3, "/cpa@other_bot current"),
+            dm(&bot, 4, "/CPA@fixture_bot quota current devin"),
+        ], 0, 5, now).unwrap();
+        let ready = |store: &Store| {
+            store.ready(&bot, now).unwrap().into_iter()
+                .map(|work| (work.update_id, work.stage, work.head)).collect::<Vec<_>>()
+        };
+        assert_eq!(ready(&store), [
+            (1, WorkStage::Received, true), (4, WorkStage::Received, false),
+        ]);
+
+        let reopened = Store::new(root.path());
+        reopened.record_turn(&bot, 4, TurnOutcome::CpaReply("Conversation is busy".into(), CpaReply::Report))
+            .unwrap();
+        assert_eq!(ready(&reopened), [
+            (1, WorkStage::Received, true), (4, WorkStage::Pending, false),
+        ]);
+        let report = reopened.ready(&bot, now).unwrap().pop().unwrap();
+        assert_eq!(report.cpa_reply, Some(CpaReply::Report));
+        assert!(reopened.begin_send(&bot, &token, &report, now).unwrap().is_some());
+        assert_eq!(ready(&reopened), [(1, WorkStage::Received, true)]);
     }
 
     #[test]

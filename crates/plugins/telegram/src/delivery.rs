@@ -5,15 +5,16 @@ use super::{
     updates::Tap,
 };
 use hermes_gateway_core::messaging::{
-    ActorKind, Advance, Control, DeliveryBody, DeliveryIntent, DeliveryPart, DeliveryResult,
-    Disposition, Effect, EffectOperation, GatewayError, InboundBody, InboundEvent, Ingress,
-    InvocationOutcome, Message, PreparationFailure, Prompt, Response, RetryScope, Room, RoomKind,
-    SendAttempt, Sender, SpokenReplyMode,
+    ActorKind, Advance, Command, Control, DeliveryBody, DeliveryIntent, DeliveryPart,
+    DeliveryResult, Disposition, Effect, EffectOperation, GatewayError, InboundBody, InboundEvent,
+    Ingress, InvocationOutcome, Message, ModelMenuButton, PreparationFailure, Prompt, Response,
+    RetryScope, Room, RoomKind, SendAttempt, Sender, SpokenReplyMode,
     runtime::{blocking, db, now},
     storage, voice_codec,
 };
 use hermes_telegram::{Error, ErrorKind, Method, telegram::Upload};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -298,7 +299,7 @@ pub(super) async fn send(
         && !editing
         && matches!(
             attempt.payload.body,
-            DeliveryBody::Reply(_) | DeliveryBody::Prompt { .. }
+            DeliveryBody::Reply(_) | DeliveryBody::Prompt { .. } | DeliveryBody::ModelMenu { .. }
         );
     if anchored && let Some(anchor) = &attempt.reply_anchor {
         let Some(message) = positive_id(anchor) else {
@@ -384,6 +385,23 @@ pub(super) async fn send(
                 fields.remove("disable_notification");
                 fields.insert("action".into(), json!("typing"));
                 presentation = Some("typing".into());
+            }
+        }
+        DeliveryBody::ModelMenu { text, buttons } => {
+            fields.insert("text".into(), json!(bounded(text, MAX_TEXT)));
+            if !buttons.is_empty() {
+                let keyboard = match stage_model_buttons(ingress, &attempt, buttons) {
+                    Ok(keyboard) => keyboard,
+                    Err(GatewayError::TemporarilyUnavailable) => {
+                        return DeliveryResult::Retryable {
+                            after: Duration::from_secs(1),
+                            scope: RetryScope::Part,
+                        };
+                    }
+                    Err(_) => return DeliveryResult::Rejected,
+                };
+                fields.insert("reply_markup".into(), json!({"inline_keyboard":keyboard}));
+                prompt_delivery = true;
             }
         }
         DeliveryBody::Prompt { action_id, prompt } => {
@@ -581,38 +599,86 @@ fn stage_buttons(
                     expires
                 ],
             )?;
-            let mut keyboard = Vec::new();
-            for (index, (label, response)) in choices.iter().enumerate() {
-                let key = storage::key(
-                    "telegram-control",
-                    &(
-                        ingress.connection_name(),
-                        &attempt.delivery_id,
-                        attempt.part,
-                        action,
-                        index,
-                    ),
-                )?;
-                let token = key
-                    .strip_prefix("telegram-control-")
-                    .expect("stable callback namespace");
-                tx.execute(
-                    "INSERT OR IGNORE INTO messaging_telegram_callbacks VALUES(?1,?2,?3,?4,?5)",
-                    params![
-                        connection,
-                        token,
-                        serde_json::to_string(response)?,
-                        attempt.delivery_id,
-                        attempt.part
-                    ],
-                )?;
-                keyboard.push(vec![
-                    json!({"text":bounded(label, 64),"callback_data":token}),
-                ]);
-            }
-            Ok(Ok(keyboard))
+            Ok(Ok(store_buttons(
+                tx,
+                connection,
+                attempt,
+                action,
+                choices.iter().map(|(label, response)| (*label, response)),
+            )?))
         }))?
     })
+}
+
+fn stage_model_buttons(
+    ingress: &Ingress,
+    attempt: &SendAttempt,
+    buttons: &[ModelMenuButton],
+) -> Result<Vec<Vec<Value>>, GatewayError> {
+    const ACTION: &str = "model-menu";
+    ingress.checked(false, |_| {
+        db(ingress.storage().write(|tx| {
+            let connection = ingress.connection_name();
+            let observed = now();
+            tx.execute(
+                "DELETE FROM messaging_telegram_prompts WHERE connection=?1 AND expires<=?2",
+                params![connection, observed.saturating_sub(RETIRED_PROMPT_MS)],
+            )?;
+            let actor: Option<String> = tx.query_row(
+                "SELECT json_extract(sender,'$.id') FROM messaging_deliveries WHERE connection=?1 AND id=?2",
+                params![connection, attempt.delivery_id], |row| row.get(0),
+            )?;
+            let Some(actor) = actor else { return Ok(Err(GatewayError::Forbidden)); };
+            tx.execute(
+                "INSERT OR IGNORE INTO messaging_telegram_prompts
+                 (connection,delivery,ordinal,room,action,actor,kind,expires)
+                 VALUES (?1,?2,?3,?4,?5,?6,?5,?7)",
+                params![connection, attempt.delivery_id, attempt.part, serde_json::to_string(&attempt.payload.room)?,
+                    ACTION, actor, observed + 5 * 60 * 1_000],
+            )?;
+            Ok(Ok(store_buttons(tx, connection, attempt, ACTION,
+                buttons.iter().map(|button| (button.label.as_str(), &button.args)))?))
+        }))?
+    })
+}
+
+fn store_buttons<'a, T: Serialize + 'a>(
+    tx: &Transaction<'_>,
+    connection: &str,
+    attempt: &SendAttempt,
+    action: &str,
+    choices: impl Iterator<Item = (&'a str, &'a T)>,
+) -> anyhow::Result<Vec<Vec<Value>>> {
+    let mut keyboard = Vec::new();
+    for (index, (label, response)) in choices.enumerate() {
+        let key = storage::key(
+            "telegram-control",
+            &(
+                connection,
+                &attempt.delivery_id,
+                attempt.part,
+                action,
+                index,
+            ),
+        )?;
+        let token = key
+            .strip_prefix("telegram-control-")
+            .expect("stable callback namespace");
+        tx.execute(
+            "INSERT OR IGNORE INTO messaging_telegram_callbacks VALUES(?1,?2,?3,?4,?5)",
+            params![
+                connection,
+                token,
+                serde_json::to_string(response)?,
+                attempt.delivery_id,
+                attempt.part
+            ],
+        )?;
+        keyboard.push(vec![
+            json!({"text":bounded(label, 64),"callback_data":token}),
+        ]);
+    }
+    Ok(keyboard)
 }
 
 fn confirm_prompt(
@@ -676,7 +742,7 @@ pub(super) async fn callback(
         db(ingress.storage().read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT p.action,b.response,p.expires FROM messaging_telegram_callbacks b
+                    "SELECT p.action,b.response,p.expires,p.kind FROM messaging_telegram_callbacks b
             JOIN messaging_telegram_prompts p USING(connection,delivery,ordinal)
             WHERE b.connection=?1 AND b.token=?2 AND p.message=?3 AND p.room=?4 AND p.actor=?5",
                     params![
@@ -691,6 +757,7 @@ pub(super) async fn callback(
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
                         ))
                     },
                 )
@@ -698,11 +765,22 @@ pub(super) async fn callback(
         }))
     })?;
     let mut outcome = None;
-    if let Some((action_id, response, expires)) = prompt {
+    if let Some((action_id, response, expires, kind)) = prompt
+        && (kind != "model-menu" || expires > now())
+    {
         let roles =
             intake::observe_actor(connection, ingress, &room, &user, ActorKind::Person, cancel)
                 .await?;
-        let response = serde_json::from_str(&response).map_err(|_| GatewayError::Invalid)?;
+        let body = if kind == "model-menu" {
+            let args = serde_json::from_str(&response).map_err(|_| GatewayError::Invalid)?;
+            InboundBody::Command(Command::ChannelModel { args })
+        } else {
+            let response = serde_json::from_str(&response).map_err(|_| GatewayError::Invalid)?;
+            InboundBody::Control(Control::Respond {
+                action_id,
+                response,
+            })
+        };
         let sender = Sender { id: user, roles };
         let event = InboundEvent {
             id: id.clone(),
@@ -710,10 +788,7 @@ pub(super) async fn callback(
             sender: sender.clone(),
             reply_anchor: Some(tap.message.to_string()),
             mentioned: true,
-            body: InboundBody::Control(Control::Respond {
-                action_id,
-                response,
-            }),
+            body,
         };
         let result = ingress.submit(vec![event], Some(advance)).await?;
         if result

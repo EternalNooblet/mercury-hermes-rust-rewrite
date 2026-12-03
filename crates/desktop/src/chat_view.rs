@@ -131,6 +131,7 @@ impl Hermes {
         }
         self.chat = View::default();
         self.run_id = self.run_id.wrapping_add(1);
+        self.composer_menu = false;
         self.current = None;
         self.session = None;
         self.approvals.clear();
@@ -283,6 +284,7 @@ impl Hermes {
         self.history = History::default();
         self.rebuild_markdown();
         self.session_menu = None;
+        self.composer_menu = false;
         self.rename = None;
         self.follow_stream = true;
         self.chat_scroll = None;
