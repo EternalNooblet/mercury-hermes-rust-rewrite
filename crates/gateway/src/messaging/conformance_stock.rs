@@ -1005,6 +1005,13 @@ async fn a_muted_chat_drops_messages_until_mute_is_sent_again_or_it_expires() {
     driver.push(typo.clone()).await;
     applied(&gateway, "mute-typo", "command_complete").await;
     assert_eq!(outcome(typo).await, Some(InvocationOutcome::MuteUsage));
+    for seconds in [0, u64::MAX] {
+        let id = format!("mute-invalid-{seconds}");
+        let invalid = mute(&id, MuteChange::For { seconds });
+        driver.push(invalid.clone()).await;
+        applied(&gateway, &id, "command_complete").await;
+        assert_eq!(outcome(invalid).await, Some(InvocationOutcome::MuteUsage));
+    }
     assert_eq!(disposition(dm("still-quiet", "chat", "hello")).await, Disposition::Muted);
 
     let off = mute("mute-off", MuteChange::Toggle);

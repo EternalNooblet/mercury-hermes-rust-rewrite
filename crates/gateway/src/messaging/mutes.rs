@@ -88,7 +88,10 @@ pub(super) fn change(tx: &rusqlite::Connection, route: &Route, change: MuteChang
             return Ok(InvocationOutcome::Unmuted);
         }
         MuteChange::Toggle | MuteChange::Indefinite => None,
-        MuteChange::For { seconds } => Some(at.saturating_add(i64::try_from(seconds * 1_000).unwrap_or(i64::MAX))),
+        MuteChange::For { seconds } if (1..=MAX_SECONDS).contains(&seconds) => {
+            Some(at.saturating_add((seconds * 1_000) as i64))
+        }
+        MuteChange::For { .. } => return Ok(InvocationOutcome::MuteUsage),
     };
     tx.execute(
         "INSERT INTO messaging_route_mutes(connection,room,until) VALUES (?1,?2,?3)
