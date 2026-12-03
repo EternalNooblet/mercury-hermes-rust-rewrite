@@ -61,7 +61,7 @@ async fn external_memory_connector_follows_live_profile_selection() {
     let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
     let profile = tempdir().unwrap();
     let chat = tempdir().unwrap();
-    let config = Config { base_url: format!("{url}/v1"), model:"fixture".into(), api_key:String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{url}/v1"), model:"fixture".into(), api_key:String::new() };
     connector::save(profile.path(), &format!("{url}/mcp"), "", false).unwrap();
     let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
     let (events, _receiver) = async_channel::unbounded();
@@ -103,7 +103,7 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
     let dir = tempdir().unwrap();
     hermes_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
     let mut session = Session::open_for_profile(dir.path(), None, profile.path()).unwrap();
-    let config = Config { base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
     let (events, received) = async_channel::unbounded();
     session.turn(config, "Hello".into(), events, CancellationToken::new()).await.unwrap();
 
@@ -148,7 +148,7 @@ async fn setup() -> (Config, Requests) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
-    (Config { base_url, api_key: String::new(), model:"turn-test".into() }, seen)
+    (Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model:"turn-test".into() }, seen)
 }
 
 #[tokio::test]
@@ -254,7 +254,7 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     let requests=Requests::default();
     let router=Router::new().route("/v1/chat/completions",post(memory_model)).with_state(requests.clone());
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config=Config{base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(),api_key:String::new()};
+    let config=Config{kind: Default::default(), cliproxyapi: None, base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(),api_key:String::new()};
     tokio::spawn(async move { axum::serve(listener,router).await.unwrap(); });
     let profile=tempdir().unwrap(); let first=tempdir().unwrap(); let second=tempdir().unwrap();
     let mut session=Session::open_for_profile(first.path(),None,profile.path()).unwrap();
@@ -274,6 +274,9 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert!(approved);
     let session=task.await.unwrap();
     assert_eq!(session.history().turns[0].status,Status::Complete);
+    let mut changes = serde_json::Map::new();
+    changes.insert("skill_tools".into(), serde_json::json!(false));
+    hermes_engine::settings::ProfileSettings::update(profile.path(), &changes).unwrap();
     let mut reopened=Session::open_for_profile(second.path(),None,profile.path()).unwrap();
     let (tx,_rx)=async_channel::unbounded();
     reopened.turn(config,"Recall my preference".into(),tx,CancellationToken::new()).await.unwrap();
@@ -281,6 +284,23 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert_eq!(req.len(),3);
     assert!(!req[1]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
     assert!(req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
+    for (request, skills_enabled) in [(&req[0], true), (&req[1], true), (&req[2], false)] {
+        let tools = request["tools"].as_array().unwrap();
+        let description = tools.iter()
+            .find(|tool| tool["function"]["name"] == "memory")
+            .expect("memory remains available")["function"]["description"]
+            .as_str().expect("memory has a description");
+
+        assert!(!description.contains("skill_manage"));
+        assert!(!description.contains("session_search"));
+        let expected_hint_count = if skills_enabled { 1 } else { 0 };
+        for hint in ["skills_list", "skill_view"] {
+            let tool_is_available = tools.iter().any(|tool| tool["function"]["name"] == hint);
+            assert_eq!(tool_is_available, skills_enabled, "unexpected availability for {hint}");
+            assert_eq!(description.matches(hint).count(), expected_hint_count,
+                "memory guidance should mention {hint} exactly when the tool is available");
+        }
+    }
 }
 
 /// These tests exercise the approval prompt, so they pin the Manual mode.
@@ -306,7 +326,7 @@ async fn group_round_runs_each_member_in_its_profile_over_one_transcript() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(echo)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let config = Config { base_url, api_key: String::new(), model: "group".into() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model: "group".into() };
     let root = tempdir().unwrap();
     let chat = root.path().join("chat");
     std::fs::create_dir_all(&chat).unwrap();
@@ -360,7 +380,7 @@ async fn delegation_runs_children_and_returns_their_answers() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let config = Config { base_url, api_key: String::new(), model: "m".into() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() };
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
     let (tx, rx) = async_channel::unbounded();
@@ -400,7 +420,7 @@ async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
     let seen = Requests::default();
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Config { base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "small-local-model".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "small-local-model".into(), api_key: String::new() };
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
@@ -430,7 +450,11 @@ async fn delegating_model(State(requests): State<Requests>, Json(body): Json<Val
     let chunk = if child || messages.last().unwrap()["role"] == "tool" || !names.iter().any(|n| n == "delegate_task") {
         json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})
     } else {
-        let args = json!({"tasks":[{"goal":"build it"}]}).to_string();
+        let args = if messages.iter().any(|m| m["role"] == "user" && m["content"] == "Reject malformed delegation") {
+            json!({"tasks":[{"goal":"benign first task"},{"goal":17},{"goal":"benign last task"}]})
+        } else {
+            json!({"tasks":[{"goal":"build it"}]})
+        }.to_string();
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_task","arguments":args}}]},"finish_reason":"tool_calls"}]})
     };
     Sse::new(stream::iter([Ok(SseEvent::default().data(chunk.to_string())), Ok(SseEvent::default().data("[DONE]"))]))
@@ -442,7 +466,43 @@ async fn delegating_server() -> (Config, Requests) {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(delegating_model)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    (Config { base_url, api_key: String::new(), model: "m".into() }, seen)
+    (Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() }, seen)
+}
+
+#[tokio::test]
+async fn delegation_rejects_malformed_batch_before_dispatch() {
+    let (config, seen) = delegating_server().await;
+    let dir = tempdir().unwrap();
+    let mut session = Session::open(dir.path()).unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.turn(config, "Reject malformed delegation".into(), tx, CancellationToken::new()),
+    ).await.expect("parent turn should finish within five seconds").unwrap();
+    let mut subagent_events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::Subagent(progress) = event { subagent_events.push(progress); }
+    }
+
+    assert!(subagent_events.is_empty(), "invalid batches must not publish child progress");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2, "only the parent's tool request and follow-up inference should run");
+    assert!(requests.iter().all(|request| request["child"] == false), "no child inference should run: {requests:?}");
+    drop(requests);
+
+    let turn = session.history().turns.last().unwrap();
+    assert_eq!(turn.status, Status::Complete);
+    let tool_result = turn.entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+        _ => None,
+    }).expect("parent turn should contain the delegate_task result");
+    let payload: Value = serde_json::from_str(tool_result).unwrap();
+    assert!(payload["error"].is_string(), "the parent should receive an error: {payload}");
+    assert_eq!(payload["task_index"], 1, "the malformed goal is at zero-based index 1");
+    match std::fs::read_dir(dir.path().join("subagents")) {
+        Ok(mut children) => assert!(children.next().is_none(), "an invalid batch must not save child sessions"),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
 }
 
 #[tokio::test]

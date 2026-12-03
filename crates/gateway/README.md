@@ -1,6 +1,6 @@
 # Native Rust gateway
 
-This crate runs the Rust `hermes_engine::Session::turn` over real HTTP and WebSocket transports. It does not spawn the Python gateway. It shares the desktop's `hermes-library` catalog, native transcript files, configured providers, approved workspace tools and optional MCP adapter.
+This crate runs the Rust `hermes_engine::Session::turn` over real HTTP and WebSocket transports. It does not spawn the Python gateway. It shares the desktop's `hermes-library` catalog and native SQLite history, configured providers, approved workspace tools and optional MCP adapter.
 
 It implements a **scoped subset**, checked against the supplied Hermes upstream checkout's `apps/shared/src/gateway-contract.openrpc.json`, `tui_gateway/ws.py`, `tui_gateway/contracts/canonical_sessions.py`, and Desktop `canonical-protocol.ts`. The gateway owns chat execution and serves the native Desktop over its local owner connection. Its upstream compatibility covers the documented client surfaces.
 
@@ -66,18 +66,19 @@ A published native socket can create, attach to and control sessions in the serv
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other session attachments before opening the target. No upstream title lookup or SQLite runtime session is impersonated. |
 | `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope; request `scope: "stored"` for saved sessions. |
 | `session.history`, `session.info`, `session.status` | Native transcript projection and current engine state. Row IDs identify projected rows and are stable while the append-only transcript is unchanged. |
-| `prompt.submit` | Admit a turn and stream model deltas. Native clients use an attached session and receive an admission receipt. Legacy replies have `status: "streaming"`. Supply a stable `submission_id` or `input_id` for retries. Busy sessions require explicit native queueing with `queued: true`. The 51-receipt limit counts active work and each queued group member. |
+| `prompt.submit` | Admit a turn and stream model deltas. Native clients use an attached session and receive an admission receipt. Legacy replies have `status: "streaming"`. Supply a stable `submission_id` or `input_id` for retries. Busy sessions require explicit native queueing with `queued: true`; a busy submission without it returns `session_busy`, and legacy clients get an unsupported-operation error for explicit queueing. The 51-receipt limit counts active work and each queued group member. |
 | `prompt.receipt`, `prompt.cancel` | On an attached session, read an admission by ID, cancel queued or parked work, or request interruption of its active turn. Cancellation ACKs describe current state; wait for a terminal receipt/event to observe completion. |
 | `prompt.replace_queued` | Replace the text of a queued or parked single-session admission by ID on an attached native session. |
 | `session.steer`, `session.redirect`, `clarify.respond` | Require an attached native session and current execution generation. Steer and redirect also take text and an optional retry request ID; clarify takes a request ID and answer. The active turn must accept the requested control. |
-| `prompt.resolve_unknown`, `prompt.resume_parked` | On an attached native session, explicitly resolve an unknown execution using its admission ID and execution generation, or resume parked work. Resolution records an interrupted outcome and permits subsequent queued work to advance. |
+| `prompt.resolve_unknown`, `prompt.resume_parked` | On an attached native session, explicitly resolve an unknown execution using its admission ID and execution generation (a different generation returns `stale_generation`), or resume parked work. Resolution records an interrupted outcome and permits subsequent queued work to advance. |
 | `file.attach` | Stage a file for an attached session from a data URL or staged upload; submission can reference the resulting attachment. |
-| `approval.pending`, `approval.received`, `approval.respond` | Respond to tool approval with `once` or `deny`. Pending approvals survive socket reconnects while the owner is running, within the applicable approval deadline. Native responses require prompt ID and execution generation. |
+| `approval.pending`, `approval.received`, `approval.respond` | Respond to tool approval with the offered `once` or `deny` choice. Pending approvals survive socket reconnects while the owner is running, and unanswered approvals expire after five minutes. Native responses require prompt ID and execution generation. | No standing approval is granted.
 | `session.interrupt` | Cancel streaming/model/tool approval work and persist interruption. Native controls require the current execution generation, so an older control cannot stop a newer turn. |
 | `session.events.since` | Bounded ordered event replay with sequence and restart epoch. A gap or different epoch explicitly requests a fresh snapshot. |
 | `session.title`, `session.mutate` | Rename; canonical `session.mutate` also changes the model at an idle boundary. Canonical edits require revision fences and request IDs. Model changes and the private profile client's `rewind` also require execution generation. Rewind keeps `payload.keep_turns` committed turns and stores its retry receipt with the shortened transcript. Rename and model retries are deduplicated within retained process state. |
 | `shell.exec` | Capture local composer commands from a private native attachment to a locally created session with a frozen local backend. See the supported command forms below. |
 | `session.close` | Detach this socket from an idle session; release its engine lock when its last attachment closes it. It never deletes history. |
+| `cron.trigger` | Start a saved job by `job_id` and `request_id`. Retrying the same request ID returns the same run, including its computation and channel delivery status. |
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
@@ -108,6 +109,10 @@ Conversation content and the gateway's turn records are saved together in the pr
 
 Native admission records and receipts are persisted with conversation state. A stable submission identity lets a matching retry recover the existing receipt. A retry of originally submitted text after a queue edit can conflict. [Queued edit and retry issue #76](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/76)
 
+Native `prompt.submit` admissions are stored with the transcript in `mercury.db`. A retry with the same submission ID and payload returns the saved admission. Reusing that ID with a different payload returns `admission_conflict`. A started admission with an unproven outcome reopens as `unknown`. The unknown admission holds the queue until it is resolved. See [the chat lifecycle](../../docs/architecture.md#reconnect-and-recover).
+
+Resume the session and get the admission with `prompt.receipt`. Check any possible external effects before calling `prompt.resolve_unknown` with the receipt's admission ID and execution generation. A successful response records a terminal `interrupted` receipt with `result.unknown_execution: true` and lets the gateway start the next eligible queued turn. Repeating the resolution with the same generation returns the existing receipt. If the generation has changed, reload the session and confirm the current receipt before acting.
+
 On restart, eligible queued heads resume through their producer's recovery path. A turn that had started becomes `unknown` when the owner loads its session. Its effects may already have occurred. The head blocks later work until an attached native client resolves it with `prompt.resolve_unknown` and the current execution generation. Interrupting an active session parks its queued followers for explicit `prompt.resume_parked`. [Turn authority and recovery](src/authority.rs) · [Turn controls](src/turn_control.rs)
 
 Event replay uses up to 512 events and 512 KiB per loaded session in the current owner process. After a gap, restart or uncertain reconnect, attach and reconcile using history and the durable admission receipt. The baseline has known replay and attachment races. Rename and model mutation receipts and turn correction receipts have separate 256-entry in-memory limits. Rewind persists its retry receipt with the shortened transcript. [Replay issue #75](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/75)
@@ -115,6 +120,14 @@ Event replay uses up to 512 events and 512 KiB per loaded session in the current
 The listener loads at most 64 sessions and accepts up to 32 sockets. WebSocket frames and messages are capped at 6 MiB and prompts at 256 KiB. The owner disconnects slow clients when their outgoing queue fills. Disconnect leaves the turn and pending approvals with the owner. Deadlines and explicit interruption still apply. Graceful shutdown requests cancellation and waits for turn tasks before releasing ownership. A failed commit leaves the on-disk claim uncertain for recovery.
 
 The backend roadmap covers wider shared-host profile routing, history workflows, service readiness and owner-backed HTTP APIs. Optional MCP servers connect through the Rust engine. [Backend parity plan](../../BACKEND_PARITY_PLAN.md)
+
+Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.
+
+## Scheduled output
+
+The gateway commits a successful script or agent result to run history before publishing it to the saved channel. The scheduler can resume publication after restart from that record and reuse its outbox intent by run ID.
+
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
 
 ## Headless Telegram
 

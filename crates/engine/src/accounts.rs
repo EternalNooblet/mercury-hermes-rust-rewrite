@@ -415,6 +415,8 @@ mod tests {
     async fn managed_routes_resolve_only_their_own_oauth_credentials() {
         for account in CATALOG.iter().filter(|account| for_base_url(account.base_url).is_some()) {
             let original = Config {
+                kind: Default::default(),
+                cliproxyapi: None,
                 base_url: account.base_url.into(),
                 model: account.default_model.into(),
                 api_key: String::new(),
@@ -430,6 +432,8 @@ mod tests {
         let managed = CATALOG.iter().find(|account| for_base_url(account.base_url).is_some()).unwrap();
         for base_url in [managed.base_url, "http://127.0.0.1:12345/v1"] {
             let original = Config {
+                kind: Default::default(),
+                cliproxyapi: None,
                 base_url: base_url.into(), model: "fixture-model".into(), api_key: "explicit-fixture-key".into(),
             };
             let resolved = resolve_with(original, |_| {
@@ -438,6 +442,8 @@ mod tests {
             assert_eq!(resolved.api_key, "explicit-fixture-key");
         }
         let custom = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: "http://127.0.0.1:12345/v1".into(), model: "fixture-model".into(), api_key: String::new(),
         };
         let resolved = resolve_with(custom, |_| {
