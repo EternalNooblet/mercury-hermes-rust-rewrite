@@ -391,21 +391,26 @@ impl Store {
     }
 
     pub fn commit(&self, history: Option<&History>, authority: &Value) -> Result<()> {
-        self.replace(history, Some(authority))
+        self.replace(history, Some(authority), None::<fn() -> Result<()>>)
+    }
+
+    /// Commit only if the caller's fence still holds inside the write transaction.
+    pub fn commit_checked(&self, history: Option<&History>, authority: &Value, before_commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.replace(history, Some(authority), Some(before_commit))
     }
 
     pub fn save(&self, history: &History) -> Result<()> {
-        self.replace(Some(history), None)
+        self.replace(Some(history), None, None::<fn() -> Result<()>>)
     }
 
-    fn replace(&self, history: Option<&History>, authority: Option<&Value>) -> Result<()> {
+    fn replace(&self, history: Option<&History>, authority: Option<&Value>, before_commit: Option<impl FnOnce() -> Result<()>>) -> Result<()> {
         let mut saved = self.saved.lock().expect("conversation writer poisoned");
         let Saved { db, record } = &mut *saved;
         let next = NativeRecord {
             history: history.or(record.as_ref().map(|record| &record.history)).cloned().unwrap_or_default(),
             authority: authority.or(record.as_ref().and_then(|record| record.authority.as_ref())).cloned(),
         };
-        if record.as_ref() == Some(&next) {
+        if record.as_ref() == Some(&next) && before_commit.is_none() {
             return Ok(());
         }
         let rewound = record.as_ref().is_some_and(|record| next.history.turns.len() < record.history.turns.len());
@@ -424,6 +429,7 @@ impl Store {
         }
         let change = db::writing(db)?;
         write_changes(&change, &self.id, record.as_ref(), &next)?;
+        if let Some(check) = before_commit { check()?; }
         change.commit().context("Could not save the conversation")?;
         *record = Some(next);
         Ok(())
@@ -506,6 +512,55 @@ mod storage_tests {
         drop(store);
         // The owner, not the engine, decides about a turn that was running.
         assert_eq!(Store::open(&dir).unwrap().1.turns[0].status, Status::Running);
+    }
+
+    #[test]
+    fn rejected_checked_commit_rolls_back_history_and_authority() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static BLOCKED: AtomicBool = AtomicBool::new(false);
+        fn busy(_: i32) -> bool {
+            BLOCKED.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            true
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/chat");
+        let (store, mut history) = Store::open(&dir).unwrap();
+        history.turns.push(running("before"));
+        let initial = json!({"version":1,"generation":1});
+        store.commit(Some(&history), &initial).unwrap();
+        let original = history.clone();
+        history.turns[0] = running("rejected");
+        let rejected = json!({"version":1,"generation":2});
+        let mut other = db::open(root.path()).unwrap();
+        let held = db::writing(&mut other).unwrap();
+        BLOCKED.store(false, Ordering::SeqCst);
+        store.saved.lock().unwrap().db.busy_handler(Some(busy)).unwrap();
+        let live = AtomicBool::new(true);
+        let error = std::thread::scope(|scope| {
+            let attempt = scope.spawn(|| store.commit_checked(Some(&history), &rejected, || {
+                anyhow::ensure!(live.load(Ordering::SeqCst), "lease expired");
+                Ok(())
+            }));
+            // SQLite's busy handler confirms the commit has reached the held write lock.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !BLOCKED.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "commit did not reach the held write lock");
+                std::thread::yield_now();
+            }
+            live.store(false, Ordering::SeqCst);
+            held.commit().unwrap();
+            attempt.join().unwrap().unwrap_err()
+        });
+        assert!(error.to_string().contains("lease expired"));
+        assert_eq!(store.authority(), Some(initial.clone()));
+        assert_eq!(read_conversation(&dir).unwrap(), (original.clone(), Some(initial.clone())));
+        // A subsequent authority-only commit must retain the old history in the writer's cache too.
+        let after = json!({"version":1,"generation":3});
+        store.commit(None, &after).unwrap();
+        assert_eq!(read_conversation(&dir).unwrap(), (original, Some(after)));
     }
 
     #[test]

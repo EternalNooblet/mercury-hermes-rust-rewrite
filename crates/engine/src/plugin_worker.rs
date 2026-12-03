@@ -32,18 +32,34 @@ pub(crate) struct Worker {
 struct Request {
     method: String,
     chat: Option<Config>,
+    hosted_lease: Option<std::sync::Arc<crate::hosted_effects::Lease>>,
     params: Value,
     reply: oneshot::Sender<Result<Value>>,
+}
+
+/// The worker owns this guard after accepting an effect for dispatch. Dropping the
+/// exchange before a valid reply leaves the effect uncertain even on worker exit.
+struct HostedReply(Option<std::sync::Arc<crate::hosted_effects::Lease>>);
+
+impl Drop for HostedReply {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.0 {
+            lease.mark_unconfirmed();
+        }
+    }
 }
 
 struct Pending {
     tool: bool,
     chat: Option<Config>,
+    hosted_lease: Option<std::sync::Arc<crate::hosted_effects::Lease>>,
     /// When the host started on it. Tools start at once; other requests run one at a time in
     /// order, and those waiting must not use up their own time.
     since: Option<Instant>,
     /// Whether the plugin was told that nobody waits for this any more.
     cancelled: bool,
+    // Mark the ledger before closing the reply channel and waking the caller.
+    hosted_reply: HostedReply,
     reply: oneshot::Sender<Result<Value>>,
 }
 
@@ -130,7 +146,7 @@ impl Worker {
 
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let (reply, response) = oneshot::channel();
-        let request = Request { method: method.into(), chat: CHAT_ROUTE.try_with(Clone::clone).ok(), params, reply };
+        let request = Request { method: method.into(), chat: CHAT_ROUTE.try_with(Clone::clone).ok(), hosted_lease: crate::hosted_effects::current_lease(), params, reply };
         // The exchange bounds the running callback and drops every reply when it stops.
         self.requests.send(request).await.map_err(|_| anyhow::anyhow!("Python host exited"))?;
         response.await.context("Python host exited before replying")?
@@ -174,8 +190,19 @@ async fn exchange(
                     Ok(bytes) => bytes,
                     Err(error) => { let _ = request.reply.send(Err(error)); continue; }
                 };
+                if let Some(lease) = &request.hosted_lease && let Err(error) = lease.check() {
+                    let _ = request.reply.send(Err(error));
+                    continue;
+                }
                 let tool = request.method == "tools/call";
-                pending.insert(next_id, Pending { tool, chat:request.chat, since: tool.then(Instant::now), cancelled: false, reply: request.reply });
+                let effect = tool
+                    || request.method == "hermes/hook"
+                    || (request.method == "hermes/memory.call" && frame["params"]["method"] == "handle_tool_call");
+                let hosted_reply = HostedReply(if effect { request.hosted_lease.clone() } else { None });
+                pending.insert(next_id, Pending {
+                    tool, chat:request.chat, hosted_lease: request.hosted_lease,
+                    since:tool.then(Instant::now), cancelled:false, hosted_reply, reply:request.reply,
+                });
                 write(&mut input, &bytes, stop).await?;
             }
             message = receive(&mut output, &mut bytes) => {
@@ -187,21 +214,28 @@ async fn exchange(
                         continue;
                     }
                     let profile = root.clone();
-                    let chat = match message["params"].get("parent").filter(|id| !id.is_null()) {
+                    let (chat, hosted_lease) = match message["params"].get("parent").filter(|id| !id.is_null()) {
                         Some(parent) => {
                             let Some(request) = parent.as_u64().and_then(|id| pending.get(&id)).filter(|request| !request.reply.is_closed()) else {
                                 send(&mut input, service_response(&id, Err(anyhow::anyhow!("Plugin caller has ended"))), stop).await?;
                                 continue;
                             };
-                            request.chat.clone().or_else(|| config.clone())
+                            (request.chat.clone().or_else(|| config.clone()), request.hosted_lease.clone())
                         }
-                        None => config.clone(),
+                        None => (config.clone(), None),
                     };
                     services.spawn(async move {
-                        let response = plugin_inference::serve(&profile, chat.as_ref(), &message["params"]).await;
+                        let response = match hosted_lease.as_ref().map_or(Ok(()), |lease| lease.check()) {
+                            Ok(()) => plugin_inference::serve(&profile, chat.as_ref(), &message["params"]).await,
+                            Err(error) => Err(error),
+                        };
                         service_response(&id, response)
                     });
-                } else if let Some(Pending { reply, .. }) = message["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                } else if let Some(Pending { reply, mut hosted_reply, .. }) = message["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                    if crate::mcp::acknowledges_effect(&message) {
+                        hosted_reply.0 = None;
+                    }
+                    drop(hosted_reply);
                     let result = if let Some(error) = message.get("error") {
                         Err(anyhow::anyhow!("{}", error["message"].as_str().unwrap_or("Plugin request failed")))
                     } else {
@@ -356,7 +390,7 @@ mod tests {
             let requests = requests.clone();
             async move {
                 let (reply, response) = oneshot::channel();
-                requests.send(Request { method: "hooks/run".into(), chat:None, params, reply }).await.unwrap();
+                requests.send(Request { method: "hooks/run".into(), chat:None, hosted_lease:None, params, reply }).await.unwrap();
                 response.await.unwrap()
             }
         };
@@ -383,11 +417,11 @@ mod tests {
         let now = Instant::now();
         let mut pending = BTreeMap::new();
         let (reply, tool_caller) = oneshot::channel();
-        pending.insert(1, Pending { tool: true, chat:None, since: Some(now), cancelled: false, reply });
+        pending.insert(1, Pending { tool: true, chat:None, hosted_lease:None, since: Some(now), cancelled: false, hosted_reply:HostedReply(None), reply });
         let (reply, _first) = oneshot::channel();
-        pending.insert(2, Pending { tool: false, chat:None, since: None, cancelled: false, reply });
+        pending.insert(2, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, hosted_reply:HostedReply(None), reply });
         let (reply, _second) = oneshot::channel();
-        pending.insert(3, Pending { tool: false, chat:None, since: None, cancelled: false, reply });
+        pending.insert(3, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, hosted_reply:HostedReply(None), reply });
         assert!(!stuck(&mut pending, now));
         // The second ordinary request has not started, so only the first one's time counts.
         pending.remove(&2);

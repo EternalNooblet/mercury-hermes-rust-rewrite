@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 const MAX_HANDOFFS: usize = 64;
 const MAX_ROUTE_GENERATION: u64 = (1 << 53) - 1;
+const MAX_ROOM_LEASE_SECONDS: u64 = 3_600;
 
 pub(super) fn initial_route_generation() -> u64 {
     1
@@ -41,6 +42,14 @@ impl PeerIdentity {
 pub struct SessionRoute {
     pub generation: u64,
     pub peer: Option<PeerIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_room: Option<HostedRoomLease>,
+}
+
+/// The room lease and its route generation are stored in the conversation authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedRoomLease {
+    pub expires_at_ms: i64,
 }
 
 impl Default for SessionRoute {
@@ -48,22 +57,56 @@ impl Default for SessionRoute {
         Self {
             generation: initial_route_generation(),
             peer: None,
+            hosted_room: None,
         }
     }
 }
 
 impl SessionRoute {
+    pub(super) fn is_native(&self) -> bool {
+        self.peer.is_none() && self.hosted_room.is_none()
+    }
+
+    pub(super) fn require_unhosted_maintenance(&self) -> Result<(), RpcError> {
+        if self.hosted_room.is_some() {
+            return Err(RpcError::new(
+                4001,
+                "hosted_room_owned",
+                "Return the room to native ownership before maintaining the conversation",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn matches_receipt(&self, receipt: &Receipt) -> bool {
         self.generation == receipt.route_generation
             && self.peer.as_ref() == receipt.peer_admission.as_ref().map(|peer| &peer.identity)
     }
 
-    pub(super) fn check_peer(&self, grant: &PeerRouteGrant) -> Result<(), RpcError> {
-        if self.generation == grant.generation && self.peer.as_ref() == Some(&grant.identity) {
-            Ok(())
-        } else {
-            Err(stale_route())
+    pub(super) fn check_hosted_execution(&self, enabled: bool) -> Result<(), RpcError> {
+        if let Some(lease) = &self.hosted_room {
+            if !enabled {
+                return Err(hosted_rooms_disabled());
+            }
+            if lease.expires_at_ms <= chrono::Utc::now().timestamp_millis() {
+                return Err(RpcError::new(
+                    4001,
+                    "room_lease_expired",
+                    "The hosted room lease expired",
+                ));
+            }
         }
+        Ok(())
+    }
+
+    pub(super) fn check_peer(&self, grant: &PeerRouteGrant, enabled: bool) -> Result<(), RpcError> {
+        if self.generation != grant.generation
+            || self.peer.as_ref() != Some(&grant.identity)
+            || self.hosted_room.is_some() != grant.hosted_room
+        {
+            return Err(stale_route());
+        }
+        self.check_hosted_execution(enabled)
     }
 }
 
@@ -72,6 +115,7 @@ pub(crate) struct PeerRouteGrant {
     pub session_id: String,
     pub generation: u64,
     pub identity: PeerIdentity,
+    pub hosted_room: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +128,8 @@ pub(super) struct PeerAdmission {
 pub(super) struct RouteHandoff {
     request_id: String,
     previous_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_seconds: Option<u64>,
     #[serde(flatten)]
     route: SessionRoute,
 }
@@ -100,6 +146,14 @@ pub(super) fn stale_route() -> RpcError {
     )
 }
 
+fn hosted_rooms_disabled() -> RpcError {
+    RpcError::new(
+        4001,
+        "hosted_rooms_disabled",
+        "Hosted-room execution is disabled on this profile",
+    )
+}
+
 #[derive(Debug)]
 pub(super) struct BackgroundRouteChanged;
 
@@ -110,6 +164,17 @@ impl std::fmt::Display for BackgroundRouteChanged {
 }
 
 impl std::error::Error for BackgroundRouteChanged {}
+
+#[derive(Debug)]
+pub(super) struct HostedCommitExpired;
+
+impl std::fmt::Display for HostedCommitExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The hosted room lease ended before the transcript committed")
+    }
+}
+
+impl std::error::Error for HostedCommitExpired {}
 
 pub(super) fn active_claim(view: &View, admission: &Receipt) -> Option<usize> {
     if !view.running || view.current_admission.as_deref() != Some(admission.id.as_str()) {
@@ -161,6 +226,7 @@ impl Shared {
         &self,
         session_id: &str,
         expected_generation: u64,
+        hosted_room: bool,
     ) -> Result<PeerRouteGrant> {
         let session = self
             .session(session_id)
@@ -169,9 +235,18 @@ impl Shared {
         let view = lock(&session.view);
         let route = &view.authority.route;
         ensure!(
-            route.generation == expected_generation,
-            "stale_route: route generation changed"
+            route.generation == expected_generation && route.hosted_room.is_some() == hosted_room,
+            "stale_route: route generation or ownership changed"
         );
+        route
+            .check_hosted_execution(self.hosted_rooms)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "{}: {}",
+                    error.data["reason"].as_str().unwrap_or("unavailable"),
+                    error.message
+                )
+            })?;
         let identity = route
             .peer
             .clone()
@@ -180,10 +255,29 @@ impl Shared {
             session_id: session_id.to_owned(),
             generation: route.generation,
             identity,
+            hosted_room,
         })
     }
 
     pub(super) async fn handoff_route(&self, params: &Value) -> RpcResult {
+        if params.get("lease_seconds").is_some() {
+            return Err(RpcError::invalid("Use room.handoff for a hosted lease"));
+        }
+        self.transfer_route(params, None).await
+    }
+
+    pub(super) async fn handoff_hosted_room(&self, params: &Value) -> RpcResult {
+        if !self.hosted_rooms {
+            return Err(hosted_rooms_disabled());
+        }
+        let seconds = params["lease_seconds"]
+            .as_u64()
+            .filter(|value| (1..=MAX_ROOM_LEASE_SECONDS).contains(value))
+            .ok_or_else(|| RpcError::invalid("lease_seconds must be an integer from 1 to 3600"))?;
+        self.transfer_route(params, Some(seconds)).await
+    }
+
+    async fn transfer_route(&self, params: &Value, lease_seconds: Option<u64>) -> RpcResult {
         let request_id = peer_request_id(params)?;
         let previous_generation = params["expected_route_generation"]
             .as_u64()
@@ -193,6 +287,11 @@ impl Shared {
         })?;
         let peer: Option<PeerIdentity> = serde_json::from_value(target.clone())
             .map_err(|_| RpcError::invalid("Invalid peer identity"))?;
+        if lease_seconds.is_some() && peer.is_none() {
+            return Err(RpcError::invalid(
+                "A hosted room lease requires a peer identity",
+            ));
+        }
         if let Some(identity) = &peer {
             identity
                 .validate()
@@ -211,7 +310,10 @@ impl Shared {
             .iter()
             .find(|row| row.request_id == request_id)
         {
-            if prior.previous_generation == previous_generation && prior.route.peer == peer {
+            if prior.previous_generation == previous_generation
+                && prior.route.peer == peer
+                && prior.lease_seconds == lease_seconds
+            {
                 return Ok(json!(prior));
             }
             return Err(RpcError::new(
@@ -222,6 +324,11 @@ impl Shared {
         }
         if view.authority.route.generation != previous_generation {
             return Err(stale_route());
+        }
+        if view.authority.route.hosted_room.is_some() && lease_seconds.is_none() && peer.is_some() {
+            return Err(RpcError::invalid(
+                "Use room.handoff to transfer a hosted room to another peer",
+            ));
         }
         self.require_admission()?;
         if summary.archived
@@ -239,6 +346,8 @@ impl Shared {
                 "This conversation is archived or belongs to another producer",
             ));
         }
+        self.settle_unavailable_hosted_queue(&session, &mut view)
+            .map_err(RpcError::internal)?;
         let unsettled: Vec<_> = view
             .authority
             .receipts
@@ -299,10 +408,18 @@ impl Shared {
                     "This session cannot advance its route generation",
                 )
             })?;
+        let hosted_room = lease_seconds.map(|seconds| HostedRoomLease {
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + (seconds as i64 * 1_000),
+        });
         let receipt = RouteHandoff {
             request_id: request_id.to_owned(),
             previous_generation,
-            route: SessionRoute { generation, peer },
+            lease_seconds,
+            route: SessionRoute {
+                generation,
+                peer,
+                hosted_room,
+            },
         };
         let mut authority = view.authority.clone();
         authority.route = receipt.route.clone();
@@ -331,7 +448,7 @@ impl Shared {
         let request_id = peer_request_id(params)?;
         let session = self.session(&grant.session_id).await?;
         let view = lock(&session.view);
-        view.authority.route.check_peer(grant)?;
+        view.authority.route.check_peer(grant, self.hosted_rooms)?;
         let identity = PeerAdmission {
             identity: grant.identity.clone(),
             request_id: request_id.to_owned(),

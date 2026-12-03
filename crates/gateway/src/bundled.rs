@@ -1,8 +1,8 @@
 //! The gateway executable and native clients bundle the stock messaging adapters.
 
 pub use hermes_gateway_core::{
-    GatewayConfig, METHODS, PeerIdentity, RunningGateway, SessionGrant, SessionOperation,
-    SessionRoute, client, messaging, replay, stock_plugins,
+    GatewayConfig, HostedRoomLease, METHODS, PeerIdentity, RunningGateway, SessionGrant,
+    SessionOperation, SessionRoute, client, messaging, replay, stock_plugins,
 };
 use std::{net::SocketAddr, path::Path};
 

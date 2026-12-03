@@ -167,6 +167,7 @@ impl Authority {
         dir: &Path,
         settings: &Settings,
         turns: usize,
+        hosted_rooms: bool,
     ) -> Result<Self> {
         let mut authority: Self = writer
             .authority()
@@ -196,6 +197,7 @@ impl Authority {
                 changed = true;
             }
         }
+        changed |= authority.cancel_unavailable_hosted_queue(hosted_rooms);
         if !authority.imported_queue && authority.allows_background() {
             match fs::read(dir.join("queued-prompts.json")) {
                 Ok(bytes) => {
@@ -291,6 +293,15 @@ impl Authority {
         writer.commit(history, &serde_json::to_value(self)?)
     }
 
+    pub(super) fn persist_checked(
+        &self,
+        writer: &ConversationWriter,
+        history: &History,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        writer.commit_checked(Some(history), &serde_json::to_value(self)?, check)
+    }
+
     pub(super) fn cancel_group(&mut self, round: &str) {
         for receipt in &mut self.receipts {
             if receipt.status == "queued" && receipt.group.as_ref().is_some_and(|group| group.round == round) {
@@ -302,7 +313,23 @@ impl Authority {
     }
 
     pub(super) fn allows_background(&self) -> bool {
-        self.route.peer.is_none() && is_initial_route_generation(&self.route.generation)
+        self.route.is_native() && is_initial_route_generation(&self.route.generation)
+    }
+
+    pub(super) fn cancel_unavailable_hosted_queue(&mut self, hosted_rooms: bool) -> bool {
+        let Err(error) = self.route.check_hosted_execution(hosted_rooms) else {
+            return false;
+        };
+        let mut changed = false;
+        for receipt in &mut self.receipts {
+            if matches!(receipt.status.as_str(), "queued" | "parked") {
+                receipt.status = "terminal".into();
+                receipt.outcome = Some("cancelled".into());
+                receipt.result = Some(json!({"status":"cancelled","reason":error.data["reason"]}));
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub(super) fn peer_receipt(&self, admission: &PeerAdmission) -> Option<&Receipt> {
@@ -312,7 +339,8 @@ impl Authority {
         })
     }
 
-    fn claim(&mut self, turns: usize, authority_epoch: u64) -> Option<Receipt> {
+    fn claim(&mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool) -> Option<Receipt> {
+        self.route.check_hosted_execution(hosted_rooms).ok()?;
         let head = self
             .receipts
             .iter_mut()
@@ -353,23 +381,30 @@ enum AdmissionOrigin {
     Background { unattended: bool, model_route_pinned: bool },
     Channel,
     Telegram,
-    Peer { admission: PeerAdmission, route_generation: u64 },
+    Peer { admission: PeerAdmission, grant: PeerRouteGrant },
 }
 
 impl AdmissionOrigin {
-    fn matches_route(&self, authority: &Authority) -> bool {
-        match self {
+    fn check_route(&self, view: &View, hosted_rooms: bool) -> Result<(), RpcError> {
+        let authority = &view.authority;
+        let allowed = match self {
             Self::Chat { expected_route_generation } => {
-                authority.route.peer.is_none()
+                authority.route.is_native()
                     && expected_route_generation.unwrap_or_else(initial_route_generation)
                         == authority.route.generation
             }
-            Self::Peer { admission, route_generation } => {
-                *route_generation == authority.route.generation
-                    && authority.route.peer.as_ref() == Some(&admission.identity)
+            Self::Peer { grant, .. } => {
+                return authority.route.check_peer(grant, hosted_rooms).map_err(|error| {
+                    if !grant.hosted_room && error.data["reason"] == "stale_route" {
+                        stale_route(view)
+                    } else {
+                        error
+                    }
+                });
             }
             Self::Background { .. } | Self::Channel | Self::Telegram => authority.allows_background(),
-        }
+        };
+        if allowed { Ok(()) } else { Err(stale_route(view)) }
     }
 }
 
@@ -395,7 +430,7 @@ impl Shared {
             .ok_or_else(|| RpcError::invalid("expected_route_generation must be a positive integer"))).transpose()?.unwrap_or_else(initial_route_generation);
         {
             let view = lock(&session.view);
-            if view.authority.route.peer.is_some() || view.authority.route.generation != expected {
+            if !view.authority.route.is_native() || view.authority.route.generation != expected {
                 return Err(stale_route(&view));
             }
         }
@@ -537,7 +572,7 @@ impl Shared {
         let session = self.session(session_id).await?;
         let origin = AdmissionOrigin::Peer {
             admission: PeerAdmission { identity: grant.identity.clone(), request_id: request_id.into() },
-            route_generation: grant.generation,
+            grant: grant.clone(),
         };
         self.admit(session, text.into(), Vec::new(), None, true, origin, None).await
     }
@@ -768,9 +803,7 @@ impl Shared {
             let settings = lock(&session.settings);
             let config = lock(&session.config);
             let mut view = lock(&session.view);
-            if !origin.matches_route(&view.authority) {
-                return Err(stale_route(&view));
-            }
+            origin.check_route(&view, self.hosted_rooms)?;
             candidate.route_generation = view.authority.route.generation;
             if matches!(origin, AdmissionOrigin::Chat { .. }) && candidate.route_generation > 1
                 && candidate.attachments.iter().any(|attachment| !view.authority.staged.values().any(|staged| staged == attachment))
@@ -870,8 +903,12 @@ impl Shared {
             let claim = if view.running || channel || telegram {
                 None
             } else {
-                next.claim(view.history.turns.len(), self.authority_epoch)
+                next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms)
             };
+            if claim.is_none() && next.cancel_unavailable_hosted_queue(self.hosted_rooms) {
+                candidate = next.receipts.iter().find(|receipt| receipt.id == candidate.id)
+                    .expect("candidate remains after queue settlement").clone();
+            }
             next.persist(&session.writer, None)
                 .map_err(RpcError::internal)?;
             view.authority = next;
@@ -931,8 +968,22 @@ impl Shared {
         Ok(())
     }
 
+    pub(super) fn settle_unavailable_hosted_queue(&self, session: &LiveSession, view: &mut View) -> Result<()> {
+        if view.authority.route.check_hosted_execution(self.hosted_rooms).is_ok() {
+            return Ok(());
+        }
+        let mut next = view.authority.clone();
+        if next.cancel_unavailable_hosted_queue(self.hosted_rooms) {
+            next.persist(&session.writer, None)?;
+            view.authority = next;
+            view.revision += 1;
+        }
+        Ok(())
+    }
+
     fn claim_pending_locked(&self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>) -> Result<Option<Receipt>> {
         let mut view = lock(&session.view);
+        self.settle_unavailable_hosted_queue(session, &mut view)?;
         if view.running || !self.is_accepting_work() {
             return Ok(None);
         }
@@ -950,7 +1001,7 @@ impl Shared {
             }
             head.channel = Some(permissions);
         }
-        let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch) else {
+        let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms) else {
             return Ok(None);
         };
         next.persist(&session.writer, None)?;
@@ -1033,10 +1084,13 @@ impl Shared {
         let Some(head) = authority.receipts.iter().find(|r| r.status != "terminal") else {
             return Ok(());
         };
-        if head.status != "queued" {
+        let unavailable_hosted_room = authority.route.check_hosted_execution(self.hosted_rooms).is_err();
+        if head.status != "queued" && !unavailable_hosted_room {
             return Ok(());
         }
-        ensure!(authority.route.matches_receipt(head), "Queued admission belongs to an obsolete session route");
+        if !unavailable_hosted_room {
+            ensure!(authority.route.matches_receipt(head), "Queued admission belongs to an obsolete session route");
+        }
         let session = self
             .session(&summary.id)
             .await
@@ -1069,6 +1123,9 @@ impl Shared {
             let _admissions = lock(&self.admissions);
             let mut view = lock(&session.view);
             peer.check_native_route(&view)?;
+            if view.authority.route.hosted_room.is_some() {
+                return Err(stale_route(&view));
+            }
             let mut next = view.authority.clone();
             let index = next.receipts.iter().position(|receipt| receipt.id == id)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
@@ -1150,7 +1207,13 @@ impl Shared {
             .ok_or_else(|| RpcError::invalid("execution_generation is required"))?;
         let result = {
             let mut view = lock(&session.view);
-            peer.check_native_route(&view)?;
+            if view.authority.route.hosted_room.is_some() {
+                if !peer.local_native {
+                    return Err(stale_route(&view));
+                }
+            } else {
+                peer.check_native_route(&view)?;
+            }
             let mut next = view.authority.clone();
             let route = &next.route;
             let receipt = next
