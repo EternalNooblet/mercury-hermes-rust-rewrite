@@ -52,14 +52,13 @@ jobs:
       - name: Audit Git-pinned glib against RustSec
         run: python3 scripts/audit-glib-backport.py
   build:
-    env:
-      MERCURY_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
     env:
+      MERCURY_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
       # A merge to main is a release of its own (the release job): the app carries its run number,
       # so the update button orders it after the build before (crates/desktop/src/updates.rs).
       HERMES_BUILD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || '' }}
