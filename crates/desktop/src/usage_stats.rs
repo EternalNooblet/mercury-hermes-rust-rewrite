@@ -18,7 +18,7 @@ use iced::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const ENDPOINT: &str = "https://telemetry.nousresearch.com/v1/telemetry";
 const DOCS: &str = "https://hermes-agent.nousresearch.com/docs/developer-guide/relay-shared-metrics";
@@ -38,10 +38,10 @@ pub(super) enum Action {
     OpenDocs,
     /// The hourly look at whether today's package is due.
     Due,
-    Sent(NaiveDate, Result<(), String>),
+    Sent(String, NaiveDate, Result<(), String>),
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Saved {
     #[serde(default)]
     answer: Option<Answer>,
@@ -49,6 +49,8 @@ struct Saved {
     install_id: Option<String>,
     #[serde(default)]
     package_id: Option<String>,
+    #[serde(default)]
+    package_time: Option<i64>,
     #[serde(default)]
     /// The UTC day (YYYY-MM-DD) whose package was accepted.
     last_sent: Option<String>,
@@ -63,22 +65,50 @@ pub(super) struct State {
 
 fn path() -> Option<PathBuf> { Session::default_dir().ok().map(|dir| dir.join("usage-stats.json")) }
 
+fn read_saved(path: &Path) -> Result<Saved, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn change_saved<T>(path: &Path, change: impl FnOnce(&mut Saved) -> T) -> Result<(Saved, T), String> {
+    let folder = path.parent().ok_or("No settings folder was found.")?;
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let _lock = super::credential_files::lock(path)?;
+    let mut saved = read_saved(path)?;
+    let previous = saved.clone();
+    let result = change(&mut saved);
+    if saved != previous {
+        let bytes = serde_json::to_vec(&saved).map_err(|error| error.to_string())?;
+        super::credential_files::replace(path, &bytes)?;
+    }
+    Ok((saved, result))
+}
+
 impl State {
     pub fn load() -> Self {
-        let saved = path().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let saved = path().and_then(|path| read_saved(&path).ok()).unwrap_or_default();
         Self { saved, ..Self::default() }
     }
-    fn save(&self) {
-        let Some(path) = path() else { return };
-        if let Some(folder) = path.parent() && std::fs::create_dir_all(folder).is_ok()
-            && let Ok(file) = tempfile::NamedTempFile::new_in(folder)
-            && serde_json::to_writer(file.as_file(), &self.saved).is_ok() {
-            let _ = file.persist(path);
-        }
+    fn change<T>(&mut self, change: impl FnOnce(&mut Saved) -> T) -> Result<T, String> {
+        let path = path().ok_or("No settings folder was found.")?;
+        let (saved, result) = change_saved(&path, change)?;
+        self.saved = saved;
+        Ok(result)
     }
     pub(super) fn sharing(&self) -> bool { self.saved.answer == Some(Answer::Shared) }
     /// The tray offers the question until it has an answer.
     pub(super) fn unanswered(&self) -> bool { self.saved.answer.is_none() }
+}
+
+fn mark_sent(saved: &mut Saved, id: &str, day: NaiveDate) {
+    if saved.package_id.as_deref() == Some(id) {
+        saved.last_sent = Some(day.to_string());
+        saved.package_id = None;
+        saved.package_time = None;
+    }
 }
 
 /// One day's package in the v3 shape: the window it covers ends now.
@@ -111,30 +141,36 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Close => state.dialog = false,
         Action::OpenDocs => if let Err(error) = super::open_url(DOCS) { app.error(error); },
         Action::Answer(answer) => {
+            if let Err(error) = state.change(|saved| saved.answer = Some(answer)) {
+                app.error(error);
+                return Task::none();
+            }
             state.dialog = false;
-            state.saved.answer = Some(answer);
-            state.save();
             return update(app, Action::Due);
         }
-        Action::Toggle(on) => {
-            state.saved.answer = Some(if on { Answer::Shared } else { Answer::Declined });
-            state.save();
-            return update(app, Action::Due);
-        }
+        Action::Toggle(on) => return update(app, Action::Answer(if on { Answer::Shared } else { Answer::Declined })),
         Action::Due => {
-            let today = Utc::now().date_naive();
-            if !state.sharing() || state.sending || state.saved.last_sent.as_deref() == Some(today.to_string().as_str()) || cfg!(test) { return Task::none(); }
-            let install_id = state.saved.install_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
-            // A package keeps its ID until it is accepted, so a retry is the same package.
-            let package_id = state.saved.package_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
-            state.save();
+            if state.sending || cfg!(test) { return Task::none(); }
+            let now = Utc::now();
+            let today = now.date_naive();
+            let Ok(Some((id, body))) = state.change(|saved| {
+                if saved.answer != Some(Answer::Shared) || saved.last_sent.as_deref() == Some(today.to_string().as_str()) {
+                    return None;
+                }
+                let install_id = saved.install_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                let package_id = saved.package_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                let time = saved.package_time.and_then(|seconds| DateTime::from_timestamp(seconds, 0)).unwrap_or(now);
+                saved.package_time = Some(time.timestamp());
+                Some((package_id.clone(), package(install_id, package_id, time)))
+            }) else { return Task::none(); };
             state.sending = true;
-            let body = package(&install_id, &package_id, Utc::now());
-            return Task::perform(post(body), move |result| Message::UsageStats(Action::Sent(today, result)));
+            return Task::perform(post(body), move |result| Message::UsageStats(Action::Sent(id.clone(), today, result)));
         }
-        Action::Sent(day, result) => {
+        Action::Sent(id, day, result) => {
             state.sending = false;
-            if result.is_ok() { state.saved.last_sent = Some(day.to_string()); state.saved.package_id = None; state.save(); }
+            if result.is_ok() {
+                let _ = state.change(|saved| mark_sent(saved, &id, day));
+            }
         }
     }
     Task::none()
@@ -184,5 +220,21 @@ mod tests {
         assert_eq!(keys.len(), 8, "{keys:?}");
         assert_eq!(package["metrics"], json!([{ "name": "hermes.client.active", "type": "counter", "dimensions": {}, "value": 1 }]));
         assert!(package["resource"]["hermes_version"].as_str().unwrap().starts_with("rust-"));
+    }
+
+    #[test]
+    fn an_in_flight_send_preserves_an_opt_out_from_another_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage-stats.json");
+        change_saved(&path, |saved| {
+            saved.answer = Some(Answer::Shared);
+            saved.package_id = Some("previous-package".into());
+        }).unwrap();
+        change_saved(&path, |saved| saved.answer = Some(Answer::Declined)).unwrap();
+        let today = Utc::now().date_naive();
+        let (saved, ()) = change_saved(&path, |saved| mark_sent(saved, "previous-package", today)).unwrap();
+        assert_eq!(saved.answer, Some(Answer::Declined));
+        assert_eq!(saved.last_sent, Some(today.to_string()));
+        assert!(saved.package_id.is_none());
     }
 }
