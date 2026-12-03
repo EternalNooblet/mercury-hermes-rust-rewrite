@@ -69,6 +69,16 @@ pub(crate) enum RouteNotification {
     Held { intent_id: String },
 }
 
+impl RouteNotification {
+    fn from_state(state: store::RouteNotificationState, intent_id: String) -> Self {
+        match state {
+            store::RouteNotificationState::Missing => Self::MissingRoute,
+            store::RouteNotificationState::Queued => Self::Queued { intent_id },
+            store::RouteNotificationState::Held => Self::Held { intent_id },
+        }
+    }
+}
+
 struct Managed {
     slot: Arc<Slot>,
     stop: CancellationToken,
@@ -1480,6 +1490,16 @@ impl Host {
         }
     }
 
+    pub(crate) fn existing_route_notification(
+        &self,
+        route: &str,
+        producer: &impl serde::Serialize,
+    ) -> Result<Option<RouteNotification>> {
+        let intent_id = store::key("notification", producer)?;
+        let state = self.store.existing_route_notification(route, &intent_id)?;
+        Ok(state.map(|state| RouteNotification::from_state(state, intent_id)))
+    }
+
     /// Called by the authoritative durable producer before it records completion.
     pub(crate) fn notify_route(
         &self,
@@ -1491,11 +1511,8 @@ impl Host {
             return Ok(RouteNotification::NoOutput);
         }
         let intent_id = store::key("notification", producer)?;
-        Ok(match self.store.enqueue_route_notification(id, &intent_id, text)? {
-            store::RouteNotificationState::Missing => RouteNotification::MissingRoute,
-            store::RouteNotificationState::Queued => RouteNotification::Queued { intent_id },
-            store::RouteNotificationState::Held => RouteNotification::Held { intent_id },
-        })
+        let state = self.store.enqueue_route_notification(id, &intent_id, text)?;
+        Ok(RouteNotification::from_state(state, intent_id))
     }
 }
 

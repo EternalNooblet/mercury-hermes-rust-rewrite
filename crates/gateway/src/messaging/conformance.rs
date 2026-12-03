@@ -1920,7 +1920,7 @@ async fn blocked_saved_route_keeps_one_held_notification_intent() {
 
 #[tokio::test]
 async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
-    use hermes_engine::cron::{Draft, RunStatus};
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
 
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -2002,6 +2002,10 @@ async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
         if *notified {
             assert_eq!(run.status, RunStatus::Completed);
             assert_eq!(&run.output, output);
+            let checkpoint = run.delivery.unwrap();
+            assert_eq!(checkpoint.status, DeliveryStatus::Queued);
+            assert_eq!(checkpoint.route, route);
+            assert_eq!(checkpoint.intent_id.unwrap(), store::key("notification", &("cron", run_id)).unwrap());
         } else {
             assert_eq!(run.status, RunStatus::Failed);
             let error = run.error.unwrap();
