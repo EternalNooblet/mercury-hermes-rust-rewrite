@@ -36,7 +36,12 @@ pub(super) enum Action {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub config: Config, token: String, has_token: bool, name: String, dirty: bool,
+    pub config: Config,
+    /// The tab currently viewed/edited in Settings › Gateways. Browsing Remote,
+    /// Hermes Cloud, or SSH updates this without changing the live `config.mode`
+    /// until the user saves, connects, or switches back to Local.
+    selected_mode: Mode,
+    token: String, has_token: bool, name: String, dirty: bool,
     testing: bool, revision: u64, result: Option<Result<String, String>>, aliases: Vec<String>,
     /// The live SSH tunnel; chats run through it while it is up.
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
@@ -94,8 +99,30 @@ impl State {
     pub fn load(root: &Path) -> Self {
         // Protect a token saved by a version that stored it as text.
         let _ = migrate_token(root);
-        let config = std::fs::read(path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { config, has_token: token_path(root).is_file(), aliases: ssh_aliases(), ..Default::default() }
+        let config: Config = std::fs::read(path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let selected_mode = config.mode;
+        Self { config, selected_mode, has_token: token_path(root).is_file(), aliases: ssh_aliases(), ..Default::default() }
+    }
+    fn select_mode(&mut self, root: &Path, mode: Mode) {
+        self.selected_mode = mode;
+        self.result = None;
+        if mode == Mode::Local {
+            if self.config.mode != Mode::Local {
+                self.config.mode = Mode::Local;
+                self.result = Some(self.save(root).map(|_| "Using local gateway on this computer.".into()));
+            } else {
+                self.dirty = false;
+            }
+        } else {
+            self.dirty = self.dirty || mode != self.config.mode;
+        }
+    }
+    fn save_selected(&mut self, root: &Path) -> Result<String, String> {
+        if self.selected_mode == Mode::Remote && self.config.url.trim().is_empty() {
+            return Err("Enter a remote URL before saving.".into());
+        }
+        self.config.mode = self.selected_mode;
+        self.save(root).map(|_| "Saved for the next restart.".into())
     }
     fn save(&mut self, root: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.config).map_err(|e| e.to_string())?;
@@ -183,7 +210,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let mut changed = true;
     match action {
         Action::Mode(mode) => {
-            state.config.mode = mode; state.result = None;
+            changed = false;
+            state.select_mode(&root, mode);
             if mode == Mode::Cloud && app.portal_connected && state.cloud.is_none() && !state.cloud_loading { let org = state.cloud_org.clone(); return update(app, Action::CloudDiscover(org)); }
         }
         Action::CloudDiscover(org) => {
@@ -201,7 +229,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::CloudConnect(url) | Action::GatewaySignIn(url) => {
             // An agent's gateway is a remote gateway: point Remote at it and sign in
             // with its native OAuth flow (one browser approval, then it is silent).
-            state.config.mode = Mode::Remote; state.config.url = url.clone(); state.signing_in = true;
+            state.config.mode = Mode::Remote; state.selected_mode = Mode::Remote; state.config.url = url.clone(); state.signing_in = true;
             state.result = Some(Ok("Approve the sign-in in your browser…".into()));
             let (root, target) = (root.clone(), url.clone());
             return Task::perform(async move {
@@ -241,17 +269,17 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Key(v) => state.config.ssh.key = v,
         Action::HermesPath(v) => state.config.ssh.hermes_path = v,
         Action::SaveAs(v) => { state.name = v; changed = false; }
-        Action::Save => { changed = false; state.result = Some(state.save(&root).map(|_| "Saved for the next restart.".into())); }
+        Action::Save => { changed = false; state.result = Some(state.save_selected(&root)); }
         Action::SaveNamed => {
             changed = false;
             let name = state.name.trim().to_owned();
             if name.is_empty() { state.result = Some(Err("Name this connection first.".into())); return Task::none(); }
-            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone() };
+            let entry = Saved { name: name.clone(), mode: state.selected_mode, url: state.config.url.clone(), ssh: state.config.ssh.clone() };
             state.config.saved.retain(|s| s.name != name); state.config.saved.push(entry); state.name.clear();
             state.result = Some(state.save(&root).map(|_| format!("Saved “{name}”.")));
         }
         Action::UseSaved(i) => if let Some(saved) = state.config.saved.get(i).cloned() {
-            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh;
+            state.config.mode = saved.mode; state.selected_mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh;
             state.result = Some(state.save(&root).map(|_| format!("Using “{}”.", saved.name)));
             changed = false;
         },
@@ -276,6 +304,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::ConnectSsh => {
+            state.config.mode = Mode::Ssh; state.selected_mode = Mode::Ssh;
             if state.dirty && let Err(e) = state.save(&root) { state.result = Some(Err(e)); return Task::none(); }
             state.revision += 1; let rev = state.revision; state.connecting = true; state.result = Some(Ok("Starting Hermes on the remote machine…".into()));
             let ssh = state.config.ssh.clone(); let root = root.clone();
@@ -316,7 +345,7 @@ fn segment<'a>(label: &'static str, active: bool, message: Message, p: ui::Palet
 }
 
 pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
-    let p = ui::palette(app.dark); let dark = app.dark; let state = &app.connections; let mode = state.config.mode;
+    let p = ui::palette(app.dark); let dark = app.dark; let state = &app.connections; let mode = state.selected_mode;
     let input = |placeholder: &'static str, value: &str, on: fn(String) -> Action| text_input(placeholder, value).size(13).padding([7, 10]).width(280)
         .style(settings::field_style(dark)).on_input(move |v| Message::Connection(on(v)));
     let modes = container(row![
@@ -482,6 +511,39 @@ mod tests {
     fn ssh_rejects_option_injection() {
         assert!(test_ssh(Ssh { host: "-oProxyCommand=x".into(), ..Default::default() }).is_err());
         assert!(test_ssh(Ssh::default()).is_err());
+    }
+
+    #[test]
+    fn browsing_modes_preserves_live_route_and_local_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::load(dir.path());
+        assert_eq!(state.config.mode, Mode::Local);
+        assert_eq!(state.selected_mode, Mode::Local);
+
+        // Browsing Remote, Cloud, and SSH updates only the viewed tab, not the live route.
+        for tab in [Mode::Remote, Mode::Cloud, Mode::Ssh] {
+            state.select_mode(dir.path(), tab);
+            assert_eq!(state.selected_mode, tab);
+            assert_eq!(state.config.mode, Mode::Local);
+            assert!(matches!(super::super::remote::Route::selected(dir.path(), &state), Ok(super::super::remote::Route::Local)));
+        }
+
+        // Saving Remote with an empty URL fails without mutating the live Local route.
+        state.select_mode(dir.path(), Mode::Remote);
+        assert!(state.save_selected(dir.path()).is_err());
+        assert_eq!(state.config.mode, Mode::Local);
+
+        // Saving Remote with a URL commits and persists it.
+        state.config.url = "https://hermes.example.com".into();
+        assert!(state.save_selected(dir.path()).is_ok());
+        assert_eq!(state.config.mode, Mode::Remote);
+        assert_eq!(State::load(dir.path()).config.mode, Mode::Remote);
+
+        // Switching back to Local immediately persists Local across restarts.
+        state.select_mode(dir.path(), Mode::Local);
+        assert_eq!(state.config.mode, Mode::Local);
+        assert_eq!(state.selected_mode, Mode::Local);
+        assert_eq!(State::load(dir.path()).config.mode, Mode::Local);
     }
 }
 
