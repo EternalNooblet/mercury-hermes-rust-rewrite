@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Native Hermes client. Execution and durable transcripts belong to the engine.
 mod ui;
+mod motion;
+mod free_tier;
 mod chat_scroll;
 mod sync;
 mod hud_native;
@@ -42,9 +44,14 @@ mod project_discovery;
 mod date_groups;
 mod bots;
 mod shell_art;
+mod portal_shell;
 mod connections;
 mod credential_files;
 mod onboarding;
+mod tray;
+mod agent_prefs;
+mod starter;
+mod usage_stats;
 mod slash;
 mod platforms;
 mod webview;
@@ -204,9 +211,17 @@ impl Preferences {
     }
 }
 
+/// A drag in the sidebar's pinned list: started on a row's grip, over a slot (above a pinned row,
+/// or the strip under the last one), dropped there when the button comes up.
+#[derive(Debug, Clone)]
+enum PinDrag { Start(String), Over(Option<PinSlot>), Drop }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PinSlot { Before(String), End }
+
 #[derive(Clone)]
 enum Message {
-    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalArtwork(shell_art::Artwork), Connection(connections::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action),
+    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalArtwork(shell_art::Artwork), Connection(connections::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action),
     Edit(text_editor::Action), Send, Stop,
     Approve(String, u64, bool), Gateway(u64, remote::Update),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayQueue(String, String, chat_view::QueueAction),
@@ -221,8 +236,10 @@ enum Message {
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
-    SystemTheme(iced::theme::Mode), ToggleSidebar, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
+    SystemTheme(iced::theme::Mode), ToggleSidebar, ToggleChatSearch, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
     SettingsView(settings::View), ToggleSettingsNavigation,
+    /// A frame while a floating surface's reveal is in flight (motion.rs).
+    Frame(std::time::Instant),
     SettingsSearch(String), ProfileSetting(profile_settings::Action), Checkpoint(checkpoint_ui::Action),
     Terminal(terminal::Action), OpenAgentTerminal(String), Artifacts(artifacts::Message), Scheduled(scheduled::Action), Messaging(messaging::Message), LocalGateway(local_gateway::Action), Backup(backup::Action),
     Attachment(attachments::Action),
@@ -231,6 +248,10 @@ enum Message {
     QueueCurrent, QueueResume, QueuePause,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
     CatalogPinned(String, bool, Result<serde_json::Value, String>),
+    /// Reordering pinned chats by dragging (reorderable-list.tsx).
+    PinDrag(PinDrag),
+    FreeTier(free_tier::Action),
+    PinMoved(Result<serde_json::Value, String>),
     CatalogSessionChanged(String, bool, Result<serde_json::Value, String>),
     RenameFor(String),
     CommandSearch(String), CommandSource(command_center::Source), CommandRefresh, CommandOpenSession(String),
@@ -268,16 +289,16 @@ impl fmt::Debug for Message {
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
-            Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::FlipPanes => "FlipPanes",
+            Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::Frame(_) => "Frame", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
             Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
            
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
-            Self::CatalogPinned(..) => "CatalogPinned", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ArchiveFilter(_) => "ArchiveFilter",
+            Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(_) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ArchiveFilter(_) => "ArchiveFilter",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
             Self::Statusbar(_) => "Statusbar",
             Self::Appearance(_) => "Appearance",
@@ -322,7 +343,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
+    session_menu: Option<String>, pin_drag: Option<(String, Option<PinSlot>)>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -341,7 +362,7 @@ struct Hermes {
     overlays: overlays::State,
     pets: pets::State,
     cron_ui: CronSidebar,
-    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State,
+    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State,
     appearance: appearance::State, system_dark: bool,
     tabs: tabs::State,
     commands: commands::Commands, palette_open_folder: bool,
@@ -357,6 +378,7 @@ struct Hermes {
 
 impl Hermes {
     fn new() -> (Self, Task<Message>) {
+        free_tier::reserve_on_first_launch();
         let mut app = Self {
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false,
             library: None, sessions: vec![], current: None, project: None, projects: vec![],
@@ -373,9 +395,9 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
+            session_menu: None, pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(),
             appearance: appearance::State::default(), system_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(), palette_open_folder: false,
@@ -398,7 +420,7 @@ impl Hermes {
                 let choices = shell_art::load_choices(library.root());
                 app.artwork = Some(shell_art::chosen_artwork(&choices).unwrap_or_else(|| shell_art::for_launch(library.root())));
                 app.connections = connections::State::load(library.root());
-                app.onboarding = onboarding::State::load(library.root());
+                app.onboarding = onboarding::State::load(library.root(), library.list_sessions(&SessionQuery { hide_empty: true, ..SessionQuery::default() }).is_ok_and(|chats| !chats.is_empty()));
                 app.appearance = appearance::State::load(library.root());
                 app.dark = app.appearance.preferences.dark(app.system_dark);
                 app.shortcuts = shortcuts::State::load(library.root());
@@ -463,16 +485,24 @@ impl Hermes {
             initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1800)).await; }, |_| Message::Capture));
         }
         if app.backdrop { initial.push(Self::load_backdrop()); }
+        initial.push(Task::done(Message::UsageStats(usage_stats::Action::Due)));
         if std::env::args().any(|argument| argument == "--sign-in") {
             app.config = app.portal_config();
             app.screen = Screen::Provider; app.settings_view = settings::View::Accounts;
             initial.push(Task::done(Message::PortalStart));
         }
+        // The sidebar's machine card lists every agent on this device.
+        let _ = profiles::update(&mut app, profiles::Action::Refresh);
         initial.append(&mut app.chat.tasks);
+        let (free_tier, claim) = free_tier::boot(&app.config);
+        app.free_tier = free_tier;
+        initial.push(claim);
         (app, Task::batch(initial))
     }
     fn subscription(&self) -> Subscription<Message> {
         // A tab drag ends wherever the button is released.
+        // A pin drag ends wherever the button comes up; it drops on the row under the pointer.
+        let pin_drag = if self.pin_drag.is_some() { iced::event::listen_with(|event,_,_| matches!(event, iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))).then_some(Message::PinDrag(PinDrag::Drop))) } else { Subscription::none() };
         let tab_drag=if self.tabs.dragging.is_some() {iced::event::listen_with(|event,_,_|matches!(event,iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))).then_some(Message::Tab(tabs::Action::Release)))} else {Subscription::none()};
         let maintain=if self.profile_settings.saved.auto_archive {iced::time::every(std::time::Duration::from_secs(3600)).map(|_|Message::ProfileSetting(profile_settings::Action::Maintain))}else{Subscription::none()};
         let memory=if self.statusbar.preferences.visible && self.statusbar.shows("system-resources") {iced::time::every(std::time::Duration::from_secs(3)).map(|_|Message::Statusbar(statusbar::Action::Memory(None)))}else{Subscription::none()};
@@ -480,7 +510,7 @@ impl Hermes {
         let preview=if self.screen==Screen::Artifacts && self.artifacts.html_preview().is_some() {iced::time::every(std::time::Duration::from_millis(500)).map(|_|Message::WebviewTick)}else{Subscription::none()};
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
-        Subscription::batch([tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.hud.subscription().map(Message::Hud)])
+        Subscription::batch([pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }])
     }
     fn error(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: true }); }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
@@ -662,6 +692,7 @@ impl Hermes {
     fn send(&mut self) -> Task<Message> {
         let prompt = self.composer.text().trim().to_owned();
         if let Some(task) = slash::run(self, &prompt) { return task; }
+        if self.draft_files.files.is_empty() && starter::hold(self, &prompt) { return Task::none(); }
         if self.draft_files.pending>0 || (prompt.is_empty() && self.draft_files.files.is_empty()) { return Task::none(); }
         self.submit_gateway(prompt)
     }
@@ -795,7 +826,7 @@ impl Hermes {
     fn dispatch_keyboard(&mut self, event: keyboard::Event, status: iced::event::Status) -> Task<Message> {
         self.modifiers = match &event { keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } | keyboard::Event::ModifiersChanged(modifiers) => *modifiers };
         if self.shortcuts.is_capturing() { return self.shortcuts.update(shortcuts::Message::Capture(event)).map(Message::Shortcuts); }
-        if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return vault::update(self, vault::Message::Cancel); }
+        if self.vault.has_dialog() && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return profiles::with_owner(self, |app| vault::update(app, vault::Message::Cancel)); }
         if (self.voice.recording || self.voice.authorizing || self.voice.finishing) && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.voice_update(voice::Action::CancelRecord); }
         if let Some(task)=reasoning::keyboard(self,&event){return task;}
         if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
@@ -833,7 +864,7 @@ impl Hermes {
                 Action::OpenFolder => self.palette_command(commands::Command::OpenFolder),
                 Action::PinSession => self.current.as_ref().map(|current| current.id.clone()).map(|id| self.update(Message::TogglePin(id))).unwrap_or_else(Task::none),
                 Action::ArchiveSession => self.current.as_ref().map(|current| (current.id.clone(), !current.archived)).map(|(id, archived)| self.update(Message::ArchiveSession(id, archived))).unwrap_or_else(Task::none),
-                Action::SearchSessions => { self.sidebar_open = true; widget::operation::focus("hermes-session-search") }
+                Action::SearchSessions => { self.sidebar_open = true; self.chat_search = true; widget::operation::focus("hermes-session-search") }
                 Action::FocusComposer => {
                     if self.screen != Screen::Chat || self.layout_menu || self.attach_menu { return Task::none(); }
                     if let keyboard::Event::KeyPressed { key: keyboard::Key::Character(character), modifiers, .. } = &event
@@ -845,6 +876,12 @@ impl Hermes {
                 }
             };
         }
+        if self.tray.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Tray(tray::Action::Close)); }
+        if self.onboarding.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Onboarding(onboarding::Action::Close)); }
+        if self.usage_stats.dialog && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::UsageStats(usage_stats::Action::Close)); }
+        // The portal Library's open image: Escape steps back, the arrows walk the images.
+        if status == iced::event::Status::Ignored && self.artwork.is_some() && self.screen == Screen::Artifacts
+            && let Some(message) = self.artifacts.portal_key(&event) { return self.update(Message::Artifacts(message)); }
         if status == iced::event::Status::Ignored && let keyboard::Event::KeyPressed { key, modifiers, .. } = event {
             if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
                 if self.running { return self.update(Message::Stop); }
@@ -858,7 +895,9 @@ impl Hermes {
     /// Every update, then keep the native HTML preview in line with the UI.
     fn update_synced(&mut self, message: Message) -> Task<Message> {
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
+        let now = if let Message::Frame(at) = message { at } else { std::time::Instant::now() };
         let task = self.update(message);
+        self.reveal.sync(self.floating_surface(), now);
         if bounds { return task; }
         let wake = overlays::sync_wake(self);
         Task::batch([task, self.sync_webview(), wake])
@@ -979,7 +1018,7 @@ impl Hermes {
             Message::GlobalKey(event, status) => return self.dispatch_keyboard(event, status),
             Message::FocusCommands => return if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() },
             Message::Shortcuts(message) => return self.shortcuts.update(message).map(Message::Shortcuts),
-            Message::Vault(message) => return vault::update(self, message),
+            Message::Vault(message) => return profiles::with_owner(self, |app| vault::update(app, message)),
             Message::OpenCommands => {
                 if self.commands.is_open() { self.commands.close(); return widget::operation::focus(COMPOSER_ID); }
                 self.models.picker = false; self.models.return_focus = None;
@@ -1082,6 +1121,31 @@ impl Hermes {
                     }
                 }
             }
+            Message::PinDrag(PinDrag::Start(id)) => self.pin_drag = Some((id, None)),
+            Message::PinDrag(PinDrag::Over(target)) => if let Some((_, over)) = self.pin_drag.as_mut() { *over = target; },
+            Message::PinDrag(PinDrag::Drop) => {
+                let Some((id, Some(slot))) = self.pin_drag.take() else { return Task::none() };
+                let before = match slot { PinSlot::Before(before) if before == id => return Task::none(), PinSlot::Before(before) => Some(before), PinSlot::End => None };
+                let native = self.find_chat(&id).is_some_and(|summary| summary.source == SessionSource::Native);
+                if native {
+                    match self.chat_connection() {
+                        Ok(conn) => return Task::perform(async move {
+                            conn.request("catalog.session.move_pin", serde_json::json!({"session_id": id, "before_session_id": before})).await
+                        }, Message::PinMoved),
+                        Err(error) => self.error(error),
+                    }
+                } else if let Some(library) = &self.library {
+                    match library.move_pinned(&id, before.as_deref()) {
+                        Ok(()) => self.refresh_sessions(),
+                        Err(error) => self.error(format!("Could not move the pin: {error:#}")),
+                    }
+                }
+            }
+            Message::FreeTier(action) => return free_tier::update(self, action),
+            Message::PinMoved(result) => match result {
+                Ok(_) => self.refresh_sessions(),
+                Err(error) => self.error(format!("Could not move the pin: {error}")),
+            },
             Message::CatalogPinned(id, pinned, result) => match result {
                 Ok(_) => {
                     if let Some(current) = self.current.as_mut().filter(|current| current.id == id) {
@@ -1220,6 +1284,7 @@ impl Hermes {
             }
             Message::PortalFinished(id, result) if id == self.portal_id => {
                 self.portal_connected=portal::is_available();
+                let _ = free_tier::update(self, free_tier::Action::Refresh);
                 self.portal_cancel = None; self.portal_login = None;
                 match result {
                     Ok(()) => {
@@ -1230,7 +1295,8 @@ impl Hermes {
                             self.note("Signed in with Nous Portal.");
                             if std::mem::take(&mut self.return_to_composer){
                                 self.screen=Screen::Chat;
-                                return Task::batch([self.discover_models(),widget::operation::focus(COMPOSER_ID)]);
+                                let held=starter::release(self);
+                                return Task::batch([self.discover_models(),widget::operation::focus(COMPOSER_ID),held]);
                             }
                             self.screen=Screen::Provider;self.settings_view=settings::View::Accounts;return self.discover_models();
                         }
@@ -1455,9 +1521,14 @@ impl Hermes {
                         if let Err(error) = std::process::Command::new(opener).arg(&path).spawn() { self.error(format!("Could not open the file: {error}")); }
                         Task::none()
                     }
-                    Some(artifacts::Effect::Copy(value)) => iced::clipboard::write(value), None => Task::none(),
+                    Some(artifacts::Effect::Copy(value)) => iced::clipboard::write(value),
+                    Some(artifacts::Effect::Notice(text, true)) => { self.error(text); Task::none() }
+                    Some(artifacts::Effect::Notice(text, false)) => { self.note(text); Task::none() }
+                    None => Task::none(),
                 };
-                return Task::batch([task.map(Message::Artifacts), effect]);
+                // The portal Library decodes the pictures it now shows.
+                let pictures = if self.artwork.is_some() { self.artifacts.portal_sync().map(Message::Artifacts) } else { Task::none() };
+                return Task::batch([task.map(Message::Artifacts), effect, pictures]);
             }
             Message::Git(git::GitMessage::Close) => self.right_pane = None,
             Message::Scheduled(scheduled::Action::Close) => self.screen = Screen::Chat,
@@ -1586,6 +1657,12 @@ impl Hermes {
                 self.dark = self.appearance.preferences.dark(self.system_dark);
             }
             Message::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            Message::Frame(_) => {}
+            Message::ToggleChatSearch => {
+                self.chat_search = !self.chat_search;
+                if !self.chat_search { self.search.clear(); }
+                else { return widget::operation::focus("hermes-session-search"); }
+            }
             Message::FlipPanes => self.flipped = !self.flipped,
             Message::ToggleLayout => self.layout_menu = !self.layout_menu,
             Message::ToggleAttach => self.attach_menu = !self.attach_menu,
@@ -1603,7 +1680,10 @@ impl Hermes {
                 if switch { self.refresh_gateway_route(); }
                 return connection;
             }
-            Message::Onboarding(action)=>onboarding::update(self,action),
+            Message::Onboarding(action)=>return onboarding::update(self,action),
+            Message::Tray(action) => return tray::update(self, action),
+            Message::Starter(action) => return starter::update(self, action),
+            Message::UsageStats(action) => return usage_stats::update(self, action),
             Message::Slash(action)=>return slash::update(self,action),
             Message::Account(action) => return accounts::update(self, action),
             Message::Webhook(action) => return webhooks::update(self, action),
@@ -1662,7 +1742,7 @@ impl Hermes {
                 if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), None, Some(artwork)) { self.error(format!("Could not save the artwork: {e}")); }
                 self.artwork = Some(artwork);
             }
-            Message::ProfileSetting(action)=>return profile_settings::update(self,action),
+            Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) => {
                 self.shortcuts.cancel_capture();
@@ -1680,8 +1760,11 @@ impl Hermes {
                 self.settings_navigation_open = !self.settings_navigation_open;
             }
             Message::Statusbar(statusbar::Action::Memory(None)) if self.statusbar.shows("system-resources") => {
-                return Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_memory).await.ok().flatten() },
+                let memory = Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_memory).await.ok().flatten() },
                     |sample| Message::Statusbar(sample.map_or(statusbar::Action::Tick, |s| statusbar::Action::Memory(Some(s)))));
+                if self.statusbar.menu != Some(statusbar::Menu::Resources) { return memory; }
+                let gpu = Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() }, |gpu| Message::Statusbar(statusbar::Action::Gpu(gpu)));
+                return Task::batch([memory, gpu]);
             }
             Message::Statusbar(statusbar::Action::SetApproval(mode)) => {
                 let _ = self.statusbar.update(statusbar::Action::SetApproval(mode), None);
@@ -1694,7 +1777,13 @@ impl Hermes {
                 }
             }
             Message::Statusbar(action) => {
+                let compact = matches!(action, statusbar::Action::Compact);
+                let resources = matches!(action, statusbar::Action::Resources);
                 if let Err(error) = self.statusbar.update(action, self.library.as_ref().map(|library| library.root())) { self.error(format!("Could not save status bar layout: {error}")); }
+                if compact { return slash::run(self, "/compress").unwrap_or_else(|| self.submit_gateway("/compress".into())); }
+                if resources && self.statusbar.menu == Some(statusbar::Menu::Resources) {
+                    return Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() }, |gpu| Message::Statusbar(statusbar::Action::Gpu(gpu)));
+                }
             }
             Message::Appearance(action) => {
                 let Some(library) = &self.library else { self.error("Appearance settings need an open local library."); return Task::none(); };

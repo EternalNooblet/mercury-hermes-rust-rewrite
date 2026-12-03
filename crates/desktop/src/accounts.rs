@@ -133,7 +133,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 
 fn group_label(label: &str, dark: bool) -> Element<'_, Message> {
     let p = ui::palette(dark);
-    container(text(label.to_uppercase()).size(11).font(settings::semibold()).color(Color { a: 0.55, ..p.foreground })).padding([8, 2]).into()
+    container(text(label.to_uppercase()).size(11).font(settings::semibold()).color(p.ink(0.55))).padding([8, 2]).into()
 }
 
 fn provider_row<'a>(name: &'a str, hint: String, actions: Option<Element<'a, Message>>, press: Option<Message>, dark: bool) -> Element<'a, Message> {
@@ -142,10 +142,10 @@ fn provider_row<'a>(name: &'a str, hint: String, actions: Option<Element<'a, Mes
         .spacing(12).align_y(Alignment::Center);
     match actions {
         Some(actions) => container(body.push(actions)).padding([10, 12]).width(Fill)
-            .style(move |_| container::Style { border: Border { color: Color { a: 0.08, ..p.foreground }, width: 1.0, radius: 8.0.into() }, ..Default::default() }).into(),
+            .style(move |_| container::Style { border: Border { color: p.ink(0.08), width: 1.0, radius: 8.0.into() }, ..Default::default() }).into(),
         None => button(body.push(settings::icon("chevron", 16.0, p.muted))).padding([10, 12]).width(Fill).on_press_maybe(press)
             .style(move |_, status| button::Style {
-                background: (status == button::Status::Hovered).then(|| Color { a: 0.04, ..p.foreground }.into()),
+                background: (status == button::Status::Hovered).then(|| p.ink(0.04).into()),
                 text_color: p.foreground, border: Border { radius: 8.0.into(), ..Default::default() }, ..Default::default() }).into(),
     }
 }

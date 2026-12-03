@@ -177,6 +177,23 @@ impl Library {
             Ok(summary)
         })
     }
+
+    /// Moves pinned `id` to just before pinned `before` (to the end when `before` is None), as a
+    /// drag in the sidebar's pinned list drops it (reorderable-list.tsx). Moving onto itself is a
+    /// no-op; a session that is not pinned, or a target that is not, is refused.
+    pub fn move_pinned(&self, id: &str, before: Option<&str>) -> Result<()> {
+        self.with_catalog(true, |catalog| {
+            anyhow::ensure!(catalog.pinned_order.iter().any(|p| p == id), "Only a pinned chat can be reordered");
+            if before == Some(id) { return Ok(()); }
+            if let Some(target) = before {
+                anyhow::ensure!(catalog.pinned_order.iter().any(|p| p == target), "Drop it onto another pinned chat");
+            }
+            catalog.pinned_order.retain(|p| p != id);
+            let at = before.and_then(|target| catalog.pinned_order.iter().position(|p| p == target)).unwrap_or(catalog.pinned_order.len());
+            catalog.pinned_order.insert(at, id.to_owned());
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +260,27 @@ mod tests {
             hermes_engine::conversation_json(&summary.directory).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn a_dragged_pin_lands_before_its_target_and_survives_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|title| {
+            let session = library.create_session(None, Some(title)).unwrap();
+            library.set_pinned(&session.id, true).unwrap();
+            session.id
+        }).collect();
+        let order = |library: &Library| library.list_sessions(&SessionQuery { pinned: Some(true), ..Default::default() }).unwrap()
+            .into_iter().map(|s| s.id).collect::<Vec<_>>();
+        library.move_pinned(&ids[2], Some(&ids[0])).unwrap();
+        assert_eq!(order(&library), [ids[2].clone(), ids[0].clone(), ids[1].clone()]);
+        library.move_pinned(&ids[2], None).unwrap();
+        library.move_pinned(&ids[1], Some(&ids[1])).unwrap();
+        assert_eq!(order(&Library::open(temp.path()).unwrap()), ids);
+        let loose = library.create_session(None, Some("Loose")).unwrap();
+        assert!(library.move_pinned(&loose.id, None).is_err());
+        assert!(library.move_pinned(&ids[0], Some(&loose.id)).is_err());
     }
 
     #[test]

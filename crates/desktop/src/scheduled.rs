@@ -30,6 +30,7 @@ pub enum Action {
     New,
     Scratch,
     TemplatesClose,
+    TemplateSearch(String),
     TemplatePick(usize),
     TemplateSlot(String, String),
     TemplateUse,
@@ -184,6 +185,7 @@ pub struct Scheduled {
     /// Routines gallery: open, and the template being filled with its blanks.
     templates: bool,
     template: Option<(usize, BTreeMap<String, String>)>,
+    template_query: String,
 }
 impl Scheduled {
     pub fn new() -> Self {
@@ -207,6 +209,7 @@ impl Scheduled {
             live: vec![],
             templates: false,
             template: None,
+            template_query: String::new(),
         }
     }
     pub fn reset(&mut self, profile: Option<PathBuf>, workspace: Option<PathBuf>) -> Task<Action> {
@@ -378,7 +381,8 @@ impl Scheduled {
             }
             Action::Redraw => {}
             Action::New => { self.templates = true; self.template = None; self.error = None; }
-            Action::TemplatesClose => { self.templates = false; self.template = None; }
+            Action::TemplateSearch(query) => self.template_query = query,
+            Action::TemplatesClose => { self.templates = false; self.template = None; self.template_query.clear(); }
             Action::TemplatePick(i) => if let Some(t) = super::routines::TEMPLATES.get(i) { self.template = Some((i, super::routines::defaults(t))); },
             Action::TemplateSlot(name, value) => if let Some((_, values)) = &mut self.template { values.insert(name, value); },
             Action::TemplateUse => {
@@ -625,16 +629,17 @@ impl Scheduled {
         }
         let mut col = column![row![text("Start from a template").size(15).font(semibold()), Space::new().width(Fill),
             button(text("Start from scratch").size(12).style(strong)).on_press(Action::Scratch).style(quiet), button(text("Cancel").size(12).style(strong)).on_press(Action::TemplatesClose).style(quiet)].spacing(8).align_y(Alignment::Center)].spacing(10);
-        let mut categories: Vec<&str> = TEMPLATES.iter().map(|t| t.category.as_str()).collect();
-        categories.sort(); categories.dedup();
-        for category in categories {
-            col = col.push(text(category.to_uppercase()).size(10).font(semibold()).style(muted));
-            let items: Vec<(usize, &super::routines::Template)> = TEMPLATES.iter().enumerate().filter(|(_, t)| t.category == category).collect();
+        col = col.push(text_input("Search templates", &self.template_query).on_input(Action::TemplateSearch).size(12).padding([7, 10]));
+        let groups = super::routines::groups(&TEMPLATES, &self.template_query);
+        if groups.is_empty() { col = col.push(text("No template matches.").size(12).style(muted)); }
+        for (category, items) in groups {
+            col = col.push(text(super::routines::category_label(&category).to_uppercase()).size(10).font(semibold()).style(muted));
             for chunk in items.chunks(2) {
                 let mut line = row![].spacing(10);
-                for (i, t) in chunk {
+                for &i in chunk {
+                    let t = &TEMPLATES[i];
                     line = line.push(button(column![text(t.title.clone()).size(13).font(semibold()).style(strong), text(t.description.clone()).size(11).style(muted)].spacing(4))
-                        .width(Fill).padding(12).on_press(Action::TemplatePick(*i)).style(move |theme, status| list_row(theme, status, false)));
+                        .width(Fill).padding(12).on_press(Action::TemplatePick(i)).style(move |theme, status| list_row(theme, status, false)));
                 }
                 if chunk.len() == 1 { line = line.push(Space::new().width(Fill)); }
                 col = col.push(line);
@@ -682,40 +687,8 @@ impl Scheduled {
                 .padding([6, 8]),
             );
         }
-        let body: Element<'_, Action> = if self.templates && self.editor.is_none() {
-            self.templates_view()
-        } else if let Some(editor) = &self.editor {
-            self.editor_view(editor)
-        } else if let Some(id) = &self.delete {
-            let name = self
-                .jobs
-                .iter()
-                .find(|job| job.id == *id)
-                .map_or(id.as_str(), |job| job.title());
-            container(
-                column![
-                    text("Delete cron job?").size(15).font(semibold()),
-                    text(format!(
-                        "This will remove {name} permanently. It will stop firing immediately."
-                    ))
-                    .size(12),
-                    row![
-                        button(text("Cancel").size(12))
-                            .on_press(Action::DeleteCancel)
-                            .style(quiet),
-                        button(text("Delete").size(12))
-                            .on_press(Action::DeleteConfirm)
-                            .style(button::danger)
-                    ]
-                    .spacing(8)
-                ]
-                .spacing(14),
-            )
-            .padding(20)
-            .center_x(Fill)
-            .center_y(Fill)
-            .height(Fill)
-            .into()
+        let body: Element<'_, Action> = if let Some(body) = self.overlay_body() {
+            body
         } else {
             let search = text_input("Search routines...", &self.search)
                 .on_input(Action::Search)
@@ -723,14 +696,8 @@ impl Scheduled {
                 .padding([6, 4]);
             let mut list = column![search].spacing(5);
             let query = self.search.to_lowercase();
+            let shown = self.grouped();
             let mut visible = 0;
-            let now = Utc::now();
-            let mut shown: Vec<(&Job, super::routines::Group, &'static str)> = self.jobs.iter().filter(|job| {
-                query.is_empty()
-                    || job.title().to_lowercase().contains(&query)
-                    || job.prompt.to_lowercase().contains(&query)
-            }).map(|job| { let (g, chip) = super::routines::classify(job, self.running_for(&job.id).is_some(), now); (job, g, chip) }).collect();
-            shown.sort_by_key(|(_, g, _)| *g);
             let mut last_group = None;
             for (job, group, chip) in shown {
                 if last_group != Some(group) {
@@ -775,7 +742,7 @@ impl Scheduled {
                 .iter()
                 .find(|job| self.selected.as_ref() == Some(&job.id))
             {
-                self.detail(job)
+                self.detail(job, false)
             } else {
                 let title = if self.loading {
                     "Loading cron jobs..."
@@ -811,7 +778,161 @@ impl Scheduled {
             })
             .into()
     }
-    fn detail<'a>(&'a self, job: &'a Job) -> Element<'a, Action> {
+    /// The routines grouped by state (Needs attention, Scheduled, Paused, Finished) and filtered by
+    /// the search, in panel order.
+    fn grouped(&self) -> Vec<(&Job, super::routines::Group, &'static str)> {
+        let query = self.search.to_lowercase();
+        let now = Utc::now();
+        let mut shown: Vec<_> = self.jobs.iter()
+            .filter(|job| query.is_empty() || job.title().to_lowercase().contains(&query) || job.prompt.to_lowercase().contains(&query))
+            .map(|job| { let (group, chip) = super::routines::classify(job, self.running_for(&job.id).is_some(), now); (job, group, chip) })
+            .collect();
+        shown.sort_by_key(|(_, group, _)| *group);
+        shown
+    }
+
+    /// The page panel's body in the portal shell (routines-panel.tsx): each state's caption with
+    /// its count, then the routines as Chats lists chats; a search once the list is long.
+    pub fn portal_list(&self, dark: bool) -> Element<'_, Action> {
+        use super::portal_shell::{caption, mono, roles};
+        let mut list = column![].spacing(2);
+        if self.jobs.len() >= PORTAL_SEARCH_FROM {
+            list = list.push(container(text_input("Search routines", &self.search).on_input(Action::Search).size(13).padding([8, 10])
+                .style(move |theme, status| { let mut style = text_input::default(theme, status); style.background = roles::ink(dark, 0.04).into();
+                    style.border = Border { radius: 3.0.into(), color: roles::ink(dark, 0.08), width: 1.0 }; style })).padding(iced::Padding { bottom: 10.0, ..iced::Padding::ZERO }));
+        }
+        if self.loading && self.jobs.is_empty() {
+            for width in [160.0, 120.0, 150.0, 100.0] {
+                list = list.push(container(container(Space::new().width(width).height(12)).style(move |_| ui::panel(roles::ink(dark, 0.06), 3.0, None))).padding([12, 10]));
+            }
+            return list.into();
+        }
+        let shown = self.grouped();
+        if shown.is_empty() && !self.search.is_empty() {
+            list = list.push(container(text("No routines match this search").size(13).color(roles::ink(dark, 0.5))).padding([8, 10]));
+        }
+        let mut last = None;
+        for (job, group, chip) in &shown {
+            if last != Some(*group) {
+                last = Some(*group);
+                let count = shown.iter().filter(|(_, other, _)| other == group).count();
+                list = list.push(container(text(caption(&format!("{} · {count}", group.label()))).size(10).font(mono()).color(roles::ink(dark, 0.45)))
+                    .padding(iced::Padding { top: if list_is_first(*group, &shown) { 0.0 } else { 14.0 }, right: 10.0, bottom: 6.0, left: 10.0 }));
+            }
+            let selected = self.selected.as_ref() == Some(&job.id);
+            let chip_ink = tone(chip, dark);
+            let dot = container(Space::new().width(7).height(7)).style(move |_| ui::panel(chip_ink, 4.0, None));
+            let ink = if selected { roles::ink(dark, 1.0) } else { roles::ink(dark, 0.78) };
+            list = list.push(button(container(row![dot, text(short(job.title(), 30)).size(13).font(if selected { ui::medium() } else { iced::Font::DEFAULT }).color(ink).width(Fill),
+                    text(*chip).size(11).font(mono()).color(chip_ink)].spacing(10).align_y(Alignment::Center)).center_y(Fill))
+                .height(40).padding([0, 10]).width(Fill)
+                .on_press(Action::Select(job.id.clone()))
+                .style(move |_, status| button::Style {
+                    background: (selected || matches!(status, button::Status::Hovered)).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
+                    text_color: ink, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
+        }
+        list.into()
+    }
+
+    /// Shows `jobs` as if the store had just loaded them (screenshot captures).
+    #[cfg(test)]
+    pub fn show_jobs(&mut self, jobs: Vec<Job>) {
+        self.jobs = jobs;
+        self.loading = false;
+        self.selected = None;
+    }
+
+    /// Whether the panel can start a routine right now (its start row's action).
+    pub fn can_create(&self) -> bool { self.store.is_some() && !self.busy }
+
+    /// The stage beside the panel (routines-page.tsx): the page header, then the open routine, an
+    /// editor or the empty state.
+    pub fn portal_stage(&self, dark: bool) -> Element<'_, Action> {
+        use super::portal_shell::roles;
+        let selected = self.jobs.iter().find(|job| self.selected.as_ref() == Some(&job.id));
+        let header = match selected {
+            Some(job) if self.editor.is_none() && !self.templates => self.portal_detail_header(job, dark),
+            _ => {
+                let count = self.jobs.len();
+                let description = format!("{count} {} · Runs while the profile gateway is active; unattended approvals are denied", if count == 1 { "routine" } else { "routines" });
+                super::portal_shell::page_header("Routines", Some(description),
+                    Some(portal_icon_button("\u{eb37}", (!self.loading).then_some(Action::Refresh), dark)), dark)
+            }
+        };
+        let mut stage = column![header].spacing(0).height(Fill);
+        if let Some(error) = &self.error {
+            stage = stage.push(container(text(error).size(13).color(roles::danger(dark))).padding(iced::Padding { bottom: 16.0, ..iced::Padding::ZERO }));
+        }
+        let body = match (self.overlay_body(), selected) {
+            (Some(body), _) => body,
+            (None, Some(job)) => scrollable(self.detail(job, true)).height(Fill).into(),
+            (None, None) => {
+                let (title, description, start) = match (self.loading, self.jobs.is_empty()) {
+                    (true, _) => ("Loading routines...", "", false),
+                    (false, true) => ("No routines yet", "Let an agent do something on its own at the times you choose, and send you the results.", true),
+                    (false, false) => ("Pick a routine", "Its schedule, prompt and runs open here.", false),
+                };
+                let mut empty = column![text(title).size(18).font(ui::medium()).color(roles::ink(dark, 0.92))].spacing(8).align_x(Alignment::Center).max_width(380);
+                if !description.is_empty() {
+                    empty = empty.push(text(description).size(13).color(roles::ink(dark, 0.55)).align_x(iced::alignment::Horizontal::Center));
+                }
+                if start {
+                    empty = empty.push(Space::new().height(10))
+                        .push(button(row![text("\u{ea60}").font(iced::Font::with_name("codicon")).size(14), text("New routine").size(13).font(ui::medium())].spacing(8).align_y(Alignment::Center))
+                            .padding([9, 14]).on_press_maybe(self.can_create().then_some(Action::New))
+                            .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.07 }).into()),
+                                text_color: roles::ink(dark, 1.0), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
+                }
+                container(empty).center_x(Fill).center_y(Fill).height(Fill).into()
+            }
+        };
+        stage.push(body).into()
+    }
+
+    /// An open routine's header (routine-detail.tsx): the breadcrumb, its title with the status
+    /// chip, then Run now (Stop while a run is live), Pause or Resume, Edit and Delete.
+    fn portal_detail_header<'a>(&'a self, job: &'a Job, dark: bool) -> Element<'a, Action> {
+        use super::portal_shell::{caption, mono, roles};
+        let (_, chip) = super::routines::classify(job, self.running_for(&job.id).is_some(), Utc::now());
+        let tone = tone(chip, dark);
+        let chip = container(text(caption(chip)).size(10).font(mono()).color(tone)).padding([3, 8])
+            .style(move |_| ui::panel(roles::over(dark, tone, 0.14), 3.0, None));
+        let title = row![text(short(job.title(), 48)).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), chip].spacing(14).align_y(Alignment::Center);
+        let live = self.runs.iter().find(|run| run.status.live());
+        let run: Element<'_, Action> = match live {
+            Some(run) => portal_text_button("\u{ead7}", "Stop", Some(Action::Stop(run.id.clone())), false, dark),
+            None => portal_text_button("\u{eb2c}", if job.enabled { "Run now" } else { "Run routine" }, (!self.busy).then(|| Action::Trigger(job.id.clone())), true, dark),
+        };
+        let toggle = if job.enabled { Action::Pause(job.id.clone()) } else { Action::Resume(job.id.clone()) };
+        let actions = row![run,
+            portal_icon_button(if job.enabled { "\u{ead1}" } else { "\u{eb2c}" }, (!self.busy).then_some(toggle), dark),
+            portal_icon_button("\u{ea73}", (!self.busy).then(|| Action::Edit(job.id.clone())), dark),
+            portal_icon_button("\u{ea81}", (!self.busy).then(|| Action::Delete(job.id.clone())), dark),
+        ].spacing(8).align_y(Alignment::Center);
+        let crumb = row![text("Routines").size(13).color(roles::ink(dark, 0.5)), text("\u{eab6}").font(iced::Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4)),
+            text(super::profiles::current_name()).size(13).color(roles::ink(dark, 0.75))].spacing(6).align_y(Alignment::Center);
+        column![crumb, container(row![container(title).width(Fill), actions].spacing(16).align_y(Alignment::Center))
+            .padding(iced::Padding { top: 12.0, bottom: 28.0, ..iced::Padding::ZERO })].into()
+    }
+
+    /// The editor, the template picker or the delete confirmation while one is open: each takes
+    /// the detail area in both shells.
+    fn overlay_body(&self) -> Option<Element<'_, Action>> {
+        if self.templates && self.editor.is_none() { return Some(self.templates_view()); }
+        if let Some(editor) = &self.editor { return Some(self.editor_view(editor)); }
+        let id = self.delete.as_ref()?;
+        let name = self.jobs.iter().find(|job| job.id == *id).map_or(id.as_str(), |job| job.title());
+        Some(container(column![
+            text("Delete routine?").size(15).font(semibold()),
+            text(format!("This will remove {name} permanently. It will stop firing immediately.")).size(12),
+            row![button(text("Cancel").size(12)).on_press(Action::DeleteCancel).style(quiet),
+                button(text("Delete").size(12)).on_press(Action::DeleteConfirm).style(button::danger)].spacing(8),
+        ].spacing(14)).padding(20).center_x(Fill).center_y(Fill).height(Fill).into())
+    }
+
+    /// The open routine. In the portal its title, status and actions ride the page header
+    /// (`portal_detail_header`), so `portal` leaves them out here.
+    fn detail<'a>(&'a self, job: &'a Job, portal: bool) -> Element<'a, Action> {
         let live = self.runs.iter().find(|run| run.status.live());
         let mut actions = row![
             button(text(if job.enabled { "Pause" } else { "Resume" }).size(12))
@@ -859,8 +980,9 @@ impl Scheduled {
         } else {
             "Next"
         };
-        let mut detail = column![
-            row![
+        let mut detail = column![].spacing(12);
+        if !portal {
+            detail = detail.push(row![
                 text(job.title()).size(16).font(semibold()).width(Fill),
                 text(&job.state)
                     .size(11)
@@ -868,8 +990,9 @@ impl Scheduled {
                         color: Some(state_color(theme, &job.state))
                     })
             ]
-            .spacing(8),
-            actions,
+            .spacing(8)).push(actions);
+        }
+        let mut detail = detail.extend([
             meta("Frequency", job.schedule.display()),
             meta("Last", job.last_run_at.as_deref().unwrap_or("—")),
             meta(next_label, job.next_run_at.as_deref().unwrap_or("—")),
@@ -879,11 +1002,10 @@ impl Scheduled {
                 "Model",
                 job.model.as_deref().unwrap_or("Default (global model)")
             ),
-            text("PROMPT").size(10).style(muted),
-            text(&job.prompt).size(13),
-            text("RUN HISTORY").size(10).style(muted)
-        ]
-        .spacing(12);
+            text("PROMPT").size(10).style(muted).into(),
+            text(&job.prompt).size(13).into(),
+            text("RUN HISTORY").size(10).style(muted).into(),
+        ]);
         if let Some(error) = &job.last_error {
             detail = detail.push(text(format!("Last run failed: {error}")).size(12).style(
                 |theme: &Theme| text_widget::Style {
@@ -1240,4 +1362,48 @@ mod delivery_tests {
         assert_eq!(delivery_label("local"), "This desktop");
         assert_eq!(delivery_label("channel:work"), "channel:work");
     }
+}
+
+/// The redesign shows the panel's search once a list this long needs it.
+const PORTAL_SEARCH_FROM: usize = 9;
+
+/// Whether `group` is the first group the panel lists (it needs no space above its caption).
+fn list_is_first(group: super::routines::Group, shown: &[(&Job, super::routines::Group, &'static str)]) -> bool {
+    shown.first().is_some_and(|(_, first, _)| *first == group)
+}
+
+/// A status chip's tone (routine-model.ts STATUS_TONE): on is good, failed is bad, overdue and
+/// undelivered warn, running wears the brand, paused and finished stay muted.
+fn tone(chip: &str, dark: bool) -> Color {
+    use super::portal_shell::roles;
+    match chip {
+        "On" => roles::online(dark),
+        "Failed" => roles::danger(dark),
+        "Overdue" | "Not delivered" => roles::pending(dark),
+        "Running" => super::shell_art::accent().ink(dark),
+        _ => roles::ink(dark, 0.42),
+    }
+}
+
+/// A 32px secondary icon button (the redesign's size="icon" variant="secondary").
+fn portal_icon_button<'a>(glyph: &'static str, action: Option<Action>, dark: bool) -> Element<'a, Action> {
+    use super::portal_shell::roles;
+    button(container(text(glyph).font(iced::Font::with_name("codicon")).size(15).color(roles::ink(dark, 0.7))).center_x(32).center_y(32))
+        .width(32).height(32).padding(0).on_press_maybe(action)
+        .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.05 }).into()),
+            border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }).into()
+}
+
+/// A labelled header button; `primary` takes the brand fill, as Run now does.
+fn portal_text_button<'a>(glyph: &'static str, label: &'a str, action: Option<Action>, primary: bool, dark: bool) -> Element<'a, Action> {
+    use super::portal_shell::roles;
+    let fill = super::shell_art::accent().fill();
+    button(container(row![text(glyph).font(iced::Font::with_name("codicon")).size(14), text(label).size(13).font(ui::medium())].spacing(8).align_y(Alignment::Center)).center_y(Fill))
+        .height(32).padding([0, 12]).on_press_maybe(action)
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered);
+            let background = if primary { if hovered { roles::over(dark, fill, 0.85) } else { fill } } else { roles::ink(dark, if hovered { 0.10 } else { 0.05 }) };
+            button::Style { background: Some(background.into()), text_color: if primary { Color::WHITE } else { roles::ink(dark, 1.0) },
+                border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }
+        }).into()
 }

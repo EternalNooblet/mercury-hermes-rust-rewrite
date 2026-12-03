@@ -23,6 +23,7 @@ mod upload;
 mod webhooks;
 mod terminal;
 mod authority;
+mod plugin_updates;
 mod scheduler;
 mod catalog;
 mod turn_control;
@@ -110,6 +111,7 @@ pub const METHODS: &[&str] = &[
     "session.redirect",
     "clarify.respond",
     "catalog.session.set",
+    "catalog.session.move_pin",
     "catalog.session.delete",
     "catalog.bot.delete",
     "catalog.archive_inactive",
@@ -394,6 +396,7 @@ impl Gateway {
             return Err(error);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
+        plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
@@ -1144,7 +1147,7 @@ impl Shared {
                 self.interrupt(params, peer, method == "prompt.cancel")
                     .await
             }
-            "catalog.session.set" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
+            "catalog.session.set" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
             "plugins.memory.sync" => self.sync_memory_plugin(peer).await,
             "plugins.memory.archive_search" => self.user_archive_search(params, peer).await,
             "commands.catalog" => self.commands_catalog(params, peer).await,

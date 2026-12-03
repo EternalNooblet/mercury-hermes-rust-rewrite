@@ -311,7 +311,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 fn segment<'a>(label: &'static str, active: bool, message: Message, p: ui::Palette) -> Element<'a, Message> {
     button(container(text(label).size(13)).center_x(Fill)).width(Fill).padding([7, 10]).on_press(message)
         .style(move |_, status| button::Style {
-            background: Some(if active { Color { a: 0.10, ..p.foreground } } else if status == button::Status::Hovered { Color { a: 0.04, ..p.foreground } } else { Color::TRANSPARENT }.into()),
+            background: Some(if active { p.ink(0.10) } else if status == button::Status::Hovered { p.ink(0.04) } else { Color::TRANSPARENT }.into()),
             text_color: if active { p.foreground } else { p.muted }, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }).into()
 }
 
@@ -324,7 +324,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         segment("Remote", mode == Mode::Remote, Message::Connection(Action::Mode(Mode::Remote)), p),
         segment("Hermes Cloud", mode == Mode::Cloud, Message::Connection(Action::Mode(Mode::Cloud)), p),
         segment("SSH", mode == Mode::Ssh, Message::Connection(Action::Mode(Mode::Ssh)), p),
-    ].spacing(2)).padding(2).style(move |_| ui::panel(Color { a: 0.03, ..p.foreground }, 4.0, Some(Color { a: 0.06, ..p.foreground })));
+    ].spacing(2)).padding(2).style(move |_| ui::panel(p.ink(0.03), 4.0, Some(p.ink(0.06))));
     let description = match mode {
         Mode::Local => "Start a private Hermes backend on localhost. This is the default and works offline.",
         Mode::Remote => "Connect this desktop shell to a remote Hermes backend.",

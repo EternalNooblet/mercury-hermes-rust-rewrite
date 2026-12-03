@@ -1,7 +1,7 @@
 //! Profile-level methods of the published gateway contract, over the native library.
 //! Reading needs a native session; changing the profile needs its private local client.
 use super::*;
-use hermes_engine::{cron, plugins, settings::ProfileSettings, skill_catalog, tools};
+use hermes_engine::{cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
@@ -9,6 +9,10 @@ pub(super) const METHODS: &[&str] = &[
     "complete.path",
     "config.show",
     "cron.manage",
+    "free_tier.ack_notice",
+    "free_tier.challenge_result",
+    "free_tier.provision",
+    "free_tier.status",
     "i18n.languages",
     "insights.get",
     "llm.oneshot",
@@ -46,10 +50,19 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
 ];
 
 /// Languages with a translation in the desktop app.
 const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
+
+impl Shared {
+    /// What the free tier needs to know about this profile: a Nous sign-in, or another provider.
+    fn free_tier_install(&self) -> free_tier::Install {
+        let portal = hermes_engine::portal::is_portal(&self.provider.base_url);
+        free_tier::Install { signed_in: hermes_engine::portal::is_available(), provider_configured: !portal || !self.provider.api_key.is_empty() }
+    }
+}
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> std::result::Result<T, RpcError> {
     tokio::task::spawn_blocking(work).await.map_err(RpcError::internal)?.map_err(RpcError::internal)
@@ -258,6 +271,36 @@ impl Shared {
                 let config = self.provider.clone();
                 let (listed, warning, authenticated) = model_catalog(config.clone()).await;
                 Ok(json!({"providers":[{"slug":"current","name":config.base_url,"total_models":listed.len(),"models":listed,"is_current":true,"api_url":config.base_url,"authenticated":authenticated,"warning":warning}],"model":config.model,"provider":"current"}))
+            }
+            // Nous free tier (tui_gateway/methods_free_tier.py): status is a pure local read.
+            "free_tier.status" => {
+                let install = self.free_tier_install();
+                Ok(blocking(move || Ok(FreeTier::local()?.status(install).to_json())).await?)
+            }
+            "free_tier.provision" => {
+                let install = self.free_tier_install();
+                let tier = FreeTier::local().map_err(RpcError::internal)?;
+                let mut status = match tier.claim(install, true).await {
+                    Ok(status) => status,
+                    Err(error) => match error.downcast::<free_tier::Failure>() {
+                        Ok(failure) => free_tier::Status { failure: Some(failure), ..tier.status(install) },
+                        Err(error) => return Err(RpcError::internal(error)),
+                    },
+                };
+                status.challenge = None;
+                let full = status.to_json();
+                let mut out = json!({"has_guest":status.has_guest,"enabled":status.enabled});
+                for key in ["error", "error_code", "retryable", "retry_after"] {
+                    if let Some(value) = full.get(key) { out[key] = value.clone(); }
+                }
+                Ok(out)
+            }
+            "free_tier.ack_notice" => Ok(json!({"acked": blocking(|| FreeTier::local()?.ack_notice()).await?})),
+            "free_tier.challenge_result" => {
+                let url = required_string(params, "url")?;
+                let outcome = required_string(params, "outcome")?;
+                let attempt = params.get("attempt").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
+                Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
             "setup.status" => {
                 let ready = self.provider.validate().is_ok();

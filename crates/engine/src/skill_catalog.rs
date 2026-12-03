@@ -40,9 +40,6 @@ pub const FEATURED:[&str;4]=["autonomous-ai-agents/hermes-agent","autonomous-ai-
 /// The whole published catalog, decoded once on first use (call off the UI thread).
 pub fn entries()->&'static [Entry]{&ENTRIES}
 /// The published plugin snapshot (`docs/api/plugins.json`): `[name, description, category, url]` rows.
-pub fn plugin_rows()->Vec<Vec<Value>>{
-    serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/plugins.json.gz").as_slice())).unwrap_or_default()
-}
 pub fn is_official(source:&str)->bool{matches!(source,"built-in"|"optional")}
 /// Where a skill's SKILL.md is published, for sources that are plain GitHub repositories.
 /// Hub-only sources (ClawHub, LobeHub, skills.sh, browse.sh) return `None`.

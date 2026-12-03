@@ -4,7 +4,7 @@
 //! "/<skill> …" sends the prompt with that skill loaded.
 use super::{Hermes, Message, Screen, models, reasoning, settings, ui};
 use crate::appearance::text;
-use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_editor}};
+use iced::{Alignment, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_editor}};
 
 /// (name, aliases, description, takes an argument)
 /// The desktop-visible commands of desktop-slash-registry.json with the upstream descriptions.
@@ -362,7 +362,7 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
                 app.update(Message::QueuePause)
             }
         }
-        Some("/version") => { clear(app); app.note(format!("Hermes Desktop {} · native Rust build", env!("CARGO_PKG_VERSION"))); Task::none() }
+        Some("/version") => { clear(app); app.note(format!("Hermes Desktop {} · native Rust build", crate::updates::current())); Task::none() }
         Some("/whoami") => { clear(app); app.note("You are the local owner of this desktop: all commands are available."); Task::none() }
         Some("/save") => {
             clear(app);
@@ -417,7 +417,7 @@ pub(super) fn popup(app: &Hermes) -> Option<Element<'_, Message>> {
     let mut last_group = "";
     for (index, item) in list.into_iter().enumerate() {
         if item.group != last_group {
-            rows = rows.push(container(text(item.group.to_uppercase()).size(10).font(ui::medium()).color(Color { a: 0.55, ..p.foreground })).padding([6, 8]));
+            rows = rows.push(container(text(item.group.to_uppercase()).size(10).font(ui::medium()).color(p.ink(0.55))).padding([6, 8]));
             last_group = item.group;
         }
         let selected = index == active;
@@ -425,9 +425,9 @@ pub(super) fn popup(app: &Hermes) -> Option<Element<'_, Message>> {
                 text(item.description.clone()).size(12).color(p.muted), Space::new().width(Fill)].align_y(Alignment::Center))
             .padding([5, 8]).width(Fill).on_press(Message::Slash(Action::Pick(index)))
             .style(move |_, status| button::Style {
-                background: (selected || status == button::Status::Hovered).then(|| Color { a: if selected { 0.08 } else { 0.05 }, ..p.foreground }.into()),
+                background: (selected || status == button::Status::Hovered).then(|| p.ink(if selected { 0.08 } else { 0.05 }).into()),
                 text_color: p.foreground, border: iced::Border { radius: 4.0.into(), ..Default::default() }, ..Default::default() }));
     }
     Some(container(scrollable(rows).height(iced::Length::Shrink)).max_height(280).padding(4).width(Fill)
-        .style(move |_| ui::panel(p.card, 6.0, Some(Color { a: 0.1, ..p.foreground }))).into())
+        .style(move |_| ui::panel(p.card, 6.0, Some(p.ink(0.1)))).into())
 }

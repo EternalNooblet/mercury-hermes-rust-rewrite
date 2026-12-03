@@ -18,13 +18,14 @@ use std::{fs, path::{Component, Path, PathBuf}, process::Command};
 
 mod python_packages;
 mod runtime;
+pub mod updates;
 pub use runtime::{PluginCommand, PluginRuntime, PluginStatus, PythonMemory, PythonPlugin};
 
 const PLUGIN_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
 const MCP_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
 
 /// One catalog entry, as the plugin-catalog YAML pins it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogEntry { pub name: String, pub title: String, pub repo: String, pub sha: String, pub subdir: String }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -256,6 +257,8 @@ fn install_checkout(
     let revision = list.iter().find(|plugin| plugin.name == entry.name).map_or(0, |plugin| plugin.revision);
     // A running copy holds its files open on Windows. The gateway ends a disabled plugin.
     let was_enabled = list.iter().any(|plugin| plugin.name == entry.name && plugin.enabled);
+    // An update keeps a plugin the user switched off switched off; a first install turns it on.
+    let enabled = was_enabled || !list.iter().any(|plugin| plugin.name == entry.name);
     if was_enabled {
         for plugin in list.iter_mut().filter(|plugin| plugin.name == entry.name) { plugin.enabled = false; plugin.revision = plugin.revision.saturating_add(1); }
         save(root, &list)?;
@@ -283,7 +286,7 @@ fn install_checkout(
         let docs = package.skills.iter().map(|(skill, doc)| (format!("plugin/{}/{skill}", entry.name), doc.clone())).collect();
         crate::skill_catalog::put_documents(root, &format!("plugin/{}/", entry.name), docs)?;
         let record = Installed { name: entry.name.clone(), title: if entry.title.is_empty() { package.name.clone() } else { entry.title.clone() },
-            version: package.version.clone(), description: package.description.clone(), sha: entry.sha.clone(), enabled: true,
+            version: package.version.clone(), description: package.description.clone(), sha: entry.sha.clone(), enabled,
             servers: package.servers.keys().cloned().collect(), skills: package.skills.iter().map(|(s, _)| s.clone()).collect(),
             revision: revision.saturating_add(1), python_package_generation: python_package_generation.clone() };
         list.retain(|p| p.name != entry.name);
@@ -955,6 +958,26 @@ mod tests {
         assert_eq!(fs::read_to_string(first_path.join("native.pyd")).unwrap(), "new native image");
         assert!(python_packages::selected(&data, Some("../python-packages")).is_err());
         assert!(python_packages::selected(&data, Some("generation-0000000000000000")).is_err());
+    }
+
+    #[test]
+    fn an_update_keeps_a_switched_off_plugin_off_and_a_first_install_turns_it_on() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("profile");
+        let source = fixture.path().join("checkout");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(dir(&root)).unwrap();
+        fs::write(source.join("plugin.json"), format!(r#"{{"$schema":"{PLUGIN_SCHEMA}","name":"notes","version":"2.0.0","description":"Notes"}}"#)).unwrap();
+        let entry = |c: &str| CatalogEntry { name: "notes".into(), sha: c.repeat(40), ..Default::default() };
+        let no_dependencies = |_: &Path, _: &[String]| -> Result<()> { Ok(()) };
+        let first = install_checkout(&root, &entry("a"), &source, read_package(&source).unwrap(), no_dependencies).unwrap();
+        assert!(first.enabled);
+        let mut list = installed(&root).unwrap();
+        list[0].enabled = false;
+        save(&root, &list).unwrap();
+        let updated = install_checkout(&root, &entry("b"), &source, read_package(&source).unwrap(), no_dependencies).unwrap();
+        assert_eq!((updated.enabled, updated.sha.as_str()), (false, "b".repeat(40).as_str()));
+        assert!(!installed(&root).unwrap()[0].enabled);
     }
 
     #[test]

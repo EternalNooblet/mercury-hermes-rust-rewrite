@@ -92,6 +92,69 @@ async fn private_catalog_controls_coordinate_viewers_and_preserve_user_workspace
 }
 
 #[tokio::test]
+async fn a_dragged_pin_moves_before_its_target_or_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let _gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let id = client.request("session.create",json!({})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        client.request("catalog.session.set",json!({"session_id":id,"pinned":true})).await.unwrap();
+        ids.push(id);
+    }
+    let moved = client.request("catalog.session.move_pin",json!({"session_id":ids[2],"before_session_id":ids[0]})).await.unwrap();
+    assert_eq!(moved["moved"],ids[2]);
+    let pinned = || hermes_library::Library::open(dir.path()).unwrap()
+        .list_sessions(&hermes_library::SessionQuery{pinned:Some(true),..Default::default()}).unwrap()
+        .into_iter().map(|s|s.id).collect::<Vec<_>>();
+    assert_eq!(pinned(),[ids[2].clone(),ids[0].clone(),ids[1].clone()]);
+    // No target is the end of the list.
+    client.request("catalog.session.move_pin",json!({"session_id":ids[2]})).await.unwrap();
+    assert_eq!(pinned(),ids);
+    let loose = client.request("session.create",json!({})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    assert!(client.request("catalog.session.move_pin",json!({"session_id":ids[0],"before_session_id":loose})).await.is_err());
+    assert!(client.request("catalog.session.move_pin",json!({"before_session_id":ids[0]})).await.is_err());
+    client.close(); owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_free_tier_answers_from_local_state_and_only_its_owner_changes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let _gateway = Process(Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"]).arg(dir.path())
+        .env("HERMES_RUST_DATA_DIR", data.path())
+        .env("HERMES_RUST_BASE_URL","http://127.0.0.1:1/v1").env("HERMES_RUST_MODEL","owner-test").env_remove("HERMES_RUST_API_KEY")
+        .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    let methods = client.request("rpc.discover", json!({})).await.unwrap()["methods"].clone();
+    for method in ["status", "provision", "ack_notice", "challenge_result"] {
+        assert!(methods.as_array().unwrap().contains(&json!(format!("free_tier.{method}"))));
+    }
+    // Another provider carries inference, so the trial is neither on nor claimable, and asking for it
+    // sends nothing anywhere.
+    let status = client.request("free_tier.status", json!({})).await.unwrap();
+    assert_eq!(status, json!({"has_guest":false,"enabled":false,"available":false,"notice_pending":false,"model":"nous/welcome","label":"Nous · free tier"}));
+    assert_eq!(client.request("free_tier.provision", json!({})).await.unwrap(), json!({"has_guest":false,"enabled":false}));
+    assert_eq!(client.request("free_tier.ack_notice", json!({})).await.unwrap(), json!({"acked":false}));
+    assert_eq!(client.request("free_tier.challenge_result", json!({"url":"https://portal.nousresearch.com/c","outcome":"passed"})).await.unwrap(), json!({"accepted":false}));
+    let written: Vec<_> = std::fs::read_dir(data.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(written.iter().all(|name| !name.to_string_lossy().contains("guest") && !name.to_string_lossy().contains("free-tier")), "free tier wrote {written:?}");
+
+    let web = GatewayClient::new(ClientOptions::default());
+    web.connect_native(&owner.origin, &owner.local_token().await.unwrap()).await.unwrap();
+    assert_eq!(web.request("free_tier.status", json!({})).await.unwrap()["model"], "nous/welcome");
+    for method in ["free_tier.provision", "free_tier.ack_notice"] {
+        assert!(web.request(method, json!({})).await.is_err(), "{method} is the owner's");
+    }
+    web.close(); client.close(); owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn competing_processes_converge_and_secondary_profile_is_isolated() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

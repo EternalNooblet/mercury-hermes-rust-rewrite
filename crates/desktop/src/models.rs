@@ -764,13 +764,10 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         .padding([7, 10])
         .width(control_width)
         .style(move |_, status| button::Style {
-            background: Some(iced::Color {
-                a: if status == button::Status::Hovered { 0.07 } else { 0.04 },
-                ..p.foreground
-            }.into()),
+            background: Some(p.ink(if status == button::Status::Hovered { 0.07 } else { 0.04 }).into()),
             text_color: p.foreground,
             border: Border {
-                color: iced::Color { a: 0.1, ..p.foreground },
+                color: p.ink(0.1),
                 width: 1.0,
                 radius: 3.0.into(),
             },
@@ -793,13 +790,10 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         .padding([7, 10])
         .width(control_width)
         .style(move |_, status| button::Style {
-            background: Some(iced::Color {
-                a: if status == button::Status::Hovered { 0.07 } else { 0.04 },
-                ..p.foreground
-            }.into()),
+            background: Some(p.ink(if status == button::Status::Hovered { 0.07 } else { 0.04 }).into()),
             text_color: p.foreground,
             border: Border {
-                color: iced::Color { a: 0.1, ..p.foreground },
+                color: p.ink(0.1),
                 width: 1.0,
                 radius: 3.0.into(),
             },

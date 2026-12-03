@@ -46,6 +46,15 @@ impl Shared {
         }
         let id = required_string(params, "session_id")?.to_owned();
         let selected = id.clone();
+        if method == "catalog.session.move_pin" {
+            // A drag in the pinned list: the order lives in the catalog, not on the session.
+            let before = optional_string(params, "before_session_id")?.map(str::to_owned);
+            tokio::task::spawn_blocking(move || library.move_pinned(&selected, before.as_deref()))
+                .await
+                .map_err(RpcError::internal)?
+                .map_err(|error| RpcError::invalid(format!("{error:#}")))?;
+            return Ok(json!({"moved": id}));
+        }
         match method {
             "catalog.session.set" => {
                 let flag = |key| {

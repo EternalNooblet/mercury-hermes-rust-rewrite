@@ -1,36 +1,103 @@
 //! First-run "Welcome to Hermes" splash (discovery/first-time-splash.tsx):
 //! step 1 lists the places in the nav, step 2 is "Make it yours" and the way in.
-//! Shown once per library; reopened from the command palette.
+//! Shown once per library; reopened from the command palette. Someone who already had chats when
+//! the library first met this splash gets "Hermes got a new look" (rename-splash.tsx) instead: each
+//! classic name beside its new one, what it is for and their own count of it.
 use super::{Hermes, Message, ui};
 use crate::appearance::{DISPLAY_FONT, text};
 use iced::{Alignment, Color, Element, Fill, Padding, widget::{Space, button, column, container, row}};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Action { Next, Back, Close }
+pub(super) enum Action { Next, Back, Close, /** A rename row: go to its new home. */ Go(super::Screen) }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Step { #[default] Places, Style }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind { #[default] Welcome, Rename }
+
 #[derive(Default)]
-pub(super) struct State { pub open: bool, step: Step }
+pub(super) struct State { pub open: bool, step: Step, pub(super) kind: Kind }
 
 const DONE: &str = "onboarding-complete";
+/// Marks a library whose splash was the rename one: its person is not a newcomer.
+const RENAMED: &str = "onboarding-renamed";
 
 impl State {
-    /// Open on a library that has never finished the splash.
-    pub fn load(root: &Path) -> Self { Self { open: !root.join(DONE).exists(), step: Step::Places } }
+    /// Open on a library that has never finished the splash: the rename splash when it already
+    /// holds chats from before.
+    pub fn load(root: &Path, had_chats: bool) -> Self {
+        let done = root.join(DONE).exists();
+        let kind = if root.join(RENAMED).exists() || (!done && had_chats) { Kind::Rename } else { Kind::Welcome };
+        Self { open: !done, step: Step::Places, kind }
+    }
 }
 
-pub(super) fn update(app: &mut Hermes, action: Action) {
+/// The splash was seen to its end on this library, so the tray offers it again.
+pub(super) fn completed(app: &Hermes) -> bool { app.library.as_ref().is_some_and(|library| library.root().join(DONE).exists()) }
+
+/// Someone the first-time splash welcomed (not one the rename splash met), once it is done.
+pub(super) fn newcomer(app: &Hermes) -> bool { completed(app) && app.onboarding.kind == Kind::Welcome }
+
+pub(super) fn update(app: &mut Hermes, action: Action) -> iced::Task<Message> {
     match action {
         Action::Next => app.onboarding.step = Step::Style,
         Action::Back => app.onboarding.step = Step::Places,
         Action::Close => {
             app.onboarding.open = false; app.onboarding.step = Step::Places;
-            if let Some(library) = &app.library { let _ = std::fs::write(library.root().join(DONE), b"1\n"); }
+            if let Some(library) = &app.library {
+                let _ = std::fs::write(library.root().join(DONE), b"1\n");
+                if app.onboarding.kind == Kind::Rename { let _ = std::fs::write(library.root().join(RENAMED), b"1\n"); }
+            }
+        }
+        Action::Go(screen) => {
+            let _ = update(app, Action::Close);
+            return app.update(Message::Navigate(screen));
         }
     }
+    iced::Task::none()
+}
+
+/// OLD_NAME_ALIASES: glyph, classic name, new name, its line, where it lives.
+const RENAMED_PLACES: [(&str, &str, &str, &str, super::Screen); 5] = [
+    ("comment-discussion", "Sessions", "Chats", "Each chat sits under the agent that ran it", super::Screen::Chat),
+    ("robot", "Profiles", "Agents", "Your experts, with their settings and memory", super::Screen::Profiles),
+    ("files", "Artifacts", "Library", "Everything your agents make", super::Screen::Artifacts),
+    ("clock", "Cron jobs", "Routines", "Tasks that keep running on a schedule", super::Screen::Cron),
+    ("remote", "Gateways", "Machines", "Where your agents run", super::Screen::Messaging),
+];
+
+/// Each renamed place's count, where the app knows it.
+fn renamed_count(app: &Hermes, index: usize) -> Option<usize> {
+    match index {
+        0 => Some(app.sessions.len()),
+        1 => Some(app.profiles.agents().len()).filter(|n| *n > 0),
+        2 => app.artifacts.count(),
+        3 => Some(app.scheduled.jobs().len()),
+        _ => None,
+    }
+}
+
+fn rename_body(app: &Hermes) -> Element<'_, Message> {
+    let p = ui::palette(app.dark);
+    let mut rows = column![].spacing(0);
+    for (index, (glyph, classic, current, line, screen)) in RENAMED_PLACES.into_iter().enumerate() {
+        if index > 0 { rows = rows.push(container(Space::new().height(1).width(Fill)).style(move |_| ui::panel(p.ink(0.05), 0.0, None))); }
+        let mut label = row![text(classic).size(14).font(ui::medium()), ui::icon("arrow-right", 12, p.muted), text(current).size(14).font(ui::medium())].spacing(8).align_y(Alignment::Center);
+        if let Some(count) = renamed_count(app, index) { label = label.push(Space::new().width(Fill)).push(text(count.to_string()).size(12).color(p.ink(0.5))); }
+        rows = rows.push(button(row![ui::icon(glyph, 16, p.muted), column![label, text(line).size(13).color(p.muted)].spacing(2).width(Fill)].spacing(14).align_y(Alignment::Center))
+            .width(Fill).padding([12, 16]).on_press(Message::Onboarding(Action::Go(screen)))
+            .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| p.ink(0.04).into()), text_color: p.foreground, ..Default::default() }));
+    }
+    column![
+        text("WELCOME BACK / WHAT MOVED").size(11).font(ui::medium()).color(p.ink(0.6)),
+        column![text("Hermes got a new look").size(40).font(DISPLAY_FONT).line_height(1.1),
+            text("New names, familiar concepts. Select a row to find its new home.").size(14).color(p.muted)].spacing(8),
+        container(rows).width(Fill).style(move |_| ui::panel(p.ink(0.04), 4.0, Some(p.ink(0.06)))),
+        text("Select a row or press Esc to close. Reopen from Notifications.").size(12).color(p.ink(0.5)),
+        row![Space::new().width(Fill), button(text("Let’s get to work").size(14).font(ui::medium())).padding([10, 18]).on_press(Message::Onboarding(Action::Close))],
+    ].spacing(20).into()
 }
 
 /// FIRST_TIME_PLACES with their renamed nav names and copy.lines.
@@ -43,18 +110,18 @@ const PLACES: [(&str, &str, &str, &str); 4] = [
 
 pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
-    let eyebrow = |label: &'static str| text(label.to_uppercase()).size(11).font(ui::medium()).color(Color { a: 0.6, ..p.foreground });
+    let eyebrow = |label: &'static str| text(label.to_uppercase()).size(11).font(ui::medium()).color(p.ink(0.6));
     let title = |label: &'static str| text(label).size(40).font(DISPLAY_FONT).line_height(1.1);
     let subtitle = |label: &'static str| text(label).size(14).color(p.muted);
     let action = |label: &'static str, message: Message| button(text(label).size(14).font(ui::medium())).padding([10, 18]).on_press(message);
-    let card = |content: Element<'static, Message>| container(content).width(Fill).style(move |_| ui::panel(Color { a: 0.04, ..p.foreground }, 4.0, Some(Color { a: 0.06, ..p.foreground })));
-    let body: Element<'_, Message> = match app.onboarding.step {
+    let card = |content: Element<'static, Message>| container(content).width(Fill).style(move |_| ui::panel(p.ink(0.04), 4.0, Some(p.ink(0.06))));
+    let body: Element<'_, Message> = if app.onboarding.kind == Kind::Rename { rename_body(app) } else { match app.onboarding.step {
         Step::Places => {
             let mut places = column![].spacing(0);
             for (index, (glyph, name, line, example)) in PLACES.iter().enumerate() {
-                if index > 0 { places = places.push(container(Space::new().height(1).width(Fill)).style(move |_| ui::panel(Color { a: 0.05, ..p.foreground }, 0.0, None))); }
+                if index > 0 { places = places.push(container(Space::new().height(1).width(Fill)).style(move |_| ui::panel(p.ink(0.05), 0.0, None))); }
                 places = places.push(container(row![ui::icon(glyph, 16, p.muted),
-                    column![text(*name).size(14).font(ui::medium()), text(*line).size(13).color(p.muted), text(*example).size(12).color(Color { a: 0.5, ..p.foreground })].spacing(2)]
+                    column![text(*name).size(14).font(ui::medium()), text(*line).size(13).color(p.muted), text(*example).size(12).color(p.ink(0.5))].spacing(2)]
                     .spacing(14).align_y(Alignment::Start)).padding([12, 16]));
             }
             column![
@@ -74,10 +141,10 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             column![text("Ready to get started?").size(15).font(ui::medium()), text("Find this again in the command palette.").size(13).color(p.muted)].spacing(4),
             row![Space::new().width(Fill), action("Let’s get to work", Message::Onboarding(Action::Close))],
         ].spacing(20).into(),
-    };
+    } };
     let panel = container(super::settings::quiet_scroll(container(body).padding(Padding { top: 40.0, right: 40.0, bottom: 40.0, left: 40.0 }).max_width(640)))
         .max_width(640).max_height(720)
-        .style(move |_| ui::panel(p.background, 8.0, Some(Color { a: 0.08, ..p.foreground })));
+        .style(move |_| ui::panel(p.background, 8.0, Some(p.ink(0.08))));
     container(panel).center_x(Fill).center_y(Fill).width(Fill).height(Fill)
         .style(|_| iced::widget::container::Style { background: Some(Color { a: 0.45, ..Color::BLACK }.into()), ..Default::default() }).into()
 }

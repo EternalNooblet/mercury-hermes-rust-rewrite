@@ -1,0 +1,71 @@
+name: Upstream sync
+# Once a day, takes the next batch of Hermes Agent (NousResearch/hermes-agent) commits after
+# upstream/UPSTREAM_REF and opens a draft PR here to port them to Rust. The PR starts with the
+# porting brief (scripts/upstream-brief.sh) and the new upstream ref; the Rust-only check in
+# build.yml fails it until the port is in Rust, or its brief says no port is needed. Merging it is
+# what ships it: every merge to main is published as an update the app offers.
+#
+# One sync PR is open at a time, so batches land in order. PRs opened with the default token do not
+# start other workflows; set a SYNC_TOKEN secret (a fine-grained token with contents and pull
+# requests write on this repository) for the checks to start as soon as the PR opens. Without it they
+# start on the first push to the PR. Settings › Actions › "Allow GitHub Actions to create pull
+# requests" must be on.
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: Most upstream commits (first-parent) in one PR
+        type: number
+        default: 100
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+      BATCH: ${{ inputs.batch || 100 }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+      - name: Wait while a sync PR is open
+        id: open
+        run: |
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json headRefName,url \
+            --jq '[.[] | select(.headRefName | startswith("upstream-sync/"))][0].url // ""')
+          if [[ -n "$open" ]]; then echo "Still porting $open"; echo "busy=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.open.outputs.busy != 'true'
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: main
+          path: .upstream
+          fetch-depth: 0
+          persist-credentials: false
+      - if: steps.open.outputs.busy != 'true'
+        name: Open the next port PR
+        run: |
+          from=$(tr -d '[:space:]' < upstream/UPSTREAM_REF)
+          git -C .upstream cat-file -e "$from^{commit}" || { echo "upstream/UPSTREAM_REF ($from) is not an upstream commit" >&2; exit 1; }
+          to=$(git -C .upstream rev-list --first-parent --reverse "$from..HEAD" | head -n "$BATCH" | tail -n 1)
+          if [[ -z "$to" ]]; then echo "Up to date with upstream at $from"; exit 0; fi
+          branch="upstream-sync/${to:0:10}"
+          brief="upstream/ports/$(date -u +%F)-${to:0:10}.md"
+          git switch -c "$branch"
+          mkdir -p upstream/ports
+          scripts/upstream-brief.sh .upstream "$from" "$to" > "$brief"
+          echo "$to" > upstream/UPSTREAM_REF
+          git add upstream
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "chore(upstream): port Hermes Agent ${from:0:10}..${to:0:10}"
+          git push -u origin "$branch"
+          head -c 60000 "$brief" > "$RUNNER_TEMP/body.md"
+          gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$branch" \
+            --title "Port upstream Hermes Agent ${from:0:10}..${to:0:10} to Rust" --body-file "$RUNNER_TEMP/body.md"

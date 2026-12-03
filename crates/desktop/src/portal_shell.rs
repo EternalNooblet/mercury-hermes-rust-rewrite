@@ -1,0 +1,535 @@
+//! The redesign's portal shell (app/redesign/portal-shell.css, tokens/{space,sidebar,shape}.css,
+//! app/chat/sidebar/simplified-global-nav.tsx): a global rail on the canvas, one rounded workspace
+//! card on the artwork holding the agent sidebar and the stage, a developer rail on the other side,
+//! and the status bar on the canvas under the card. Geometry is the Electron app's at 1rem = 16px.
+use super::*;
+use crate::appearance::text;
+use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector,
+    widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
+use ui::{icon, medium, panel, quiet_button};
+
+/// --portal-rail-width plus the gap to the frame: the global rail's column.
+pub(super) const RAIL: f32 = 72.0;
+/// The developer rail's column on the trailing side.
+pub(super) const DEV_RAIL: f32 = 46.0;
+/// --portal-rail-button / --portal-row-chrome.
+const RAIL_BUTTON: f32 = 36.0;
+/// --portal-rail-top: the first destination clears the traffic lights.
+const RAIL_TOP: f32 = 70.0;
+/// --portal-rail-gap.
+const RAIL_GAP: f32 = 8.0;
+/// --portal-radius-frame.
+const FRAME_RADIUS: f32 = 15.0;
+/// The frame's top inset from the window edge, and its floor above the status band.
+const FRAME_TOP: f32 = 6.0;
+pub(super) const STATUS_BAND: f32 = 36.0;
+/// The chat sidebar inside the frame (sidebar.css: 30px head insets, 32px row inset).
+pub(super) const SIDEBAR: f32 = 308.0;
+/// The new chat's composer card and the conversation column (portal-composer.css).
+pub(super) const COMPOSER_WIDTH: f32 = 576.0;
+pub(super) const CONVERSATION_WIDTH: f32 = 760.0;
+
+/// Colour roles from tokens/color.css and sidebar.css, flattened over the dark navy ground.
+pub(super) mod roles {
+    use iced::Color;
+    const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color { Color { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a } }
+    /// --ui-base at an alpha: the ink ladder (raw.css --portal-raw-ink-*), mixed in sRGB over the
+    /// sidebar ground the way the browser mixes it. iced blends translucent fills in linear light,
+    /// where white at 5% reads nearer 25%, so the ladder is resolved to opaque colours here.
+    pub fn ink(dark: bool, alpha: f32) -> Color {
+        let (ground, base) = if dark { ([9.0, 9.0, 33.0], 255.0) } else { ([247.0, 247.0, 250.0], 18.0) };
+        let mix = |g: f32| (g + (base - g) * alpha) / 255.0;
+        Color::from_rgb(mix(ground[0]), mix(ground[1]), mix(ground[2]))
+    }
+    /// --portal-sidebar-background, a touch translucent so the frame's artwork edge stays soft.
+    pub fn sidebar(dark: bool) -> Color { if dark { rgba(9, 9, 33, 1.0) } else { rgba(247, 247, 250, 1.0) } }
+    /// --portal-surface-stage-veil-conversation.
+    /// `color` at `alpha` over the sidebar ground, mixed in sRGB (see `ink`).
+    pub fn over(dark: bool, color: Color, alpha: f32) -> Color {
+        let ground = if dark { [9.0 / 255.0, 9.0 / 255.0, 33.0 / 255.0] } else { [247.0 / 255.0, 247.0 / 255.0, 250.0 / 255.0] };
+        Color::from_rgb(ground[0] + (color.r - ground[0]) * alpha, ground[1] + (color.g - ground[1]) * alpha, ground[2] + (color.b - ground[2]) * alpha)
+    }
+    /// Lighter than the conversation veil, so the artwork shows through as it does in Electron.
+    pub fn stage(dark: bool) -> Color { if dark { rgba(14, 14, 35, 0.90) } else { rgba(255, 255, 255, 0.86) } }
+    /// --portal-rail-fill / -hover / -selected on the canvas.
+    pub fn rail_fill(dark: bool, step: u8) -> Color {
+        if dark { [rgba(22, 22, 52, 0.70), rgba(30, 30, 70, 0.78), rgba(40, 40, 92, 0.86)][step.min(2) as usize] }
+        else { [rgba(0, 0, 0, 0.03), rgba(0, 0, 0, 0.06), rgba(0, 0, 0, 0.09)][step.min(2) as usize] }
+    }
+    /// --portal-status-online: the connected ink.
+    /// --portal-status-error-ink: a soft red on dark, the deep danger red on light.
+    pub fn danger(dark: bool) -> Color { if dark { rgba(0xcc, 0x8a, 0x84, 1.0) } else { rgba(0xa2, 0x2a, 0x20, 1.0) } }
+    /// --portal-status-pending: the raw orange, darkened 30% toward black on light.
+    pub fn pending(dark: bool) -> Color { if dark { rgba(0xf2, 0x79, 0x00, 1.0) } else { rgba(0xa9, 0x55, 0x00, 1.0) } }
+    pub fn online(dark: bool) -> Color { if dark { rgba(0, 242, 121, 0.6) } else { rgba(31, 138, 101, 1.0) } }
+    /// --portal-composer-fill.
+    pub fn composer(dark: bool) -> Color { if dark { super::super::shell_art::roles::COMPOSER } else { Color::WHITE } }
+    /// The composer's spectrum edge (906:19872): brand blue → red → yellow.
+    pub const SPECTRUM: [Color; 3] = [rgba(0, 0, 242, 1.0), rgba(170, 21, 21, 1.0), rgba(221, 214, 28, 1.0)];
+}
+
+/// The frame's 15px corners on a pane's leading and/or trailing side.
+fn corners(leading: bool, trailing: bool) -> iced::border::Radius {
+    let (l, t) = (if leading { FRAME_RADIUS } else { 0.0 }, if trailing { FRAME_RADIUS } else { 0.0 });
+    iced::border::Radius { top_left: l, bottom_left: l, top_right: t, bottom_right: t }
+}
+
+/// The mono face for captions, keycaps and meta (--portal-font-mono).
+pub(super) fn mono() -> Font { Font::with_name("JetBrains Mono") }
+
+/// UPPERCASE mono caption. The redesign opens its tracking (--portal-tracking-caption); iced 0.14
+/// has no letter-spacing, and the monospace advance already spaces caps evenly, so the caption is
+/// set in the mono face instead of faking the tracking with spaces the font cannot draw.
+pub(super) fn caption(label: &str) -> String { label.to_uppercase() }
+
+fn chrome_button<'a>(glyph: &str, label: &'a str, message: Option<Message>, selected: bool, dark: bool, size: f32) -> Element<'a, Message> {
+    let ink = roles::ink(dark, if selected { 1.0 } else { 0.4 });
+    let face = button(container(icon(glyph, (size * 0.55) as u16, ink)).center_x(Fill).center_y(Fill)).width(size).height(size).padding(0)
+        .on_press_maybe(message)
+        .style(move |_, status| button::Style {
+            background: Some(roles::rail_fill(dark, if selected { 2 } else if matches!(status, button::Status::Hovered | button::Status::Pressed) { 1 } else { 0 }).into()),
+            text_color: ink, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
+        });
+    tooltip(face, text(label).size(11), tooltip::Position::Right).into()
+}
+
+/// portal-free-tier-sign-in.tsx: Figma 906:19409's brand-filled user button.
+fn sign_in_square<'a>() -> Element<'a, Message> {
+    let brand = shell_art::accent().fill();
+    let face = button(container(icon("account", (RAIL_BUTTON * 0.55) as u16, Color::WHITE)).center_x(Fill).center_y(Fill))
+        .width(RAIL_BUTTON).height(RAIL_BUTTON).padding(0)
+        .on_press(Message::FreeTier(super::free_tier::Action::SignIn))
+        .style(move |_, status| button::Style {
+            background: Some(if matches!(status, button::Status::Hovered | button::Status::Pressed) { crate::appearance::srgb_mix(brand, Color::WHITE, 0.12) } else { brand }.into()),
+            text_color: Color::WHITE, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
+        });
+    tooltip(face, text("Sign in").size(11), tooltip::Position::Right).into()
+}
+
+impl Hermes {
+    /// The whole portal window: rails, the workspace frame around `stage`, the status band. A page
+    /// (Settings, Capabilities, Library…) fills the frame itself; only chat shows the chat sidebar.
+    /// `panel` is a page's own list at the frame's leading edge (Routines), in place of the chat
+    /// sidebar.
+    /// Where the tray opens: right of the rail, its foot level with the bell's (rail foot inset, then
+    /// Settings and Usage under the bell, each a button and a gap).
+    pub(super) fn tray_anchor() -> (f32, f32) { (RAIL, 22.0 + 2.0 * (RAIL_BUTTON + RAIL_GAP)) }
+
+    pub(super) fn portal_frame<'a>(&'a self, stage: Element<'a, Message>, chats: bool, panel: Option<Element<'a, Message>>) -> Element<'a, Message> {
+        let dark = self.dark;
+        let mut card = row![].height(Fill);
+        let lead = panel.is_some() || (chats && self.sidebar_open);
+        if let Some(panel) = panel { card = card.push(panel); }
+        else if chats && self.sidebar_open { card = card.push(self.portal_sidebar()); }
+        // Iced clips the frame to its rectangle, so the panes carry the frame's rounded corners.
+        let trail = !(chats && self.right_pane.is_some());
+        card = card.push(container(stage).width(Fill).height(Fill)
+            .style(move |_| container::Style { background: Some(roles::stage(dark).into()), border: Border { radius: corners(!lead, trail), ..Default::default() }, ..Default::default() }));
+        if chats && let Some(pane) = self.right_pane {
+            card = card.push(container(self.portal_pane(pane)).width(260).height(Fill)
+                .style(move |_| container::Style { background: Some(roles::sidebar(dark).into()), border: Border { radius: corners(false, true), ..Default::default() }, ..Default::default() }));
+        }
+        // The frame: 15px corners, the soft workspace shadow, and a hairline highlight along the top.
+        let frame = container(card).width(Fill).height(Fill).clip(true).style(move |_| container::Style {
+            border: Border { color: roles::ink(dark, if dark { 0.06 } else { 0.08 }), width: 1.0, radius: FRAME_RADIUS.into() },
+            shadow: Shadow { color: Color { a: if dark { 0.35 } else { 0.10 }, ..Color::BLACK }, offset: Vector::new(0.0, if dark { -2.0 } else { 6.0 }), blur_radius: 30.0 },
+            ..Default::default()
+        });
+        let middle = column![container(frame).padding(Padding { top: FRAME_TOP, ..Default::default() }).height(Fill), self.portal_status_band()];
+        row![self.global_rail(), middle.width(Fill), self.developer_rail()].height(Fill).into()
+    }
+
+    /// A page's panel (page-sidebar.tsx): the chat sidebar's ground and head, its title on the
+    /// wordmark's inset, the start row where New chat sits, then the page's list.
+    pub(super) fn page_panel<'a>(&'a self, title: &'a str, start: (&'static str, &'a str, Option<Message>), body: Element<'a, Message>) -> Element<'a, Message> {
+        let dark = self.dark; let p = ui::palette(dark);
+        let (glyph, label, message) = start;
+        let start = button(container(row![icon(glyph, 16, p.foreground), text(label).size(14).font(medium())].spacing(10).align_y(Alignment::Center)).center_y(Fill))
+            .height(44).padding([0, 12]).width(Fill).on_press_maybe(message)
+            .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()),
+                text_color: p.foreground, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+        self.page_panel_with(title, None, None, Some(start.into()), body)
+    }
+
+    /// PageSidebarPanel in full: the title with an optional caption under it ("// 12 items ·
+    /// Updated 2:24 PM") and an action at the row's end (Library's search), the optional start
+    /// row, then the list.
+    pub(super) fn page_panel_with<'a>(&'a self, title: &'a str, summary: Option<String>, action: Option<Element<'a, Message>>, start: Option<Element<'a, Message>>, body: Element<'a, Message>) -> Element<'a, Message> {
+        let dark = self.dark;
+        let mut titles = column![text(title).size(30).font(appearance::DISPLAY_FONT).line_height(1.2)].spacing(2).width(Fill);
+        if let Some(summary) = summary { titles = titles.push(text(caption(&format!("// {summary}"))).size(10).font(mono()).color(roles::ink(dark, 0.4))); }
+        let mut head = row![titles].spacing(10).align_y(Alignment::Center);
+        if let Some(action) = action { head = head.push(action); }
+        let mut column = column![container(head).padding(Padding { top: 30.0, right: 18.0, bottom: if start.is_some() { 34.0 } else { 22.0 }, left: 28.0 })];
+        if let Some(start) = start { column = column.push(container(start).padding([0, 18])).push(Space::new().height(22)); }
+        let column = column.push(scrollable(container(body).padding([0, 14])).height(Fill));
+        container(column).width(SIDEBAR).height(Fill).style(move |_| container::Style {
+            background: Some(roles::sidebar(dark).into()), border: Border { radius: corners(true, false), ..Default::default() }, ..Default::default()
+        }).into()
+    }
+
+    /// The tool pane beside the stage (files, review, terminal), on the frame's sidebar ground.
+    fn portal_pane(&self, pane: RightPane) -> Element<'_, Message> {
+        // The pane's own header sits on the same line as the tab row's pills.
+        let body: Element<'_, Message> = match pane {
+            RightPane::Files => self.files.view().map(Message::Files),
+            RightPane::Review => self.git.view().map(Message::Git),
+            RightPane::Terminal => self.terminal.view(self.shortcuts.bindings(), self.shortcuts.is_capturing()).map(Message::Terminal),
+        };
+        container(body).padding(iced::Padding { top: 12.0, ..iced::Padding::ZERO }).into()
+    }
+
+    /// simplified-global-nav.tsx: Chats, Agents, Capabilities, Library, Routines, then plugin
+    /// pages; notifications, usage and Settings sit at the foot. Nothing in it moves.
+    fn global_rail(&self) -> Element<'_, Message> {
+        let dark = self.dark;
+        let chats = matches!(self.screen, Screen::Chat | Screen::Files | Screen::Git | Screen::Terminal);
+        let mut top = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
+        for (glyph, label, screen, selected) in [
+            ("comment-discussion", "Chats", Screen::Chat, chats),
+            ("robot", "Agents", Screen::Profiles, matches!(self.screen, Screen::Profiles | Screen::Agents)),
+            ("organization", "Connections", Screen::Messaging, matches!(self.screen, Screen::Messaging | Screen::Webhooks)),
+            ("symbol-misc", "Capabilities", Screen::Tools, self.screen == Screen::Tools),
+            ("files", "Library", Screen::Artifacts, self.screen == Screen::Artifacts),
+            ("clock", "Routines", Screen::Cron, self.screen == Screen::Cron),
+            ("ruby", "Star map", Screen::Starmap, self.screen == Screen::Starmap),
+        ] {
+            let message = if screen == Screen::Chat && chats { Message::ToggleSidebar } else { Message::Navigate(screen) };
+            top = top.push(chrome_button(glyph, label, Some(message), selected, dark, RAIL_BUTTON));
+        }
+        // A plugin page adds its own destination after the core ones.
+        for page in self.capabilities.plugin_pages() {
+            let selected = self.screen == Screen::PluginPage && self.plugin_page.as_ref().is_some_and(|(id, _)| id == &page.id);
+            top = top.push(chrome_button("extensions", "Plugin page", Some(Message::OpenPluginPage(page.clone())), selected, dark, RAIL_BUTTON));
+        }
+        // The bell opens the notifications tray (tray.rs); its dot is unseen news.
+        let bell = super::tray::bell(self, chrome_button("bell", "Notifications", Some(Message::Tray(super::tray::Action::Toggle)), self.tray.open, dark, RAIL_BUTTON));
+        let mut foot = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
+        // The free tier's standing Sign in: the rail's brand-filled account square.
+        if self.free_tier.sign_in_open() { foot = foot.push(sign_in_square()); }
+        let foot = foot.push(column![
+            bell,
+            chrome_button("graph-line", "Usage", Some(Message::SettingsView(settings::View::Billing)), false, dark, RAIL_BUTTON),
+            chrome_button("settings-gear", "Settings", Some(Message::Navigate(Screen::Provider)), matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON),
+        ].spacing(RAIL_GAP).align_x(Alignment::Center));
+        let column = column![
+            mouse_area(container(Space::new().width(Fill).height(RAIL_TOP))).on_press(Message::DragWindow),
+            scrollable(top).height(Fill),
+            foot,
+        ].align_x(Alignment::Center).padding(Padding { bottom: 22.0, ..Default::default() });
+        container(column).width(RAIL).height(Fill).center_x(RAIL).into()
+    }
+
+    /// The developer rail: the tool panes that open beside the stage, and the browser pane.
+    fn developer_rail(&self) -> Element<'_, Message> {
+        let dark = self.dark;
+        let pane = |glyph: &'static str, label: &'static str, screen: Screen, which: RightPane| {
+            chrome_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0)
+        };
+        let rail = column![
+            Space::new().height(18),
+            pane("folder", "Files", Screen::Files, RightPane::Files),
+            pane("terminal", "Terminal", Screen::Terminal, RightPane::Terminal),
+            pane("arrow-both", "Review changes", Screen::Git, RightPane::Review),
+            chrome_button("globe", "Library", Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0),
+            chrome_button("library", "Agents", Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0),
+        ].spacing(10).align_x(Alignment::Center);
+        mouse_area(container(rail).width(DEV_RAIL).height(Fill).center_x(DEV_RAIL)).on_press(Message::DragWindow).into()
+    }
+
+    /// The status bar on the canvas under the frame: quiet at rest (--portal-status-bar-rest-opacity).
+    fn portal_status_band(&self) -> Element<'_, Message> {
+        container(self.statusbar()).height(STATUS_BAND).width(Fill).center_y(STATUS_BAND).padding(Padding { left: 4.0, right: 4.0, ..Default::default() }).into()
+    }
+
+    /// The chat sidebar (app/chat/sidebar): wordmark head, New chat with its keycaps and agent
+    /// pill, then Agents grouped by machine, the current agent's chats under its card.
+    fn portal_sidebar(&self) -> Element<'_, Message> {
+        let dark = self.dark; let p = ui::palette(dark);
+        let muted = roles::ink(dark, 0.6); let quiet = roles::ink(dark, 0.4);
+        let head_button = |glyph: &'static str, label: &'static str, message: Message| -> Element<'_, Message> {
+            tooltip(button(container(icon(glyph, 15, muted)).center_x(Fill).center_y(Fill)).width(32).height(32).padding(0).on_press(message)
+                .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.08 } else { 0.05 }).into()),
+                    border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text(label).size(11), tooltip::Position::Bottom).into()
+        };
+        let head = row![
+            column![text("Hermes").size(30).font(appearance::DISPLAY_FONT).line_height(1.2),
+                text("// Nous Research").size(12).font(mono()).color(muted)].spacing(4).width(Fill),
+            head_button("check-all", "Mark all read", Message::Statusbar(statusbar::Action::Close)),
+            head_button("search", "Search chats", Message::ToggleChatSearch),
+        ].spacing(6).align_y(Alignment::Start);
+
+        let agent = profiles::current_name();
+        let pill = agent.chars().take(3).collect::<String>().to_uppercase();
+        // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
+        let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
+            .style(move |_| panel(roles::ink(dark, 0.10), 3.0, None));
+        let mut new_chat = button(container(row![icon("comment", 16, p.foreground), text("New chat").size(14).font(medium()), Space::new().width(Fill), keycap("⌘"), keycap("N")]
+            .spacing(10).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 12]).width(Fill).style(move |_, status| button::Style {
+                background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
+                border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+        if !self.running { new_chat = new_chat.on_press(Message::NewChat); }
+        let agent_pill = button(container(row![container(text(pill).size(11).font(mono())).padding([2, 6]).style(move |_| panel(roles::ink(dark, 0.08), 2.0, None)),
+            icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 10])
+            .on_press(Message::Navigate(Screen::Profiles)).style(move |_, status| button::Style {
+                background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
+                border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+        let actions = row![new_chat, container(Space::new().width(1).height(44)).style(move |_| panel(roles::ink(dark, 0.08), 0.0, None)), agent_pill];
+
+        let agents = self.profiles.agents();
+        let count = agents.len().max(1);
+        let agents_head = row![
+            button(row![text("Agents").size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
+                .on_press(Message::Navigate(Screen::Profiles)),
+            Space::new().width(Fill),
+            container(text(count.to_string()).size(11).font(mono()).color(shell_art::accent().ink(dark))).padding([1, 7])
+                .style(move |_| panel(roles::over(dark, shell_art::accent().fill(), 0.25), 9.0, None)),
+            button(icon("add", 15, muted)).padding(3).style(quiet_button).on_press(Message::Navigate(Screen::Profiles)),
+        ].spacing(8).align_y(Alignment::Center).padding([0, 8]);
+
+        let connected = self.library.is_some() && self.chat.ready;
+        let machine_head = row![
+            container(Space::new().width(5).height(5)).style(move |_| panel(if connected { roles::online(dark) } else { quiet }, 3.0, None)),
+            text(if self.connections.config.mode == connections::Mode::Local { "This device" } else { "Remote machine" }).size(14).font(medium()),
+            Space::new().width(Fill),
+            text(caption(if connected { "Connected" } else { "Offline" })).size(11).font(mono()).color(if connected { roles::online(dark) } else { quiet }),
+            button(icon("add", 14, muted)).padding(3).style(quiet_button).on_press(Message::SettingsView(settings::View::Gateways)),
+        ].spacing(10).align_y(Alignment::Center).padding([0, 10]).height(44);
+        let mut machine = column![machine_head].spacing(6);
+        let current_chats = self.sessions.iter().filter(|s| !s.archived).count();
+        machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, None));
+        for other in agents.iter().filter(|a| a.name != agent) {
+            let detail = if other.is_bot { "Bot".to_owned() } else if other.model.is_empty() { format!("{} chats", other.sessions) } else { other.model.clone() };
+            machine = machine.push(self.agent_card(&other.name, &detail, false, Some(Message::Profile(profiles::Action::Open(other.name.clone())))));
+        }
+        let machine = container(machine).padding(5).width(Fill).style(move |_| panel(roles::ink(dark, 0.02), 12.0, None));
+
+        let mut chats = column![].spacing(0);
+        if self.chat_search {
+            chats = chats.push(container(row![icon("search", 13, muted), text_input("Search chats…", &self.search).id("hermes-session-search").on_input(Message::Search).size(13).padding([6, 0])
+                .style(move |theme, status| { let mut s = iced::widget::text_input::default(theme, status); s.background = Color::TRANSPARENT.into(); s.border = Border::default(); s })]
+                .spacing(8).align_y(Alignment::Center)).padding([2, 12]));
+        }
+        let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        for summary in visible.iter().filter(|s| s.pinned) {
+            chats = chats.push(self.portal_chat_row(summary, now));
+        }
+        if self.pin_drag.is_some() { chats = chats.push(self.pin_end_slot()); }
+        for summary in visible.iter().filter(|s| !s.pinned) {
+            chats = chats.push(self.portal_chat_row(summary, now));
+        }
+        if visible.is_empty() {
+            chats = chats.push(container(text(if self.search.is_empty() { "No chats yet" } else { "No chats match this search" }).size(13).color(quiet)).padding([10, 14]));
+        }
+        if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats = chats.push(self.cron_section()); }
+
+        let body = column![
+            container(head).padding(Padding { top: 30.0, right: 18.0, bottom: 26.0, left: 28.0 }),
+            container(actions).padding([0, 18]),
+            Space::new().height(18),
+            container(agents_head).padding([0, 14]),
+            Space::new().height(8),
+            scrollable(column![machine, container(chats).padding([6, 2])].spacing(0).padding([0, 14])).height(Fill),
+        ];
+        container(body).width(SIDEBAR).height(Fill).style(move |_| container::Style {
+            background: Some(roles::sidebar(dark).into()), border: Border { radius: corners(true, false), ..Default::default() }, ..Default::default()
+        }).into()
+    }
+
+    /// An agent card (sidebar.css --portal-sidebar-agent-*): the selected one wears the brand ramp.
+    fn agent_card<'a>(&self, name: &str, detail: &str, selected: bool, open: Option<Message>) -> Element<'a, Message> {
+        let dark = self.dark; let accent = shell_art::accent();
+        let tile = if selected { accent.fill() } else { Color::from_rgb8(0x7c, 0x3a, 0xed) };
+        let badge = container(icon("robot", 15, Color::WHITE)).width(30).height(30).center_x(30).center_y(30).style(move |_| panel(tile, 5.0, None));
+        let ink = if selected { Color::WHITE } else { roles::ink(dark, 1.0) };
+        let sub = if selected { Color { a: 0.72, ..Color::WHITE } } else { roles::ink(dark, 0.55) };
+        let content = row![badge,
+            column![text(name.to_owned()).size(14).font(medium()).color(ink), text(ui::short(detail, 30)).size(12).color(sub)].spacing(2).width(Fill),
+            icon(if selected { "chevron-down" } else { "chevron-right" }, 12, sub)].spacing(10).align_y(Alignment::Center);
+        button(content).padding(Padding { top: 10.0, right: 14.0, bottom: 10.0, left: 8.0 }).width(Fill)
+            .on_press_maybe(open)
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                let background = if selected {
+                    iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                        .add_stop(0.0, roles::over(dark, accent.fill(), 0.62)).add_stop(1.0, roles::over(dark, accent.fill(), 0.30))))
+                } else { roles::ink(dark, if hovered { 0.07 } else { 0.04 }).into() };
+                button::Style { background: Some(background), text_color: ink, border: Border { radius: 9.0.into(), ..Default::default() }, ..Default::default() }
+            }).into()
+    }
+
+    /// The strip under the last pinned chat during a drag: dropping on it moves the chat to the end.
+    fn pin_end_slot<'a>(&self) -> Element<'a, Message> {
+        let over = matches!(&self.pin_drag, Some((_, Some(PinSlot::End))));
+        let brand = shell_art::accent().fill();
+        let line = container(Space::new().height(2)).width(Fill).style(move |_| panel(if over { brand } else { Color::TRANSPARENT }, 1.0, None));
+        mouse_area(container(line).height(12).center_y(12).width(Fill))
+            .on_enter(Message::PinDrag(PinDrag::Over(Some(PinSlot::End))))
+            .interaction(iced::mouse::Interaction::Grabbing).into()
+    }
+
+    /// A chat row: a state dot, the title in the row weight, its age in mono.
+    fn portal_chat_row<'a>(&self, summary: &'a SessionSummary, now: i64) -> Element<'a, Message> {
+        let dark = self.dark; let p = ui::palette(dark);
+        let selected = self.current.as_ref().is_some_and(|c| c.id == summary.id) && self.screen == Screen::Chat;
+        let age = (now - date_groups::millis(summary.recency())).max(0) / 1000;
+        let age = match age { s if s < 3600 => format!("{}m", (s / 60).max(1)), s if s < 86_400 => format!("{}h", s / 3600), s => format!("{}d", s / 86_400) };
+        // A pinned chat's pin is its grip (reorderable-list.tsx): press it and drag over the list.
+        let dragging = self.pin_drag.as_ref().is_some_and(|(id, _)| id == &summary.id);
+        let dot: Element<'_, Message> = if summary.pinned {
+            tooltip(mouse_area(icon("pinned", 11, if dragging { shell_art::accent().ink(dark) } else { roles::ink(dark, 0.6) }))
+                .on_press(Message::PinDrag(PinDrag::Start(summary.id.clone()))).interaction(iced::mouse::Interaction::Grab),
+                text("Drag to reorder").size(11), tooltip::Position::Bottom).into()
+        } else {
+            container(Space::new().width(5).height(5)).style(move |_| panel(if selected { shell_art::accent().ink(dark) } else { roles::ink(dark, 0.4) }, 3.0, None)).into()
+        };
+        let ink = if selected { p.foreground } else { roles::ink(dark, 0.82) };
+        let mut chat = button(row![container(dot).width(12).center_x(12), text(ui::short(&summary.title, 30)).size(14).font(medium()).color(ink).width(Fill),
+            text(age).size(12).font(mono()).color(roles::ink(dark, 0.45))].spacing(8).align_y(Alignment::Center))
+            .height(36).padding([0, 10]).width(Fill)
+            .style(move |_, status| button::Style {
+                background: (selected || matches!(status, button::Status::Hovered)).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
+                text_color: ink, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() });
+        if !self.running || selected { chat = chat.on_press(Message::SelectChat(summary.id.clone())); }
+        let mut row_area = mouse_area(chat).on_right_press(Message::SessionMenu(summary.id.clone()));
+        if summary.pinned && self.pin_drag.is_some() {
+            row_area = row_area.on_enter(Message::PinDrag(PinDrag::Over(Some(PinSlot::Before(summary.id.clone()))))).interaction(iced::mouse::Interaction::Grabbing);
+        }
+        let mut rows = column![];
+        // The drop line: where the dragged chat will land, above the row the pointer is on.
+        if summary.pinned && let Some((id, Some(PinSlot::Before(over)))) = &self.pin_drag && over == &summary.id && id != &summary.id {
+            let brand = shell_art::accent().fill();
+            rows = rows.push(container(Space::new().height(2)).width(Fill).style(move |_| panel(brand, 1.0, None)));
+        }
+        let mut rows = rows.push(row_area);
+        if self.session_menu.as_ref() == Some(&summary.id) {
+            let mut menu = column![
+                ui::menu_action("pinned", if summary.pinned { "Unpin" } else { "Pin" }, Message::TogglePin(summary.id.clone()), p),
+                ui::menu_action("edit", "Rename", Message::RenameFor(summary.id.clone()), p),
+                ui::menu_action("multiple-windows", "Open in new window", Message::OpenInWindow(summary.id.clone()), p),
+            ].spacing(1);
+            if self.connections.config.mode == connections::Mode::Local {
+                menu = menu.push(ui::menu_action("archive", if summary.archived { "Unarchive" } else { "Archive" }, Message::ArchiveSession(summary.id.clone(), !summary.archived), p));
+            }
+            rows = rows.push(container(menu).padding(5).width(Fill).style(move |_| panel(roles::composer(dark), 8.0, Some(roles::ink(dark, 0.08)))));
+        }
+        rows.into()
+    }
+
+    /// The chat bar over the stage (portal-conversation-header.tsx): session tabs as pills on the
+    /// left, the machine // agent caption and the view controls on the right.
+    pub(super) fn portal_header(&self) -> Element<'_, Message> {
+        let dark = self.dark; let p = ui::palette(dark);
+        let muted = roles::ink(dark, 0.55);
+        let mut strip = row![].spacing(6).align_y(Alignment::Center);
+        for tab in &self.tabs.entries {
+            let active = self.tabs.active.as_ref() == Some(&tab.id);
+            let label = if tab.draft { "New chat".to_owned() } else { ui::short(&tab.title, 22) };
+            let ring = container(Space::new().width(6).height(6)).style(move |_| container::Style {
+                border: Border { color: if active { p.foreground } else { muted }, width: 1.0, radius: 3.0.into() }, ..Default::default() });
+            let mut pill = row![ring, text(label).size(13).font(medium()).color(if active { p.foreground } else { muted })].spacing(6).align_y(Alignment::Center);
+            if self.tabs.entries.len() > 1 && (active || self.tabs.hover.as_ref() == Some(&tab.id)) {
+                pill = pill.push(button(icon("close", 11, muted)).padding(1).style(quiet_button).on_press(Message::Tab(tabs::Action::Close(tab.id.clone()))));
+            }
+            let pill = container(pill).padding([5, 10]).style(move |_| container::Style {
+                background: active.then(|| roles::ink(dark, 0.05).into()),
+                border: Border { color: if active { roles::ink(dark, 0.10) } else { Color::TRANSPARENT }, width: 1.0, radius: 6.0.into() }, ..Default::default() });
+            strip = strip.push(mouse_area(pill).on_press(Message::Tab(tabs::Action::Press(tab.id.clone())))
+                .on_right_press(Message::Tab(tabs::Action::Menu(tab.id.clone())))
+                .on_enter(Message::Tab(tabs::Action::Hover(Some(tab.id.clone())))).on_exit(Message::Tab(tabs::Action::Hover(None))));
+        }
+        strip = strip.push(button(icon("add", 13, muted)).padding(4).style(quiet_button).on_press(Message::NewChat));
+        let place = format!("{} // {}", if self.connections.config.mode == connections::Mode::Local { "This device" } else { "Remote" }, profiles::current_name());
+        let control = |glyph: &'static str, label: &'static str, message: Message| -> Element<'_, Message> {
+            tooltip(button(icon(glyph, 14, muted)).padding(5).style(quiet_button).on_press(message), text(label).size(11), tooltip::Position::Bottom).into()
+        };
+        let view = button(row![text("View").size(13).color(muted), icon("chevron-down", 11, muted)].spacing(5).align_y(Alignment::Center))
+            .padding([4, 8]).style(quiet_button).on_press(Message::ToggleLayout);
+        let right = row![
+            text(caption(&place)).size(11).font(mono()).color(muted),
+            control("window", "Open in new window", self.current.as_ref().map_or(Message::NewChat, |c| Message::OpenInWindow(c.id.clone()))),
+            control("settings", "Chat settings", Message::SettingsView(settings::View::Chat)),
+            view,
+        ].spacing(10).align_y(Alignment::Center);
+        let bar = row![scrollable(strip).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1).scroller_width(1))).width(Length::Fill), right]
+            .spacing(12).align_y(Alignment::Center);
+        let bar = mouse_area(container(bar).padding([0, 14]).height(44).width(Fill).center_y(44)).on_press(Message::DragWindow);
+        column![bar, container(Space::new().height(1).width(Fill)).style(move |_| panel(roles::ink(dark, 0.06), 0.0, None))].into()
+    }
+
+    /// The redesigned composer (portal-composer.css, composer/controls.tsx ComposerModelRow): the
+    /// approval mode, model and reasoning above the editor; attach, dictation and "Send ↵" under it;
+    /// the spectrum edge along its foot.
+    pub(super) fn portal_composer<'a>(&'a self, editor: Element<'a, Message>, has_payload: bool, show_stop: bool) -> Element<'a, Message> {
+        let dark = self.dark; let p = ui::palette(dark);
+        let muted = roles::ink(dark, 0.6); let quiet = roles::ink(dark, 0.4);
+        let pill = |label: String, message: Option<Message>, dot: bool| -> Element<'a, Message> {
+            let mut content = row![text(label).size(13).color(roles::ink(dark, 0.82))].spacing(5).align_y(Alignment::Center);
+            if dot { content = content.push(container(Space::new().width(4).height(4)).style(move |_| panel(shell_art::accent().ink(dark), 2.0, None))); }
+            button(content.push(icon("chevron-down", 10, quiet))).padding([2, 4]).style(quiet_button).on_press_maybe(message).into()
+        };
+        let mode = self.profile_settings.saved.approval_mode.as_str();
+        let approval = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map_or("Smart", |(_, label, _)| *label);
+        let mut top = row![
+            button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))
+                .padding([2, 4]).style(quiet_button).on_press(Message::Statusbar(statusbar::Action::Approval)),
+            Space::new().width(Fill),
+            pill(ui::short(self.models.model_label(&self.config), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
+        ].spacing(6).align_y(Alignment::Center);
+        if self.models.current_model(&self.config).is_some_and(|m| m.supports("reasoning") || m.supports("reasoning_effort")) {
+            top = top.push(pill(self.models.reasoning_label().to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false));
+        }
+        let dictating = self.voice.recording && !self.voice.wake_listening;
+        let microphone = button(icon(if dictating { "primitive-square" } else { "mic" }, 15, if dictating { shell_art::accent().ink(dark) } else { muted })).padding(4).style(quiet_button)
+            .on_press_maybe(if dictating { Some(Message::Voice(voice::Action::StopRecord)) } else { self.voice.dictation_unavailable().is_none().then_some(Message::Voice(voice::Action::Record)) });
+        let send_ink = if has_payload || show_stop { p.foreground } else { quiet };
+        let send_label = if show_stop { "Stop" } else if self.running { "Queue" } else { "Send" };
+        let send = button(row![text(send_label).size(13).color(send_ink), icon(if show_stop { "primitive-square" } else { "newline" }, 13, send_ink)].spacing(6).align_y(Alignment::Center))
+            .padding([3, 6]).style(quiet_button)
+            .on_press_maybe(if show_stop { Some(Message::Stop) } else if has_payload { Some(if self.running { Message::QueueCurrent } else { Message::Send }) } else { None });
+        let foot = row![
+            button(icon("add", 16, muted)).padding(4).style(quiet_button).on_press(Message::ToggleAttach),
+            microphone, Space::new().width(Fill), send,
+        ].spacing(8).align_y(Alignment::Center);
+        let card = container(column![top, editor, foot].spacing(8)).padding(Padding { top: 12.0, right: 14.0, bottom: 10.0, left: 14.0 }).width(Fill)
+            .style(move |_| container::Style { background: Some(roles::composer(dark).into()), border: Border { color: roles::ink(dark, 0.06), width: 1.0, radius: 4.0.into() }, ..Default::default() });
+        let edge = container(Space::new().height(2).width(Fill)).width(Fill).style(|_| container::Style {
+            background: Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                .add_stop(0.0, roles::SPECTRUM[0]).add_stop(0.6, roles::SPECTRUM[1]).add_stop(1.0, roles::SPECTRUM[2])))),
+            ..Default::default() });
+        column![card, edge].into()
+    }
+}
+
+/// The page column (--portal-column-page): a page's content centres in the stage at this width.
+pub(super) const PAGE_COLUMN: f32 = 980.0;
+
+/// The redesign's one page header (page-header.tsx): the display-face H1 with its actions at the
+/// row's end and the description under it, then the page rhythm.
+pub(super) fn page_header<'a, M: 'a>(title: &'a str, description: Option<String>, actions: Option<Element<'a, M>>, dark: bool) -> Element<'a, M> {
+    let mut titles = column![text(title).size(40).font(appearance::DISPLAY_FONT).line_height(1.1)].spacing(6).width(Fill);
+    if let Some(description) = description { titles = titles.push(text(description).size(13).color(roles::ink(dark, 0.55))); }
+    let mut head = row![titles].spacing(16).align_y(Alignment::Center);
+    if let Some(actions) = actions { head = head.push(actions); }
+    container(head).padding(Padding { top: 18.0, bottom: 32.0, ..Padding::ZERO }).width(Fill).into()
+}
+
+/// The page tab bar (PageTabs, 877:4200): equal-width tabs over a hairline rail, a 2px brand
+/// underline under the selected one, a count after the label where the tab has one.
+pub(super) fn page_tabs<'a, M: Clone + 'a>(tabs: Vec<(&'a str, Option<String>, Option<M>, bool)>, dark: bool) -> Element<'a, M> {
+    let brand = shell_art::accent().fill();
+    let mut strip = row![].spacing(0);
+    for (label, count, message, selected) in tabs {
+        let ink = roles::ink(dark, if selected { 1.0 } else { 0.55 });
+        let mut caption = row![text(label).size(14).font(medium()).color(ink)].spacing(6).align_y(Alignment::Center);
+        if let Some(count) = count { caption = caption.push(text(count).size(11).font(mono()).color(roles::ink(dark, 0.45))); }
+        let tab = column![container(caption).center_x(Fill).padding(Padding { bottom: 10.0, ..Padding::ZERO }),
+            container(Space::new().height(2)).width(Fill).style(move |_| container::Style { background: selected.then(|| brand.into()), ..Default::default() })];
+        strip = strip.push(button(tab).width(PAGE_TAB).padding(Padding { left: 12.0, right: 12.0, ..Padding::ZERO }).on_press_maybe(message).style(button::text));
+    }
+    column![strip, container(Space::new().height(1)).width(Fill).style(move |_| container::Style { background: Some(roles::ink(dark, 0.08).into()), ..Default::default() })].into()
+}
+
+/// The width every page tab takes: the redesign gives each the widest tab's width.
+const PAGE_TAB: f32 = 128.0;

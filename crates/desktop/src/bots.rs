@@ -270,7 +270,7 @@ pub(super) fn sidebar(app: &Hermes) -> Element<'_, Message> {
     let active = state.active(app).map(|b| b.name.clone());
     let tool = |glyph: &'static str, message: Message| button(ui::icon(glyph, 14, p.muted)).padding(4).style(ui::quiet_button).on_press(message);
     let header = row![
-        text("BOTS").size(11).font(ui::medium()).color(Color { a: 0.55, ..p.foreground }),
+        text("BOTS").size(11).font(ui::medium()).color(p.ink(0.55)),
         Space::new().width(Fill),
         iced::widget::tooltip(tool(if state.toasts { "bell" } else { "bell-slash" }, Message::Bot(Action::Toasts)),
             text(if state.toasts { "Bot activity notifications on" } else { "Bot activity notifications off" }).size(11), iced::widget::tooltip::Position::Bottom),
@@ -288,7 +288,7 @@ pub(super) fn sidebar(app: &Hermes) -> Element<'_, Message> {
         ].spacing(1)).padding(4).width(Fill).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));
     }
     if state.bots.is_empty() {
-        col = col.push(container(column![ui::icon("hubot", 22, Color { a: 0.4, ..p.foreground }), text("No bots yet").size(13).font(ui::medium()),
+        col = col.push(container(column![ui::icon("hubot", 22, p.ink(0.4)), text("No bots yet").size(13).font(ui::medium()),
             text("Create your first bot.").size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center_x(Fill).center_y(Fill).height(Fill));
         return col.into();
     }
@@ -307,7 +307,7 @@ pub(super) fn sidebar(app: &Hermes) -> Element<'_, Message> {
     for (section, bots) in groups {
         if !state.sections.is_empty() {
             let label = section.map_or("Unassigned".to_owned(), |s| s.name.clone());
-            let mut head = row![text(label.to_uppercase()).size(11).font(ui::medium()).color(Color { a: 0.55, ..p.foreground }), Space::new().width(Fill)].align_y(Alignment::Center);
+            let mut head = row![text(label.to_uppercase()).size(11).font(ui::medium()).color(p.ink(0.55)), Space::new().width(Fill)].align_y(Alignment::Center);
             if let Some(section) = section { head = head.push(button(ui::icon("ellipsis", 12, p.muted)).padding(2).style(ui::quiet_button).on_press(Message::Bot(Action::SectionMenu(section.id.clone())))); }
             list = list.push(container(head).padding(iced::Padding { top: 10.0, right: 4.0, bottom: 4.0, left: 8.0 }));
             if let Some(section) = section && state.section_menu.as_deref() == Some(section.id.as_str()) {
@@ -341,7 +341,7 @@ pub(super) fn sidebar(app: &Hermes) -> Element<'_, Message> {
         }
     }
     if !state.groups.is_empty() {
-        list = list.push(container(text("GROUP CHATS").size(11).font(ui::medium()).color(Color { a: 0.55, ..p.foreground })).padding(iced::Padding { top: 12.0, right: 4.0, bottom: 4.0, left: 8.0 }));
+        list = list.push(container(text("GROUP CHATS").size(11).font(ui::medium()).color(p.ink(0.55))).padding(iced::Padding { top: 12.0, right: 4.0, bottom: 4.0, left: 8.0 }));
         let open = app.current.as_ref().and_then(|c| c.bot.clone());
         for group in &state.groups {
             let selected = open.as_deref() == Some(format!("group:{}", group.id).as_str()) && app.screen == Screen::Chat;
