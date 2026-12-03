@@ -476,6 +476,25 @@ fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
     });
 }
 
+/// A delayed action from the previous chat leaves the current message menu alone.
+#[tokio::test]
+#[ignore = "needs an empty scratch profile"]
+async fn message_context_menu_toggles_and_ignores_stale_actions() {
+    let _root = test_root();
+    let mut window = Window::new();
+    window.until(|app| app.library.is_some()).await;
+    let epoch = window.app.run_id;
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, usize::MAX)));
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
+    assert_eq!(window.app.message_menu, None);
+    window.dispatch(Message::MessageMenu(epoch, 0, 0));
+    window.dispatch(Message::Resend(epoch.wrapping_sub(1), 0));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, 0)));
+    window.dispatch(Message::Resend(epoch, 0));
+    assert_eq!(window.app.message_menu, None);
+}
+
 /// The composer context menu toggles, Select all selects the buffer, and Cut
 /// removes the selection (the text side; the clipboard write is fire-and-forget).
 #[tokio::test]
