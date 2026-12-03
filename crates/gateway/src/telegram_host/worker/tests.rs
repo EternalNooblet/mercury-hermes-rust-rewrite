@@ -104,6 +104,8 @@ impl Model {
         });
         Self {
             config: Config {
+                kind: Default::default(),
+                cliproxyapi: None,
                 base_url: format!("http://{address}/v1"),
                 model: "fixture-model".into(),
                 api_key: String::new(),
@@ -142,6 +144,7 @@ fn setup(root: &Path, allowed: &[i64]) -> Store {
             bot: Some(identity()),
             enabled: true,
             agent_replies: true,
+            cpa_operators: Default::default(),
         })
         .unwrap();
     store

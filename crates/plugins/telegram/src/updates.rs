@@ -310,11 +310,9 @@ fn command(text: &str, username: &str) -> Option<InboundBody> {
         "status" => Command::Status,
         "queue" => Command::Queue,
         "history" => Command::History,
+        "cpa" => Command::Cpa { args: argument.into(), private: false },
         "new" | "reset" => Command::Reset,
-        "model" if argument.is_empty() => Command::ModelPicker,
-        "model" => Command::SelectModel {
-            model: argument.to_owned(),
-        },
+        "model" => Command::ChannelModel { args: argument.to_owned() },
         "sethome" => Command::SetHome,
         "bg" if !argument.is_empty() => Command::Background {
             text: argument.to_owned(),

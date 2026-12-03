@@ -234,7 +234,7 @@ pub(super) fn safe_query(query: &str, config: &Config) -> Result<String> {
             && query.len() <= 8192
             && crate::references::parse(query).is_empty()
             && !crate::memory_capture::contains_inline_data(query)
-            && (config.api_key.is_empty() || !query.contains(&config.api_key)),
+            && !config.contains_credential(query),
         "invalid query"
     );
     Ok(redact_text(query))
@@ -390,6 +390,8 @@ mod tests {
     #[test]
     fn query_accepts_only_bounded_text_without_references_or_provider_credentials() {
         let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             model: String::new(),
             base_url: String::new(),
             api_key: "provider-credential".into(),

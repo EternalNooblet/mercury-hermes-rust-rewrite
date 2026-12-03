@@ -254,10 +254,12 @@ fn launch_keys() -> HashSet<String> {
     [stock_home, crate::Session::default_dir().ok()]
         .into_iter()
         .flatten()
-        .map(|home| home.join(".env"))
-        .filter(|path| path.is_file())
-        .filter_map(|path| fs::read_to_string(path).ok())
-        .flat_map(|text| dotenv_keys(&text).collect::<Vec<_>>())
+        .flat_map(|home| {
+            let mut keys: Vec<_> = fs::read_to_string(home.join(".env")).ok()
+                .into_iter().flat_map(|text| dotenv_keys(&text).collect::<Vec<_>>()).collect();
+            keys.extend(crate::models::cliproxyapi_credential_variables(&home).into_iter().map(|name| name.to_ascii_uppercase()));
+            keys
+        })
         .collect()
 }
 

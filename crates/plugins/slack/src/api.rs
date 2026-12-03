@@ -31,6 +31,8 @@ pub(crate) enum Failure {
     Configuration,
     Rejected,
     RateLimited(Duration),
+    /// The response passed `MAX_JSON`; a narrower request may still fit.
+    Oversized,
     Unknown,
     Cancelled,
 }
@@ -42,7 +44,7 @@ impl Failure {
             Self::Permission | Self::Rejected | Self::Configuration => {
                 ConnectionFailure::Configuration
             }
-            Self::RateLimited(_) | Self::Unknown => ConnectionFailure::Retryable,
+            Self::RateLimited(_) | Self::Oversized | Self::Unknown => ConnectionFailure::Retryable,
             Self::Cancelled => ConnectionFailure::Stopped,
         }
     }
@@ -51,7 +53,9 @@ impl Failure {
         match self {
             Self::Credentials | Self::Permission => GatewayError::Forbidden,
             Self::Rejected | Self::Configuration => GatewayError::Invalid,
-            Self::RateLimited(_) | Self::Unknown => GatewayError::TemporarilyUnavailable,
+            Self::RateLimited(_) | Self::Oversized | Self::Unknown => {
+                GatewayError::TemporarilyUnavailable
+            }
             Self::Cancelled => GatewayError::StaleConnection,
         }
     }
@@ -408,7 +412,7 @@ async fn decode(mut response: Response) -> Result<(Value, Option<BTreeSet<String
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unknown)? {
         if bytes.len() + chunk.len() > MAX_JSON {
-            return Err(Failure::Unknown);
+            return Err(Failure::Oversized);
         }
         bytes.extend_from_slice(&chunk);
     }
