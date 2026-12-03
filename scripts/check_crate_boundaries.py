@@ -11,11 +11,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FOUNDATIONS = {"engine", "library", "support"}
-INTEGRATIONS = {"desktop", "gateway", "plugins", "python-host", "telegram"}
+INTEGRATIONS = {"desktop", "gateway", "plugins", "providers", "python-host", "telegram"}
 PYTHON_FFI = {"pyo3", "pyo3-build-config"}
-# Plugins that ship their own gateway or desktop binaries assemble the app, so they may depend on
-# it; a messaging adapter may not depend on them.
-ASSEMBLY_PLUGINS = {"cliproxyapi"}
 
 
 def read_metadata(repo: Path) -> dict:
@@ -65,10 +62,11 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
     foundation = {name for name, parts in roles.items() if len(parts) >= 2 and parts[0] == "crates" and parts[1] in FOUNDATIONS}
     integration = {name for name, parts in roles.items() if len(parts) >= 2 and parts[0] == "crates" and parts[1] in INTEGRATIONS}
     stock = {name: parts[2] for name, parts in roles.items()
-             if len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] not in {"reliquary", *ASSEMBLY_PLUGINS}}
+             if len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] != "reliquary"}
     gateway_core = {name for name, parts in roles.items() if parts[:3] == ("crates", "gateway", "core")}
     assembly = {name for name, parts in roles.items() if parts == ("crates", "gateway") or parts[:2] == ("crates", "desktop")
-                or (len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] in ASSEMBLY_PLUGINS)}
+                or parts[:3] == ("crates", "providers", "cliproxyapi-launcher")}
+    providers = {name for name, parts in roles.items() if parts[:2] == ("crates", "providers")} - assembly
     for source in sorted(foundation):
         for path in paths_from(source, edges):
             if path[-1] in integration:
@@ -79,6 +77,8 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
             other_adapter = destination in stock and stock[destination] != stock.get(source)
             if other_adapter or destination in assembly:
                 findings.add("Gateway core or adapter reaches a stock adapter or assembly: " + " -> ".join(path))
+            elif destination in providers:
+                findings.add("Gateway core or adapter reaches a concrete provider: " + " -> ".join(path))
     return len(packages), sum(map(len, edges.values())), sorted(findings)
 
 

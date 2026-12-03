@@ -24,10 +24,10 @@ use tokio::{net::TcpListener, task::JoinHandle};
 #[path = "messaging_fixtures/discord.rs"]
 mod discord;
 #[allow(dead_code)]
-#[path = "../../slack/tests/fixtures/mod.rs"]
+#[path = "../../../plugins/slack/tests/fixtures/mod.rs"]
 mod slack;
 #[allow(dead_code)]
-#[path = "../../telegram/tests/fixtures/mod.rs"]
+#[path = "../../../plugins/telegram/tests/fixtures/mod.rs"]
 mod telegram;
 #[path = "messaging_fixtures/whatsapp.rs"]
 mod whatsapp;

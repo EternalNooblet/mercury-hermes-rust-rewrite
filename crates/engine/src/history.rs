@@ -92,6 +92,22 @@ impl History {
     }
 
     /// The summary, unless the chat was rewound to before the turns it covers.
+    /// The parts of a transcript permitted as input to a restricted text turn.
+    pub fn restrict_to_text(&mut self) {
+        self.summary = None;
+        self.clear_provider_continuations();
+        for turn in &mut self.turns {
+            turn.context.clear();
+            turn.attachments.clear();
+            turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. }));
+            for entry in &mut turn.entries {
+                if let Entry::Assistant { calls, .. } = entry {
+                    calls.clear();
+                }
+            }
+        }
+    }
+
     pub fn active_summary(&self) -> Option<&Summary> {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }
