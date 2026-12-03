@@ -60,6 +60,7 @@ pub(super) enum Message {
     Allowed(usize, String),
     AddAllowed,
     RemoveAllowed(usize),
+    CpaOperators(String),
     Save,
     ClearToken,
     Loaded(u64, Result<Arc<Loaded>, String>),
@@ -84,6 +85,7 @@ impl fmt::Debug for Message {
             Self::SelectTelegram => "SelectTelegram", Self::Platform(_) => "MessagingPlatform([redacted])",
             Self::Token(_) => "TelegramToken([redacted])",
             Self::Allowed(..) | Self::AddAllowed | Self::RemoveAllowed(_) => "TelegramAllowlist",
+            Self::CpaOperators(_) => "TelegramCpaOperators",
             Self::Save => "SaveTelegram",
             Self::ClearToken => "ClearTelegramToken",
             Self::Loaded(..) => "TelegramSettingsLoaded",
@@ -136,6 +138,7 @@ pub(super) struct Messaging {
     query: String,
     token: String,
     allowed: Vec<String>,
+    cpa_operators: String,
     dirty: bool,
     saving: bool,
     status: Status,
@@ -160,6 +163,7 @@ impl Default for Messaging {
             query: String::new(),
             token: String::new(),
             allowed: vec![String::new()],
+            cpa_operators: String::new(),
             dirty: false,
             saving: false,
             status: Status::NeedsSetup,
@@ -237,6 +241,7 @@ impl Messaging {
             self.reply.clear();
         }
         self.allowed = settings.allowed.iter().map(i64::to_string).collect();
+        self.cpa_operators = settings.cpa_operators.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
         if self.allowed.is_empty() {
             self.allowed.push(String::new());
         }
@@ -341,6 +346,7 @@ impl Messaging {
                 self.reply.clear();
                 self.token.clear();
                 self.allowed = vec![String::new()];
+                self.cpa_operators.clear();
                 self.dirty = false;
                 return (self.load(library), vec![]);
             }
@@ -368,6 +374,11 @@ impl Messaging {
                     self.dirty = true;
                     self.note = None;
                 }
+            }
+            Message::CpaOperators(value) if !self.saving => {
+                self.cpa_operators = value;
+                self.dirty = true;
+                self.note = None;
             }
             Message::AddAllowed if !self.saving => self.allowed.push(String::new()),
             Message::RemoveAllowed(index) if !self.saving => {
@@ -418,6 +429,17 @@ impl Messaging {
                 let Some(store) = self.store.clone() else {
                     return (Task::none(), vec![]);
                 };
+                let cpa_operators = if self.cpa_operators.trim().is_empty() {
+                    Default::default()
+                } else {
+                    match telegram::parse_allowlist(std::slice::from_ref(&self.cpa_operators)) {
+                        Ok(ids) if ids.is_subset(&allowed) => ids,
+                        _ => {
+                            self.error = Some("Enter allowed Telegram user IDs for CLIProxyAPI operators.".into());
+                            return (Task::none(), vec![]);
+                        }
+                    }
+                };
                 let mut settings = Settings {
                     version: 1,
                     token: Some(token),
@@ -425,6 +447,7 @@ impl Messaging {
                     bot: if self.token.trim().is_empty() { self.bot.clone() } else { None },
                     enabled: false,
                     agent_replies: false,
+                    cpa_operators,
                 };
                 self.shutdown();
                 self.saving = true;
@@ -849,7 +872,12 @@ impl Messaging {
                 .on_press(Message::OpenLink("https://t.me/userinfobot".into()))
                 .style(button::text)
         ]);
-        detail = detail.push(allow);
+        detail = detail.push(allow).push(column![
+            text("CLIProxyAPI operators").size(13),
+            text("Allowed user IDs that can check account health and quota with /cpa.").size(12).color(p.muted),
+            text_input("Comma-separated Telegram user IDs", &self.cpa_operators)
+                .on_input(Message::CpaOperators).padding(9).size(13),
+        ].spacing(7));
         if let Some(inbox) = &self.inbox {
             let allowed = self.saved.as_ref().map(|settings| &settings.allowed);
             let mut users = BTreeMap::new();

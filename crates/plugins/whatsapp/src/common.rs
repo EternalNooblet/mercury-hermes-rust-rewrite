@@ -191,6 +191,7 @@ pub(crate) fn action(text: &str) -> Option<Command> {
         "status" => Command::Status,
         "queue" => Command::Queue,
         "history" => Command::History,
+        "cpa" => Command::Cpa { args: argument.into(), private: false },
         "reset" | "new" => Command::Reset,
         "model" if argument.is_empty() => Command::ModelPicker,
         "model" => Command::SelectModel {

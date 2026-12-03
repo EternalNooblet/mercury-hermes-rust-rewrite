@@ -3,6 +3,7 @@ use crate::{RunningGateway, Settings, lock};
 use hermes_engine::CancellationToken;
 use serde_json::{Value, json};
 use std::{
+    fs,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -366,6 +367,134 @@ fn prompt_id(attempt: &SendAttempt) -> &str {
 }
 
 #[tokio::test]
+async fn cpa_channel_report_is_operator_only_and_keeps_other_messages_moving() {
+    use futures_util::future::BoxFuture;
+    use hermes_engine::{Config, models::{ConfiguredEndpoint, Model as CatalogModel, ModelRoute, ProviderCatalog}};
+    use reqwest::Client;
+    use std::{path::Path, sync::atomic::{AtomicUsize, Ordering}};
+    use tokio::sync::Semaphore;
+
+    struct ReportFixture {
+        calls: AtomicUsize,
+        started: Semaphore,
+        release: Semaphore,
+    }
+
+    impl ProviderCatalog for ReportFixture {
+        fn cached(&self, _: &Config) -> Option<Vec<CatalogModel>> { None }
+        fn discover<'a>(&self, _: &'a Config, _: &'a Client, _: bool) -> BoxFuture<'a, anyhow::Result<Vec<CatalogModel>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn route<'a>(&self, _: &'a Config, _: &'a Client, _: Option<&'a str>) -> BoxFuture<'a, ModelRoute> {
+            Box::pin(async { ModelRoute::default() })
+        }
+        fn context_length(&self, _: &Config) -> Option<u64> { None }
+        fn identity(&self, _: &Config) -> Option<[u8; 32]> { None }
+        fn group_label<'a>(&self, group: &'a str) -> &'a str { group }
+        fn report<'a>(&self, _: &'a Config, _: &'a Client, _: Option<&'a str>, _: bool, _: bool)
+            -> BoxFuture<'a, anyhow::Result<String>> {
+            Box::pin(async { unreachable!("The gateway should dispatch the provider command") })
+        }
+        fn endpoints(&self, _: &Path) -> Vec<ConfiguredEndpoint> { Vec::new() }
+        fn credential_variables(&self, _: &Path) -> Vec<String> { Vec::new() }
+        fn command<'a>(&self, _: &'a Path, _: Config, args: &'a str) -> BoxFuture<'a, anyhow::Result<String>> {
+            Box::pin(async move {
+                assert_eq!(args, "quota lab devin");
+                if REPORT.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    REPORT.started.add_permits(1);
+                    REPORT.release.acquire().await.unwrap().forget();
+                }
+                Ok("Devin · day 41% used · wk 10% used".into())
+            })
+        }
+    }
+
+    static REPORT: ReportFixture = ReportFixture {
+        calls: AtomicUsize::new(0),
+        started: Semaphore::const_new(0),
+        release: Semaphore::const_new(0),
+    };
+    hermes_engine::models::register_cliproxyapi(&REPORT);
+
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "cpa-account", false);
+    let mut access = policy();
+    access.users.insert("bob".into());
+    let gateway = model.gateway(root.path(), vec![driver.config(access)]).await;
+    let ingress = driver.ready().await;
+    let report = |id, private| InboundEvent {
+        body: InboundBody::Command(Command::Cpa { args: "quota lab devin".into(), private }),
+        ..dm(id, "dm", "")
+    };
+
+    let mut denied = report("denied-cpa", false);
+    denied.sender.id = "bob".into();
+    assert_eq!(driver.push(denied).await.disposition, Disposition::Forbidden);
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 0);
+
+    let public = report("public-cpa", false);
+    assert_eq!(driver.push(public.clone()).await.disposition, Disposition::Accepted);
+    timeout(LIMIT, REPORT.started.acquire()).await.unwrap().unwrap().forget();
+    assert_eq!(driver.push(dm("independent-chat", "other-dm", "hello")).await.disposition, Disposition::Accepted);
+    assert_eq!(reply(&driver.sent().await.attempt), "answer hello");
+    assert_eq!(model.requests().len(), 1);
+
+    REPORT.release.add_permits(1);
+    let response = driver.sent().await.attempt;
+    assert_eq!(response.payload.room, public.room);
+    let quota = reply(&response);
+    assert!(quota.contains("day 41% used") && quota.contains("wk 10% used"));
+    assert!(driver.push(public).await.repeated);
+
+    let private = report("private-cpa", true);
+    assert_eq!(driver.push(private.clone()).await.disposition, Disposition::Accepted);
+    let outcome = timeout(LIMIT, async {
+        loop {
+            if let Some(outcome) = ingress.invocation_outcome(private.id.clone(), private.room.clone(), private.sender.clone()).await.unwrap() {
+                break outcome;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(matches!(outcome, InvocationOutcome::CpaReport { text } if text.contains("day 41% used")));
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(model.requests().len(), 1);
+    assert!(driver.sent.try_recv().is_err());
+
+    assert_eq!(driver.push(dm("active-turn", "dm", "steer wait")).await.disposition, Disposition::Accepted);
+    timeout(LIMIT, async {
+        while model.requests().len() < 2 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let busy = report("busy-cpa", true);
+    assert_eq!(driver.push(busy.clone()).await.disposition, Disposition::Accepted);
+    let outcome = timeout(LIMIT, async {
+        loop {
+            if let Some(outcome) = ingress.invocation_outcome(busy.id.clone(), busy.room.clone(), busy.sender.clone()).await.unwrap() {
+                break outcome;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(outcome, InvocationOutcome::CpaReport { text: crate::cpa_status::BUSY.into() });
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 2);
+
+    let mut idle = report("idle-cpa", false);
+    idle.room.chat = "other-dm".into();
+    assert_eq!(driver.push(idle).await.disposition, Disposition::Accepted);
+    let independent = driver.sent().await.attempt;
+    assert_eq!(independent.payload.room.chat, "other-dm");
+    assert!(reply(&independent).contains("day 41% used"));
+    assert_eq!(REPORT.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(model.requests().len(), 2);
+
+    model.release_waiting_turn();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn polling_checkpoint_deduplicates_and_routes_across_restart() {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
@@ -653,6 +782,85 @@ async fn push_delivery_reconciles_rate_limits_and_uncertainty_in_order() {
             .is_err()
     );
     restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn channel_room_approval_override_is_reported_while_running_then_profile_mode_at_idle() {
+    let root = TempDir::new().unwrap();
+    hermes_engine::settings::ProfileSettings::update(
+        root.path(),
+        json!({"approval_mode":"smart"}).as_object().unwrap(),
+    )
+    .unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "approval-mode", false);
+    let mut access = policy();
+    access.direct_tools = true;
+    // Account policy says off, but this room explicitly tightens it to manual.
+    access.scope.direct.turn.approval = Some(ApprovalPolicy::Off);
+    access.scope.rooms.insert(
+        "a".into(),
+        RoomRules {
+            turn: TurnPolicy {
+                approval: Some(ApprovalPolicy::Manual),
+                ..TurnPolicy::default()
+            },
+            ..RoomRules::default()
+        },
+    );
+    let gateway = model.gateway(root.path(), vec![push.config(access)]).await;
+    push.ready().await;
+
+    push.push(dm("room-override", "a", "approval")).await;
+    let ask = push.sent().await;
+    assert!(matches!(
+        ask.attempt.payload.body,
+        DeliveryBody::Prompt {
+            prompt: Prompt::Approval { .. },
+            ..
+        }
+    ));
+    let state = status(&gateway, |state| {
+        input(state, "room-override").is_some_and(|row| row["session"].is_string())
+    })
+    .await;
+    let session_id = input(&state, "room-override").unwrap()["session"]
+        .as_str()
+        .unwrap();
+    let session = gateway.shared.session(session_id).await.unwrap();
+
+    let active = gateway.shared.info(&session);
+    assert_eq!(active["approval_mode"], "manual");
+    assert_eq!(active["running"], true);
+    {
+        let view = lock(&session.view);
+        let mut updates = view.replay.iter().filter(|event| {
+            event["type"] == "session.info" && event["payload"]["running"] == true
+        });
+        let preparing = updates.next().expect("session info while preparing");
+        assert_eq!(preparing["payload"]["approval_mode"], "unknown");
+        let executing = updates.next_back().expect("session info after selecting settings");
+        assert_eq!(executing["payload"]["approval_mode"], "manual");
+    }
+
+    push.push(control(
+        "approve-room-override",
+        "a",
+        Control::Respond {
+            action_id: prompt_id(&ask.attempt).to_owned(),
+            response: Response::Approve,
+        },
+    ))
+    .await;
+    assert!(reply(&push.sent().await.attempt).starts_with("answer"));
+    status(&gateway, |state| {
+        input(state, "room-override").is_some_and(|row| row["state"] == "done")
+    })
+    .await;
+    let idle = gateway.shared.info(&session);
+    assert_eq!(idle["running"], false);
+    assert_eq!(idle["approval_mode"], "smart");
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1339,7 +1547,7 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
 
 #[tokio::test]
 async fn scheduler_recovers_a_committed_script_notification_without_rerunning_the_script() {
-    use hermes_engine::cron::{Draft, RunStatus};
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
     let push = Driver::new(Transport::Push, "script-recovery", false);
@@ -1395,9 +1603,10 @@ async fn scheduler_recovers_a_committed_script_notification_without_rerunning_th
     timeout(LIMIT, async {
         loop {
             let run = restarted.shared.scheduler.runs(&job.id).unwrap().remove(0);
-            if !run.status.live() {
+            if !run.status.live() && !run.has_pending_delivery() {
                 assert_eq!(run.status, RunStatus::Completed);
                 assert_eq!(run.output, "saved script output");
+                assert_eq!(run.delivery.unwrap().status, DeliveryStatus::Queued);
                 break;
             }
             sleep(Duration::from_millis(20)).await;
@@ -1412,6 +1621,301 @@ async fn scheduler_recovers_a_committed_script_notification_without_rerunning_th
             .is_err()
     );
     restarted.shutdown().await.unwrap();
+}
+
+fn saved_fixture_route(root: &Path, connection: &str, chat: &str) -> store::Route {
+    let route = store::Route::new(
+        connection,
+        Room {
+            kind: RoomKind::Direct,
+            chat: chat.into(),
+            thread: None,
+        },
+        None,
+    )
+    .unwrap();
+    store::Store::open(root)
+        .unwrap()
+        .write(|tx| super::routes::insert_route(tx, &route))
+        .unwrap();
+    route
+}
+
+fn set_notification_insert_failure(root: &Path, enabled: bool) {
+    let db = hermes_engine::db::open(root).unwrap();
+    if enabled {
+        db.execute_batch(
+            "CREATE TRIGGER mercury80_fail_notification_insert
+             BEFORE INSERT ON messaging_deliveries
+             WHEN NEW.id LIKE 'notification-%'
+             BEGIN SELECT RAISE(ABORT, 'fixture notification insert failure'); END;",
+        )
+        .unwrap();
+    } else {
+        db.execute_batch("DROP TRIGGER mercury80_fail_notification_insert")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn deleted_saved_routes_keep_script_and_agent_output_and_report_missing_route() {
+    use hermes_engine::cron::{Draft, RunStatus, Store};
+
+    let root = TempDir::new().unwrap();
+    fs::create_dir(root.path().join("scripts")).unwrap();
+    fs::write(
+        root.path().join("scripts/report.py"),
+        "print('saved script output')\n",
+    )
+    .unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "missing-route", false);
+    let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    let ingress = push.ready().await;
+    let view = Store::open_view(root.path()).unwrap();
+    let scheduler = gateway.shared.scheduler.clone();
+    let cases = [
+        ("script", "saved script output", Draft {
+            script: "report.py".into(),
+            no_agent: true,
+            prompt: String::new(),
+            deliver: String::new(),
+            paused: true,
+            ..Default::default()
+        }),
+        ("agent", "answer saved agent output", Draft {
+            prompt: "saved agent output".into(),
+            paused: true,
+            ..Default::default()
+        }),
+    ];
+    let mut claimed = Vec::new();
+    for (name, expected, mut draft) in cases {
+        let route = saved_fixture_route(root.path(), &ingress.connection, &format!("missing-{name}"));
+        draft.deliver = format!("channel:{}", route.id);
+        let job = scheduler.create(draft, chrono::Utc::now()).unwrap();
+        // This route has no inbound/session/outbox dependents, so the deletion is a real
+        // missing-row case rather than a blocked-route policy hold.
+        store::Store::open(root.path())
+            .unwrap()
+            .write(|tx| {
+                tx.execute("DELETE FROM messaging_routes WHERE id = ?1", [&route.id])?;
+                Ok(())
+            })
+            .unwrap();
+        let claim = scheduler
+            .claim_gateway_now(&job.id, &format!("missing-{name}"), chrono::Utc::now())
+            .unwrap();
+        claimed.push((job, claim, expected));
+    }
+    gateway.shared.scheduler_notify.notify_one();
+    timeout(LIMIT, async {
+        loop {
+            if claimed.iter().all(|(job, _, _)| {
+                view.runs(&job.id).unwrap().first().is_some_and(|run| {
+                    if run.status != RunStatus::Completed {
+                        return false;
+                    }
+                    serde_json::to_value(run)
+                        .map(|wire| wire["delivery"]["status"] != "pending")
+                        .unwrap_or(false)
+                })
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for (job, claim, expected) in &claimed {
+        let run = view.runs(&job.id).unwrap().remove(0);
+        let wire = serde_json::to_value(&run).unwrap();
+        assert_eq!(wire["output"].as_str(), Some(*expected));
+        assert_eq!(wire["delivery"]["status"], "missing_route");
+        let retry = crate::messaging::test_support::dispatch(
+            &gateway,
+            "cron.trigger",
+            &json!({"job_id":job.id,"request_id":claim.run.gateway_request_id.as_deref()}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry["run_id"], run.id);
+        assert_eq!(retry["status"], "completed");
+        assert_eq!(retry["delivery"]["status"], "missing_route");
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_notification_insert_recovers_saved_script_output_once() {
+    use hermes_engine::cron::{Draft, RunStatus, Store};
+
+    let root = TempDir::new().unwrap();
+    fs::create_dir(root.path().join("scripts")).unwrap();
+    fs::write(
+        root.path().join("scripts/append_once.py"),
+        "from pathlib import Path\np = Path(__file__).with_name('starts')\nn = int(p.read_text()) if p.exists() else 0\np.write_text(str(n + 1))\nprint('saved script output')\n",
+    )
+    .unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "script-before-outbox", false);
+    let mut gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    push.ready().await;
+    let route = push.push(dm("script-recovery-route", "script-recovery", "create route")).await.route.unwrap();
+    push.sent().await;
+    let view = Store::open_view(root.path()).unwrap();
+    let job = gateway
+        .shared
+        .scheduler
+        .create(
+            Draft {
+                script: "append_once.py".into(),
+                no_agent: true,
+                deliver: format!("channel:{route}"),
+                paused: true,
+                ..Default::default()
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    set_notification_insert_failure(root.path(), true);
+    let claim = gateway
+        .shared
+        .scheduler
+        .claim_gateway_now(&job.id, "script-before-outbox", chrono::Utc::now())
+        .unwrap();
+    gateway.shared.scheduler_notify.notify_one();
+
+    // The fixture must observe a completed execution with pending publication before the
+    // trigger is removed; the old scheduler leaves this run live and cannot recover its output.
+    let run = timeout(LIMIT, async {
+        loop {
+            let run = view.runs(&job.id).unwrap().remove(0);
+            if run.status == RunStatus::Completed {
+                break run;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let wire = serde_json::to_value(&run).unwrap();
+    assert_eq!(wire["output"].as_str(), Some("saved script output"));
+    assert_eq!(wire["delivery"]["status"], "pending");
+    let intent = store::key("notification", &("cron", &claim.run.id)).unwrap();
+    assert!(store::Store::open(root.path()).unwrap().notification_text(&route, &intent).unwrap().is_none());
+    let scheduler = gateway.scheduler_task.take().unwrap();
+    scheduler.abort();
+    let _ = scheduler.await;
+    gateway.shutdown().await.unwrap();
+    set_notification_insert_failure(root.path(), false);
+
+    let restarted = model.gateway(root.path(), vec![push.config(policy())]).await;
+    push.ready().await;
+    let sent = push.sent().await;
+    assert_eq!(reply(&sent.attempt), "saved script output");
+    timeout(LIMIT, async {
+        loop {
+            let run = view.runs(&job.id).unwrap().remove(0);
+            if !run.status.live() && !run.has_pending_delivery() {
+                assert_eq!(run.id, claim.run.id);
+                assert_eq!(run.status, RunStatus::Completed);
+                assert_eq!(run.output, "saved script output");
+                let wire = serde_json::to_value(&run).unwrap();
+                assert_eq!(wire["delivery"]["status"], "queued");
+                assert_eq!(wire["delivery"]["intent_id"], intent);
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sent.attempt.delivery_id, intent);
+    assert_eq!(fs::read_to_string(root.path().join("scripts/starts")).unwrap(), "1");
+    assert!(timeout(Duration::from_millis(300), push.sent.recv()).await.is_err());
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn blocked_saved_route_keeps_one_held_notification_intent() {
+    use hermes_engine::cron::{Draft, RunStatus, Store};
+
+    let root = TempDir::new().unwrap();
+    fs::create_dir(root.path().join("scripts")).unwrap();
+    fs::write(root.path().join("scripts/held.py"), "print('held script output')\n").unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "held-route", false);
+    let gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    push.ready().await;
+    let route = push.push(dm("held-route-seed", "held-route", "create route")).await.route.unwrap();
+    push.sent().await;
+    store::Store::open(root.path()).unwrap().block_route(&route).unwrap();
+    let view = Store::open_view(root.path()).unwrap();
+    let job = gateway
+        .shared
+        .scheduler
+        .create(
+            Draft {
+                script: "held.py".into(),
+                no_agent: true,
+                deliver: format!("channel:{route}"),
+                paused: true,
+                ..Default::default()
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let claim = gateway
+        .shared
+        .scheduler
+        .claim_gateway_now(&job.id, "held-route", chrono::Utc::now())
+        .unwrap();
+    gateway.shared.scheduler_notify.notify_one();
+    let run = timeout(LIMIT, async {
+        loop {
+            let run = view.runs(&job.id).unwrap().remove(0);
+            let delivery_settled = serde_json::to_value(&run)
+                .map(|wire| wire["delivery"]["status"] != "pending")
+                .unwrap_or(false);
+            if run.status == RunStatus::Completed && delivery_settled {
+                break run;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.id, claim.run.id);
+    assert_eq!(run.output, "held script output");
+    let wire = serde_json::to_value(&run).unwrap();
+    assert_eq!(wire["delivery"]["route"], route);
+    assert_eq!(wire["delivery"]["status"], "held");
+    let intent = store::key("notification", &("cron", &run.id)).unwrap();
+    let status = status(&gateway, |state| {
+        delivery(state, &intent, 0).is_none()
+            && state["deliveries"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| row["id"] == intent && row["state"] == "pending")
+            })
+    })
+    .await;
+    assert_eq!(
+        status["deliveries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["id"] == intent)
+            .count(),
+        1
+    );
+    assert!(gateway.shared.messaging.restore_route(route).await.unwrap());
+    let sent = push.sent().await;
+    assert_eq!(sent.attempt.delivery_id, intent);
+    assert_eq!(reply(&sent.attempt), "held script output");
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1451,7 +1955,7 @@ async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
         store.begin(&claim, now).unwrap();
         let run_session = gateway.shared.session(&run_chat.id).await.unwrap();
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(run_session.clone(), prompt.into(), submission.clone(), true)
+        gateway.shared.submit_background(run_session.clone(), prompt.into(), submission.clone(), true, false)
             .await.unwrap();
         timeout(LIMIT, async {
             loop {
@@ -1796,7 +2300,7 @@ async fn restart_publishes_a_completed_webhook_outside_the_display_log() {
     let session = gateway.shared.session(&summary.id).await.unwrap();
     library.record_delivery_checked(&hook.name,&hook.secret,Delivery {id:Some("first".into()),status:"received".into(),..Default::default()},Some(summary.id)).unwrap();
     let id = "webhook:recover:first";
-    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true).await.unwrap();
+    gateway.shared.submit_background(session.clone(), "durable reply".into(), id.into(), true, false).await.unwrap();
     timeout(LIMIT, async {
         while !gateway.shared.submission_receipt(&session,id).is_some_and(|r| r["status"]=="terminal") {
             sleep(Duration::from_millis(20)).await;

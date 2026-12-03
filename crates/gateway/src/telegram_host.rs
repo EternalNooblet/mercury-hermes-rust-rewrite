@@ -48,7 +48,7 @@ impl Host {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn with_transport(
         root: &Path,
         shutdown: CancellationToken,
@@ -424,6 +424,7 @@ mod tests {
                 bot: None,
                 enabled: false,
                 agent_replies: false,
+                cpa_operators: Default::default(),
             })
             .unwrap();
         store

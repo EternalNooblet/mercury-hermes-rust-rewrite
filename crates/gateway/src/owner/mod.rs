@@ -480,6 +480,15 @@ fn provider_identity(provider: &Config, instance: &str) -> String {
     digest.update(provider.base_url.trim().trim_end_matches('/').as_bytes());
     digest.update(&[0]);
     digest.update(provider.api_key.trim().as_bytes());
+    if !provider.kind.is_auto() {
+        digest.update(&[0]);
+        digest.update(provider.kind.as_str().as_bytes());
+    }
+    if provider.kind == hermes_engine::ProviderKind::CliProxyApi
+        && let Some(settings) = &provider.cliproxyapi {
+        digest.update(&[0]);
+        digest.update(&serde_json::to_vec(settings.as_ref()).expect("CLIProxyAPI settings are serializable"));
+    }
     digest.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<OwnerConnection> {
@@ -496,9 +505,16 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
         .env("HERMES_RUST_BASE_URL", &provider.base_url)
         .env("HERMES_RUST_MODEL", &provider.model)
         .env("HERMES_RUST_API_KEY", &provider.api_key)
+        .env("HERMES_RUST_PROVIDER_KIND", provider.kind.as_str())
+        .env_remove(hermes_engine::cliproxyapi::SETTINGS_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if provider.kind == hermes_engine::ProviderKind::CliProxyApi
+        && let Some(settings) = &provider.cliproxyapi {
+        provider.validate()?;
+        command.env(hermes_engine::cliproxyapi::SETTINGS_ENV, serde_json::to_string(settings.as_ref())?);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -778,6 +794,7 @@ mod tests {
         let root = directory.path();
         let config = || GatewayConfig::new(root, Config {
             base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+            ..Default::default()
         });
         fs::write(root.join("webhooks.json"), "{").unwrap();
         let error = timeout(Duration::from_secs(30), Gateway::start(config())).await.expect("startup did not release its workers").err().unwrap();
@@ -789,12 +806,20 @@ mod tests {
 
     #[test]
     fn provider_comparison_is_instance_scoped_and_ignores_model_selection() {
-        let mut config = Config { base_url: "https://api.openai.com/v1/".into(), model: "first".into(), api_key: "synthetic-key".into() };
+        let mut config = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://api.openai.com/v1/".into(), model: "first".into(), api_key: "synthetic-key".into() };
         let first = provider_identity(&config, "owner-a");
         config.model = "second".into();
         config.base_url.pop();
         assert_eq!(first, provider_identity(&config, "owner-a"));
         assert_ne!(first, provider_identity(&config, "owner-b"));
+        config.kind = hermes_engine::ProviderKind::CliProxyApi;
+        assert_ne!(first, provider_identity(&config, "owner-a"));
+        let prior = provider_identity(&config, "owner-a");
+        let mut settings = hermes_engine::cliproxyapi::CliproxyApiOptions::default();
+        settings.management_api_key = "management-fixture".into();
+        config.cliproxyapi = Some(Arc::new(settings));
+        assert_ne!(prior, provider_identity(&config, "owner-a"));
+        config.kind = hermes_engine::ProviderKind::Auto;
         config.api_key.push('2');
         assert_ne!(first, provider_identity(&config, "owner-a"));
         assert!(!first.contains("synthetic-key"));
@@ -804,7 +829,7 @@ mod tests {
     async fn provider_restart_refuses_work_then_fences_late_admission() {
         let directory = tempfile::tempdir().unwrap();
         let home = profile_id(directory.path()).unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "first".into(), api_key: "synthetic-key".into() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "first".into(), api_key: "synthetic-key".into() };
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), config.clone())).await.unwrap();
         let summary = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&summary.id).await.unwrap_or_else(|error| panic!("{}", error.message));
@@ -838,6 +863,7 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
             api_key: String::new(),
+            ..Default::default()
         };
         let mut gateway = Gateway::start(GatewayConfig::new(home, config)).await.unwrap();
         let closing_connection = gateway.shared.clone();

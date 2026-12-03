@@ -1,7 +1,7 @@
 //! Attach checked native memory packages to the actual provider request.
 
 use super::{MemoryQuery, MemoryTool, safe_query};
-use crate::{Config, context, memory_capture, privacy, settings::ProfileSettings};
+use crate::{Config, context, memory_capture, privacy, provider::Provider, settings::ProfileSettings};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -37,9 +37,10 @@ pub(crate) async fn attach_context(
     backend: &Arc<dyn MemoryQuery>,
     messages: &mut [Value],
     advertised: &mut Vec<Value>,
-    config: &Config,
+    provider: &Provider,
     settings: &ProfileSettings,
 ) -> Option<ContextHandoff> {
+    let config = provider.config();
     let placeholders = messages
         .iter()
         .enumerate()
@@ -72,7 +73,7 @@ pub(crate) async fn attach_context(
         };
         if projection.content.len() > settings.tool_output_bytes
             || memory_capture::contains_inline_data(&projection.content)
-            || (!config.api_key.is_empty() && projection.content.contains(&config.api_key))
+            || config.contains_credential(&projection.content)
         {
             continue;
         }
@@ -107,7 +108,7 @@ pub(crate) async fn attach_context(
         }
     }
     let size = context::estimate(messages, &projected_tools);
-    let budget = context::budget(config, size).await;
+    let budget = context::budget(provider, size).await;
     context::shorten_tool_results(messages, &projected_tools, budget);
     let mut retained = Vec::new();
     for (index, previous, projection) in &offered {

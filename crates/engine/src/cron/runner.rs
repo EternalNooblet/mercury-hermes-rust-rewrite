@@ -95,7 +95,8 @@ async fn execute_inner(
     let (send, receive) = async_channel::unbounded();
     let mut inactivity = false;
     let turn_result = {
-        let turn = session.turn(config.clone(), prompt, send, cancel.clone());
+        let controls = crate::TurnControls { model_route_pinned: claim.job.provider_pinned(), ..Default::default() };
+        let turn = session.execute(config.clone(), Default::default(), prompt, Vec::new(), send, cancel.clone(), true, controls);
         tokio::pin!(turn);
         let mut last_activity = Instant::now();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(2));

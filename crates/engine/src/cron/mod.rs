@@ -72,6 +72,11 @@ fn local() -> String {
     "local".into()
 }
 impl Job {
+    pub fn provider_pinned(&self) -> bool {
+        self.provider.as_deref().is_some_and(|provider| !provider.is_empty())
+            || self.extra.get("base_url").and_then(serde_json::Value::as_str).is_some_and(|base| !base.is_empty())
+    }
+
     /// At most 180 bytes: chat titles built from it ("Run · …") must fit their 200-character limit,
     /// or every attempt to open the run's chat fails while the run stays live.
     pub fn title(&self) -> &str {
@@ -170,6 +175,20 @@ impl RunStatus {
         matches!(self, Self::Claimed | Self::Running)
     }
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Pending,
+    Queued,
+    Held,
+    MissingRoute,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunDelivery {
+    pub route: String,
+    pub status: DeliveryStatus,
+    pub intent_id: Option<String>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
@@ -198,6 +217,16 @@ pub struct Run {
     pub gateway_routine_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_request_id: Option<String>,
+    /// The separately recoverable channel publication for a completed gateway run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<RunDelivery>,
+}
+impl Run {
+    pub fn has_pending_delivery(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.status == DeliveryStatus::Pending)
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Claim {

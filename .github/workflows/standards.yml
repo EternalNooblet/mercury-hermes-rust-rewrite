@@ -1,0 +1,110 @@
+name: Standards
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  repository:
+    name: Documentation and crate direction
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: mercury
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          path: mercury
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - name: Check docs and source links
+        run: |
+          python -B .standards/docs_policy/check.py --repo .
+          python -B scripts/check_docs.py
+      - name: Check PR documentation impact
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python -B .standards/docs_policy/check.py --repo . --changed-from "$PR_BASE"
+      - name: Check production crate boundaries
+        run: |
+          python -B scripts/check_crate_boundaries.py
+          python -B scripts/test_standards.py
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          repository: Lokee86/demon-docs
+          ref: 45318a8f2602aeebaeea4828894769256773f4f4
+          path: tool-sources/demon-docs
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - name: Build pinned Demon Docs
+        working-directory: tool-sources/demon-docs
+        run: CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -trimpath -buildvcs=false -o "$RUNNER_TEMP/ddocs" ./cmd/ddocs
+      - name: Check section links and orphan pages with Demon Docs
+        shell: bash
+        run: |
+          ddocs="$RUNNER_TEMP/ddocs"
+          "$ddocs" fix --config demon-docs.toml --root docs --links
+          changed="$(git status --porcelain --untracked-files=all -- docs)"
+          if [[ -n "$changed" ]]; then
+            printf 'Demon Docs initialization modified the following paths.\n%s\n' "$changed" >&2
+            exit 1
+          fi
+          "$ddocs" check --config demon-docs.toml --root docs --links
+
+  semantic:
+    name: Rust source boundaries
+    needs: repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          path: mercury
+          persist-credentials: false
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          repository: Lokee86/lexicon-arcana
+          ref: adb8f3bf80260273f76486f1056edb088ac456b9
+          path: tool-sources/lexicon-arcana
+          persist-credentials: false
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          repository: Lokee86/pitlord
+          ref: 9dedd4b556b9e54de514e4cafe4d94093780178f
+          path: tool-sources/pitlord
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - name: Build pinned analysis tools
+        shell: bash
+        run: |
+          bin="$RUNNER_TEMP/mercury-standards-bin"
+          mkdir -p "$bin"
+          tool_src="$GITHUB_WORKSPACE/tool-sources/lexicon-arcana"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/mercury-standards-rust"
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo +1.100.0 build --release --locked --manifest-path "$tool_src/lexicon-cli/Cargo.toml" --bin lexicon
+          cargo +1.100.0 build --release --locked --manifest-path "$tool_src/arcana/Cargo.toml" --bin arcana
+          cp "$CARGO_TARGET_DIR/release/lexicon" "$CARGO_TARGET_DIR/release/arcana" "$bin/"
+          (cd tool-sources/pitlord && GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$bin/pitlord" ./cmd/pitlord)
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Enforce the current Rust graph
+        working-directory: mercury
+        run: python -B scripts/check_semantic_architecture.py --adapters "$GITHUB_WORKSPACE/tool-sources/lexicon-arcana/lexicon/adapters"

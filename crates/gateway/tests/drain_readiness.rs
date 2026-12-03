@@ -59,7 +59,7 @@ impl Provider {
     }
 
     fn config(&self) -> Config {
-        Config { base_url: self.base_url.clone(), model: "drain-fixture".into(), api_key: String::new() }
+        Config { base_url: self.base_url.clone(), model: "drain-fixture".into(), ..Default::default() }
     }
 }
 
