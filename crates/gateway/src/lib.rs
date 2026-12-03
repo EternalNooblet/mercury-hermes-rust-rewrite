@@ -15,6 +15,7 @@ mod python_memory;
 mod slash_commands;
 mod ego_commands;
 mod methods;
+mod provider;
 
 mod auth;
 mod rest;
@@ -324,6 +325,17 @@ impl Gateway {
             ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
         }
         let library = Library::open(&config.library_root)?;
+        let saved_provider = if config.allow_remote {
+            provider::load(library.root())?
+        } else {
+            None
+        };
+        let provider_source = if saved_provider.is_some() {
+            provider::Source::Profile
+        } else {
+            provider::Source::Environment
+        };
+        let provider_config = saved_provider.unwrap_or_else(|| config.provider.clone());
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
         let listener = TcpListener::bind(config.bind)
@@ -367,16 +379,16 @@ impl Gateway {
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
             profile_id,
-            memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, config.provider.clone()),
+            memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider_config.clone()),
             plugins: hermes_engine::plugins::PluginRuntime::for_profile(
-                library.root().to_owned(), profile_name.clone(), Some(config.provider.clone()),
+                library.root().to_owned(), profile_name.clone(), Some(provider_config.clone()),
             ),
             other_plugin_profiles: Mutex::new(HashMap::new()),
             python_memory: python_memory::PythonSlot::default(),
             profile_name,
             memory_task: Mutex::new(None),
             library,
-            provider: config.provider,
+            provider: StdMutex::new(provider::ProviderState { config: provider_config, source: provider_source }),
             token: config.token,
             address,
             epoch: new_id(),
@@ -427,6 +439,7 @@ impl Gateway {
             .route("/health", get(health))
             .route("/", get(auth::landing))
             .route("/api/status", get(auth::status))
+            .route("/api/provider", axum::routing::get(provider::get).post(provider::post).layer(axum::extract::DefaultBodyLimit::max(16_384)))
             .route("/api/chat/file-upload", post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(upload::MAX_BYTES + 65536)))
             .route("/api/auth/ws-ticket", post(mint_ticket))
             .route("/api/auth/providers", get(auth::providers))
@@ -515,7 +528,7 @@ struct Shared {
     python_memory: python_memory::PythonSlot,
     memory_task: Mutex<Option<JoinHandle<()>>>,
     library: Library,
-    provider: Config,
+    provider: StdMutex<provider::ProviderState>,
     token: String,
     address: SocketAddr,
     epoch: String,
@@ -803,7 +816,7 @@ impl Shared {
             return self.plugins.clone();
         }
         self.other_plugin_profiles.lock().await.entry(profile.to_owned()).or_insert_with(|| {
-            hermes_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider.clone()))
+            hermes_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider()))
         }).clone()
     }
 
@@ -899,7 +912,7 @@ impl Shared {
         let writer = engine.writer();
         let authority = Authority::recover(&writer, &dir, &settings, history.turns.len()).map_err(RpcError::internal)?;
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
-        let mut config = self.provider.clone();
+        let mut config = self.provider();
         if let Some(model) = &settings.model {
             config.model.clone_from(model);
         }
@@ -1478,7 +1491,7 @@ impl Shared {
         }
         if let Some(provider) = optional_string(params, "provider")?
             && !provider.is_empty()
-            && provider != provider_label(&self.provider)
+            && provider != provider_label(&self.provider())
         {
             return Err(RpcError::unsupported(
                 "Only the gateway's configured provider is available; select its model instead",
@@ -1738,7 +1751,7 @@ impl Shared {
             let messages = transcript(&summary.id, &history, None);
             let model = settings
                 .model
-                .unwrap_or_else(|| self.provider.model.clone());
+                .unwrap_or_else(|| self.provider().model.clone());
             let preview = history
                 .turns
                 .first()
@@ -2069,7 +2082,7 @@ impl Shared {
                 ));
             }
             if let Some(provider) = optional_string(payload, "provider")?
-                && provider != provider_label(&self.provider)
+                && provider != provider_label(&self.provider())
             {
                 return Err(RpcError::unsupported(
                     "Only the gateway's configured provider is available",
@@ -2629,6 +2642,15 @@ async fn health(
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {
         self.tickets.issue_native()
+    }
+    fn provider(&self) -> Config {
+        lock(&self.provider).config.clone()
+    }
+    fn replace_provider(&self, config: Config) -> Config {
+        let mut state = lock(&self.provider);
+        let old = std::mem::replace(&mut state.config, config);
+        state.source = provider::Source::Profile;
+        old
     }
 }
 

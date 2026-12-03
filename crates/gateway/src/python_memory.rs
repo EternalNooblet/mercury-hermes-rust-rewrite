@@ -522,7 +522,7 @@ impl Shared {
             .get(id)
             .map(|live| lock(&live.config).clone())
             .unwrap_or_else(|| {
-                let mut route = self.provider.clone();
+                let mut route = self.provider();
                 if let Some(model) = &settings.model { route.model.clone_from(model); }
                 route
             });

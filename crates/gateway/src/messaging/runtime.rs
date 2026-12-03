@@ -272,10 +272,11 @@ impl Ingress {
 
     pub(super) fn model_provider_scope(&self) -> Result<String, GatewayError> {
         let owner = self.slot.owner.upgrade().ok_or(GatewayError::StaleConnection)?;
+        let provider = owner.provider();
         db(store::key("channel-model-provider", &(
-            owner.provider.base_url.trim().trim_end_matches('/'),
-            owner.provider.api_key.trim(),
-            owner.provider.model.as_str(),
+            provider.base_url.trim().trim_end_matches('/'),
+            provider.api_key.trim(),
+            provider.model.as_str(),
         )))
     }
 

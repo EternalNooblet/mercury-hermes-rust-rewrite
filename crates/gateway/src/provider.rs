@@ -1,0 +1,318 @@
+//! One active model provider, configurable over the authenticated gateway.
+//!
+//! Remote desktops may read the provider and, when authenticated with the
+//! deployment token (or as the local owner), replace it. The key is write-only:
+//! it is stored in the profile's credential store and never returned.
+use super::*;
+use hermes_engine::credentials::{EndpointStore, scope};
+
+const ACTIVE: &str = "active";
+const ACTIVE_NAME: &str = "Remote provider";
+const MAX_URL: usize = 2048;
+const MAX_MODEL: usize = 512;
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Source {
+    Profile,
+    Environment,
+}
+
+#[derive(Clone)]
+pub(super) struct ProviderState {
+    pub config: Config,
+    pub source: Source,
+}
+
+fn store(root: &Path) -> Result<EndpointStore> {
+    EndpointStore::open(&root.join("providers"))
+}
+
+/// The saved provider for this profile, if one was configured.
+pub(super) fn load(root: &Path) -> Result<Option<Config>> {
+    let store = store(root)?;
+    if store.list()?.iter().any(|endpoint| endpoint.id == ACTIVE) {
+        store.config(ACTIVE).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn value(shared: &Shared) -> Value {
+    let state = lock(&shared.provider);
+    json!({
+        "base_url": state.config.base_url,
+        "model": state.config.model,
+        "has_key": !state.config.api_key.is_empty(),
+        "source": state.source,
+    })
+}
+
+fn invalid(error: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, error.to_string())
+}
+
+fn internal(error: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
+pub(super) async fn get(_access: auth::Access, State(shared): State<Arc<Shared>>) -> Response {
+    auth::protected(value(&shared))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Configure {
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+pub(super) async fn post(
+    access: auth::Access,
+    State(shared): State<Arc<Shared>>,
+    Json(body): Json<Configure>,
+) -> Response {
+    if !access.provider_admin() {
+        return auth::error(
+            StatusCode::FORBIDDEN,
+            "Provider changes require the deployment token",
+        );
+    }
+    match apply(&shared, body).await {
+        Ok(()) => auth::protected(value(&shared)),
+        Err((status, detail)) => auth::error(status, &detail),
+    }
+}
+
+async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), (StatusCode, String)> {
+    if body.base_url.trim().len() > MAX_URL {
+        return Err(invalid("Enter a provider base URL up to 2048 characters"));
+    }
+    let base_url = scope(body.base_url.trim()).map_err(invalid)?;
+    let model = body.model.trim().to_owned();
+    if model.is_empty() || model.len() > MAX_MODEL {
+        return Err(invalid("Enter a model ID up to 512 characters"));
+    }
+    let current = shared.provider();
+    let supplied = body.api_key.unwrap_or_default().trim().to_owned();
+    if supplied.len() > 4096 {
+        return Err(invalid("Enter an API key up to 4096 characters"));
+    }
+    let same_endpoint = Some(base_url.clone()) == scope(&current.base_url).ok();
+    let api_key = if supplied.is_empty() {
+        if same_endpoint {
+            current.api_key.clone()
+        } else if current.api_key.is_empty() {
+            String::new()
+        } else {
+            return Err(invalid("Enter the API key for the new endpoint"));
+        }
+    } else {
+        supplied
+    };
+    let config = Config {
+        base_url,
+        model,
+        api_key,
+    };
+    config.validate().map_err(invalid)?;
+
+    let sessions = shared.sessions.lock().await;
+    let _admissions = lock(&shared.admissions);
+    let busy = sessions.values().any(|session| {
+        let view = lock(&session.view);
+        view.running
+            || view
+                .authority
+                .receipts
+                .iter()
+                .any(|receipt| receipt.status != "terminal")
+    });
+    if busy
+        || !shared
+            .scheduler
+            .gateway_claims()
+            .map_err(internal)?
+            .is_empty()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "provider_busy: wait for active turns or scheduled work to finish".into(),
+        ));
+    }
+
+    store(shared.library.root())
+        .and_then(|store| store.save(Some(ACTIVE), ACTIVE_NAME, &config))
+        .map_err(invalid)?;
+    let old = shared.replace_provider(config.clone());
+    for session in sessions.values() {
+        // Match the lock order used by info(): settings, config, view.
+        let mut settings = lock(&session.settings);
+        let mut session_config = lock(&session.config);
+        let view = lock(&session.view);
+        if view.running {
+            continue;
+        }
+        if settings
+            .model
+            .as_deref()
+            .is_none_or(|model| model == old.model)
+        {
+            settings.model = Some(config.model.clone());
+        }
+        *session_config = Config {
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            model: settings
+                .model
+                .clone()
+                .unwrap_or_else(|| config.model.clone()),
+        };
+        if let Err(error) = settings.save(&session.dir) {
+            eprintln!("Could not save the updated session provider: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(base_url: &str, model: &str, api_key: &str) -> Config {
+        Config {
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: api_key.into(),
+        }
+    }
+
+    fn gateway_config(root: &Path) -> GatewayConfig {
+        fs::write(
+            root.join("config.yaml"),
+            "dashboard:\n  session_token_auth:\n    enabled: false\n",
+        )
+        .unwrap();
+        let mut config = GatewayConfig::new(
+            root,
+            config("http://127.0.0.1:1/v1", "first-model", "first-key"),
+        );
+        config.allow_remote = true;
+        config
+    }
+
+    fn body(base_url: &str, model: &str, api_key: Option<&str>) -> Configure {
+        Configure {
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: api_key.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_selection_persists_across_a_remote_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        assert_eq!(gateway.shared.provider().model, "first-model");
+
+        apply(
+            &gateway.shared,
+            body(
+                "https://api.openai.com/v1",
+                "second-model",
+                Some("second-key"),
+            ),
+        )
+        .await
+        .unwrap();
+        let shown = value(&gateway.shared);
+        assert_eq!(shown["base_url"], "https://api.openai.com/v1");
+        assert_eq!(shown["model"], "second-model");
+        assert_eq!(shown["has_key"], true);
+        assert_eq!(shown["source"], "profile");
+        assert!(!shown.to_string().contains("second-key"));
+
+        gateway.shutdown().await.unwrap();
+
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let provider = gateway.shared.provider();
+        assert_eq!(provider.base_url, "https://api.openai.com/v1");
+        assert_eq!(provider.model, "second-model");
+        assert_eq!(provider.api_key, "second-key");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_edit_keeps_the_saved_key_but_a_new_endpoint_requires_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+
+        let new_endpoint = apply(
+            &gateway.shared,
+            body("https://openrouter.ai/api/v1", "new-model", None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(new_endpoint.0, StatusCode::BAD_REQUEST);
+
+        apply(
+            &gateway.shared,
+            body("http://127.0.0.1:1/v1", "next-model", None),
+        )
+        .await
+        .unwrap();
+        let provider = gateway.shared.provider();
+        assert_eq!(provider.model, "next-model");
+        assert_eq!(provider.api_key, "first-key");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_refuses_the_change_and_idle_sessions_take_the_new_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let summary = gateway.shared.library.create_session(None, None).unwrap();
+        let session = gateway.shared.session(&summary.id).await.unwrap();
+
+        lock(&session.view).running = true;
+        let busy = apply(
+            &gateway.shared,
+            body(
+                "https://api.openai.com/v1",
+                "second-model",
+                Some("second-key"),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(busy.0, StatusCode::CONFLICT);
+        assert!(busy.1.contains("provider_busy"));
+        assert_eq!(gateway.shared.provider().model, "first-model");
+
+        lock(&session.view).running = false;
+        apply(
+            &gateway.shared,
+            body(
+                "https://api.openai.com/v1",
+                "second-model",
+                Some("second-key"),
+            ),
+        )
+        .await
+        .unwrap();
+        let config = lock(&session.config).clone();
+        assert_eq!(config.base_url, "https://api.openai.com/v1");
+        assert_eq!(config.model, "second-model");
+        assert_eq!(config.api_key, "second-key");
+        assert_eq!(
+            lock(&session.settings).model.as_deref(),
+            Some("second-model")
+        );
+
+        drop(session);
+        gateway.shutdown().await.unwrap();
+    }
+}

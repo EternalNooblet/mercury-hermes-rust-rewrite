@@ -344,7 +344,7 @@ impl Shared {
                     if matches!(
                         owner
                             .memory
-                            .with_selected(|memory| memory.terminal_source(id, &owner.provider)),
+                            .with_selected(|memory| memory.terminal_source(id, &owner.provider())),
                         Some(Ok(true))
                     ) {
                         owner.library.acknowledge_memory_deletion(id)?;
@@ -363,7 +363,7 @@ impl Shared {
                     {
                         let _ = owner
                             .memory
-                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider));
+                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider()));
                     }
                 }
                 Ok(summaries)
@@ -383,7 +383,7 @@ impl Shared {
                     .await
                     .get(&summary.id)
                     .map(|session| lock(&session.config).clone())
-                    .unwrap_or_else(|| self.provider.clone());
+                    .unwrap_or_else(|| self.provider());
                 let owner = self.clone();
                 let library = self.library.clone();
                 let id = summary.id.clone();
@@ -699,7 +699,7 @@ impl Shared {
             }
             let synced = shared
                 .memory
-                .with_selected(|memory| memory.terminal_source(&session_id, &shared.provider))
+                .with_selected(|memory| memory.terminal_source(&session_id, &shared.provider()))
                 .transpose()?
                 .unwrap_or(false);
             if synced {

@@ -42,6 +42,14 @@ impl Identity {
     }
 }
 
+impl Access {
+    /// The local owner and the deployment token may change gateway settings.
+    /// Password- or OAuth-derived sessions stay read-only.
+    pub(super) fn provider_admin(&self) -> bool {
+        matches!(self.identity.provider, "loopback" | "session-token")
+    }
+}
+
 impl FromRequestParts<Arc<Shared>> for Access {
     type Rejection = Response;
 
@@ -1426,6 +1434,23 @@ mod remote_tests {
                 StatusCode::UNAUTHORIZED
             );
         }
+    }
+
+    #[test]
+    fn only_the_local_owner_and_deployment_token_can_change_providers() {
+        let access = |provider: &'static str| Access {
+            audience: Audience::Remote,
+            identity: Identity {
+                provider,
+                user: "fixture".into(),
+                label: "Fixture".into(),
+                expires_at: 0,
+            },
+            revoked: None,
+        };
+        assert!(access("loopback").provider_admin());
+        assert!(access("session-token").provider_admin());
+        assert!(!access("basic").provider_admin());
     }
 
     #[test]

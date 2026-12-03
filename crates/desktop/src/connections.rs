@@ -32,6 +32,21 @@ pub(super) enum Action {
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(u64, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), RemoveSaved(usize), OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(String, Result<(), String>), GatewaySignOut, AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String),
+    ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
+    ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
+    ProviderSave, ProviderSaved(u64, Result<serde_json::Value, String>),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProviderForm {
+    base_url: String,
+    model: String,
+    api_key: String,
+    has_key: bool,
+    source: String,
+    loading: bool,
+    saving: bool,
+    result: Option<Result<String, String>>,
 }
 
 #[derive(Default)]
@@ -42,6 +57,7 @@ pub(super) struct State {
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
     signing_in: bool, confirm_reset: bool,
     cloud: Option<Result<hermes_engine::portal::CloudDiscovery, String>>, cloud_loading: bool, cloud_org: Option<String>,
+    provider: ProviderForm, provider_revision: u64,
 }
 
 fn path(root: &Path) -> PathBuf { root.join("connection.json") }
@@ -145,6 +161,66 @@ async fn test_remote(url: String, token: String, allow_insecure_http: bool) -> R
     Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · Hermes {version}") }))
 }
 
+/// The gateway the provider card talks to, and the bearer it uses. An empty
+/// token means a browser sign-in; the request helper resolves it.
+fn provider_target(state: &State, root: &Path) -> Result<(String, String), String> {
+    match state.config.mode {
+        Mode::Remote => {
+            let url = state.config.url.trim().trim_end_matches('/').to_owned();
+            if url.is_empty() { return Err("Enter the remote URL first.".into()); }
+            let token = if state.token.trim().is_empty() { saved_token(root)? } else { state.token.trim().to_owned() };
+            Ok((url, token))
+        }
+        Mode::Ssh => state.tunnel.as_ref().map(|tunnel| (tunnel.url.clone(), tunnel.token.clone()))
+            .ok_or_else(|| "Connect the SSH tunnel before loading or saving a provider.".to_owned()),
+        _ => Err("Provider settings are available for Remote and SSH gateways.".into()),
+    }
+}
+
+fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &str) {
+    form.base_url = value["base_url"].as_str().unwrap_or_default().to_owned();
+    form.model = value["model"].as_str().unwrap_or_default().to_owned();
+    form.has_key = value["has_key"].as_bool().unwrap_or(false);
+    form.source = value["source"].as_str().unwrap_or_default().to_owned();
+    form.api_key.clear();
+    form.result = Some(Ok(note.to_owned()));
+}
+
+async fn provider_http(root: &Path, url: &str, token: &str, allow_insecure_http: bool, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let base = url.trim().trim_end_matches('/');
+    if base.is_empty() { return Err("Enter the remote URL first.".into()); }
+    let parsed = reqwest::Url::parse(base).map_err(|_| "That URL is not valid.".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") { return Err("Use an http:// or https:// URL.".into()); }
+    let loopback = parsed.host_str().is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
+    if parsed.scheme() == "http" && !loopback && !allow_insecure_http {
+        return Err("Enable “Allow plain HTTP” before sending the token to a non-loopback gateway.".into());
+    }
+    let bearer = if token.trim().is_empty() { gateway_oauth::access_token(root, base).await? } else { token.trim().to_owned() };
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+    let request = match body {
+        Some(body) => client.post(format!("{base}/api/provider")).json(&body),
+        None => client.get(format!("{base}/api/provider")),
+    };
+    let response = request.bearer_auth(bearer).send().await.map_err(|e| if e.is_timeout() { "The gateway did not answer within 8 seconds.".to_owned() } else { "Could not reach that gateway.".to_owned() })?;
+    let status = response.status();
+    let value: serde_json::Value = response.json().await.unwrap_or_default();
+    if status.is_success() { return Ok(value); }
+    Err(match status.as_u16() {
+        401 => "The gateway refused this token. Sign in again or paste the session token.".into(),
+        403 => "This sign-in cannot change the remote provider; use the deployment token.".into(),
+        409 => value["detail"].as_str().unwrap_or("A turn is running; wait for it to finish before changing providers.").to_owned(),
+        _ => value["detail"].as_str().or_else(|| value["error"].as_str()).map(str::to_owned).unwrap_or_else(|| format!("The gateway answered HTTP {status}.")),
+    })
+}
+
+async fn provider_get(root: std::path::PathBuf, url: String, token: String, allow_insecure_http: bool) -> Result<serde_json::Value, String> {
+    provider_http(&root, &url, &token, allow_insecure_http, None).await
+}
+
+async fn provider_save(root: std::path::PathBuf, url: String, token: String, allow_insecure_http: bool, body: serde_json::Value) -> Result<serde_json::Value, String> {
+    provider_http(&root, &url, &token, allow_insecure_http, Some(body)).await
+}
+
 /// The remote probe. The Hermes path is quoted as the tunnel launch quotes it, so the probe tests
 /// the same command: a path with spaces works, and nothing in it runs as another command.
 fn probe_script(hermes_path: &str) -> String {
@@ -185,9 +261,10 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|l| l.root().to_owned()) else { return Task::none() };
     let state = &mut app.connections;
     let mut changed = true;
+    let mut refresh_chat = false;
     match action {
         Action::Mode(mode) => {
-            state.config.mode = mode; state.result = None;
+            state.config.mode = mode; state.result = None; state.provider = ProviderForm::default();
             if mode == Mode::Cloud && app.portal_connected && state.cloud.is_none() && !state.cloud_loading { let org = state.cloud_org.clone(); return update(app, Action::CloudDiscover(org)); }
         }
         Action::CloudDiscover(org) => {
@@ -257,6 +334,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::UseSaved(i) => if let Some(saved) = state.config.saved.get(i).cloned() {
             state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh; state.config.allow_insecure_http = saved.allow_insecure_http;
+            state.provider = ProviderForm::default();
             state.result = Some(state.save(&root).map(|_| format!("Using “{}”.", saved.name)));
             changed = false;
         },
@@ -303,6 +381,66 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.result = Some(Ok("Disconnected. Chats run on this computer again.".into()));
         }
         Action::Tested(rev, result) => { changed = false; if rev == state.revision { state.testing = false; state.result = Some(result); } }
+        Action::ProviderLoad => {
+            let (url, token) = match provider_target(state, &root) {
+                Ok(target) => target,
+                Err(error) => { state.provider.result = Some(Err(error)); return Task::none(); }
+            };
+            state.provider_revision = state.provider_revision.wrapping_add(1);
+            let revision = state.provider_revision;
+            state.provider.loading = true;
+            state.provider.result = None;
+            let (root, allow) = (root.clone(), state.config.allow_insecure_http);
+            return Task::perform(provider_get(root, url, token, allow),
+                move |result| Message::Connection(Action::ProviderLoaded(revision, result)));
+        }
+        Action::ProviderLoaded(revision, result) if revision == state.provider_revision => {
+            changed = false;
+            state.provider.loading = false;
+            match result {
+                Ok(value) => provider_status(&mut state.provider, &value, "Loaded the gateway provider."),
+                Err(error) => state.provider.result = Some(Err(error)),
+            }
+        }
+        Action::ProviderLoaded(..) => {}
+        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.result = None; }
+        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.result = None; }
+        Action::ProviderApiKey(value) => { changed = false; state.provider.api_key = value; }
+        Action::ProviderSave => {
+            let (url, token) = match provider_target(state, &root) {
+                Ok(target) => target,
+                Err(error) => { state.provider.result = Some(Err(error)); return Task::none(); }
+            };
+            let base_url = state.provider.base_url.trim().to_owned();
+            let model = state.provider.model.trim().to_owned();
+            if base_url.is_empty() || model.is_empty() {
+                state.provider.result = Some(Err("Enter a provider URL and model first.".into()));
+                return Task::none();
+            }
+            let mut body = serde_json::json!({"base_url": base_url, "model": model});
+            if !state.provider.api_key.trim().is_empty() {
+                body["api_key"] = serde_json::json!(state.provider.api_key.trim());
+            }
+            state.provider_revision = state.provider_revision.wrapping_add(1);
+            let revision = state.provider_revision;
+            state.provider.saving = true;
+            state.provider.result = None;
+            let (root, allow) = (root.clone(), state.config.allow_insecure_http);
+            return Task::perform(provider_save(root, url, token, allow, body),
+                move |result| Message::Connection(Action::ProviderSaved(revision, result)));
+        }
+        Action::ProviderSaved(revision, result) if revision == state.provider_revision => {
+            changed = false;
+            state.provider.saving = false;
+            match result {
+                Ok(value) => {
+                    provider_status(&mut state.provider, &value, "Provider saved. The next turn uses it.");
+                    refresh_chat = true;
+                }
+                Err(error) => state.provider.result = Some(Err(error)),
+            }
+        }
+        Action::ProviderSaved(..) => {}
         Action::OpenLogs => {
             changed = false;
             let opener = if cfg!(target_os = "macos") { "open" } else if cfg!(windows) { "explorer" } else { "xdg-open" };
@@ -310,6 +448,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
     }
     if changed { state.dirty = true; }
+    if refresh_chat { return app.refresh_gateway_chat(); }
     Task::none()
 }
 
@@ -318,6 +457,57 @@ fn segment<'a>(label: &'static str, active: bool, message: Message, p: ui::Palet
         .style(move |_, status| button::Style {
             background: Some(if active { Color { a: 0.10, ..p.foreground } } else if status == button::Status::Hovered { Color { a: 0.04, ..p.foreground } } else { Color::TRANSPARENT }.into()),
             text_color: if active { p.foreground } else { p.muted }, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }).into()
+}
+
+fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
+    let p = ui::palette(dark);
+    let form = &state.provider;
+    let key_hint = if form.has_key { "saved · paste to replace" } else { "Paste API key" };
+    let field = |placeholder: &'static str, value: &str, action: fn(String) -> Action| -> Element<'_, Message> {
+        text_input(placeholder, value).size(13).padding([7, 10]).width(280)
+            .style(settings::field_style(dark)).on_input(move |v| Message::Connection(action(v))).into()
+    };
+    let rows = vec![
+        settings::card_row("Provider base URL", "The endpoint the remote gateway uses for model calls. HTTPS, or HTTP on loopback.",
+            field("https://api.example.com/v1", &form.base_url, Action::ProviderBaseUrl), dark),
+        settings::card_row("Model", "The default model for new and idle remote sessions.",
+            field("model-id", &form.model, Action::ProviderModel), dark),
+        settings::card_row("API key", "Stored on the remote gateway and never returned. Leave blank to keep the saved key.",
+            text_input(key_hint, &form.api_key).secure(true).size(13).padding([7, 10]).width(280)
+                .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::ProviderApiKey(v))).into(), dark),
+    ];
+    let insecure = state.config.mode == Mode::Remote && {
+        let url = state.config.url.trim();
+        url.starts_with("http://")
+            && !url.starts_with("http://127.0.0.1")
+            && !url.starts_with("http://localhost")
+            && !url.starts_with("http://[::1]")
+    };
+    let busy = form.loading || form.saving;
+    let controls = row![
+        button(text(if form.loading { "Loading…" } else { "Load" }).size(12)).padding([5, 10]).style(ui::quiet_button)
+            .on_press_maybe((!busy).then_some(Message::Connection(Action::ProviderLoad))),
+        button(text(if form.saving { "Saving…" } else { "Save provider" }).size(12)).padding([5, 12])
+            .on_press_maybe((!busy).then_some(Message::Connection(Action::ProviderSave))),
+    ].spacing(8).align_y(Alignment::Center);
+    let mut card = column![
+        settings::section_title("Remote provider", dark),
+        settings::card(rows, dark),
+        controls,
+    ].spacing(8);
+    if let Some(result) = &form.result {
+        card = card.push(text(match result { Ok(message) | Err(message) => message.as_str() }).size(12)
+            .color(if result.is_ok() { p.accent } else { Color::from_rgb8(232, 98, 98) }));
+    } else if !form.source.is_empty() {
+        let source = if form.source == "profile" { "saved profile" } else { &form.source };
+        card = card.push(text(format!("Loaded from {source}. The key is not shown.")).size(12).color(p.muted));
+    } else {
+        card = card.push(text("Load the current provider or enter one and save it.").size(12).color(p.muted));
+    }
+    if insecure {
+        card = card.push(text("This is a plain-HTTP connection: the API key crosses the network unencrypted.").size(12).color(Color::from_rgb8(214, 148, 60)));
+    }
+    card.into()
 }
 
 pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
@@ -371,6 +561,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 };
                 body = body.push(settings::card(vec![settings::card_row("Saved browser sign-ins are unreadable", about, controls.into(), dark)], dark));
             }
+            body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
         Mode::Cloud => {
             let signed_in = app.portal_connected;
@@ -381,6 +572,9 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 button(text(if signed_in { "Account" } else { "Sign in to Hermes Cloud" }).size(13)).padding([7, 12])
                     .on_press(Message::SettingsView(settings::View::Accounts)).into(), dark)], dark));
             if signed_in { body = body.push(Space::new().height(12)).push(cloud_agents(state, dark)); }
+            body = body.push(Space::new().height(12)).push(settings::card(vec![settings::card_row(
+                "Remote provider", "Provider changes require the deployment token. Browser sign-ins are read-only.",
+                text("Read-only").size(12).color(p.muted).into(), dark)], dark));
         }
         Mode::Ssh => {
             let mut hosts: Vec<String> = state.aliases.clone(); hosts.push("Custom (enter manually)…".into());
@@ -397,6 +591,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.config.ssh.key, Action::Key).into(), dark),
                 settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.config.ssh.hermes_path, Action::HermesPath).into(), dark),
             ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
+            body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
     }
     if let Some(result) = &state.result {

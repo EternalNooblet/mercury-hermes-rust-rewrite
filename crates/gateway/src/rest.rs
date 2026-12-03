@@ -17,10 +17,11 @@ pub(super) async fn profiles(_: Access, State(shared): State<Arc<Shared>>) -> Re
     // Counted as the profile list counts it: installed skills that are not turned off.
     let skill_count = hermes_engine::skill_catalog::status(shared.library.root())
         .map_or(0, |skills| skills.installed.difference(&skills.disabled).count());
+    let provider = shared.provider();
     protected(json!({"profiles":[{
         "name":shared.profile_name,"path":shared.library.root(),"is_default":shared.profile_name=="default",
-        "model":shared.provider.model,"provider":provider_label(&shared.provider),
-        "has_env":!shared.provider.api_key.is_empty(),"skill_count":skill_count,"gateway_running":true,
+        "model":provider.model,"provider":provider_label(&provider),
+        "has_env":!provider.api_key.is_empty(),"skill_count":skill_count,"gateway_running":true,
         "description":"","description_auto":false,"display_name":"","bot_title":"","ui_meta":{},
         "distribution_name":null,"distribution_version":null,"distribution_source":null,"has_alias":false
     }]}))
@@ -219,7 +220,7 @@ fn row(shared: &Shared, candidate: &Candidate) -> Value {
         "project_id":summary.project_id,"is_default_profile":shared.profile_name=="default",
         "started_at":epoch_time(&summary.created_at),"last_active":epoch_time(summary.recency()),
         "ended_at":null,"message_count":message_count(&history),"tool_call_count":tool_call_count,
-        "preview":preview,"last_reply_preview":last_reply,"model":settings.model.as_ref().unwrap_or(&shared.provider.model),
+        "preview":preview,"last_reply_preview":last_reply,"model":settings.model.clone().unwrap_or_else(|| shared.provider().model),
         "cwd":cwd,"is_active":running,"archived":summary.archived,"pinned":summary.pinned
     })
 }

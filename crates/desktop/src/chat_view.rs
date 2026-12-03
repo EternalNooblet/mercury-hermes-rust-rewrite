@@ -116,8 +116,26 @@ impl Hermes {
             self.create_chat();
         }
     }
-    pub fn refresh_gateway_route(&mut self) {
-        let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {
+    /// Re-open the current remote session so its model label reflects a
+    /// provider change saved from Settings. The route itself is unchanged.
+    pub fn refresh_gateway_chat(&mut self) -> Task<Message> {
+        let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.clone()) else {
+            return Task::none();
+        };
+        if !matches!(conn.route, remote::Route::Remote { .. }) {
+            return Task::none();
+        }
+        if let Some(detach) = self.chat.detach.take() {
+            detach.cancel();
+        }
+        self.run_id = self.run_id.wrapping_add(1);
+        self.chat.ready = false;
+        let detach = CancellationToken::new();
+        self.chat.detach = Some(detach.clone());
+        self.chat.tasks.push(conn.watch(sid, self.run_id, detach));
+        Task::none()
+    }
+    pub fn refresh_gateway_route(&mut self) {        let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {
             return;
         };
         let route = remote::Route::selected(&root, &self.connections);

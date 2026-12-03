@@ -170,14 +170,14 @@ impl Shared {
             let config = lock(&session.config).clone();
             (project_id, config)
         } else if params.get("project_id").is_some() {
-            (requested_project.map(str::to_owned), self.provider.clone())
+            (requested_project.map(str::to_owned), self.provider())
         } else {
             (
                 self.library
                     .selected_project()
                     .map_err(RpcError::internal)?
                     .map(|project| project.id),
-                self.provider.clone(),
+                self.provider(),
             )
         };
         let include_related = params["include_related"].as_bool().unwrap_or(false);

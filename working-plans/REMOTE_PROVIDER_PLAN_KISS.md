@@ -1,7 +1,8 @@
 # Remote provider plan - KISS v1
 
-Status: proposed. Supersedes the scope of `REMOTE_PROVIDER_PLAN.md` for the first
-remote-provider release.
+Status: implemented 2026-12-02. Gateway side is deployed and tested; the desktop
+card type-checks but cannot be linked on this host until `webkit2gtk-4.1` is
+installed (see the rollout note).
 
 ## Goal
 
@@ -159,3 +160,21 @@ Plain HTTP already works in the current client build with its existing warning.
 - A password/OAuth session cannot change the provider.
 - An active turn blocks the change with a clear `provider_busy` error and loses
   no work.
+
+## Implementation record
+
+- Gateway: `crates/gateway/src/provider.rs` (slot, `EndpointStore` persistence,
+  `GET/POST /api/provider`, `provider_busy`, live session update),
+  `crates/gateway/src/lib.rs` (startup precedence, route, accessor),
+  `crates/gateway/src/auth.rs` (`provider_admin`).
+- Desktop: `crates/desktop/src/connections.rs` (Remote provider card),
+  `crates/desktop/src/chat_view.rs` (refresh the open session after save).
+- Tests: `crates/gateway/tests/provider.rs` (HTTP auth, persistence across
+  restart, key redaction, real next turn against a fake provider), unit tests in
+  `provider.rs` and `auth.rs`.
+- `cargo test -p hermes-gateway`: all suites pass.
+- Desktop type-check: `cargo check -p hermes-desktop` passes using a local
+  pkg-config stub. A real link on this host is blocked by the missing Arch
+  package `webkit2gtk-4.1` (which provides `javascriptcoregtk-4.1`);
+  `sudo pacman -S --needed webkit2gtk-4.1` is required here. The client machine
+  that already runs Mercury Desktop has this dependency.

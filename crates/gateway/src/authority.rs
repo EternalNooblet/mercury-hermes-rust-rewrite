@@ -836,7 +836,7 @@ impl Shared {
             }
             let mut root = next.receipts[index].clone();
             root.status = "queued".into();
-            if root.model.is_empty() { root.model = self.provider.model.clone(); }
+            if root.model.is_empty() { root.model = self.provider().model.clone(); }
             let mut children = Vec::new();
             if let Some(group_id) = summary.bot.as_deref().and_then(|bot| bot.strip_prefix("group:"))
                 && root.group.is_none() {

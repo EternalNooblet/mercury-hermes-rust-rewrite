@@ -519,7 +519,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                 let configuration = params["configuration"].as_str().context("Missing provider configuration")?;
                 ensure!(configuration.len() == 64 && configuration.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid provider configuration");
                 ensure!(!shared.shutdown.is_cancelled(), "owner_draining");
-                if configuration == provider_identity(&shared.provider, instance) {
+                if configuration == provider_identity(&shared.provider(), instance) {
                     return Ok(json!({"configured":true}));
                 }
                 let sessions = shared.sessions.lock().await;

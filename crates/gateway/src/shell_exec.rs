@@ -114,7 +114,7 @@ pub(super) async fn exec(shared: &Shared, params: &Value, peer: &Peer) -> RpcRes
         .await
         .get(sid)
         .map(|session| lock(&session.config).api_key.clone())
-        .unwrap_or_else(|| shared.provider.api_key.clone());
+        .unwrap_or_else(|| shared.provider().api_key.clone());
     let core = Command::parse(command).map_err(map_error)?;
     let protected = [
         provider_key.as_str(),
