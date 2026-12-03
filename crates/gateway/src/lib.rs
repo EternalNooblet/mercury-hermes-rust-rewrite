@@ -17,7 +17,11 @@ mod slash_commands;
 mod cpa_status;
 mod ego_commands;
 mod methods;
+mod provider;
 mod provider_catalog;
+mod tls;
+
+pub use tls::TlsConfig;
 
 mod auth;
 mod teams;
@@ -58,7 +62,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{self, File},
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex,
@@ -124,6 +128,8 @@ pub const METHODS: &[&str] = &[
     "slash.exec",
     "memory.providers",
     "memory.provider.set",
+    "provider.get",
+    "provider.set",
     "process.list",
     "process.kill",
     "process.stop",
@@ -162,6 +168,10 @@ pub struct GatewayConfig {
     pub library_root: PathBuf,
     /// Empty generates a random 256-bit token. Supply a saved token for native clients.
     pub token: String,
+    /// Explicit opt-in to serve non-loopback peers. A remote credential is required.
+    pub allow_remote: bool,
+    /// TLS certificate and key. Required for every non-loopback bind.
+    pub tls: Option<TlsConfig>,
     pub provider: Config,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
@@ -179,6 +189,8 @@ impl GatewayConfig {
             bind: ([127, 0, 0, 1], 0).into(),
             library_root: library_root.into(),
             token: String::new(),
+            allow_remote: false,
+            tls: None,
             provider,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
@@ -197,6 +209,7 @@ pub struct Gateway;
 /// A running listener. Drop cancels its listener and active turns.
 pub struct RunningGateway {
     address: SocketAddr,
+    tls: bool,
     shared: Arc<Shared>,
     task: Option<JoinHandle<Result<()>>>,
     scheduler_task: Option<JoinHandle<()>>,
@@ -211,10 +224,10 @@ impl RunningGateway {
         &self.shared.token
     }
     pub fn http_url(&self) -> String {
-        format!("http://{}", self.address)
+        format!("{}://{}", if self.tls { "https" } else { "http" }, self.address)
     }
     pub fn websocket_url(&self) -> String {
-        format!("ws://{}/api/ws", self.address)
+        format!("{}://{}/api/ws", if self.tls { "wss" } else { "ws" }, self.address)
     }
     pub async fn configure_adapter(&self, config: messaging::AdapterConfig) -> Result<()> {
         self.shared.messaging.configure(&self.shared, config).await
@@ -314,9 +327,18 @@ impl Gateway {
         owner_lock: owner::ProfileLock,
     ) -> Result<RunningGateway> {
         ensure!(
-            config.bind.ip().is_loopback(),
-            "The Rust gateway only binds to a loopback address"
+            config.bind.ip().is_loopback() || config.allow_remote,
+            "The Rust gateway only binds to a loopback address unless remote mode is explicitly enabled"
         );
+        ensure!(
+            config.bind.ip().is_loopback() || config.tls.is_some(),
+            "Remote mode requires TLS: pass --tls-cert and --tls-key"
+        );
+        let tls_enabled = config.tls.is_some();
+        let tls_config = match config.tls.as_ref() {
+            Some(tls) => Some(tls::config(tls).await?),
+            None => None,
+        };
         if config.token.is_empty() {
             config.token = format!("{}{}", new_id(), new_id());
         }
@@ -332,20 +354,48 @@ impl Gateway {
             ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
         }
         let library = Library::open(&config.library_root)?;
+        let saved_provider = if config.allow_remote {
+            provider::load(library.root())?
+        } else {
+            None
+        };
+        let provider_source = if saved_provider.is_some() {
+            provider::Source::Profile
+        } else {
+            provider::Source::Environment
+        };
+        let provider_config = saved_provider.unwrap_or_else(|| config.provider.clone());
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
         let listener = TcpListener::bind(config.bind)
             .await
             .context("Could not bind gateway")?;
-        let address = listener.local_addr()?;
+        let bound = listener.local_addr()?;
+        // A wildcard bind serves remote peers, but the local control plane and
+        // native clients still address loopback.
+        let address = if bound.ip().is_unspecified() {
+            let ip = if bound.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            };
+            SocketAddr::new(ip, bound.port())
+        } else {
+            bound
+        };
         let auth = auth::Auth::load(
             library.root(),
             &config.token,
             address,
+            config.allow_remote,
             config.teams_plugin,
             #[cfg(test)]
             config.oauth_fixture.as_deref(),
         )?;
+        ensure!(
+            bound.ip().is_loopback() || auth.has_remote_credential(),
+            "Remote mode requires HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
+        );
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
         #[cfg(not(any(test, feature = "test-support")))]
@@ -356,23 +406,28 @@ impl Gateway {
             None => telegram_host::Host::new(library.root(), shutdown.clone()),
         };
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
+        let provider = Arc::new(StdMutex::new(provider::ProviderState {
+            config: provider_config.clone(),
+            source: provider_source,
+        }));
         let shared = Arc::new(Shared {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
             profile_id,
-            memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, config.provider.clone()),
+            memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider.clone()),
             plugins: hermes_engine::plugins::PluginRuntime::for_profile(
-                library.root().to_owned(), profile_name.clone(), Some(config.provider.clone()),
+                library.root().to_owned(), profile_name.clone(), Some(provider_config),
             ),
             other_plugin_profiles: Mutex::new(HashMap::new()),
             python_memory: python_memory::PythonSlot::default(),
             profile_name,
             memory_task: Mutex::new(None),
             library,
-            provider: config.provider,
+            provider,
             token: config.token,
             address,
+            tls: tls_enabled,
             epoch: new_id(),
             instance_id: new_id(),
             shutdown,
@@ -449,28 +504,69 @@ impl Gateway {
             .route("/api/host-terminal", get(terminal::upgrade))
             .route("/webhooks/{name}", post(webhooks::receive))
             .route("/api/messaging/webhooks/{key}", get(messaging::webhook_receiver::challenge).post(messaging::webhook_receiver::receive))
+            .layer(axum::middleware::from_fn(restore_authority_host))
             .with_state(shared.clone());
         let stop = shared.shutdown.clone();
         let on_stop = shared.clone();
         let task = tokio::spawn(async move {
-            let result = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
+            let result = match tls_config {
+                Some(tls) => {
+                    let handle: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
+                    let shutdown = handle.clone();
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        stop.cancelled().await;
+                        shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
+                    });
+                    match listener.into_std().and_then(|listener| {
+                        axum_server::tls_rustls::from_tcp_rustls(listener, tls)
+                    }) {
+                        Ok(server) => {
+                            server
+                                .handle(handle)
+                                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+                }
+            }
             .context("Gateway listener failed");
             on_stop.stop_services().await;
             result
         });
         Ok(RunningGateway {
             address,
+            tls: tls_enabled,
             shared,
             task: Some(task),
             scheduler_task: Some(scheduler_task),
             profile_released,
         })
     }
+}
+
+/// HTTP/2 carries the requested authority in `:authority`, not a `Host`
+/// header. Authentication and origin checks use `Host`, so put it back.
+async fn restore_authority_host(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !request.headers().contains_key(header::HOST)
+        && let Some(authority) = request.uri().authority()
+        && let Ok(value) = axum::http::HeaderValue::from_str(authority.as_str())
+    {
+        request.headers_mut().insert(header::HOST, value);
+    }
+    next.run(request).await
 }
 
 fn new_id() -> String {
@@ -516,9 +612,10 @@ struct Shared {
     python_memory: python_memory::PythonSlot,
     memory_task: Mutex<Option<JoinHandle<()>>>,
     library: Library,
-    provider: Config,
+    provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
     address: SocketAddr,
+    tls: bool,
     epoch: String,
     instance_id: String,
     shutdown: CancellationToken,
@@ -566,6 +663,8 @@ struct Peer {
     pub(crate) local_native: bool,
     verified_identity: Option<auth::mercury::VerifiedLogin>,
     member: Option<teams::PolicyActor>,
+    // The credential that opened this socket may change gateway settings.
+    provider_admin: bool,
 }
 
 const TELEGRAM_SOURCE: &str = "telegram";
@@ -842,7 +941,7 @@ impl Shared {
             return self.plugins.clone();
         }
         self.other_plugin_profiles.lock().await.entry(profile.to_owned()).or_insert_with(|| {
-            hermes_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider.clone()))
+            hermes_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider()))
         }).clone()
     }
 
@@ -897,7 +996,7 @@ impl Shared {
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
-            Some(selection) => selection.load(self.library.root(), &self.provider)
+            Some(selection) => selection.load(self.library.root(), &self.provider())
                 .unwrap_or_else(|_| changed()),
             // Older grouped choices have no proof of their original billing scope.
             None if settings.generation_options.provider_group.is_some() => changed(),
@@ -1285,6 +1384,17 @@ impl Shared {
             "slash.exec" => self.slash_exec(params, peer).await,
             "memory.providers" => self.python_memory_providers(peer).await,
             "memory.provider.set" => self.set_python_memory_provider(params, peer).await,
+            "provider.get" => Ok(provider::get(self)),
+            "provider.set" => {
+                if !peer.provider_admin {
+                    return Err(RpcError::new(
+                        4403,
+                        "permission_denied",
+                        "Provider changes require the deployment token",
+                    ));
+                }
+                provider::set(self, params).await
+            }
             "process.list" | "process.kill" | "process.stop" => {
                 let session = self.attached(params, peer).await?;
                 let mut controls = vec![session.processes.clone()];
@@ -1882,7 +1992,7 @@ impl Shared {
             let messages = transcript(&summary.id, &history, None);
             let model = settings
                 .model
-                .unwrap_or_else(|| self.provider.model.clone());
+                .unwrap_or_else(|| self.provider().model.clone());
             let preview = history
                 .turns
                 .first()
@@ -2240,7 +2350,7 @@ impl Shared {
                 }
                 let provider_name = optional_string(payload, "provider")?;
                 if peer.member.is_some() && provider_name.is_some_and(|name| {
-                    !matches!(name, "" | "current") && name != provider_label(&self.provider)
+                    !matches!(name, "" | "current") && name != provider_label(&self.provider())
                 }) {
                     return Err(RpcError::unsupported("Only the gateway’s configured provider is available"));
                 }
@@ -2929,17 +3039,7 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
     messages
 }
 
-// HTTP/upgrade auth. No proxy or forwarded headers can widen the loopback boundary.
-fn boundary(
-    shared: &Shared,
-    headers: &HeaderMap,
-    remote: SocketAddr,
-) -> std::result::Result<(), StatusCode> {
-    if shared.auth.audience(shared, headers, remote)? != auth::Audience::Local {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(())
-}
+// HTTP/upgrade auth. No proxy or forwarded headers can widen the local authority.
 fn header_token(headers: &HeaderMap) -> Option<&str> {
     let bearer = headers
         .get(header::AUTHORIZATION)
@@ -2959,8 +3059,18 @@ async fn health(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(status) = boundary(&shared, &headers, remote) {
-        return status.into_response();
+    match shared.auth.audience(shared.address, &headers, remote) {
+        Ok(auth::Audience::Local) => {}
+        Ok(auth::Audience::Remote) => {
+            if let Err(response) =
+                shared
+                    .auth
+                    .authorize(&shared.token, shared.address, &headers, remote)
+            {
+                return response;
+            }
+        }
+        Err(status) => return status.into_response(),
     }
     Json(json!({"status":"ok","implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION")}))
         .into_response()
@@ -2968,6 +3078,15 @@ async fn health(
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {
         self.tickets.issue_native()
+    }
+    fn provider(&self) -> Config {
+        lock(&self.provider).config.clone()
+    }
+    fn replace_provider(&self, config: Config) -> Config {
+        let mut state = lock(&self.provider);
+        let old = std::mem::replace(&mut state.config, config);
+        state.source = provider::Source::Profile;
+        old
     }
 }
 
@@ -3000,7 +3119,7 @@ async fn upgrade(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(&shared, &headers, remote) {
+    let audience = match shared.auth.audience(shared.address, &headers, remote) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
@@ -3098,6 +3217,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
         stop: stop.clone(),
         canonical,
         local_native: canonical && ticket.is_some_and(auth::Ticket::local_native),
+        provider_admin: ticket.is_none_or(auth::Ticket::provider_admin),
         verified_identity: ticket.and_then(auth::Ticket::verified_identity).cloned(),
         member: ticket.and_then(auth::Ticket::member),
     };

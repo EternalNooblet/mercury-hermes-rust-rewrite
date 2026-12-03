@@ -328,6 +328,7 @@ async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() 
         stop: CancellationToken::new(),
         canonical: true,
         local_native: false,
+        provider_admin: false,
         verified_identity: Some(login.clone()),
         member: Some(actor),
     };

@@ -473,6 +473,7 @@ mod tests {
             stop: CancellationToken::new(),
             canonical: true,
             local_native: false,
+            provider_admin: false,
             verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
             member: Some(actor),
         };
@@ -483,6 +484,7 @@ mod tests {
             stop: CancellationToken::new(),
             canonical: true,
             local_native: true,
+            provider_admin: true,
             verified_identity: None,
             member: None,
         };

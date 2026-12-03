@@ -4,7 +4,7 @@ The method inventory compares Mercury's scoped roster and Teams with the pinned 
 
 ## Advertised methods
 
-Mercury declares **118** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
+Mercury declares **120** static methods in its gateway, profile, Teams, and roster dispatch tables. It also advertises methods from registered stock adapters. Request schemas, transport requirements, and effect authorization govern use of each method. [Gateway discovery](crates/gateway/src/lib.rs) · [Mercury operation catalog](crates/gateway/src/teams/actions.rs)
 
 | Stock list | Stock names | Advertised by Mercury | Absent |
 | --- | ---: | ---: | ---: |
@@ -12,7 +12,7 @@ Mercury declares **118** static methods in its gateway, profile, Teams, and rost
 | `x-canonical-methods` | 54 | 20 | 34 |
 | Either list | 294 | 73 | 221 |
 
-`rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
+`rpc.discover` filters scoped members' results. The gateway resolves the actual session, project, bot registration, or group ID at its effect boundary. Profile methods and the Teams roster require the native protocol. Global host operations retain their private local checks. Scoped team members cannot use the gateway provider settings methods. [Gateway API](crates/gateway/README.md) · [Teams authorization](crates/gateway/src/teams.rs)
 
 ## Storage and profile compatibility
 

@@ -499,7 +499,7 @@ impl Shared {
                     {
                         let _ = owner
                             .memory
-                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider));
+                            .with_selected(|memory| memory.terminal_source(&id, &owner.provider()));
                     }
                 }
                 Ok(summaries)
@@ -519,7 +519,7 @@ impl Shared {
                     .await
                     .get(&summary.id)
                     .map(|session| lock(&session.config).clone())
-                    .unwrap_or_else(|| self.provider.clone());
+                    .unwrap_or_else(|| self.provider());
                 let owner = self.clone();
                 let library = self.library.clone();
                 let id = summary.id.clone();
@@ -1004,7 +1004,7 @@ impl Shared {
             return Ok(false);
         }
         let Some(slot) = self.memory.slot_for_audience(deletion.roster.as_ref())? else { return Ok(false) };
-        Ok(slot.with_selected(|memory| memory.terminal_source(id, &self.provider)).transpose()?.unwrap_or(false))
+        Ok(slot.with_selected(|memory| memory.terminal_source(id, &self.provider())).transpose()?.unwrap_or(false))
     }
 
     pub(super) async fn deliver_memory_deletion(
@@ -1124,7 +1124,7 @@ mod tests {
         })).await.unwrap();
         let shared = &gateway.shared;
         let (tx, _rx) = mpsc::channel(256);
-        let peer = Peer { id: "rewinder".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, verified_identity: None, member: None };
+        let peer = Peer { id: "rewinder".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         let created = shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));

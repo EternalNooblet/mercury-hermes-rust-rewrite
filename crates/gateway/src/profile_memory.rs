@@ -6,7 +6,7 @@ use hermes_library::memory_plugin::{MemoryStore, MemoryTurn};
 pub(super) struct NativeSlot {
     library: Library,
     profile_name: String,
-    provider: Config,
+    provider: Arc<StdMutex<provider::ProviderState>>,
     mounted: StdMutex<Option<Arc<dyn MemoryStore>>>,
     bots: StdMutex<HashMap<String, Arc<NativeSlot>>>,
     enroll: bool,
@@ -15,11 +15,20 @@ pub(super) struct NativeSlot {
 }
 
 impl NativeSlot {
-    pub(super) fn new(library: Library, profile: &str, provider: Config) -> Arc<Self> {
+    pub(super) fn new(
+        library: Library,
+        profile: &str,
+        provider: Arc<StdMutex<provider::ProviderState>>,
+    ) -> Arc<Self> {
         Self::new_slot(library, profile, provider, true)
     }
 
-    fn new_slot(library: Library, profile: &str, provider: Config, enroll: bool) -> Arc<Self> {
+    fn new_slot(
+        library: Library,
+        profile: &str,
+        provider: Arc<StdMutex<provider::ProviderState>>,
+        enroll: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             library,
             profile_name: profile.to_owned(),
@@ -84,6 +93,10 @@ impl NativeSlot {
         for slot in removed { slot.shutdown(); }
     }
 
+    fn provider(&self) -> Config {
+        lock(&self.provider).config.clone()
+    }
+
     fn open_selected(
         &self,
         mounted: &mut Option<Arc<dyn MemoryStore>>,
@@ -118,7 +131,7 @@ impl NativeSlot {
         }
         if (opening || refresh_runtime)
             && let Some(store) = mounted.as_ref()
-            && let Err(error) = store.configure_profile_runtime(&self.provider)
+            && let Err(error) = store.configure_profile_runtime(&self.provider())
         {
             if refresh_runtime {
                 return Err(error);
@@ -156,7 +169,7 @@ impl NativeSlot {
         }
         if !sync_inactive
             && let Some(store) = mounted.as_ref()
-            && let Err(error) = store.refresh_profile_runtime(&self.provider)
+            && let Err(error) = store.refresh_profile_runtime(&self.provider())
         {
             eprintln!("Could not refresh the profile's managed memory runtime: {error:#}");
         }
@@ -242,14 +255,14 @@ impl Shared {
             let config = lock(&session.config).clone();
             (project_id, config)
         } else if params.get("project_id").is_some() {
-            (requested_project.map(str::to_owned), self.provider.clone())
+            (requested_project.map(str::to_owned), self.provider())
         } else {
             (
                 self.library
                     .selected_project()
                     .map_err(RpcError::internal)?
                     .map(|project| project.id),
-                self.provider.clone(),
+                self.provider(),
             )
         };
         let slot = self.memory.clone();

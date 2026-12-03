@@ -717,6 +717,7 @@ async fn exercise_admitted_member(disable_teams: bool) {
         stop: CancellationToken::new(),
         canonical: true,
         local_native: true,
+        provider_admin: true,
         verified_identity: None,
         member: None,
     };

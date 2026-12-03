@@ -97,6 +97,7 @@ fn peer() -> (Peer, mpsc::Receiver<OutgoingFrame>) {
             canonical: true,
             local_native: true,
             verified_identity: None, member: None,
+            provider_admin: true,
         },
         rx,
     )

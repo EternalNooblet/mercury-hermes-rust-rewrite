@@ -478,7 +478,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                     .all(|k| matches!(k.as_str(), "id" | "protocol" | "verb" | "params"))),
             "invalid control envelope"
         );
-        let origin = format!("http://{}", shared.address);
+        let origin = format!("{}://{}", if shared.tls { "https" } else { "http" }, shared.address);
         match req["verb"].as_str() {
             Some("identify") => Ok(
                 json!({"runtime_protocol":1,"state":"ready","instance_id":instance,"authority_epoch":shared.authority_epoch,"api_origin":origin,
@@ -497,7 +497,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                 Ok(
                     json!({"resolve_protocol":1,"state":"ready","attachable":true,"update_fenced":false,"control":"self","message":"gateway ready",
                     "endpoint":{"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,"runtime_protocol":1,"api_origin":origin,
-                    "ws_url":format!("ws://{}/api/ws",shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
+                    "ws_url":format!("{}://{}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
                     "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"hermes-rust","supervisor":SUPERVISOR,"control_home":null}}),
                 )
             }
@@ -535,7 +535,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                 let configuration = params["configuration"].as_str().context("Missing provider configuration")?;
                 ensure!(configuration.len() == 64 && configuration.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid provider configuration");
                 ensure!(!shared.shutdown.is_cancelled(), "owner_draining");
-                if configuration == provider_identity(&shared.provider, instance) {
+                if configuration == provider_identity(&shared.provider(), instance) {
                     return Ok(json!({"configured":true}));
                 }
                 let sessions = shared.sessions.lock().await;
@@ -658,7 +658,7 @@ mod tests {
         let (ready, stopping) = control_reply(&request(&changed), &home, &gateway.shared).await;
         assert_eq!(ready["result"]["stopping"], true); assert!(stopping);
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let peer = crate::Peer { id: "late-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, verified_identity: None, member: None };
+        let peer = crate::Peer { id: "late-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         super::super::lock(&session.peers).insert(peer.id.clone(), peer.clone());
         let late = gateway.shared.submit(&json!({"session_id":summary.id,"text":"late","submission_id":"late"}), &peer).await;
         assert!(late.is_err());

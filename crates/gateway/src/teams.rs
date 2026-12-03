@@ -1060,13 +1060,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_104_advertised_rpc_methods_are_explicitly_classified() {
+    fn all_advertised_rpc_methods_are_explicitly_classified() {
         let methods: std::collections::BTreeSet<_> = crate::METHODS
             .iter()
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 104);
+        assert_eq!(methods.len(), 106);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
@@ -1181,6 +1181,7 @@ mod tests {
             stop: CancellationToken::new(),
             canonical: true,
             local_native: false,
+            provider_admin: false,
             verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
             member: Some(actor),
         };

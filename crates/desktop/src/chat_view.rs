@@ -55,6 +55,11 @@ impl View {
         !self.ready && self.is_remote()
     }
 }
+impl View {
+    pub fn backend_route(&self) -> Option<&remote::Route> {
+        self.connection.as_ref().map(|conn| &conn.route)
+    }
+}
 #[cfg(test)]
 impl View {
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
@@ -104,7 +109,7 @@ impl Hermes {
         if !self.gateway_pool.contains_key(&route) { return Task::none(); }
         let selected = self.chat.connection.as_ref().is_some_and(|connection| connection.route == route);
         if withdrawn {
-            if let (Some(library), remote::Route::Remote { origin, binding, token }) = (&self.library, &route) && token.is_empty() {
+            if let (Some(library), remote::Route::Remote { origin, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
                 if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), origin, binding) { self.error(error); }
             }
             if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
@@ -173,6 +178,34 @@ impl Hermes {
         } else {
             self.create_chat();
         }
+    }
+    /// Re-open the current remote session so its model label reflects a
+    /// provider change saved from Settings. The route itself is unchanged.
+    /// Drop the current remote connection so the selected route is rebuilt
+    /// with the newly accepted certificate pin.
+    pub fn reset_gateway_connection(&mut self) {
+        if let Some(detach) = self.chat.detach.take() {
+            detach.cancel();
+        }
+        self.chat.connection = None;
+        self.chat.ready = false;
+    }
+    pub fn refresh_gateway_chat(&mut self) -> Task<Message> {
+        let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.clone()) else {
+            return Task::none();
+        };
+        if !matches!(conn.route, remote::Route::Remote { .. }) {
+            return Task::none();
+        }
+        if let Some(detach) = self.chat.detach.take() {
+            detach.cancel();
+        }
+        self.run_id = self.run_id.wrapping_add(1);
+        self.chat.ready = false;
+        let detach = CancellationToken::new();
+        self.chat.detach = Some(detach.clone());
+        self.chat.tasks.push(conn.watch(sid, self.run_id, detach));
+        Task::none()
     }
     pub fn refresh_gateway_route(&mut self) {
         let Some(root) = self.library.as_ref().map(|l| l.root().to_owned()) else {

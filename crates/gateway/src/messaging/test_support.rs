@@ -190,6 +190,7 @@ pub async fn dispatch(
         canonical: true,
         local_native,
         verified_identity: None, member: None,
+        provider_admin: local_native,
     };
     gateway
         .shared

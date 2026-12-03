@@ -387,7 +387,7 @@ pub(crate) async fn start(
     Json(body): Json<Start>,
 ) -> Response {
     let auth = &shared.auth;
-    let audience = match auth.audience(&shared, &headers, peer) {
+    let audience = match auth.audience(shared.address, &headers, peer) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
@@ -469,7 +469,7 @@ pub(crate) async fn token(
     Json(proof): Json<Proof>,
 ) -> Response {
     let auth = &shared.auth;
-    let audience = match auth.audience(&shared, &headers, peer) {
+    let audience = match auth.audience(shared.address, &headers, peer) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
@@ -600,7 +600,7 @@ pub(crate) async fn revoke(
     Json(body): Json<Refresh>,
 ) -> Response {
     let auth = &shared.auth;
-    let audience = match auth.audience(&shared, &headers, peer) {
+    let audience = match auth.audience(shared.address, &headers, peer) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
@@ -627,7 +627,7 @@ fn browser_origin<'a>(
     headers: &HeaderMap,
     peer: SocketAddr,
 ) -> std::result::Result<&'a Published, Response> {
-    let published = auth.publication(shared, headers, peer)?;
+    let published = auth.publication(shared.address, headers, peer)?;
     if one_header(headers, header::ORIGIN) != Some(published.origin.as_str()) {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
@@ -698,7 +698,7 @@ pub(crate) async fn handoff_approve(
     Json(body): Json<HandoffRequest>,
 ) -> Response {
     let auth = &shared.auth;
-    let published = match auth.publication(&shared, &headers, peer) {
+    let published = match auth.publication(shared.address, &headers, peer) {
         Ok(published) => published,
         Err(response) => return response,
     };

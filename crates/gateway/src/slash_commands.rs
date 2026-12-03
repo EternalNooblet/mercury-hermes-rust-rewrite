@@ -385,6 +385,7 @@ mod tests {
             canonical: true,
             local_native: true,
             verified_identity: None, member: None,
+            provider_admin: true,
         }
     }
 

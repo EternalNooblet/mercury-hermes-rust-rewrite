@@ -123,7 +123,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     app.connections.config.url = origin.into();
     connections::save_test_token(&root, origin, "test-token").unwrap();
     app.refresh_gateway_route();
-    let view_key = remote::Route::remote(&root, origin).unwrap().view_key().unwrap();
+    let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
     let a = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a","title":"A"})).unwrap();
     let b = remote::remote_summary(&root, &view_key, &json!({"id":"remote-b","title":"B"})).unwrap();
     app.open_gateway_chat(a);
@@ -155,7 +155,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert_eq!(app.current.as_ref().unwrap().id, "remote-b");
     let _ = app.tab_action(tabs::Action::Reopen);
     assert_eq!(app.current.as_ref().unwrap().id, "remote-c");
-    let route = remote::Route::remote(&root, origin).unwrap();
+    let route = remote::Route::remote(&root, origin, "").unwrap();
     let directory = app.current.as_ref().unwrap().directory.clone();
     std::fs::create_dir_all(&directory).unwrap();
     app.chat.ready = true;

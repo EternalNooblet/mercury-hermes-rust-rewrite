@@ -1,7 +1,7 @@
 //! A window subscribes to the selected gateway even when another client owns the active turn.
 use super::{Message, connections};
 use hermes_engine::{CancellationToken, Config, Entry, History, Status, ToolCall, Turn};
-use hermes_gateway::client::{ClientError, ClientMessage, ConnectionState, GatewayClient};
+use hermes_gateway::client::{ClientError, ClientMessage, ClientOptions, ConnectionState, GatewayClient};
 use iced::{Task, futures::SinkExt};
 use serde_json::{Value, json};
 use std::{
@@ -52,31 +52,47 @@ fn resume_error(error: ClientError) -> String {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Route {
     Local,
-    Remote { origin: String, token: String, binding: String },
+    Remote {
+        origin: String,
+        token: String,
+        binding: String,
+        tls_ca: Option<PathBuf>,
+        tls_pin: Option<Vec<u8>>,
+    },
+}
+
+fn tls_ca(value: &str) -> Option<PathBuf> {
+    (!value.trim().is_empty()).then(|| PathBuf::from(value.trim()))
 }
 
 impl Route {
-    pub fn remote(root: &Path, origin: &str) -> Result<Self, String> {
+    pub fn remote(root: &Path, origin: &str, ca: &str) -> Result<Self, String> {
         let origin = origin.trim().trim_end_matches('/').to_owned();
         if origin.is_empty() { return Err("Select a gateway URL before opening a chat.".into()); }
         let token = connections::saved_token(root, &origin)?;
         let binding = if token.is_empty() { super::gateway_oauth::view_binding(root, &origin)? } else { token_binding(&token) };
-        Ok(Self::Remote { origin, token, binding })
+        let tls_ca = tls_ca(ca);
+        let tls_pin = tls_ca.is_none().then(|| crate::tls_trust::pin(root, &origin)).flatten();
+        Ok(Self::Remote { origin, token, binding, tls_ca, tls_pin })
     }
     pub fn selected(root: &Path, state: &connections::State) -> Result<Self, String> {
         match state.config.mode {
             connections::Mode::Local => Ok(Self::Local),
-            connections::Mode::Ssh => state
-                .tunnel
-                .as_ref()
-                .map(|t| Self::Remote {
-                    origin: t.url.clone(),
-                    token: t.token.clone(),
-                    binding: token_binding(&t.token),
+            connections::Mode::Ssh => {
+                let tunnel = state.tunnel.as_ref()
+                    .ok_or("Connect the selected SSH tunnel before opening a chat.")?;
+                let pin = tls_ca(&state.config.tls_ca).is_none()
+                    .then(|| crate::tls_trust::pin(root, &tunnel.url)).flatten();
+                Ok(Self::Remote {
+                    origin: tunnel.url.clone(),
+                    token: tunnel.token.clone(),
+                    binding: token_binding(&tunnel.token),
+                    tls_ca: tls_ca(&state.config.tls_ca),
+                    tls_pin: pin,
                 })
-                .ok_or_else(|| "Connect the selected SSH tunnel before opening a chat.".into()),
+            }
             connections::Mode::Remote | connections::Mode::Cloud => {
-                Self::remote(root, &state.config.url)
+                Self::remote(root, &state.config.url, &state.config.tls_ca)
             }
         }
     }
@@ -107,11 +123,15 @@ pub(super) struct Connection {
 
 impl Connection {
     pub fn new(root: PathBuf, route: Route, provider: Config) -> Arc<Self> {
+        let (tls_ca, tls_pin) = match &route {
+            Route::Local => (None, None),
+            Route::Remote { tls_ca, tls_pin, .. } => (tls_ca.clone(), tls_pin.clone()),
+        };
         Arc::new(Self {
             root,
             route,
             provider: Mutex::new(provider),
-            client: GatewayClient::new(Default::default()),
+            client: GatewayClient::new(ClientOptions { tls_ca, tls_pin, ..Default::default() }),
             connecting: Default::default(),
             configuration: Default::default(),
             owner_instance: Mutex::new(None),
@@ -175,7 +195,21 @@ impl Connection {
                 *self.owner_instance.lock().unwrap() = Some(owner.instance_id().to_owned());
                 Ok(())
             }
-            Route::Remote { origin, token, .. } => {
+            Route::Remote { origin, token, tls_ca, tls_pin, .. } => {
+                if origin.starts_with("https://") && tls_ca.is_none() {
+                    let certificate = hermes_gateway::client::probe_tls(origin)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if tls_pin.as_deref() != Some(certificate.der.as_slice()) {
+                        crate::tls_trust::save_pending(
+                            &self.root,
+                            origin,
+                            &certificate.fingerprint,
+                            &certificate.der,
+                        )?;
+                        return Err(format!("TLS_CERT_REQUIRED:{origin}"));
+                    }
+                }
                 let bearer = if token.is_empty() {
                     super::gateway_oauth::access_token(&self.root, origin).await?
                 } else {
@@ -589,8 +623,8 @@ mod tests {
         let first = fixture("first").await;
         let second = fixture("second").await;
         let root = tempfile::tempdir().unwrap();
-        let a = Connection::new(root.path().to_owned(), Route::Remote { origin:first, token:"first".into(), binding:"a".into() }, Config::default());
-        let b = Connection::new(root.path().to_owned(), Route::Remote { origin:second, token:"second".into(), binding:"b".into() }, Config::default());
+        let a = Connection::new(root.path().to_owned(), Route::Remote { origin:first, token:"first".into(), binding:"a".into(), tls_ca: None, tls_pin: None }, Config::default());
+        let b = Connection::new(root.path().to_owned(), Route::Remote { origin:second, token:"second".into(), binding:"b".into(), tls_ca: None, tls_pin: None }, Config::default());
         let (a_result, b_result) = tokio::join!(a.request("session.list", json!({})), b.request("session.list", json!({})));
         assert_eq!(a_result.unwrap()["gateway"], "first");
         assert_eq!(b_result.unwrap()["gateway"], "second");
@@ -602,7 +636,7 @@ mod tests {
     #[test]
     fn remote_cache_isolated_by_gateway_and_sign_in() {
         let root = tempfile::tempdir().unwrap();
-        let route = |origin: &str, binding: &str| Route::Remote { origin: origin.into(), token: String::new(), binding: binding.into() };
+        let route = |origin: &str, binding: &str| Route::Remote { origin: origin.into(), token: String::new(), binding: binding.into(), tls_ca: None, tls_pin: None };
         let a = route("https://a.example", "member-one");
         let b = route("https://b.example", "member-one");
         let c = route("https://a.example", "member-two");
