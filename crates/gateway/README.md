@@ -71,6 +71,7 @@ Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and
 | `session.title`, `session.mutate` | Rename; canonical `session.mutate` also changes the model at an idle boundary. Canonical edits require revision fences and request IDs. Model changes and the private profile client's `rewind` also require execution generation. Rewind keeps `payload.keep_turns` committed turns and stores its retry receipt with the shortened transcript. Rename and model retries are deduplicated within retained process state. |
 | `shell.exec` | Capture local composer commands from a private native attachment to a locally created session with a frozen local backend. See the supported command forms below. |
 | `session.close` | Detach this socket from an idle session; release its engine lock when its last attachment closes it. It never deletes history. |
+| `cron.trigger` | Start a saved job by `job_id` and `request_id`. Retrying the same request ID returns the same run, including its computation and channel delivery status. |
 
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 
@@ -104,6 +105,12 @@ Resume the session and get the admission with `prompt.receipt`. Check any possib
 At most 64 sessions are loaded and 32 sockets connected. WebSocket frames/messages are capped at 1 MiB and prompts at 256 KiB; a slow client is disconnected when its bounded outgoing queue fills and can reconcile from history/replay. Closing a socket leaves its active turn running, so a short transport failure does not abandon an approval. The approval deadline and explicit interruption still apply. Stop the gateway gracefully to persist shutdown interruption.
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation. Optional MCP servers connect through the engine.
+
+## Scheduled output
+
+The gateway commits a successful script or agent result to run history before publishing it to the saved channel. The scheduler can resume publication after restart from that record and reuse its outbox intent by run ID.
+
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
 
 ## Headless Telegram
 

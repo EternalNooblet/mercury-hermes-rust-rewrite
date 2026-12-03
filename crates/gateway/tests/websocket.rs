@@ -2403,11 +2403,18 @@ async fn due_routine_runs_and_publishes_with_no_desktop() {
 
 #[tokio::test]
 async fn manual_routine_retry_reuses_run_and_accepts_approval() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus, Store};
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let store = Store::open_view(root.path()).unwrap();
-    let job = store.create(Draft { name: "Manual".into(), prompt: "Read the clock".into(), paused: true, ..Draft::default() }, chrono::Utc::now()).unwrap();
+    let route = format!("route-{}", "a".repeat(64));
+    let job = store.create(Draft {
+        name: "Manual".into(),
+        prompt: "Read the clock".into(),
+        deliver: format!("channel:{route}"),
+        paused: true,
+        ..Draft::default()
+    }, chrono::Utc::now()).unwrap();
     let gateway = provider.gateway(&root).await;
     let mut client = Client::native(&gateway).await;
     let request = json!({"job_id":job.id,"request_id":"trigger-once"});
@@ -2422,7 +2429,10 @@ async fn manual_routine_retry_reuses_run_and_accepts_approval() {
     let generation = if snapshot["execution_generation"].as_u64().unwrap_or(0) > 0 { snapshot["execution_generation"].as_u64().unwrap() } else { 1 };
     client.ok("approval.respond", json!({"session_id":sid,"prompt_id":prompt,"execution_generation":generation,"choice":"once"})).await;
     timeout(Duration::from_secs(20), async { loop {
-        if store.runs(&job.id).unwrap().iter().any(|run| run.status == RunStatus::Completed) { break; }
+        if store.runs(&job.id).unwrap().iter().any(|run| {
+            run.status == RunStatus::Completed
+                && run.delivery.as_ref().is_some_and(|delivery| delivery.status == DeliveryStatus::MissingRoute)
+        }) { break; }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }}).await.unwrap();
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
@@ -2432,6 +2442,9 @@ async fn manual_routine_retry_reuses_run_and_accepts_approval() {
     let mut client = Client::native(&gateway).await;
     let retried = client.ok("cron.trigger", request).await;
     assert_eq!(retried["run_id"], first["run_id"]);
+    assert_eq!(retried["status"], "completed");
+    assert_eq!(retried["delivery"]["status"], "missing_route");
+    assert_eq!(retried["delivery"]["route"], route);
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
