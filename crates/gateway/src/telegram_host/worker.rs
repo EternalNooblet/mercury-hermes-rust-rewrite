@@ -28,7 +28,6 @@ impl Connector {
     pub(super) async fn run(
         self: &Arc<Self>,
         owner: Option<Weak<Shared>>,
-        agent_replies: bool,
         drain_checks: mpsc::Receiver<oneshot::Sender<bool>>,
     ) -> Result<(), String> {
         let intake_pause = owner.as_ref().and_then(Weak::upgrade)
@@ -47,7 +46,8 @@ impl Connector {
                 result
             },
             async {
-                let result = if let Some(owner) = owner.clone().filter(|_| agent_replies) {
+                // The owner handles control replies in both modes. The inbox checks model reply policy.
+                let result = if let Some(owner) = owner.clone() {
                     self.agent(owner, drain_checks).await
                 } else {
                     self.cancel.cancelled().await;
@@ -184,9 +184,12 @@ impl Connector {
             if work.stage == WorkStage::Received
                 && let Some(args) = self.bot.cpa_args(&work.text)
             {
-                if reports.is_empty() {
+                if reports.is_empty() && let Ok(admitted) = owner.admit_operation() {
                     let (connector, owner, args) = (self.clone(), owner.clone(), args.to_owned());
-                    reports.spawn(async move { connector.advance_cpa(&owner, work, &args).await });
+                    reports.spawn(async move {
+                        let _admitted = admitted;
+                        connector.advance_cpa(&owner, work, &args).await
+                    });
                 }
                 continue;
             }
