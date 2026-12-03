@@ -265,10 +265,46 @@ fn apply_catalog(root: &Path, fetched: Result<Fetched>) -> Result<Status> {
 /// Refresh the catalog and move installed plugins to its pins. Without a cached copy the whole
 /// catalog is fetched; otherwise an unchanged catalog costs one conditional request.
 pub async fn run(root: &Path) -> Result<Status> {
+    run_with_fetch(root, async |etag| fetch(etag.as_deref()).await).await
+}
+
+async fn run_with_fetch(
+    root: &Path,
+    fetch_catalog: impl std::ops::AsyncFnOnce(Option<String>) -> Result<Fetched>,
+) -> Result<Status> {
+    // The desktop and gateway can refresh one profile concurrently. Hold the
+    // lease from reading the validator through applying the corresponding pins.
+    let directory = dir(root);
+    let lock = tokio::task::spawn_blocking(move || {
+        fs::create_dir_all(&directory)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join("catalog-refresh.lock"))
+    })
+    .await?
+    .context("Could not open the plugin catalog refresh lock")?;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => break,
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error).context("Could not lock the plugin catalog refresh"),
+        }
+    }
+
     let etag = if cache(root).exists() { status(root).etag } else { None };
-    let fetched = fetch(etag.as_deref()).await;
+    let fetched = fetch_catalog(etag).await;
     let root = root.to_owned();
-    tokio::task::spawn_blocking(move || apply_catalog(&root, fetched)).await?
+    tokio::task::spawn_blocking(move || {
+        // The lease stays with the writer if its caller cancels during installation.
+        let _lock = lock;
+        apply_catalog(&root, fetched)
+    })
+    .await?
 }
 
 /// One plain sentence for a notification, or `None` when nothing changed.
@@ -426,6 +462,52 @@ mod tests {
         let status = apply_catalog(home.path(), Ok(Fetched::Unchanged)).unwrap();
         assert_eq!((status.catalog_error, status.etag.as_deref()), (None, Some("\"v1\"")));
         assert_eq!(catalog(home.path())[0].name, "brand-new");
+    }
+
+    #[tokio::test]
+    async fn overlapping_catalog_refreshes_use_the_latest_validator() {
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().to_owned();
+        let (started, first_is_fetching) = oneshot::channel();
+        let (release, wait_for_release) = oneshot::channel();
+        let first = tokio::spawn(async move {
+            run_with_fetch(&root, async move |etag| {
+                assert_eq!(etag, None);
+                started.send(()).unwrap();
+                wait_for_release.await.unwrap();
+                let body = live(
+                    serde_json::json!([{"name":"notes","repo":"https://github.com/a/b","sha":sha('a')}]),
+                    serde_json::json!([]),
+                );
+                Ok(Fetched::Changed { body, etag: Some("\"v1\"".into()) })
+            })
+            .await
+            .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(10), first_is_fetching)
+            .await.unwrap().unwrap();
+
+        let mut second = Box::pin(run_with_fetch(home.path(), async |etag| {
+            assert_eq!(etag.as_deref(), Some("\"v1\""));
+            let body = live(
+                serde_json::json!([{"name":"notes","repo":"https://github.com/a/b","sha":sha('b')}]),
+                serde_json::json!([]),
+            );
+            Ok(Fetched::Changed { body, etag: Some("\"v2\"".into()) })
+        }));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut second).await.is_err());
+        release.send(()).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), first)
+            .await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await.unwrap().unwrap();
+        assert_eq!(first.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(second.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(catalog(home.path())[0].entry.sha, sha('b'));
+        assert_eq!(status(home.path()).etag.as_deref(), Some("\"v2\""));
     }
 
     #[test]
