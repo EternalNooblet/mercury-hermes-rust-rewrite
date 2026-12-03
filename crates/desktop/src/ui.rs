@@ -367,12 +367,15 @@ impl Hermes {
                 ).padding([0, 4]));
             }
         }
-        // Date dividers apply to the flat recents list, not to pins or search results.
-        let recents: Vec<_> = visible.iter().filter(|s| !s.pinned).copied().collect();
-        let labels = if query.is_empty() {
-            let now = chrono::Utc::now().timestamp_millis();
-            date_groups::dividers(&recents.iter().map(|s| date_groups::millis(s.recency())).collect::<Vec<_>>(), now)
-        } else { vec![None; recents.len()] };
+        // Date dividers apply to the flat recents list in a time ordering, not to pins or search results.
+        let order = self.session_order;
+        let mut recents: Vec<_> = visible.iter().filter(|s| !s.pinned).copied().collect();
+        order.sort(&mut recents);
+        let times: Option<Vec<_>> = recents.iter().map(|s| order.time(s).map(date_groups::millis)).collect();
+        let labels = match times {
+            Some(times) if query.is_empty() => date_groups::dividers(&times, chrono::Utc::now().timestamp_millis()),
+            _ => vec![None; recents.len()],
+        };
         for summary in visible.iter().filter(|s| s.pinned) { pinned = pinned.push(self.session_row(summary)); }
         for (summary, label) in recents.into_iter().zip(labels) {
             if let Some(label) = label {
@@ -423,11 +426,22 @@ impl Hermes {
             body = body.push(container(search).padding([6, 18])).push(container(pinned).padding([4, 10])).push(Space::new().height(8))
                 .push(container(sessions_header).padding([0, 10]));
             if self.session_filter_menu {
-                body = body.push(container(column![
-                    menu_action("circle-filled", "Active sessions", Message::ArchiveFilter(ArchiveFilter::Active), p),
-                    menu_action("archive", "Archived sessions", Message::ArchiveFilter(ArchiveFilter::Archived), p),
-                    menu_action("list-unordered", "All sessions", Message::ArchiveFilter(ArchiveFilter::All), p),
-                ].spacing(1)).padding([3, 10]));
+                let current = self.archive_filter;
+                let show = |name: &'static str, label: &'static str, filter: ArchiveFilter| {
+                    menu_action(if current == filter { "check" } else { name }, label, Message::ArchiveFilter(filter), p)
+                };
+                let mut menu = column![
+                    container(text("Show").size(11).color(p.muted)).padding([4, 8]),
+                    show("circle-filled", "Active sessions", ArchiveFilter::Active),
+                    show("archive", "Archived sessions", ArchiveFilter::Archived),
+                    show("list-unordered", "All sessions", ArchiveFilter::All),
+                    container(text("Order by").size(11).color(p.muted)).padding([4, 8]),
+                ].spacing(1);
+                for order in session_order::SessionOrder::ALL {
+                    let icon = if order == self.session_order { "check" } else { order.icon() };
+                    menu = menu.push(menu_action(icon, order.label(), Message::SessionOrder(order), p));
+                }
+                body = body.push(container(menu).padding([3, 10]));
             }
             // Cron jobs sit at the bottom of the list, as in the redesign; hidden while searching.
             let chats = if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats.push(self.cron_section()) } else { chats };
