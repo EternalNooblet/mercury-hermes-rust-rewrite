@@ -1,7 +1,10 @@
 mod support;
 
+use hermes_gateway::client::{ClientOptions, GatewayClient};
 use reqwest::StatusCode;
+use serde_json::json;
 use std::{
+    net::{IpAddr, UdpSocket},
     path::Path,
     process::{Child, Command, Output, Stdio},
     time::Duration,
@@ -54,6 +57,19 @@ fn failed(command: &mut Command, expected: &str) -> Output {
         "expected {expected:?} in stderr, got: {stderr}"
     );
     output
+}
+
+/// Pick a non-loopback local address without sending traffic. CI hosts
+/// without a LAN address skip the real peer tests.
+fn local_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("198.51.100.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback()).then_some(ip)
+}
+
+fn port(origin: &str) -> u16 {
+    origin.rsplit_once(':').unwrap().1.parse().unwrap()
 }
 
 #[test]
@@ -134,21 +150,9 @@ async fn remote_mode_serves_loopback_owners_and_keeps_the_local_token_local() {
 
 #[tokio::test]
 async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
-    use std::net::UdpSocket;
-
-    // Pick a non-loopback local address without sending traffic.
-    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+    let Some(ip) = local_address() else {
         return;
     };
-    if socket.connect("198.51.100.1:9").is_err() {
-        return;
-    }
-    let Ok(local) = socket.local_addr() else {
-        return;
-    };
-    if local.ip().is_loopback() {
-        return;
-    }
 
     let home = TempDir::new().unwrap();
     let _process = Process(
@@ -159,14 +163,7 @@ async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
             .unwrap(),
     );
     let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
-    let port = owner
-        .origin
-        .rsplit_once(':')
-        .unwrap()
-        .1
-        .parse::<u16>()
-        .unwrap();
-    let remote = format!("http://{}:{port}", local.ip());
+    let remote = format!("http://{ip}:{}", port(&owner.origin));
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let anonymous = client
@@ -222,6 +219,76 @@ async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
         .await
         .unwrap();
     assert_eq!(same_origin.status(), StatusCode::OK);
+
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_client_uses_the_deployment_token_and_requires_http_opt_in() {
+    let Some(ip) = local_address() else {
+        return;
+    };
+    let home = TempDir::new().unwrap();
+    let _process = Process(
+        command(home.path())
+            .args(["--host", "0.0.0.0", "--allow-remote"])
+            .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+            .spawn()
+            .unwrap(),
+    );
+    let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
+    let remote = format!("http://{ip}:{}", port(&owner.origin));
+
+    // Plain HTTP to a non-loopback peer requires the explicit opt-in.
+    let client = GatewayClient::new(ClientOptions::default());
+    assert!(client.connect_remote(&remote, TOKEN).await.is_err());
+    client.connect_remote_http(&remote, TOKEN).await.unwrap();
+    let reply = client.request("rpc.discover", json!({})).await.unwrap();
+    assert_eq!(reply["implementation"], "hermes-rust");
+    assert!(
+        reply["methods"]
+            .as_array()
+            .is_some_and(|methods| methods.iter().any(|method| method == "session.list"))
+    );
+    client.close();
+
+    // The owner token is not a remote credential.
+    let wrong = GatewayClient::new(ClientOptions::default());
+    assert!(
+        wrong
+            .connect_remote_http(&remote, &owner.local_token().await.unwrap())
+            .await
+            .is_err()
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        .args(["client", "--url", &remote, "--allow-insecure-http"])
+        .args(["--method", "rpc.discover"])
+        .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+        .env_remove("HERMES_GATEWAY_URL")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli["implementation"], "hermes-rust");
+
+    // The same command without the flag never sends the token over plain HTTP.
+    let gated = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        .args(["client", "--url", &remote, "--method", "rpc.discover"])
+        .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+        .env_remove("HERMES_GATEWAY_URL")
+        .output()
+        .unwrap();
+    assert!(!gated.status.success());
+    assert!(
+        String::from_utf8_lossy(&gated.stderr).contains("HTTPS"),
+        "{}",
+        String::from_utf8_lossy(&gated.stderr)
+    );
 
     owner.stop().await.unwrap();
 }

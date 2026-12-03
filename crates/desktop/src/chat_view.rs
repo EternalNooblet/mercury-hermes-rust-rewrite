@@ -40,6 +40,11 @@ impl Drop for View {
         }
     }
 }
+impl View {
+    pub fn backend_route(&self) -> Option<&remote::Route> {
+        self.connection.as_ref().map(|conn| &conn.route)
+    }
+}
 #[cfg(test)]
 impl View {
     pub fn has_startup_provider(&self, provider: &Config) -> bool {

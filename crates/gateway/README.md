@@ -232,6 +232,15 @@ if let Some(barrier) = client.session_replay_barrier(sid) {
 client.close();
 ```
 
+The same transport is available headless. `hermes-gateway client` mints a one-use ticket with the deployment token (`HERMES_DASHBOARD_SESSION_TOKEN`) and issues one RPC call. HTTPS is required for remote hosts; plain HTTP needs the explicit `--allow-insecure-http` flag and should only be used on a trusted private network, because the token is not protected in transit.
+
+```sh
+HERMES_DASHBOARD_SESSION_TOKEN=… hermes-gateway client \
+  --url https://gateway.example.com --method session.list --params '{}'
+HERMES_DASHBOARD_SESSION_TOKEN=… hermes-gateway client \
+  --url http://gateway.lan:6969 --allow-insecure-http --method rpc.discover
+```
+
 For upstream legacy server-to-client requests, set `ClientOptions.server_requests = true`, subscribe before connecting, and handle `ClientMessage::ServerRequest`. Its response handle permits the first `respond` or `fail` only. `open_requests` replay is delivered before the containing RPC resolves. The native server in this crate uses canonical approval events instead of the legacy server-request RPC path.
 
 The machine-readable `tests/fixtures/upstream-replay.json` contains **18 vectors whose expected traces were produced by executing the original TypeScript client**, including its original channel, on synthetic sockets. `tests/replay_vectors.rs` compares the Rust implementation against those traces. The TypeScript verifier uses Node's built-in type stripping and a loader that resolves the source's `.js` imports to neighboring `.ts` files; it does not rewrite source logic, install packages or contact a service.

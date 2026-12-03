@@ -280,23 +280,42 @@ impl GatewayClient {
     /// Mint the actual upstream 30-second ticket and remove it from the URL;
     /// it travels only in the native WebSocket subprotocol. Loopback only.
     pub async fn connect_native(&self, origin: &str, token: &str) -> Result<(), ClientError> {
-        self.connect_ticketed(origin, token, false).await
+        self.connect_ticketed(origin, token, false, false).await
     }
     /// A remote Hermes gateway (Settings › Gateways › Remote): the same one-use
     /// ticket handshake over HTTPS to any host, with an optional path prefix
     /// such as `/hermes`. Plain HTTP stays loopback-only so a session token
     /// never crosses a network unencrypted.
     pub async fn connect_remote(&self, origin: &str, token: &str) -> Result<(), ClientError> {
-        self.connect_ticketed(origin, token, true).await
+        self.connect_ticketed(origin, token, true, false).await
     }
-    async fn connect_ticketed(&self, origin: &str, token: &str, remote: bool) -> Result<(), ClientError> {
+    /// Connect to a remote gateway over plain HTTP. This exists for trusted
+    /// private networks where TLS is not deployed. The session token still
+    /// travels only as a bearer credential and a one-use WebSocket ticket,
+    /// but the connection is not encrypted.
+    pub async fn connect_remote_http(&self, origin: &str, token: &str) -> Result<(), ClientError> {
+        self.connect_ticketed(origin, token, true, true).await
+    }
+    async fn connect_ticketed(
+        &self,
+        origin: &str,
+        token: &str,
+        remote: bool,
+        allow_http: bool,
+    ) -> Result<(), ClientError> {
         if lock(&self.inner.connection).is_some() {
             return Ok(());
         }
         let base = reqwest::Url::parse(origin)
             .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
         let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        let scheme_ok = if remote { base.scheme() == "https" || (base.scheme() == "http" && loopback) } else { base.scheme() == "http" && loopback };
+        let scheme_ok = if !remote {
+            base.scheme() == "http" && loopback
+        } else if allow_http {
+            matches!(base.scheme(), "http" | "https")
+        } else {
+            base.scheme() == "https" || (base.scheme() == "http" && loopback)
+        };
         if !scheme_ok
             || !base.username().is_empty()
             || base.password().is_some()
@@ -304,7 +323,9 @@ impl GatewayClient {
             || base.fragment().is_some()
             || (!remote && !matches!(base.path(), "" | "/"))
         {
-            return Err(ClientError::Transport(if remote {
+            return Err(ClientError::Transport(if remote && allow_http {
+                "remote gateway URL must use HTTP or HTTPS"
+            } else if remote {
                 "remote gateway URL must be HTTPS (or HTTP on this computer)"
             } else {
                 "native gateway origin must be an HTTP loopback origin"
