@@ -3,7 +3,7 @@ mod telegram;
 use super::{discover, serve_control, transport};
 use crate::{Gateway, GatewayConfig};
 use anyhow::{Context, Result, bail, ensure};
-use hermes_engine::{Config, Session, inference::ProviderRoute};
+use hermes_engine::{Config, Session};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -90,11 +90,7 @@ pub async fn serve(
     if discover(&root).await?.is_some() {
         return Ok(());
     }
-    let provider = if bound_provider {
-        Config::from_profile_env(None)
-    } else {
-        ProviderRoute::profile_default(&root).config
-    };
+    let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
     let mut config = GatewayConfig::new(&root, provider);
     config.stock_adapters = stock_adapters;
     config.bind = (host, port).into();

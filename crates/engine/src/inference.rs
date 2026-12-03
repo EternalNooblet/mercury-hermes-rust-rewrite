@@ -33,18 +33,6 @@ pub struct ProviderRoute {
 impl ProviderRoute {
     pub fn new(config: Config, group: Option<String>) -> Self { Self { config, group, endpoint_id: None, wire: None } }
     pub fn with_wire(mut self, wire: Option<crate::cliproxyapi::Wire>) -> Self { self.wire = wire; self }
-
-    /// Use the profile's preferred configured provider and group, then environment defaults.
-    pub fn profile_default(home: &Path) -> Self {
-        if let Some(entry) = crate::models::configured_cliproxyapi(home).into_iter().find(|entry| entry.preferred) {
-            let mut route = Self::new(entry.config, entry.default_group);
-            if route.config.model.trim().is_empty() && let Ok(model) = std::env::var("HERMES_RUST_MODEL") { route.config.model = model; }
-            route.endpoint_id = Some(entry.id);
-            route
-        } else {
-            Self::new(Config::from_profile_env(None), None)
-        }
-    }
 }
 
 /// Fingerprint the actual effective destination without exposing routing or credential material.
