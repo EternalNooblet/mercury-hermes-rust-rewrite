@@ -61,6 +61,14 @@ pub(crate) struct Host {
     stock: BTreeMap<&'static str, StockAdapter>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RouteNotification {
+    NoOutput,
+    MissingRoute,
+    Queued { intent_id: String },
+    Held { intent_id: String },
+}
+
 struct Managed {
     slot: Arc<Slot>,
     stop: CancellationToken,
@@ -420,6 +428,14 @@ impl Ingress {
                 }
                 if !command.valid() {
                     return Ok(Err(Disposition::Invalid));
+                }
+                if let super::Command::Cpa { private, .. } = command {
+                    if !policy.operator(&sender) {
+                        return Ok(Err(Disposition::Forbidden));
+                    }
+                    if !self.cpa_command_enabled() || !private && !caps.text_delivery {
+                        return Ok(Err(Disposition::Unsupported));
+                    }
                 }
                 if command.uses_scoped_grant()
                     && !policy.allows_scoped_command(&event.room, &sender)
@@ -1375,26 +1391,16 @@ impl Host {
         id: &str,
         producer: &impl serde::Serialize,
         text: String,
-    ) -> Result<()> {
+    ) -> Result<RouteNotification> {
         if text.trim().is_empty() {
-            return Ok(());
+            return Ok(RouteNotification::NoOutput);
         }
-        // A route might be deleted or blocked after the producer was configured.
-        // Preserve the intent for any known route, with delivery held by routing policy.
-        let Some(route) = self.store.route(id)? else {
-            return Ok(());
-        };
-        let id = store::key("notification", producer)?;
-        self.store.enqueue(
-            &route,
-            &DeliveryIntent {
-                id,
-                room: route.room.clone(),
-                reply_anchor: None,
-                edit_target: None,
-                body: DeliveryBody::Reply(Message::text(text)),
-            },
-        )
+        let intent_id = store::key("notification", producer)?;
+        Ok(match self.store.enqueue_route_notification(id, &intent_id, text)? {
+            store::RouteNotificationState::Missing => RouteNotification::MissingRoute,
+            store::RouteNotificationState::Queued => RouteNotification::Queued { intent_id },
+            store::RouteNotificationState::Held => RouteNotification::Held { intent_id },
+        })
     }
 }
 
@@ -1589,12 +1595,24 @@ async fn work_loop(
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sends = JoinSet::new();
+    let mut cpa_checks = JoinSet::new();
+    let mut model_checks = JoinSet::new();
     let mut result = loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => break Ok(()),
             Some(sent) = sends.join_next(), if !sends.is_empty() => {
                 if let Err(error) = sent.unwrap_or(Err(GatewayError::TemporarilyUnavailable)) { break Err(error); }
+            }
+            Some(check) = cpa_checks.join_next(), if !cpa_checks.is_empty() => {
+                if let Err(error) = check.unwrap_or(Err(GatewayError::TemporarilyUnavailable)) {
+                    break if error == GatewayError::StaleConnection { Ok(()) } else { Err(error) };
+                }
+            }
+            Some(check) = model_checks.join_next(), if !model_checks.is_empty() => {
+                if let Err(error) = check.unwrap_or(Err(GatewayError::TemporarilyUnavailable)) {
+                    break if error == GatewayError::StaleConnection { Ok(()) } else { Err(error) };
+                }
             }
             _ = scope.slot.changed.notified() => {}
             _ = tick.tick() => {}
@@ -1605,7 +1623,7 @@ async fn work_loop(
         let Some(shared) = owner.upgrade() else {
             break Ok(());
         };
-        if let Err(error) = sessions::advance(&shared, scope, adapter.as_ref(), stop).await {
+        if let Err(error) = sessions::advance(&shared, scope, adapter.as_ref(), stop, &mut cpa_checks, &mut model_checks).await {
             break if error == GatewayError::StaleConnection {
                 Ok(())
             } else {
@@ -1622,6 +1640,8 @@ async fn work_loop(
     };
     scope.drain();
     stop.cancel();
+    cpa_checks.shutdown().await;
+    model_checks.shutdown().await;
     while let Some(sent) = sends.join_next().await {
         result = result.and(sent.unwrap_or(Err(GatewayError::TemporarilyUnavailable)));
     }
@@ -1776,6 +1796,17 @@ fn delivery_authorized(
         return scope.background_delivery_allowed(state, &route, pending);
     }
     if let Some(sender) = &pending.sender {
+        let has_prefix = |prefix| pending.intent.id.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('-'));
+        let cpa = has_prefix(super::commands::CPA_REPLY_PREFIX);
+        if cpa && !scope.cpa_command_enabled() {
+            return Ok(false);
+        }
+        if (cpa || has_prefix(super::channel_models::MENU_PREFIX))
+            && !scope.authorize_operator(&state.policy, &pending.intent.room, sender)?
+        {
+            return Ok(false);
+        }
         let participant = policy.per_participant.then_some(sender.id.as_str());
         let current = db(store::Route::new(
             &scope.connection,
@@ -1859,7 +1890,8 @@ fn valid_plan(caps: Capabilities, intent: &DeliveryIntent, plan: &[DeliveryPart]
                         .iter()
                         .all(|file| original.attachments.contains(file))
             }
-            (DeliveryBody::Prompt { .. }, DeliveryBody::Prompt { .. }) => {
+            (DeliveryBody::ModelMenu { .. }, DeliveryBody::ModelMenu { .. })
+            | (DeliveryBody::Prompt { .. }, DeliveryBody::Prompt { .. }) => {
                 caps.interactive_prompts && plan.len() == 1 && part.body == intent.body
             }
             (DeliveryBody::Progress { .. }, DeliveryBody::Progress { .. }) => {

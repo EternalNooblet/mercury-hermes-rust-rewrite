@@ -110,7 +110,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert!(std::env::var_os("HERMES_RUST_BASE_URL").is_none());
     assert!(std::env::var_os("HERMES_RUST_API_KEY").is_none());
     assert!(std::env::var_os("HERMES_RUST_MODEL").is_none());
-    let config = Config { base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
     let vault = hermes_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
     vault.save(None, "Saved provider", &config).unwrap();
     Preferences::save(&config, None).unwrap();
@@ -189,6 +189,8 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     changes.insert("approval_mode".into(), json!("manual"));
     hermes_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
     let config = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: format!("http://{addr}/v1"),
         model: "fixture-model".into(),
         api_key: String::new(),
@@ -367,6 +369,8 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
 async fn nous_qwen_send_approve_stream_and_reopen() {
     let _ = test_root();
     Preferences::save(&Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: portal::INFERENCE.into(),
         model: "qwen/qwen4-max:free".into(),
         api_key: String::new(),
@@ -462,16 +466,19 @@ async fn message_context_menu_toggles_and_resends() {
     window.until(|app| app.library.is_some()).await;
 
     // Right-click a user bubble (entry == usize::MAX) then an assistant entry.
-    window.dispatch(Message::MessageMenu(0, usize::MAX));
-    assert_eq!(window.app.message_menu, Some((0, usize::MAX)), "user menu opens");
-    window.dispatch(Message::MessageMenu(0, usize::MAX));
+    let epoch = window.app.run_id;
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, usize::MAX)), "user menu opens");
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
     assert_eq!(window.app.message_menu, None, "second right-click closes it");
 
-    window.dispatch(Message::MessageMenu(0, 0));
-    assert_eq!(window.app.message_menu, Some((0, 0)), "assistant menu opens");
+    window.dispatch(Message::MessageMenu(epoch, 0, 0));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, 0)), "assistant menu opens");
+    window.dispatch(Message::Resend(epoch.wrapping_sub(1), 0));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, 0)), "a stale action leaves the current menu alone");
 
     // Resend closes the menu; with no turns it must be a no-op, not a panic.
-    window.dispatch(Message::Resend(0));
+    window.dispatch(Message::Resend(epoch, 0));
     assert_eq!(window.app.message_menu, None, "resend closes the menu");
 
     let _ = root;

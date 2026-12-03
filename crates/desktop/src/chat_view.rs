@@ -9,7 +9,7 @@ pub(super) struct View {
     pub ready: bool,
     generation: u64,
     pub pending_queue: Vec<Queued>,
-    pending: Option<(String, Value)>,
+    pending: Option<PendingSubmission>,
     pub submitting: bool,
     pub settings_explicit: bool,
     settings_revision: u64,
@@ -45,6 +45,12 @@ impl View {
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
         self.connection.as_ref().is_some_and(|connection| connection.has_startup_provider(provider))
     }
+}
+
+struct PendingSubmission {
+    id: String,
+    params: Value,
+    from_composer: bool,
 }
 
 impl Hermes {
@@ -131,6 +137,7 @@ impl Hermes {
         }
         self.chat = View::default();
         self.run_id = self.run_id.wrapping_add(1);
+        self.message_menu = None;
         self.current = None;
         self.session = None;
         self.approvals.clear();
@@ -283,6 +290,7 @@ impl Hermes {
         self.history = History::default();
         self.rebuild_markdown();
         self.session_menu = None;
+        self.message_menu = None;
         self.rename = None;
         self.follow_stream = true;
         self.chat_scroll = None;
@@ -481,6 +489,10 @@ impl Hermes {
         )
     }
     pub fn submit_gateway(&mut self, prompt: String) -> Task<Message> {
+        self.submit_gateway_prompt(prompt, true)
+    }
+
+    pub(super) fn submit_gateway_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
         if self.chat.submitting {
             return Task::none();
         }
@@ -488,12 +500,15 @@ impl Hermes {
             self.error("Wait for the chat to connect before sending.");
             return Task::none();
         }
-        let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.as_ref()) else {
+        let (Some(conn), Some(sid), Some(current)) =
+            (self.chat.connection.clone(), self.chat.sid.as_ref(), self.current.as_ref())
+        else {
             return Task::none();
         };
+        let files = if from_composer { self.draft_files.files.clone() } else { Vec::new() };
         let mut params = json!({"session_id":sid,"text":prompt});
-        if !self.draft_files.files.is_empty() {
-            params["attachments"] = json!(self.draft_files.files);
+        if !files.is_empty() {
+            params["attachments"] = json!(files);
         }
         let local = conn.route == remote::Route::Local;
         let provider = self.config.clone();
@@ -510,10 +525,10 @@ impl Hermes {
             .chat
             .pending
             .as_ref()
-            .filter(|(_, previous)| *previous == params)
-            .map(|(id, _)| id.clone())
+            .filter(|pending| pending.params == params && pending.from_composer == from_composer)
+            .map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.chat.pending = Some((id.clone(), params.clone()));
+        self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), from_composer });
         self.chat.submitting = true;
         let selection = conn.select_settings();
         let sid = sid.clone();
@@ -526,8 +541,7 @@ impl Hermes {
         if self.running {
             params["queued"] = json!(true);
         }
-        let files = self.draft_files.files.clone();
-        let directory = self.current.as_ref().unwrap().directory.clone();
+        let directory = current.directory.clone();
         let epoch = self.run_id;
         Task::perform(
             async move {
@@ -822,15 +836,18 @@ impl Hermes {
                     self.error(e);
                     return Task::none();
                 }
-                if let Some((key, params)) = self.chat.pending.take()
-                    && key == id
+                if let Some(pending) = self.chat.pending.take()
+                    && pending.id == id
                 {
-                    let same_files = params
+                    let same_files = pending.params
                         .get("attachments")
                         .cloned()
                         .unwrap_or_else(|| json!([]))
                         == json!(self.draft_files.files);
-                    if params["text"].as_str() == Some(self.composer.text().trim()) && same_files {
+                    if pending.from_composer
+                        && pending.params["text"].as_str() == Some(self.composer.text().trim())
+                        && same_files
+                    {
                         self.composer = text_editor::Content::new();
                         self.clear_draft_files();
                         if let Err(e) = self.save_draft() {

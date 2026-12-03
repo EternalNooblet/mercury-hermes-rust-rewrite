@@ -1,6 +1,7 @@
 use crate::{Connection, api::Failure, intake};
 use hermes_gateway_core::messaging::{
-    GatewayError, Ingress, RequesterInvocation,
+    GatewayError, InboundEvent, Ingress, InvocationOutcome, RequesterInvocation, Room, Sender,
+    format_cpa_report,
     runtime::{blocking, db, now},
 };
 use rusqlite::params;
@@ -21,9 +22,68 @@ const RESPONSE_MS: i64 = 29 * 60 * 1_000;
 
 #[derive(Deserialize, Serialize)]
 struct Callback {
-    request: RequesterInvocation,
+    #[serde(flatten)]
+    source: Source,
     endpoint: String,
-    text: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Source {
+    Command {
+        request: RequesterInvocation,
+        text: String,
+    },
+    Cpa {
+        cpa: CpaReceipt,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct CpaReceipt {
+    id: String,
+    room: Room,
+    sender: Sender,
+}
+
+impl Source {
+    fn target(&self) -> (&str, &Room, &Sender) {
+        match self {
+            Self::Command { request, .. } => (&request.id, &request.room, &request.sender),
+            Self::Cpa { cpa } => (&cpa.id, &cpa.room, &cpa.sender),
+        }
+    }
+
+    async fn text(&self, ingress: &Ingress) -> Result<String, Failure> {
+        match self {
+            Self::Command { request, text } => {
+                ingress
+                    .requester_command_response(request)
+                    .map_err(|_| Failure::Permission)?;
+                Ok(text.clone())
+            }
+            Self::Cpa { cpa } => {
+                let outcome = ingress
+                    .invocation_outcome(cpa.id.clone(), cpa.room.clone(), cpa.sender.clone())
+                    .await
+                    .map_err(|error| match error {
+                        GatewayError::StaleConnection => Failure::Cancelled,
+                        _ => Failure::Permission,
+                    })?;
+                match outcome {
+                    Some(InvocationOutcome::CpaReport { text }) => {
+                        let escaped = text
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        Ok(format_cpa_report(&escaped, 3800))
+                    }
+                    None => Err(Failure::RateLimited(Duration::from_millis(500))),
+                    Some(_) => Err(Failure::Permission),
+                }
+            }
+        }
+    }
 }
 
 pub(crate) async fn stage(
@@ -36,19 +96,49 @@ pub(crate) async fn stage(
     if connection.api.validate_response(endpoint).is_err() {
         return Ok(());
     }
+    store(
+        ingress,
+        Callback {
+            source: Source::Command {
+                request,
+                text: text.into(),
+            },
+            endpoint: endpoint.into(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn stage_cpa(
+    ingress: &Ingress,
+    event: InboundEvent,
+    endpoint: &str,
+) -> Result<(), GatewayError> {
+    store(
+        ingress,
+        Callback {
+            source: Source::Cpa {
+                cpa: CpaReceipt {
+                    id: event.id,
+                    room: event.room,
+                    sender: event.sender,
+                },
+            },
+            endpoint: endpoint.into(),
+        },
+    )
+    .await
+}
+
+async fn store(ingress: &Ingress, callback: Callback) -> Result<(), GatewayError> {
     let scope = ingress.clone();
-    let callback = Callback {
-        request,
-        endpoint: endpoint.into(),
-        text: text.into(),
-    };
     blocking(move || {
         let json = serde_json::to_string(&callback).map_err(|_| GatewayError::Invalid)?;
         let opaque = db(hermes_engine::secret::seal(scope.root(), &json))?;
         scope.checked(true, |_| db(scope.storage().write(|tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO messaging_slack_callbacks VALUES(?1,?2,?3,?4,?5,'pending')",
-                params![scope.connection_name(), callback.request.id, opaque, now() + RESPONSE_MS, now()],
+                params![scope.connection_name(), callback.source.target().0, opaque, now() + RESPONSE_MS, now()],
             )?;
             Ok(())
         })))
@@ -93,7 +183,7 @@ pub(crate) async fn resume(connection: &Connection, ingress: &Ingress, cancel: &
         let parsed = hermes_engine::secret::unseal(&sealed)
             .and_then(|plain| Ok(serde_json::from_str::<Callback>(&plain)?));
         let outcome = match parsed {
-            Ok(callback) if callback.request.id == event => {
+            Ok(callback) if callback.source.target().0 == event => {
                 deliver(connection, ingress, callback, cancel).await
             }
             _ => Err(Failure::Rejected),
@@ -125,18 +215,11 @@ async fn deliver(
     callback: Callback,
     cancel: &CancellationToken,
 ) -> Result<(), Failure> {
-    let request = &callback.request;
-    ingress
-        .requester_command_response(request)
-        .map_err(|_| Failure::Permission)?;
-    if let Err(error) = intake::conversation(
-        connection,
-        ingress,
-        &request.room,
-        Some(&request.sender.id),
-        cancel,
-    )
-    .await
+    let (event, room, sender) = callback.source.target();
+    // Wait for the receipt before spending a Slack conversation lookup.
+    callback.source.text(ingress).await?;
+    if let Err(error) =
+        intake::conversation(connection, ingress, room, Some(&sender.id), cancel).await
     {
         return Err(match error {
             GatewayError::TemporarilyUnavailable => Failure::RateLimited(Duration::from_secs(1)),
@@ -144,16 +227,14 @@ async fn deliver(
             _ => Failure::Permission,
         });
     }
-    ingress
-        .requester_command_response(request)
-        .map_err(|_| Failure::Permission)?;
+    let text = callback.source.text(ingress).await?;
     ingress
         .checked(true, |_| {
             db(ingress.storage().write(|tx| {
                 Ok(tx.execute(
                     "UPDATE messaging_slack_callbacks SET stage='sending'
             WHERE connection=?1 AND event=?2 AND stage='pending' AND expires>?3",
-                    params![ingress.connection_name(), request.id, now()],
+                    params![ingress.connection_name(), event, now()],
                 )? == 1)
             }))
         })
@@ -164,7 +245,7 @@ async fn deliver(
         .api
         .private_response(
             &callback.endpoint,
-            json!({"response_type":"ephemeral","replace_original":false,"text":callback.text}),
+            json!({"response_type":"ephemeral","replace_original":false,"text":text}),
             cancel,
         )
         .await

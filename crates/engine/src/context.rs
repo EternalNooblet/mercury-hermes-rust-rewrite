@@ -71,13 +71,35 @@ fn known_window(model: &str) -> usize {
     .unwrap_or(DEFAULT_WINDOW)
 }
 
-static WINDOWS: LazyLock<Mutex<HashMap<(String, String), usize>>> = LazyLock::new(Default::default);
+type WindowKey = (String, String, Option<[u8; 32]>, Option<String>);
+static WINDOWS: LazyLock<Mutex<HashMap<WindowKey, usize>>> = LazyLock::new(Default::default);
+
+fn window_key(config: &Config) -> WindowKey {
+    (config.base_url.clone(), config.model.clone(), models::cliproxyapi_scope(config), None)
+}
+
+fn route_window_key(provider: &Provider) -> WindowKey {
+    let mut key = window_key(provider.config());
+    if provider.config().kind == crate::ProviderKind::CliProxyApi {
+        key.2 = Some(provider.route_identity());
+        key.3.clone_from(&provider.options().provider_group);
+    }
+    key
+}
+
+fn catalog_window(config: &Config) -> Option<usize> {
+    models::cliproxyapi_context_length(config).and_then(|length| usize::try_from(length).ok())
+        .filter(|length| *length >= 1_024)
+}
 
 /// The window the provider's own catalog reports for this model, looked up once per process.
 async fn window(config: &Config) -> usize {
-    let key = (config.base_url.clone(), config.model.clone());
+    let key = window_key(config);
     if let Some(window) = WINDOWS.lock().expect("context windows").get(&key) {
         return *window;
+    }
+    if config.kind == crate::ProviderKind::CliProxyApi {
+        return catalog_window(config).unwrap_or_else(|| known_window(&config.model));
     }
     let listed = match tokio::time::timeout(LOOKUP_TIMEOUT, models::discover(config.clone())).await {
         Ok(Ok(list)) => list.into_iter().find(|model| model.id == config.model).and_then(|model| model.context_length),
@@ -92,16 +114,20 @@ async fn window(config: &Config) -> usize {
 }
 
 /// The request size at which the conversation is compressed.
-pub(crate) async fn budget(config: &Config, size: usize) -> usize {
-    if size < LOOKUP_FLOOR {
-        return usize::MAX;
-    }
-    (window(config).await as f64 * FILL) as usize
+pub(crate) async fn budget(provider: &Provider, size: usize) -> usize {
+    let key = route_window_key(provider);
+    let learned = WINDOWS.lock().expect("context windows").get(&key).copied();
+    let window = match learned.or_else(|| provider.model_context_length()) {
+        Some(window) => window,
+        None if size < LOOKUP_FLOOR => return usize::MAX,
+        None => window(provider.config()).await,
+    };
+    (window as f64 * FILL) as usize
 }
 
 /// The provider refused a request it considered too long: believe it over the catalog.
-pub(crate) fn note_overflow(config: &Config, size: usize) -> usize {
-    let key = (config.base_url.clone(), config.model.clone());
+pub(crate) fn note_overflow(provider: &Provider, size: usize) -> usize {
+    let key = route_window_key(provider);
     let mut windows = WINDOWS.lock().expect("context windows");
     let lowered = (size as f64 * 0.8) as usize;
     let window = windows.entry(key).or_insert(lowered);
@@ -110,11 +136,14 @@ pub(crate) fn note_overflow(config: &Config, size: usize) -> usize {
 }
 
 /// Bound optional standing context after assembling the native request.
-pub(crate) fn ego_budget(config: &Config, options: &models::GenerationOptions, used: usize) -> usize {
-    let key = (config.base_url.clone(), config.model.clone());
+pub(crate) fn ego_budget(provider: &Provider, used: usize) -> usize {
+    let key = route_window_key(provider);
+    let config = provider.config();
     let window = WINDOWS.lock().expect("context windows").get(&key).copied()
+        .or_else(|| provider.model_context_length())
+        .or_else(|| catalog_window(config))
         .unwrap_or_else(|| known_window(&config.model));
-    let reserve = (window / 4).max(options.max_output_tokens.unwrap_or_default() as usize);
+    let reserve = (window / 4).max(provider.options().max_output_tokens.unwrap_or_default() as usize);
     let usable = window.saturating_sub(reserve);
     (usable / 5).min(usable.saturating_sub(used))
 }
@@ -130,8 +159,8 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> bool {
 pub fn window_for(model: &str) -> usize { known_window(model) }
 
 pub fn endpoint_window(config: &Config) -> usize {
-    WINDOWS.lock().expect("context windows").get(&(config.base_url.clone(), config.model.clone()))
-        .copied().unwrap_or_else(|| known_window(&config.model))
+    let learned = WINDOWS.lock().expect("context windows").get(&window_key(config)).copied();
+    learned.or_else(|| catalog_window(config)).unwrap_or_else(|| known_window(&config.model))
 }
 
 /// Summarize everything but the latest turn now, at the user's request.
@@ -140,16 +169,25 @@ pub async fn compress_history(history: &mut History, config: Config, profile: &s
 }
 
 pub async fn compress_history_in(history: &mut History, config: Config, profile: &Path, session: &Path) -> Result<bool> {
+    compress_history_with_group(history, config, profile, session, None).await
+}
+
+pub async fn compress_history_with_group(
+    history: &mut History, config: Config, profile: &Path, session: &Path, provider_group: Option<String>,
+) -> Result<bool> {
     let settings = crate::settings::ProfileSettings::load(profile)?;
     let Some(latest) = history.turns.len().checked_sub(1) else { return Ok(false) };
-    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, Default::default())?;
+    let provider = Provider::new_with_options(Provider::resolve_config(config).await?,
+        models::GenerationOptions { provider_group, ..Default::default() })?
+        .with_model_route().await?;
     let budget = turn_tokens(&history.turns[latest]).max(1_000);
     compress(history, latest, &provider, budget, settings.redact_secrets, session).await
 }
 
 /// One answer without tools, history or a saved conversation.
 pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<String> {
-    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, Default::default())?;
+    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, Default::default())?
+        .with_model_route().await?;
     let messages = vec![json!({"role":"system","content":instructions}), json!({"role":"user","content":input})];
     let mut text = String::new();
     provider.stream_with_evidence(messages, &[], |delta| {
@@ -369,7 +407,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (Provider::new(Config { base_url, model: "m".into(), api_key: String::new() }).unwrap(), seen)
+        (Provider::new(Config { kind: Default::default(), cliproxyapi: None, base_url, model: "m".into(), api_key: String::new() }).unwrap(), seen)
     }
 
     #[test]
@@ -402,9 +440,9 @@ mod tests {
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"same-id".into(), api_key:String::new() };
+        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"same-id".into(), api_key:String::new(), kind:Default::default(), cliproxyapi:None };
         let other = Config { base_url: "second-endpoint".into(), ..config.clone() };
-        WINDOWS.lock().unwrap().insert((other.base_url.clone(), other.model.clone()), 65_536);
+        WINDOWS.lock().unwrap().insert(window_key(&other), 65_536);
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(window(&config).await, DEFAULT_WINDOW);
         available.store(true, Ordering::SeqCst);
@@ -427,7 +465,7 @@ mod tests {
         let summary = history.active_summary().unwrap().clone();
         assert!(summary.through >= 3 && summary.through < 6, "{}", summary.through);
         assert_eq!(summary.text, "They chose port 8443.");
-        let sent = crate::provider::messages(&history, std::path::Path::new(".")).unwrap();
+        let sent = crate::provider::messages(&history, Path::new(".")).unwrap();
         let text = serde_json::to_string(&sent).unwrap();
         assert!(text.contains("They chose port 8443.") && !text.contains("question 0") && text.contains("now"));
         // Nothing more to fold, so the cached prefix stays the same.
@@ -463,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_summarizer_does_not_stop_the_chat() {
-        let provider = Provider::new(Config { base_url: "http://127.0.0.1:1/v1".into(), model: "m".into(), api_key: String::new() }).unwrap();
+        let provider = Provider::new(Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "m".into(), api_key: String::new() }).unwrap();
         let mut history = History::default();
         history.turns.push(turn(&format!("remember the red door {}", "x".repeat(9_000)), "noted"));
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });

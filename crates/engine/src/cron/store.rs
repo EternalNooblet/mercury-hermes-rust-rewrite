@@ -182,7 +182,9 @@ impl Store {
                 recover(document, Utc::now(), gateway);
                 if gateway {
                     for run in &mut document.runs {
-                        if run.status.live() && run.gateway_job.is_some() { run.owner = store.owner.id.clone(); }
+                        if (run.status.live() || run.has_pending_delivery()) && run.gateway_job.is_some() {
+                            run.owner = store.owner.id.clone();
+                        }
                     }
                 }
                 Ok(())
@@ -194,7 +196,7 @@ impl Store {
     pub fn gateway_claims(&self) -> Result<Vec<Claim>> {
         ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
         Ok(self.read()?.runs.into_iter().filter_map(|run| {
-            if !run.status.live() || run.owner != self.owner.id { return None; }
+            if !(run.status.live() || run.has_pending_delivery()) || run.owner != self.owner.id { return None; }
             run.gateway_job.as_ref().map(|job| Claim { job: (**job).clone(), run: run.clone() })
         }).collect())
     }
@@ -240,14 +242,22 @@ impl Store {
             Some(saved) => Document::from_saved(saved)?,
             None => read_legacy(&self.root)?.unwrap_or_default(),
         };
-        let previously_live: HashSet<_> = document.runs.iter().filter(|run| run.status.live()).map(|run| run.id.clone()).collect();
+        let previously_live: HashSet<_> = document.runs.iter()
+            .filter(|run| run.status.live())
+            .map(|run| run.id.clone()).collect();
+        let previously_active: HashSet<_> = document.runs.iter()
+            .filter(|run| run.status.live() || run.has_pending_delivery())
+            .map(|run| run.id.clone()).collect();
         let value = operation(&mut document)?;
         ensure!(
             document.jobs.len() <= MAX_JOBS && document.runs.len() <= MAX_RUNS + 32,
             "Scheduler store exceeds its limit"
         );
-        // Final status, timestamps and a bounded error must fit even if every old run has a retry key.
-        let reserved = document.runs.iter().filter(|run| run.status.live()).count() * 64 * 1024;
+        // A live execution still needs room for its bounded completion. Once that completion has
+        // become a durable publication receipt, only the final delivery annotation needs reserve.
+        let reserved: usize = document.runs.iter().map(|run| {
+            if run.status.live() { 64 * 1024 } else if run.has_pending_delivery() { 1024 } else { 0 }
+        }).sum();
         let limit = (MAX_BYTES as usize).saturating_sub(reserved);
         let mut next = document.to_saved()?;
         let mut excess = saved_size(&next).saturating_sub(limit);
@@ -256,7 +266,7 @@ impl Store {
             next.records.retain(|(kind, id, body)| {
                 if excess == 0 || kind != "run" { return true; }
                 let run = runs[id.as_str()];
-                if run.status.live() || run.gateway_request_id.is_some() || previously_live.contains(id) { return true; }
+                if run.status.live() || run.has_pending_delivery() || run.gateway_request_id.is_some() || previously_active.contains(id) { return true; }
                 excess = excess.saturating_sub(body.len());
                 false
             });
@@ -264,6 +274,9 @@ impl Store {
             // may be shortened when old history cannot be evicted.
             for (kind, id, body) in &mut next.records {
                 if excess == 0 { break; }
+                // A live run that completes in this transaction keeps the existing bounded
+                // completion behavior, even if it gained a Pending publication receipt. A
+                // receipt that was already pending is immutable until it is recorded.
                 if kind != "run" || !previously_live.contains(id) { continue; }
                 let run = runs[id.as_str()];
                 if run.status.live() || run.output.is_empty() { continue; }
@@ -426,7 +439,7 @@ impl Store {
         }
         self.transaction(|document| {
             let mut claims = Vec::new();
-            let already_running = document.runs.iter().filter(|run| run.status.live()).count();
+            let already_running = document.runs.iter().filter(|run| run.status.live() || run.has_pending_delivery()).count();
             // Longest-waiting first: in creation order, two jobs that overrun their intervals would
             // take both slots every time and starve a later job.
             let mut order: Vec<usize> = (0..document.jobs.len()).collect();
@@ -445,7 +458,7 @@ impl Store {
                     || document
                         .runs
                         .iter()
-                        .any(|run| run.job_id == job.id && run.status.live())
+                        .any(|run| run.job_id == job.id && (run.status.live() || run.has_pending_delivery()))
                 {
                     continue;
                 }
@@ -500,7 +513,7 @@ impl Store {
                 !document
                     .runs
                     .iter()
-                    .any(|run| run.job_id == id && run.status.live()),
+                    .any(|run| run.job_id == id && (run.status.live() || run.has_pending_delivery())),
                 "This job already has a running occurrence"
             );
             let claim = claim(document, index, true, now, &self.owner.id, &self.root, self.gateway, None)?;
@@ -519,7 +532,10 @@ impl Store {
                 return Ok(Claim { job: (**job).clone(), run: run.clone() });
             }
             let index = document.jobs.iter().position(|job| job.id == job_id).context("Scheduled job not found")?;
-            ensure!(!document.runs.iter().any(|run| run.job_id == job_id && run.status.live()), "This job already has a running occurrence");
+            ensure!(
+                !document.runs.iter().any(|run| run.job_id == job_id && (run.status.live() || run.has_pending_delivery())),
+                "This job already has a running occurrence"
+            );
             let claim = claim(document, index, true, now, &self.owner.id, &self.root, true, Some(request_id))?;
             prune(document);
             Ok(claim)
@@ -543,38 +559,82 @@ impl Store {
         })
     }
     pub fn finish(&self, claim: &Claim, outcome: Outcome, now: DateTime<Utc>) -> Result<()> {
+        self.transaction(|document| finish(document, &self.owner.id, claim, outcome, None, now))
+    }
+    /// Save successful gateway output and the frozen channel publication checkpoint together.
+    pub fn finish_gateway_output(&self, claim: &Claim, output: String, now: DateTime<Utc>) -> Result<()> {
+        ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
         self.transaction(|document| {
-            let run = document
-                .runs
-                .iter_mut()
-                .find(|run| run.id == claim.run.id)
+            let run = document.runs.iter().find(|run| run.id == claim.run.id)
                 .context("Run no longer exists")?;
-            ensure!(run.owner == self.owner.id, "Run owner changed");
-            if !run.status.live() {
+            let route = run.gateway_job.as_ref()
+                .context("Run has no frozen gateway job")?
+                .deliver.strip_prefix("channel:")
+                .filter(|route| !route.is_empty())
+                .map(str::to_owned);
+            finish(document, &self.owner.id, claim, Outcome::Completed { output }, route, now)
+        })
+    }
+    /// Record the one durable outcome of a pending gateway publication.
+    pub fn record_gateway_delivery(&self, run_id: &str, status: DeliveryStatus, intent_id: Option<String>) -> Result<()> {
+        ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
+        match status {
+            DeliveryStatus::Queued | DeliveryStatus::Held => ensure!(intent_id.as_deref().is_some_and(|id| !id.is_empty()), "Queued delivery needs an intent ID"),
+            DeliveryStatus::MissingRoute => ensure!(intent_id.is_none(), "Missing route has no delivery intent"),
+            DeliveryStatus::Pending => anyhow::bail!("Pending delivery is not a recorded publication"),
+        }
+        self.transaction(|document| {
+            let run = document.runs.iter_mut().find(|run| run.id == run_id).context("Run no longer exists")?;
+            ensure!(run.owner == self.owner.id && run.gateway_job.is_some(), "Run owner changed");
+            ensure!(run.status == RunStatus::Completed && !run.output.trim().is_empty(), "Run has no successful output");
+            let delivery = run.delivery.as_mut().context("Run has no pending delivery")?;
+            if delivery.status != DeliveryStatus::Pending {
+                ensure!(delivery.status == status && delivery.intent_id == intent_id, "Delivery was already recorded differently");
                 return Ok(());
             }
-            run.finished_at = Some(stamp(now));
-            match outcome {
-                Outcome::Completed { output } => {
-                    run.status = RunStatus::Completed;
-                    run.output = bounded(&output, 262144);
-                    run.error = None;
-                }
-                Outcome::Failed { error } => {
-                    run.status = RunStatus::Failed;
-                    run.error = Some(bounded(&error, 4096));
-                }
-                Outcome::Cancelled { reason } => {
-                    run.status = RunStatus::Cancelled;
-                    run.error = Some(bounded(&reason, 4096));
-                }
-            }
-            if let Some(job) = document.jobs.iter_mut().find(|job| job.id == run.job_id) {
-                settle(job, run, now);
-            }
+            delivery.status = status;
+            delivery.intent_id = intent_id;
             Ok(())
         })
     }
+}
+fn finish(
+    document: &mut Document,
+    owner: &str,
+    claim: &Claim,
+    outcome: Outcome,
+    delivery: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let (runs, jobs) = (&mut document.runs, &mut document.jobs);
+    let run = runs.iter_mut().find(|run| run.id == claim.run.id).context("Run no longer exists")?;
+    ensure!(run.owner == owner, "Run owner changed");
+    if !run.status.live() {
+        return Ok(());
+    }
+    run.finished_at = Some(stamp(now));
+    match outcome {
+        Outcome::Completed { output } => {
+            run.status = RunStatus::Completed;
+            run.output = bounded(&output, 262144);
+            run.error = None;
+            if !run.output.trim().is_empty() {
+                run.delivery = delivery.map(|route| RunDelivery { route, status: DeliveryStatus::Pending, intent_id: None });
+            }
+        }
+        Outcome::Failed { error } => {
+            run.status = RunStatus::Failed;
+            run.error = Some(bounded(&error, 4096));
+        }
+        Outcome::Cancelled { reason } => {
+            run.status = RunStatus::Cancelled;
+            run.error = Some(bounded(&reason, 4096));
+        }
+    }
+    if let Some(job) = jobs.iter_mut().find(|job| job.id == run.job_id) {
+        settle(job, run, now);
+    }
+    Ok(())
 }
 fn saved_size(saved: &db::Document) -> usize {
     saved.body.len() + saved.records.iter().map(|(.., body)| body.len()).sum::<usize>()
@@ -796,6 +856,7 @@ fn claim(
         gateway_session: None,
         gateway_routine_session: None,
         gateway_request_id: request_id.map(str::to_owned),
+        delivery: None,
     };
     let claim = Claim {
         job: job.clone(),
@@ -876,7 +937,7 @@ fn prune(document: &mut Document) {
         let mut remove = document.runs.len() - MAX_RUNS;
         document.runs.retain(|run| {
             // Request identities must remain resolvable; refuse new work when the bounded store is full rather than silently duplicating a retry.
-            if remove > 0 && !run.status.live() && run.gateway_request_id.is_none() {
+            if remove > 0 && !run.status.live() && !run.has_pending_delivery() && run.gateway_request_id.is_none() {
                 remove -= 1;
                 false
             } else {
@@ -889,6 +950,10 @@ fn prune(document: &mut Document) {
 #[cfg(test)]
 mod gateway_recovery_tests {
     use super::*;
+
+    fn channel() -> String {
+        format!("channel:route-{}", "a".repeat(64))
+    }
 
     #[test]
     fn enabling_an_unchanged_schedule_or_adding_repeats_gives_it_a_next_run() {
@@ -944,11 +1009,11 @@ mod gateway_recovery_tests {
     }
 
     #[test]
-    fn a_run_finishes_even_when_history_fills_the_store() {
+    fn a_pending_gateway_output_survives_history_byte_eviction() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_gateway(dir.path()).unwrap();
         let now = Utc::now();
-        let job = store.create(Draft { prompt: "report".into(), ..Default::default() }, now).unwrap();
+        let job = store.create(Draft { prompt: "report".into(), deliver: channel(), ..Default::default() }, now).unwrap();
         let claim = store.claim_gateway_now(&job.id, "current", now).unwrap();
         store.begin(&claim, now).unwrap();
         store.transaction(|doc| {
@@ -962,11 +1027,69 @@ mod gateway_recovery_tests {
             }
             Ok(())
         }).unwrap();
-        store.finish(&claim, Outcome::Completed { output: "y".repeat(262_144) }, now).unwrap();
+        store.finish_gateway_output(&claim, "y".repeat(262_144), now).unwrap();
         let runs = store.runs(&job.id).unwrap();
         let finished = runs.iter().find(|run| run.id == claim.run.id).unwrap();
         assert_eq!(finished.status, RunStatus::Completed);
+        assert_eq!(finished.output.len(), 262_144);
+        assert!(finished.has_pending_delivery());
         assert!(runs.len() < 129, "the oldest runs made room");
+    }
+
+    #[test]
+    fn gateway_output_uses_the_frozen_route_and_is_adopted_for_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let job = store.create(Draft { prompt: "report".into(), deliver: channel(), paused: true, ..Default::default() }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "once", now).unwrap();
+        store.begin(&claim, now).unwrap();
+        let mut changed = job.draft();
+        changed.deliver = "local".into();
+        store.update(&job.id, changed, now).unwrap();
+        store.finish_gateway_output(&claim, "saved output".into(), now).unwrap();
+
+        let saved = store.runs(&job.id).unwrap().remove(0);
+        assert_eq!(saved.status, RunStatus::Completed);
+        assert_eq!(saved.output, "saved output");
+        let expected_route = channel();
+        assert_eq!(saved.delivery.as_ref().map(|delivery| delivery.route.as_str()), Some(&expected_route[8..]));
+        assert!(saved.has_pending_delivery());
+        assert!(store.claim_gateway_now(&job.id, "another", now).is_err(), "pending publication keeps the job exclusive");
+        drop(store);
+
+        let restarted = Store::open_gateway(dir.path()).unwrap();
+        let recovered = restarted.gateway_claims().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].run.id, claim.run.id);
+        assert!(recovered[0].run.has_pending_delivery());
+        restarted.record_gateway_delivery(&claim.run.id, DeliveryStatus::Queued, Some("intent-1".into())).unwrap();
+        restarted.record_gateway_delivery(&claim.run.id, DeliveryStatus::Queued, Some("intent-1".into())).unwrap();
+        assert!(restarted.record_gateway_delivery(&claim.run.id, DeliveryStatus::Held, Some("intent-1".into())).is_err());
+        assert!(restarted.gateway_claims().unwrap().is_empty());
+        assert!(restarted.claim_gateway_now(&job.id, "another", now).is_ok());
+    }
+
+    #[test]
+    fn delivery_receipt_validates_terminal_shape_and_old_runs_stay_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let job = store.create(Draft { prompt: "report".into(), deliver: channel(), paused: true, ..Default::default() }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "once", now).unwrap();
+        store.begin(&claim, now).unwrap();
+        store.finish_gateway_output(&claim, "saved output".into(), now).unwrap();
+        assert!(store.record_gateway_delivery(&claim.run.id, DeliveryStatus::Queued, None).is_err());
+        assert!(store.record_gateway_delivery(&claim.run.id, DeliveryStatus::MissingRoute, Some("intent-1".into())).is_err());
+        store.record_gateway_delivery(&claim.run.id, DeliveryStatus::MissingRoute, None).unwrap();
+        let saved = store.runs(&job.id).unwrap().remove(0);
+        assert_eq!(saved.delivery.as_ref().map(|delivery| &delivery.status), Some(&DeliveryStatus::MissingRoute));
+
+        let mut legacy = serde_json::to_value(&saved).unwrap();
+        legacy.as_object_mut().unwrap().remove("delivery");
+        let legacy: Run = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.delivery.is_none());
+        assert!(!legacy.has_pending_delivery());
     }
     #[test]
     fn routines_move_from_their_file_once_with_their_runs() {
