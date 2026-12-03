@@ -17,7 +17,6 @@ pub(super) enum Access {
         root: PathBuf,
         url: String,
         token: String,
-        allow_insecure_http: bool,
     },
 }
 
@@ -42,11 +41,10 @@ pub(super) enum Command {
     End,
 }
 
-fn origin(value: &str, allow_insecure_http: bool) -> Result<url::Url, String> {
+fn origin(value: &str) -> Result<url::Url, String> {
     let base = url::Url::parse(value).map_err(|_| "Invalid terminal gateway address")?;
     let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if !(base.scheme() == "https"
-        || (base.scheme() == "http" && (loopback || allow_insecure_http)))
+    if !(base.scheme() == "https" || (base.scheme() == "http" && loopback))
         || base.host().is_none()
         || !base.username().is_empty()
         || base.password().is_some()
@@ -66,10 +64,10 @@ impl Access {
                     .await
                     .map_err(|e| format!("Could not reach the profile gateway: {e}"))?;
                 let (http, ticket) = owner.terminal_ticket().await.map_err(|e| e.to_string())?;
-                Ok((origin(&http, false)?, ticket))
+                Ok((origin(&http)?, ticket))
             }
-            Self::Remote { root, url, token, allow_insecure_http } => {
-                let base = origin(url, *allow_insecure_http)?;
+            Self::Remote { root, url, token } => {
+                let base = origin(url)?;
                 let mut endpoint = base.clone();
                 endpoint.set_path(&format!(
                     "{}/api/webapp/socket-ticket",
@@ -311,11 +309,10 @@ mod tests {
     use super::origin;
 
     #[test]
-    fn remote_plain_http_requires_explicit_permission() {
-        assert!(origin("http://gateway.lan:6969", false).is_err());
-        assert!(origin("http://gateway.lan:6969", true).is_ok());
-        assert!(origin("http://127.0.0.1:6969", false).is_ok());
-        assert!(origin("https://hermes.example.com", false).is_ok());
-        assert!(origin("ws://gateway.lan:6969", true).is_err());
+    fn remote_plain_http_is_refused() {
+        assert!(origin("http://gateway.lan:6969").is_err());
+        assert!(origin("http://127.0.0.1:6969").is_ok());
+        assert!(origin("https://hermes.example.com").is_ok());
+        assert!(origin("ws://gateway.lan:6969").is_err());
     }
 }

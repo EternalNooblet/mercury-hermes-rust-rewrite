@@ -10,9 +10,11 @@ From the workspace root:
 
 ```sh
 cargo run -p hermes-gateway -- gateway run --port 8765
+cargo run -p hermes-gateway -- gateway run --host 0.0.0.0 --allow-remote \
+  --tls-cert ./gateway.pem --tls-key ./gateway-key.pem
 ```
 
-`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` is present. Remote mode requires `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP origin, WebSocket URL and token file path. Ctrl-C or SIGTERM interrupts active turns, saves their terminal state, closes clients and stops the listener.
+`--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. Ctrl-C or SIGTERM interrupts active turns, saves their terminal state, closes clients and stops the listener. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
 
 Provider configuration starts from the engine's `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODEL` and `HERMES_RUST_API_KEY` environment configuration. The default Nous endpoint can use the desktop's valid Portal login. A custom endpoint receives only its explicitly configured key. An authenticated client can read or replace the active provider with the `provider.get` and `provider.set` JSON-RPC methods. The API key is write-only and never appears in RPC snapshots, responses or events. A saved provider takes precedence over the environment on the next start; a local-only gateway continues to use the environment exactly as before. The saved key lives in the profile's provider store with a 0700 directory and private file permissions; on a host without a usable OS credential store it is not sealed, so treat that profile directory as a secret.
 
@@ -37,13 +39,13 @@ The first frame has method `event`, type `gateway.ready`, a replay epoch, heartb
 
 Private local discovery advertises `session-authority-v1` after the profile's authority is ready. Identify, profile resolution, ticket minting and `runtime.describe` share the same profile, instance and persistent authority epoch. The epoch advances on owner restart. The private control socket accepts interactive tickets scoped to its profile. The stock client discovers individual method support through `rpc.discover`.
 
-The listener binds to loopback by default. Local routes require the listener's Host and accept an absent Origin, the matching loopback HTTP origin, `file://`, or `app://hermes`. Requests for the local authority carrying forwarding headers are refused.
+The listener binds to loopback over HTTP by default. Local routes require the listener's Host and accept an absent Origin, the matching loopback HTTP or HTTPS origin, `file://`, or `app://hermes`. Requests for the local authority carrying forwarding headers are refused. Passing `--tls-cert` and `--tls-key` serves HTTPS and WSS on loopback as well.
 
-`--allow-remote` permits a non-loopback host. Remote peers never receive the local owner authority: they must use the deployment token or a password-derived session, and a supplied Origin must match the Host they addressed. Remote starts require a remote credential. Plain HTTP is allowed only as an explicit deployment choice; the token and any provider API key cross that network unencrypted. Prefer TLS for anything beyond a trusted private network.
+`--allow-remote` permits a non-loopback host and requires TLS. Remote peers never receive the local owner authority: they must use the deployment token or a password-derived session, and a supplied Origin must match the Host they addressed. Remote starts require a remote credential. There is no plaintext remote transport and no insecure-client opt-out.
 
 ### Published gateway
 
-Set `webapp.public_url` in the selected profile's `config.yaml` (or set `HERMES_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Terminate TLS at the reverse proxy, preserve the public Host, and strip the configured mount prefix when proxying the path to the Rust listener. A supplied Origin must match the configured HTTPS origin. Forwarding headers do not establish an authority.
+Set `webapp.public_url` in the selected profile's `config.yaml` (or set `HERMES_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. A supplied Origin must match the configured HTTPS origin. Forwarding headers do not establish an authority.
 
 Configure at least one remote credential:
 
@@ -236,13 +238,13 @@ if let Some(barrier) = client.session_replay_barrier(sid) {
 client.close();
 ```
 
-The same transport is available headless. `hermes-gateway client` mints a one-use ticket with the deployment token (`HERMES_DASHBOARD_SESSION_TOKEN`) and issues one RPC call. HTTPS is required for remote hosts; plain HTTP needs the explicit `--allow-insecure-http` flag and should only be used on a trusted private network, because the token is not protected in transit.
+The same transport is available headless. `hermes-gateway client` mints a one-use ticket with the deployment token (`HERMES_DASHBOARD_SESSION_TOKEN`) and issues one RPC call. Remote hosts require HTTPS. `--tls-ca PATH` adds a private root certificate; without it, the client uses the system-trusted WebPKI roots.
 
 ```sh
 HERMES_DASHBOARD_SESSION_TOKEN=… hermes-gateway client \
   --url https://gateway.example.com --method session.list --params '{}'
 HERMES_DASHBOARD_SESSION_TOKEN=… hermes-gateway client \
-  --url http://gateway.lan:6969 --allow-insecure-http --method rpc.discover
+  --url https://gateway.lan:6969 --tls-ca ./private-ca.pem --method rpc.discover
 ```
 
 For upstream legacy server-to-client requests, set `ClientOptions.server_requests = true`, subscribe before connecting, and handle `ClientMessage::ServerRequest`. Its response handle permits the first `respond` or `fail` only. `open_requests` replay is delivered before the containing RPC resolves. The native server in this crate uses canonical approval events instead of the legacy server-request RPC path.

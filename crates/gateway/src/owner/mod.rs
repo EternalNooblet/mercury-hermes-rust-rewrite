@@ -462,7 +462,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                     .all(|k| matches!(k.as_str(), "id" | "protocol" | "verb" | "params"))),
             "invalid control envelope"
         );
-        let origin = format!("http://{}", shared.address);
+        let origin = format!("{}://{}", if shared.tls { "https" } else { "http" }, shared.address);
         match req["verb"].as_str() {
             Some("identify") => Ok(
                 json!({"runtime_protocol":1,"state":"ready","instance_id":instance,"authority_epoch":shared.authority_epoch,"api_origin":origin,
@@ -481,7 +481,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                 Ok(
                     json!({"resolve_protocol":1,"state":"ready","attachable":true,"update_fenced":false,"control":"self","message":"gateway ready",
                     "endpoint":{"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,"runtime_protocol":1,"api_origin":origin,
-                    "ws_url":format!("ws://{}/api/ws",shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
+                    "ws_url":format!("{}://{}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
                     "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"hermes-rust","supervisor":SUPERVISOR,"control_home":null}}),
                 )
             }

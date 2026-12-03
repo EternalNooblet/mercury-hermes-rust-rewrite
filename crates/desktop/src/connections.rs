@@ -5,7 +5,7 @@
 //! `/api/status`, the SSH test runs `ssh` and asks the remote `hermes --version`.
 use super::{Hermes, Message, credential_files, gateway_oauth::{self, Status}, settings, ui};
 use crate::appearance::text;
-use iced::{Alignment, Color, Element, Fill, Length, Task, widget::{Space, button, checkbox, column, container, pick_list, row, text_input}};
+use iced::{Alignment, Color, Element, Fill, Length, Task, widget::{Space, button, column, container, pick_list, row, text_input}};
 use hermes_engine::secret;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -20,15 +20,15 @@ pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pu
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Saved { pub name: String, pub mode: Mode, pub url: String, pub ssh: Ssh, pub allow_insecure_http: bool }
+pub(super) struct Saved { pub name: String, pub mode: Mode, pub url: String, pub ssh: Ssh }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub saved: Vec<Saved>, pub allow_insecure_http: bool }
+pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub saved: Vec<Saved> }
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    Mode(Mode), Url(String), Token(String), AllowInsecureHttp(bool), Host(String), User(String), Port(String), Key(String), HermesPath(String),
+    Mode(Mode), Url(String), Token(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(u64, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), RemoveSaved(usize), OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(String, Result<(), String>), GatewaySignOut, AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String),
@@ -138,14 +138,14 @@ fn ssh_aliases() -> Vec<String> {
 }
 
 /// GET {url}/api/status with the saved session token (fetchConnectionStatus).
-async fn test_remote(url: String, token: String, allow_insecure_http: bool) -> Result<String, String> {
+async fn test_remote(url: String, token: String) -> Result<String, String> {
     let base = url.trim().trim_end_matches('/').to_owned();
     if base.is_empty() { return Err("Enter a remote URL first.".into()); }
     let parsed = reqwest::Url::parse(&base).map_err(|_| "That URL is not valid.".to_owned())?;
-    if !matches!(parsed.scheme(), "http" | "https") { return Err("Use an http:// or https:// URL.".into()); }
+    if !matches!(parsed.scheme(), "http" | "https") { return Err("Use an https:// URL.".into()); }
     let loopback = parsed.host_str().is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
-    if parsed.scheme() == "http" && !loopback && !allow_insecure_http {
-        return Err("Enable “Allow plain HTTP” before sending the token to a non-loopback gateway.".into());
+    if parsed.scheme() == "http" && !loopback {
+        return Err("Use an https:// URL for a remote gateway.".into());
     }
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build().map_err(|e| e.to_string())?;
     let mut request = client.get(format!("{base}/api/status"));
@@ -267,7 +267,6 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::Url(v) => state.config.url = v,
         Action::Token(v) => state.token = v,
-        Action::AllowInsecureHttp(v) => state.config.allow_insecure_http = v,
         Action::Host(v) => state.config.ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
         Action::User(v) => state.config.ssh.user = v,
         Action::Port(v) => state.config.ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
@@ -279,12 +278,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             changed = false;
             let name = state.name.trim().to_owned();
             if name.is_empty() { state.result = Some(Err("Name this connection first.".into())); return Task::none(); }
-            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone(), allow_insecure_http: state.config.allow_insecure_http };
+            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone() };
             state.config.saved.retain(|s| s.name != name); state.config.saved.push(entry); state.name.clear();
             state.result = Some(state.save(&root).map(|_| format!("Saved “{name}”.")));
         }
         Action::UseSaved(i) => if let Some(saved) = state.config.saved.get(i).cloned() {
-            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh; state.config.allow_insecure_http = saved.allow_insecure_http;
+            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh;
             state.provider = ProviderForm::default();
             state.result = Some(state.save(&root).map(|_| format!("Using “{}”.", saved.name)));
             changed = false;
@@ -301,7 +300,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             };
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
             let url = state.config.url.clone();
-            return Task::perform(test_remote(url, token, state.config.allow_insecure_http), move |r| Message::Connection(Action::Tested(rev, r)));
+            return Task::perform(test_remote(url, token), move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::TestSsh => {
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
@@ -427,13 +426,6 @@ fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
             text_input(key_hint, &form.api_key).secure(true).size(13).padding([7, 10]).width(280)
                 .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::ProviderApiKey(v))).into(), dark),
     ];
-    let insecure = state.config.mode == Mode::Remote && {
-        let url = state.config.url.trim();
-        url.starts_with("http://")
-            && !url.starts_with("http://127.0.0.1")
-            && !url.starts_with("http://localhost")
-            && !url.starts_with("http://[::1]")
-    };
     let busy = form.loading || form.saving;
     let controls = row![
         button(text(if form.loading { "Loading…" } else { "Load" }).size(12)).padding([5, 10]).style(ui::quiet_button)
@@ -454,9 +446,6 @@ fn provider_card(state: &State, dark: bool) -> Element<'_, Message> {
         card = card.push(text(format!("Loaded from {source}. The key is not shown.")).size(12).color(p.muted));
     } else {
         card = card.push(text("Load the current provider or enter one and save it.").size(12).color(p.muted));
-    }
-    if insecure {
-        card = card.push(text("This is a plain-HTTP connection: the API key crosses the network unencrypted.").size(12).color(Color::from_rgb8(214, 148, 60)));
     }
     card.into()
 }
@@ -488,8 +477,6 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
-                settings::card_row("Plain HTTP", "Allow an unencrypted HTTP connection to a non-loopback gateway on a trusted private network. The session token is not protected in transit.",
-                    checkbox(state.config.allow_insecure_http).label("Allow plain HTTP").on_toggle(|v| Message::Connection(Action::AllowInsecureHttp(v))).text_size(13).into(), dark),
             ], dark));
             let url = state.config.url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();
@@ -598,12 +585,10 @@ mod tests {
         let mut state = State::load(dir.path());
         assert_eq!(state.config.mode, Mode::Local);
         state.config.mode = Mode::Ssh; state.config.ssh.host = "box".into(); state.token = "secret".into();
-        state.config.allow_insecure_http = true;
         state.save(dir.path()).unwrap();
         let reopened = State::load(dir.path());
         assert_eq!(reopened.config.mode, Mode::Ssh);
         assert_eq!(reopened.config.ssh.host, "box");
-        assert!(reopened.config.allow_insecure_http);
         assert!(reopened.has_token);
         assert!(!std::fs::read_to_string(dir.path().join("connection.json")).unwrap().contains("secret"), "the token is not in the config file");
     }

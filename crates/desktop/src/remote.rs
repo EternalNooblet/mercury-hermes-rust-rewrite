@@ -16,7 +16,6 @@ pub(super) enum Route {
     Remote {
         origin: String,
         token: String,
-        allow_insecure_http: bool,
     },
 }
 
@@ -30,7 +29,6 @@ impl Route {
                 .map(|t| Self::Remote {
                     origin: t.url.clone(),
                     token: t.token.clone(),
-                    allow_insecure_http: true,
                 })
                 .ok_or_else(|| "Connect the selected SSH tunnel before opening a chat.".into()),
             connections::Mode::Remote | connections::Mode::Cloud => {
@@ -39,11 +37,7 @@ impl Route {
                     return Err("Select a gateway URL before opening a chat.".into());
                 }
                 let token = connections::saved_token(root)?;
-                Ok(Self::Remote {
-                    origin,
-                    token,
-                    allow_insecure_http: state.config.allow_insecure_http,
-                })
+                Ok(Self::Remote { origin, token })
             }
         }
     }
@@ -106,18 +100,16 @@ impl Connection {
                 *self.owner_instance.lock().unwrap() = Some(owner.instance_id().to_owned());
                 Ok(())
             }
-            Route::Remote { origin, token, allow_insecure_http } => {
+            Route::Remote { origin, token } => {
                 let bearer = if token.is_empty() {
                     super::gateway_oauth::access_token(&self.root, origin).await?
                 } else {
                     token.clone()
                 };
-                let connecting = if *allow_insecure_http {
-                    self.client.connect_remote_http(origin, &bearer).await
-                } else {
-                    self.client.connect_remote(origin, &bearer).await
-                };
-                connecting.map_err(|e| e.to_string())
+                self.client
+                    .connect_remote(origin, &bearer)
+                    .await
+                    .map_err(|e| e.to_string())
             }
         }
     }

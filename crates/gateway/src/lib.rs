@@ -16,6 +16,9 @@ mod slash_commands;
 mod ego_commands;
 mod methods;
 mod provider;
+mod tls;
+
+pub use tls::TlsConfig;
 
 mod auth;
 mod rest;
@@ -162,6 +165,8 @@ pub struct GatewayConfig {
     pub token: String,
     /// Explicit opt-in to serve non-loopback peers. A remote credential is required.
     pub allow_remote: bool,
+    /// TLS certificate and key. Required for every non-loopback bind.
+    pub tls: Option<TlsConfig>,
     pub provider: Config,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
@@ -177,6 +182,7 @@ impl GatewayConfig {
             library_root: library_root.into(),
             token: String::new(),
             allow_remote: false,
+            tls: None,
             provider,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
@@ -192,6 +198,7 @@ pub struct Gateway;
 /// A running listener. Drop cancels its listener and active turns.
 pub struct RunningGateway {
     address: SocketAddr,
+    tls: bool,
     shared: Arc<Shared>,
     task: Option<JoinHandle<Result<()>>>,
     scheduler_task: Option<JoinHandle<()>>,
@@ -206,10 +213,10 @@ impl RunningGateway {
         &self.shared.token
     }
     pub fn http_url(&self) -> String {
-        format!("http://{}", self.address)
+        format!("{}://{}", if self.tls { "https" } else { "http" }, self.address)
     }
     pub fn websocket_url(&self) -> String {
-        format!("ws://{}/api/ws", self.address)
+        format!("{}://{}/api/ws", if self.tls { "wss" } else { "ws" }, self.address)
     }
     pub async fn configure_adapter(&self, config: messaging::AdapterConfig) -> Result<()> {
         self.shared.messaging.configure(&self.shared, config).await
@@ -312,6 +319,15 @@ impl Gateway {
             config.bind.ip().is_loopback() || config.allow_remote,
             "The Rust gateway only binds to a loopback address unless remote mode is explicitly enabled"
         );
+        ensure!(
+            config.bind.ip().is_loopback() || config.tls.is_some(),
+            "Remote mode requires TLS: pass --tls-cert and --tls-key"
+        );
+        let tls_enabled = config.tls.is_some();
+        let tls_config = match config.tls.as_ref() {
+            Some(tls) => Some(tls::config(tls).await?),
+            None => None,
+        };
         if config.token.is_empty() {
             config.token = format!("{}{}", new_id(), new_id());
         }
@@ -393,6 +409,7 @@ impl Gateway {
             provider: StdMutex::new(provider::ProviderState { config: provider_config, source: provider_source }),
             token: config.token,
             address,
+            tls: tls_enabled,
             epoch: new_id(),
             instance_id: new_id(),
             shutdown,
@@ -466,18 +483,43 @@ impl Gateway {
         let stop = shared.shutdown.clone();
         let on_stop = shared.clone();
         let task = tokio::spawn(async move {
-            let result = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
+            let result = match tls_config {
+                Some(tls) => {
+                    let handle: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
+                    let shutdown = handle.clone();
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        stop.cancelled().await;
+                        shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
+                    });
+                    match listener.into_std().and_then(|listener| {
+                        axum_server::tls_rustls::from_tcp_rustls(listener, tls)
+                    }) {
+                        Ok(server) => {
+                            server
+                                .handle(handle)
+                                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+                }
+            }
             .context("Gateway listener failed");
             on_stop.stop_services().await;
             result
         });
         Ok(RunningGateway {
             address,
+            tls: tls_enabled,
             shared,
             task: Some(task),
             scheduler_task: Some(scheduler_task),
@@ -532,6 +574,7 @@ struct Shared {
     provider: StdMutex<provider::ProviderState>,
     token: String,
     address: SocketAddr,
+    tls: bool,
     epoch: String,
     instance_id: String,
     shutdown: CancellationToken,

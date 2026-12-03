@@ -12,10 +12,10 @@ const USAGE: &str = "Mercury gateway client
 Usage: hermes-gateway client --url URL [OPTIONS]
 
 Options:
-  --url URL                Gateway origin, for example http://gateway.lan:6969
+  --url URL                Gateway origin, for example https://gateway.example.com
   --token TOKEN            Deployment or session token
   --token-file PATH        Read the token from a file
-  --allow-insecure-http    Permit plain HTTP to a non-loopback host (trusted networks only)
+  --tls-ca PATH            Additional PEM root certificate for a private gateway CA
   --method NAME            JSON-RPC method to call (default: rpc.discover)
   --params JSON            JSON object of method parameters (default: {})
   --timeout SECONDS        Request timeout (default: 120)
@@ -28,7 +28,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let mut url = env::var("HERMES_GATEWAY_URL").ok();
     let mut token = None;
     let mut token_file = None;
-    let mut allow_insecure_http = false;
+    let mut tls_ca = None;
     let mut method = "rpc.discover".to_owned();
     let mut params = json!({});
     let mut timeout = 120;
@@ -44,7 +44,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                     args.next().context("--token-file requires a path")?,
                 ))
             }
-            "--allow-insecure-http" | "--insecure" => allow_insecure_http = true,
+            "--tls-ca" => tls_ca = Some(PathBuf::from(args.next().context("--tls-ca requires a path")?)),
             "--method" => method = args.next().context("--method requires a name")?,
             "--params" => {
                 let raw = args.next().context("--params requires JSON")?;
@@ -94,14 +94,13 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 
     let client = GatewayClient::new(ClientOptions {
         request_timeout: Duration::from_secs(timeout),
+        tls_ca,
         ..ClientOptions::default()
     });
-    let connecting = if allow_insecure_http {
-        client.connect_remote_http(&url, token).await
-    } else {
-        client.connect_remote(&url, token).await
-    };
-    connecting.with_context(|| format!("Could not connect to {url}"))?;
+    client
+        .connect_remote(&url, token)
+        .await
+        .with_context(|| format!("Could not connect to {url}"))?;
     let response: Value = client
         .request(&method, params)
         .await

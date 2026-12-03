@@ -8,8 +8,9 @@ use hermes_gateway::{
 };
 use serde_json::{Value, json};
 use std::{
-    net::UdpSocket,
-    path::Path,
+    fs,
+    net::{IpAddr, UdpSocket},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -28,6 +29,36 @@ fn client() -> GatewayClient {
         heartbeat_deadline: Duration::ZERO,
         ..ClientOptions::default()
     })
+}
+
+fn client_with_ca(ca: &Path) -> GatewayClient {
+    GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        tls_ca: Some(ca.to_owned()),
+        ..ClientOptions::default()
+    })
+}
+
+fn tls_material(home: &Path, ip: IpAddr) -> (PathBuf, PathBuf) {
+    let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![
+        ip.to_string(),
+        "127.0.0.1".into(),
+        "localhost".into(),
+    ])
+    .unwrap();
+    let cert_path = home.join("tls-cert.pem");
+    let key_path = home.join("tls-key.pem");
+    fs::write(&cert_path, cert.pem()).unwrap();
+    fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+    (cert_path, key_path)
+}
+
+fn authority(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+        IpAddr::V4(ip) => format!("{ip}:{port}"),
+    }
 }
 
 fn provider_config() -> Config {
@@ -54,7 +85,7 @@ impl Drop for Process {
     }
 }
 
-fn launch(root: &Path) -> Process {
+fn launch(root: &Path, cert: &Path, key: &Path) -> Process {
     Process(
         Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
             .args([
@@ -66,8 +97,12 @@ fn launch(root: &Path) -> Process {
                 "--host",
                 "0.0.0.0",
                 "--allow-remote",
-                "--data-dir",
+                "--tls-cert",
             ])
+            .arg(cert)
+            .arg("--tls-key")
+            .arg(key)
+            .arg("--data-dir")
             .arg(root)
             .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
             .env("HERMES_RUST_MODEL", "environment-model")
@@ -169,7 +204,8 @@ async fn deployment_token_manages_the_provider_over_a_real_remote_peer_and_survi
         return;
     };
     let home = TempDir::new().unwrap();
-    let _process = launch(home.path());
+    let (cert, key) = tls_material(home.path(), ip);
+    let _process = launch(home.path(), &cert, &key);
     let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
     let port = owner
         .origin
@@ -178,20 +214,20 @@ async fn deployment_token_manages_the_provider_over_a_real_remote_peer_and_survi
         .1
         .parse::<u16>()
         .unwrap();
-    let remote = format!("http://{ip}:{port}");
+    let remote = format!("https://{}", authority(ip, port));
 
-    assert!(client().connect_remote_http(&remote, "").await.is_err());
+    assert!(client_with_ca(&cert).connect_remote(&remote, "").await.is_err());
     let local_token = owner.local_token().await.unwrap();
     assert!(
-        client()
-            .connect_remote_http(&remote, &local_token)
+        client_with_ca(&cert)
+            .connect_remote(&remote, &local_token)
             .await
             .is_err()
     );
 
-    let remote_client = client();
+    let remote_client = client_with_ca(&cert);
     remote_client
-        .connect_remote_http(&remote, DEPLOYMENT)
+        .connect_remote(&remote, DEPLOYMENT)
         .await
         .unwrap();
     let current = remote_client
@@ -220,7 +256,7 @@ async fn deployment_token_manages_the_provider_over_a_real_remote_peer_and_survi
     owner.stop().await.unwrap();
     drop(_process);
 
-    let _process = launch(home.path());
+    let _process = launch(home.path(), &cert, &key);
     let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
     let port = owner
         .origin
@@ -229,10 +265,10 @@ async fn deployment_token_manages_the_provider_over_a_real_remote_peer_and_survi
         .1
         .parse::<u16>()
         .unwrap();
-    let remote = format!("http://{ip}:{port}");
-    let persisted_client = client();
+    let remote = format!("https://{}", authority(ip, port));
+    let persisted_client = client_with_ca(&cert);
     persisted_client
-        .connect_remote_http(&remote, DEPLOYMENT)
+        .connect_remote(&remote, DEPLOYMENT)
         .await
         .unwrap();
     let persisted = persisted_client

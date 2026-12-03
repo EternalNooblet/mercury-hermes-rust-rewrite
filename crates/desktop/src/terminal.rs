@@ -147,9 +147,9 @@ impl crate::Hermes {
                     },
                 ),
                 Mode::Remote | Mode::Ssh | Mode::Cloud => {
-                    let (url, token, allow_insecure_http) = match crate::remote::Route::selected(&root, state).ok()? {
+                    let (url, token) = match crate::remote::Route::selected(&root, state).ok()? {
                         crate::remote::Route::Local => return None,
-                        crate::remote::Route::Remote { origin, token, allow_insecure_http } => (origin, token, allow_insecure_http),
+                        crate::remote::Route::Remote { origin, token } => (origin, token),
                     };
                     let route = if state.config.mode == Mode::Ssh {
                         serde_json::to_string(&state.config.ssh).ok()?
@@ -162,7 +162,6 @@ impl crate::Hermes {
                             root: root.clone(),
                             url,
                             token,
-                            allow_insecure_http,
                         },
                     )
                 }

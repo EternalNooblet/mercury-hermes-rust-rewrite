@@ -1,7 +1,7 @@
 //! The gateway executable and native clients bundle the stock messaging adapters.
 
 pub use hermes_gateway_core::{
-    GatewayConfig, METHODS, RunningGateway, client, messaging, replay, stock_plugins,
+    GatewayConfig, METHODS, RunningGateway, TlsConfig, client, messaging, replay, stock_plugins,
 };
 
 pub struct Gateway;

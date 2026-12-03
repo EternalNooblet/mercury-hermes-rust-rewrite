@@ -554,7 +554,8 @@ fn local_host(host: &Authority, address: SocketAddr) -> bool {
 fn local_origin(origin: &str, address: SocketAddr) -> bool {
     matches!(origin, "file://" | "app://hermes")
         || matches!(
-            origin.strip_prefix("http://").and_then(|s| s.parse::<Authority>().ok()), Some(host)
+            origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))
+                .and_then(|s| s.parse::<Authority>().ok()), Some(host)
                 if local_host(&host, address) && !host.as_str().contains('@')
         )
 }

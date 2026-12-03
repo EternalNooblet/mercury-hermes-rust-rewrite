@@ -7,10 +7,12 @@
 
 use crate::replay::{BarrierState, REPLAY_REQUEST_TIMEOUT_MS, ReplayAction, ReplayMachine};
 use futures_util::{SinkExt, StreamExt};
+use rustls::pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fmt,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -22,17 +24,40 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    connect_async,
+    Connector, connect_async_tls_with_config,
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn local_origin(origin: &str) -> Result<reqwest::Url, ClientError> {
     let url = reqwest::Url::parse(origin).map_err(|_| ClientError::Transport("invalid gateway origin"))?;
-    if url.scheme() != "http" || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() || url.path() != "/" {
-        return Err(ClientError::Transport("expected an HTTP loopback origin"));
+    if !matches!(url.scheme(), "http" | "https") || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() || url.path() != "/" {
+        return Err(ClientError::Transport("expected an HTTP or HTTPS loopback origin"));
     }
     Ok(url)
+}
+
+fn client_config(ca: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca {
+        let certs = rustls::pki_types::CertificateDer::pem_file_iter(path)
+            .map_err(|_| ClientError::Transport("could not read gateway CA certificate"))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| ClientError::Transport("could not parse gateway CA certificate"))?;
+        for cert in certs {
+            roots
+                .add(cert)
+                .map_err(|_| ClientError::Transport("gateway CA certificate is not a valid root"))?;
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ClientError::Transport("could not configure gateway TLS"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -148,6 +173,8 @@ pub struct ClientOptions {
     pub request_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub heartbeat_deadline: Duration,
+    /// Additional PEM root certificate for a private gateway CA.
+    pub tls_ca: Option<PathBuf>,
 }
 impl Default for ClientOptions {
     fn default() -> Self {
@@ -158,6 +185,7 @@ impl Default for ClientOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_deadline: DEFAULT_HEARTBEAT_DEADLINE,
+            tls_ca: None,
         }
     }
 }
@@ -272,36 +300,40 @@ impl GatewayClient {
                 "gateway connect requires a ws:// or wss:// URL",
             ));
         }
+        let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if parsed.scheme() == "ws" && !loopback {
+            return Err(ClientError::Transport(
+                "remote gateway WebSockets must use wss://",
+            ));
+        }
         let request = url
             .into_client_request()
             .map_err(|_| ClientError::Transport("invalid gateway WebSocket request"))?;
-        self.open(request).await
+        self.open(request, self.connector()?).await
     }
     /// Mint the actual upstream 30-second ticket and remove it from the URL;
     /// it travels only in the native WebSocket subprotocol. Loopback only.
     pub async fn connect_native(&self, origin: &str, token: &str) -> Result<(), ClientError> {
-        self.connect_ticketed(origin, token, false, false).await
+        self.connect_ticketed(origin, token, false).await
     }
     /// A remote Hermes gateway (Settings › Gateways › Remote): the same one-use
     /// ticket handshake over HTTPS to any host, with an optional path prefix
     /// such as `/hermes`. Plain HTTP stays loopback-only so a session token
     /// never crosses a network unencrypted.
     pub async fn connect_remote(&self, origin: &str, token: &str) -> Result<(), ClientError> {
-        self.connect_ticketed(origin, token, true, false).await
+        self.connect_ticketed(origin, token, true).await
     }
-    /// Connect to a remote gateway over plain HTTP. This exists for trusted
-    /// private networks where TLS is not deployed. The session token still
-    /// travels only as a bearer credential and a one-use WebSocket ticket,
-    /// but the connection is not encrypted.
-    pub async fn connect_remote_http(&self, origin: &str, token: &str) -> Result<(), ClientError> {
-        self.connect_ticketed(origin, token, true, true).await
+    fn connector(&self) -> Result<Option<Connector>, ClientError> {
+        match self.inner.options.tls_ca.as_deref() {
+            Some(ca) => Ok(Some(Connector::Rustls(client_config(Some(ca))?))),
+            None => Ok(None),
+        }
     }
     async fn connect_ticketed(
         &self,
         origin: &str,
         token: &str,
         remote: bool,
-        allow_http: bool,
     ) -> Result<(), ClientError> {
         if lock(&self.inner.connection).is_some() {
             return Ok(());
@@ -309,13 +341,7 @@ impl GatewayClient {
         let base = reqwest::Url::parse(origin)
             .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
         let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        let scheme_ok = if !remote {
-            base.scheme() == "http" && loopback
-        } else if allow_http {
-            matches!(base.scheme(), "http" | "https")
-        } else {
-            base.scheme() == "https" || (base.scheme() == "http" && loopback)
-        };
+        let scheme_ok = base.scheme() == "https" || (base.scheme() == "http" && loopback);
         if !scheme_ok
             || !base.username().is_empty()
             || base.password().is_some()
@@ -323,18 +349,26 @@ impl GatewayClient {
             || base.fragment().is_some()
             || (!remote && !matches!(base.path(), "" | "/"))
         {
-            return Err(ClientError::Transport(if remote && allow_http {
-                "remote gateway URL must use HTTP or HTTPS"
-            } else if remote {
+            return Err(ClientError::Transport(if remote {
                 "remote gateway URL must be HTTPS (or HTTP on this computer)"
             } else {
-                "native gateway origin must be an HTTP loopback origin"
+                "native gateway origin must be an HTTP or HTTPS loopback origin"
             }));
         }
         let prefix = base.path().trim_end_matches('/').to_owned();
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(self.inner.options.connect_timeout)
+            .timeout(self.inner.options.connect_timeout);
+        if let Some(ca) = self.inner.options.tls_ca.as_deref() {
+            let pem = std::fs::read(ca)
+                .map_err(|_| ClientError::Transport("could not read gateway CA certificate"))?;
+            for cert in reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|_| ClientError::Transport("could not parse gateway CA certificate"))?
+            {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder
             .build()
             .map_err(|_| ClientError::Transport("could not create native ticket client"))?;
         let response = http
@@ -378,11 +412,12 @@ impl GatewayClient {
             ))
             .map_err(|_| ClientError::Transport("invalid native ticket"))?,
         );
-        self.open(request).await
+        self.open(request, self.connector()?).await
     }
     async fn open(
         &self,
         request: tokio_tungstenite::tungstenite::http::Request<()>,
+        connector: Option<Connector>,
     ) -> Result<(), ClientError> {
         let _guard = self.inner.connect_guard.lock().await;
         if lock(&self.inner.connection).is_some() {
@@ -390,7 +425,11 @@ impl GatewayClient {
         }
         let generation = self.inner.socket_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.set_state(ConnectionState::Connecting);
-        let opening = timeout(self.inner.options.connect_timeout, connect_async(request)).await;
+        let opening = timeout(
+            self.inner.options.connect_timeout,
+            connect_async_tls_with_config(request, None, false, connector),
+        )
+        .await;
         let (socket, _) = match opening {
             Ok(Ok(socket)) => socket,
             Ok(Err(_)) => {

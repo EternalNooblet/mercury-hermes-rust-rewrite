@@ -4,8 +4,9 @@ use hermes_gateway::client::{ClientOptions, GatewayClient};
 use reqwest::StatusCode;
 use serde_json::json;
 use std::{
+    fs,
     net::{IpAddr, UdpSocket},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     time::Duration,
 };
@@ -48,6 +49,48 @@ fn command(root: &Path) -> Command {
     command
 }
 
+fn remote_command(root: &Path, cert: &Path, key: &Path) -> Command {
+    let mut command = command(root);
+    command
+        .args(["--host", "0.0.0.0", "--allow-remote", "--tls-cert"])
+        .arg(cert)
+        .arg("--tls-key")
+        .arg(key);
+    command
+}
+
+fn tls_material(home: &Path, ip: IpAddr) -> (PathBuf, PathBuf) {
+    let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![
+        ip.to_string(),
+        "127.0.0.1".into(),
+        "localhost".into(),
+    ])
+    .unwrap();
+    let cert_path = home.join("tls-cert.pem");
+    let key_path = home.join("tls-key.pem");
+    fs::write(&cert_path, cert.pem()).unwrap();
+    fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+    (cert_path, key_path)
+}
+
+fn http(ca: &Path) -> reqwest::Client {
+    let cert = reqwest::Certificate::from_pem(&fs::read(ca).unwrap()).unwrap();
+    reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(cert)
+        .build()
+        .unwrap()
+}
+
+fn client(ca: &Path) -> GatewayClient {
+    GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        tls_ca: Some(ca.to_owned()),
+        ..ClientOptions::default()
+    })
+}
+
 fn failed(command: &mut Command, expected: &str) -> Output {
     let output = command.output().unwrap();
     assert!(!output.status.success(), "gateway unexpectedly started");
@@ -72,6 +115,13 @@ fn port(origin: &str) -> u16 {
     origin.rsplit_once(':').unwrap().1.parse().unwrap()
 }
 
+fn authority(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V6(ip) => format!("[{ip}]:{port}"),
+        IpAddr::V4(ip) => format!("{ip}:{port}"),
+    }
+}
+
 #[test]
 fn a_non_loopback_host_requires_allow_remote() {
     let home = TempDir::new().unwrap();
@@ -82,10 +132,20 @@ fn a_non_loopback_host_requires_allow_remote() {
 }
 
 #[test]
-fn remote_mode_requires_a_remote_credential() {
+fn remote_mode_requires_tls() {
     let home = TempDir::new().unwrap();
     failed(
         command(home.path()).args(["--host", "0.0.0.0", "--allow-remote"]),
+        "tls",
+    );
+}
+
+#[test]
+fn remote_mode_requires_a_remote_credential() {
+    let home = TempDir::new().unwrap();
+    let (cert, key) = tls_material(home.path(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    failed(
+        &mut remote_command(home.path(), &cert, &key),
         "remote mode requires",
     );
 }
@@ -93,9 +153,9 @@ fn remote_mode_requires_a_remote_credential() {
 #[test]
 fn remote_mode_rejects_a_short_deployment_token() {
     let home = TempDir::new().unwrap();
+    let (cert, key) = tls_material(home.path(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     failed(
-        command(home.path())
-            .args(["--host", "0.0.0.0", "--allow-remote"])
+        remote_command(home.path(), &cert, &key)
             .env("HERMES_DASHBOARD_SESSION_TOKEN", "short-token"),
         "remote mode requires",
     );
@@ -104,9 +164,10 @@ fn remote_mode_rejects_a_short_deployment_token() {
 #[tokio::test]
 async fn remote_mode_serves_loopback_owners_and_keeps_the_local_token_local() {
     let home = TempDir::new().unwrap();
+    let ip = local_address().unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let (cert, key) = tls_material(home.path(), ip);
     let _process = Process(
-        command(home.path())
-            .args(["--host", "0.0.0.0", "--allow-remote"])
+        remote_command(home.path(), &cert, &key)
             .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
             .spawn()
             .unwrap(),
@@ -114,11 +175,12 @@ async fn remote_mode_serves_loopback_owners_and_keeps_the_local_token_local() {
     let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
     // The wildcard listener still advertises loopback to the local control plane.
     assert!(
-        owner.origin.starts_with("http://127.0.0.1:"),
+        owner.origin.starts_with("https://127.0.0.1:")
+            || owner.origin.starts_with("https://[::1]:"),
         "{}",
         owner.origin
     );
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = http(&cert);
     let local_token = owner.local_token().await.unwrap();
 
     let profile = client
@@ -155,16 +217,16 @@ async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
     };
 
     let home = TempDir::new().unwrap();
+    let (cert, key) = tls_material(home.path(), ip);
     let _process = Process(
-        command(home.path())
-            .args(["--host", "0.0.0.0", "--allow-remote"])
+        remote_command(home.path(), &cert, &key)
             .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
             .spawn()
             .unwrap(),
     );
     let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
-    let remote = format!("http://{ip}:{}", port(&owner.origin));
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let remote = format!("https://{}", authority(ip, port(&owner.origin)));
+    let client = http(&cert);
 
     let anonymous = client
         .get(format!("{remote}/api/profiles"))
@@ -205,7 +267,7 @@ async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
     // A browser Origin must match the authority it addressed.
     let cross_origin = client
         .get(format!("{remote}/api/profiles"))
-        .header("origin", "http://evil.example")
+        .header("origin", "https://evil.example")
         .bearer_auth(TOKEN)
         .send()
         .await
@@ -224,45 +286,50 @@ async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
 }
 
 #[tokio::test]
-async fn remote_client_uses_the_deployment_token_and_requires_http_opt_in() {
+async fn remote_client_uses_the_deployment_token_and_requires_https() {
     let Some(ip) = local_address() else {
         return;
     };
     let home = TempDir::new().unwrap();
+    let (cert, key) = tls_material(home.path(), ip);
     let _process = Process(
-        command(home.path())
-            .args(["--host", "0.0.0.0", "--allow-remote"])
+        remote_command(home.path(), &cert, &key)
             .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
             .spawn()
             .unwrap(),
     );
     let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
-    let remote = format!("http://{ip}:{}", port(&owner.origin));
+    let plain = format!("http://{}", authority(ip, port(&owner.origin)));
+    let remote = format!("https://{}", authority(ip, port(&owner.origin)));
 
-    // Plain HTTP to a non-loopback peer requires the explicit opt-in.
-    let client = GatewayClient::new(ClientOptions::default());
-    assert!(client.connect_remote(&remote, TOKEN).await.is_err());
-    client.connect_remote_http(&remote, TOKEN).await.unwrap();
-    let reply = client.request("rpc.discover", json!({})).await.unwrap();
+    // Plain HTTP to a non-loopback peer is refused before any credential is sent.
+    let remote_client = client(&cert);
+    assert!(remote_client.connect_remote(&plain, TOKEN).await.is_err());
+    remote_client.connect_remote(&remote, TOKEN).await.unwrap();
+    let reply = remote_client
+        .request("rpc.discover", json!({}))
+        .await
+        .unwrap();
     assert_eq!(reply["implementation"], "hermes-rust");
     assert!(
         reply["methods"]
             .as_array()
             .is_some_and(|methods| methods.iter().any(|method| method == "session.list"))
     );
-    client.close();
+    remote_client.close();
 
     // The owner token is not a remote credential.
-    let wrong = GatewayClient::new(ClientOptions::default());
+    let wrong = client(&cert);
     assert!(
         wrong
-            .connect_remote_http(&remote, &owner.local_token().await.unwrap())
+            .connect_remote(&remote, &owner.local_token().await.unwrap())
             .await
             .is_err()
     );
 
     let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
-        .args(["client", "--url", &remote, "--allow-insecure-http"])
+        .args(["client", "--url", &remote, "--tls-ca"])
+        .arg(&cert)
         .args(["--method", "rpc.discover"])
         .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
         .env_remove("HERMES_GATEWAY_URL")
@@ -276,18 +343,20 @@ async fn remote_client_uses_the_deployment_token_and_requires_http_opt_in() {
     let cli: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(cli["implementation"], "hermes-rust");
 
-    // The same command without the flag never sends the token over plain HTTP.
-    let gated = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+    // Without the private CA, the self-signed certificate is rejected.
+    let untrusted = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
         .args(["client", "--url", &remote, "--method", "rpc.discover"])
         .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
         .env_remove("HERMES_GATEWAY_URL")
         .output()
         .unwrap();
-    assert!(!gated.status.success());
+    assert!(!untrusted.status.success());
     assert!(
-        String::from_utf8_lossy(&gated.stderr).contains("HTTPS"),
+        String::from_utf8_lossy(&untrusted.stderr)
+            .to_ascii_lowercase()
+            .contains("could not connect"),
         "{}",
-        String::from_utf8_lossy(&gated.stderr)
+        String::from_utf8_lossy(&untrusted.stderr)
     );
 
     owner.stop().await.unwrap();
