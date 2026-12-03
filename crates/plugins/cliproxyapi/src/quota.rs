@@ -189,7 +189,7 @@ impl<'a> Runner<'a> {
         self.authenticated.load(Ordering::Relaxed)
     }
 
-    fn timeout(&self) -> Result<Duration, Failure> {
+    fn quota_request_timeout(&self) -> Result<Duration, Failure> {
         if let Ok(status) = StatusCode::from_u16(self.denied.load(Ordering::Relaxed)) {
             return Err(Failure::Management(ReadError::Http(status)));
         }
@@ -226,7 +226,7 @@ impl<'a> Runner<'a> {
             command["data"] = Value::String(data.to_string());
         }
         let send = async |path: &str| {
-            let timeout = self.timeout()?;
+            let timeout = self.quota_request_timeout()?;
             let endpoint = url(self.root, path);
             self.management(
                 read::<ApiReply>(
@@ -292,7 +292,7 @@ impl<'a> Runner<'a> {
     }
 
     async fn plugin(&self, id: &str, target: &Target) -> Result<Value, Failure> {
-        let timeout = self.timeout()?;
+        let timeout = self.quota_request_timeout()?;
         let mut endpoint = url(self.root, &format!("/v8/management/plugins/{id}/quota"));
         endpoint
             .query_pairs_mut()
