@@ -120,6 +120,8 @@ pub const METHODS: &[&str] = &[
     "slash.exec",
     "memory.providers",
     "memory.provider.set",
+    "provider.get",
+    "provider.set",
     "process.list",
     "process.kill",
     "process.stop",
@@ -439,7 +441,6 @@ impl Gateway {
             .route("/health", get(health))
             .route("/", get(auth::landing))
             .route("/api/status", get(auth::status))
-            .route("/api/provider", axum::routing::get(provider::get).post(provider::post).layer(axum::extract::DefaultBodyLimit::max(16_384)))
             .route("/api/chat/file-upload", post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(upload::MAX_BYTES + 65536)))
             .route("/api/auth/ws-ticket", post(mint_ticket))
             .route("/api/auth/providers", get(auth::providers))
@@ -565,6 +566,8 @@ struct Peer {
     canonical: bool,
     // A private local control-socket grant establishes native caller provenance.
     pub(crate) local_native: bool,
+    // The credential that opened this socket may change gateway settings.
+    provider_admin: bool,
 }
 
 const TELEGRAM_SOURCE: &str = "telegram";
@@ -1188,6 +1191,17 @@ impl Shared {
             "slash.exec" => self.slash_exec(params, peer).await,
             "memory.providers" => self.python_memory_providers(peer).await,
             "memory.provider.set" => self.set_python_memory_provider(params, peer).await,
+            "provider.get" => Ok(provider::get(self)),
+            "provider.set" => {
+                if !peer.provider_admin {
+                    return Err(RpcError::new(
+                        4403,
+                        "permission_denied",
+                        "Provider changes require the deployment token",
+                    ));
+                }
+                provider::set(self, params).await
+            }
             "process.list" | "process.kill" | "process.stop" => {
                 let session = self.attached(params, peer).await?;
                 let mut controls = vec![session.processes.clone()];
@@ -2720,16 +2734,16 @@ async fn upgrade(
     if sources != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let (revoked, local_native) = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
+    let (revoked, local_native, provider_admin) = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
         let Some(ticket) = shared.tickets.redeem(ticket, audience) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        (ticket.revocation(), canonical && ticket.local_native())
+        (ticket.revocation(), canonical && ticket.local_native(), ticket.provider_admin())
     } else if audience == auth::Audience::Local && !canonical
         && query.token.as_deref().or_else(|| header_token(&headers))
             .is_some_and(|token| same_secret(token, &shared.token))
     {
-        (CancellationToken::new(), false)
+        (CancellationToken::new(), false, true)
     } else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -2750,7 +2764,7 @@ async fn upgrade(
             if let Some(shared) = failed.upgrade() { shared.connections.fetch_sub(1, Ordering::AcqRel); }
         })
         .on_upgrade(move |socket| async move {
-            serve_socket(shared, socket, canonical, local_native, revoked).await;
+            serve_socket(shared, socket, canonical, local_native, provider_admin, revoked).await;
             drop(handler);
         })
         .into_response()
@@ -2767,7 +2781,7 @@ where
     let _ = tokio::time::timeout(SOCKET_CLOSE_TIMEOUT, sink.close()).await;
 }
 
-async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, local_native: bool, revoked: CancellationToken) {
+async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, local_native: bool, provider_admin: bool, revoked: CancellationToken) {
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Value>(256);
     let stop = shared.shutdown.child_token();
@@ -2777,6 +2791,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
         stop: stop.clone(),
         canonical,
         local_native,
+        provider_admin,
     };
     let ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
         "skin":{},"change_events":false,"heartbeat":true,"replay_epoch":shared.epoch,"session_authority":canonical,

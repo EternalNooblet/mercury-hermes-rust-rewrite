@@ -117,6 +117,6 @@ The published OpenRPC file declares **263** names under `methods` and **54** und
 
 Six more advertised names are declared only under `x-canonical-methods`: `prompt.cancel`, `prompt.receipt`, `prompt.resolve_unknown`, `runtime.describe`, `session.info`, `session.mutate`.
 
-Rust also advertises `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.set`, `cron.chat`, `cron.trigger`, `gateway.ping`, `memory.provider.set`, `memory.providers`, `plugins.memory.archive_search`, `plugins.memory.sync`, `prompt.resume_parked`, `rpc.discover`, `telegram.connect`, `telegram.disconnect`, `telegram.send`, `telegram.status`. These 17 are outside the published file.
+Rust also advertises `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.set`, `cron.chat`, `cron.trigger`, `gateway.ping`, `memory.provider.set`, `memory.providers`, `plugins.memory.archive_search`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `rpc.discover`, `telegram.connect`, `telegram.disconnect`, `telegram.send`, `telegram.status`. These 19 are outside the published file.
 
 `commands.catalog`, `command.resolve` and `slash.exec` cover commands that plugins register, not the stock built-ins. Usage and context figures are estimates. `i18n.languages` reports English, the app's only language.

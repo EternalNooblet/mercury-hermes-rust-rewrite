@@ -81,7 +81,8 @@ python3 benchmarks/summarize.py
 - **Accounts and models:**
   - Nous Portal, OpenAI Codex, xAI, MiniMax and Qwen device sign-ins;
   - API keys, custom endpoints;
-  - model picker, reasoning presets.
+  - model picker, reasoning presets;
+  - configure the remote gateway's provider from the connected desktop over its authenticated JSON-RPC connection.
 - **Capabilities:**
   - skills and MCP servers (HTTP, stdio, OAuth 2.1);
   - the plugin catalog, with Agent Plugins v1 packages running natively;

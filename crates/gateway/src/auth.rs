@@ -1149,6 +1149,7 @@ pub(super) struct Ticket {
     issued: Instant,
     audience: Audience,
     local_native: bool,
+    provider_admin: bool,
     revoked: Option<CancellationToken>,
 }
 
@@ -1156,13 +1157,14 @@ pub(super) struct Ticket {
 pub(super) struct Tickets(StdMutex<HashMap<String, Ticket>>);
 impl Tickets {
     pub(super) fn issue_native(&self) -> Option<String> {
-        self.issue(Audience::Local, true, None)
+        self.issue(Audience::Local, true, true, None)
     }
 
     fn issue(
         &self,
         audience: Audience,
         local_native: bool,
+        provider_admin: bool,
         revoked: Option<CancellationToken>,
     ) -> Option<String> {
         let mut tickets = lock(&self.0);
@@ -1177,6 +1179,7 @@ impl Tickets {
                 issued: Instant::now(),
                 audience,
                 local_native,
+                provider_admin,
                 revoked,
             },
         );
@@ -1192,7 +1195,8 @@ impl Tickets {
     }
 
     pub(super) fn mint(&self, access: Access) -> Response {
-        match self.issue(access.audience, false, access.revoked) {
+        let provider_admin = access.provider_admin();
+        match self.issue(access.audience, false, provider_admin, access.revoked) {
             Some(ticket) => protected(json!({"ticket":ticket,"ttl_seconds":TICKET_TTL.as_secs()})),
             None => StatusCode::TOO_MANY_REQUESTS.into_response(),
         }
@@ -1210,6 +1214,10 @@ impl Ticket {
 
     pub(super) fn local_native(&self) -> bool {
         self.local_native
+    }
+
+    pub(super) fn provider_admin(&self) -> bool {
+        self.provider_admin
     }
 
     pub(super) fn revocation(&self) -> CancellationToken {
@@ -1451,6 +1459,27 @@ mod remote_tests {
         assert!(access("loopback").provider_admin());
         assert!(access("session-token").provider_admin());
         assert!(!access("basic").provider_admin());
+    }
+
+    #[test]
+    fn tickets_carry_the_provider_admin_scope_of_their_credential() {
+        let tickets = Tickets::default();
+        let native = tickets.issue_native().unwrap();
+        assert!(
+            tickets
+                .redeem(&native, Audience::Local)
+                .unwrap()
+                .provider_admin()
+        );
+        let read_only = tickets
+            .issue(Audience::Remote, false, false, None)
+            .unwrap();
+        assert!(
+            !tickets
+                .redeem(&read_only, Audience::Remote)
+                .unwrap()
+                .provider_admin()
+        );
     }
 
     #[test]

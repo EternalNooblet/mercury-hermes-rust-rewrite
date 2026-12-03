@@ -161,22 +161,6 @@ async fn test_remote(url: String, token: String, allow_insecure_http: bool) -> R
     Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · Hermes {version}") }))
 }
 
-/// The gateway the provider card talks to, and the bearer it uses. An empty
-/// token means a browser sign-in; the request helper resolves it.
-pub(super) fn provider_target(state: &State, root: &Path) -> Result<(String, String), String> {
-    match state.config.mode {
-        Mode::Remote => {
-            let url = state.config.url.trim().trim_end_matches('/').to_owned();
-            if url.is_empty() { return Err("Enter the remote URL first.".into()); }
-            let token = if state.token.trim().is_empty() { saved_token(root)? } else { state.token.trim().to_owned() };
-            Ok((url, token))
-        }
-        Mode::Ssh => state.tunnel.as_ref().map(|tunnel| (tunnel.url.clone(), tunnel.token.clone()))
-            .ok_or_else(|| "Connect the SSH tunnel before loading or saving a provider.".to_owned()),
-        _ => Err("Provider settings are available for Remote and SSH gateways.".into()),
-    }
-}
-
 fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &str) {
     form.base_url = value["base_url"].as_str().unwrap_or_default().to_owned();
     form.model = value["model"].as_str().unwrap_or_default().to_owned();
@@ -184,41 +168,6 @@ fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &st
     form.source = value["source"].as_str().unwrap_or_default().to_owned();
     form.api_key.clear();
     form.result = Some(Ok(note.to_owned()));
-}
-
-async fn provider_http(root: &Path, url: &str, token: &str, allow_insecure_http: bool, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
-    let base = url.trim().trim_end_matches('/');
-    if base.is_empty() { return Err("Enter the remote URL first.".into()); }
-    let parsed = reqwest::Url::parse(base).map_err(|_| "That URL is not valid.".to_owned())?;
-    if !matches!(parsed.scheme(), "http" | "https") { return Err("Use an http:// or https:// URL.".into()); }
-    let loopback = parsed.host_str().is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
-    if parsed.scheme() == "http" && !loopback && !allow_insecure_http {
-        return Err("Enable “Allow plain HTTP” before sending the token to a non-loopback gateway.".into());
-    }
-    let bearer = if token.trim().is_empty() { gateway_oauth::access_token(root, base).await? } else { token.trim().to_owned() };
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
-    let request = match body {
-        Some(body) => client.post(format!("{base}/api/provider")).json(&body),
-        None => client.get(format!("{base}/api/provider")),
-    };
-    let response = request.bearer_auth(bearer).send().await.map_err(|e| if e.is_timeout() { "The gateway did not answer within 8 seconds.".to_owned() } else { "Could not reach that gateway.".to_owned() })?;
-    let status = response.status();
-    let value: serde_json::Value = response.json().await.unwrap_or_default();
-    if status.is_success() { return Ok(value); }
-    Err(match status.as_u16() {
-        401 => "The gateway refused this token. Sign in again or paste the session token.".into(),
-        403 => "This sign-in cannot change the remote provider; use the deployment token.".into(),
-        409 => value["detail"].as_str().unwrap_or("A turn is running; wait for it to finish before changing providers.").to_owned(),
-        _ => value["detail"].as_str().or_else(|| value["error"].as_str()).map(str::to_owned).unwrap_or_else(|| format!("The gateway answered HTTP {status}.")),
-    })
-}
-
-async fn provider_get(root: std::path::PathBuf, url: String, token: String, allow_insecure_http: bool) -> Result<serde_json::Value, String> {
-    provider_http(&root, &url, &token, allow_insecure_http, None).await
-}
-
-pub(super) async fn provider_save(root: std::path::PathBuf, url: String, token: String, allow_insecure_http: bool, body: serde_json::Value) -> Result<serde_json::Value, String> {
-    provider_http(&root, &url, &token, allow_insecure_http, Some(body)).await
 }
 
 /// The remote probe. The Hermes path is quoted as the tunnel launch quotes it, so the probe tests
@@ -259,6 +208,8 @@ fn test_ssh(ssh: Ssh) -> Result<String, String> {
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|l| l.root().to_owned()) else { return Task::none() };
+    let provider_connection = matches!(&action, Action::ProviderLoad | Action::ProviderSave)
+        .then(|| app.chat_connection());
     let state = &mut app.connections;
     let mut changed = true;
     let mut refresh_chat = false;
@@ -382,16 +333,16 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::Tested(rev, result) => { changed = false; if rev == state.revision { state.testing = false; state.result = Some(result); } }
         Action::ProviderLoad => {
-            let (url, token) = match provider_target(state, &root) {
-                Ok(target) => target,
-                Err(error) => { state.provider.result = Some(Err(error)); return Task::none(); }
+            let conn = match provider_connection {
+                Some(Ok(conn)) => conn,
+                Some(Err(error)) => { state.provider.result = Some(Err(error)); return Task::none(); }
+                None => { state.provider.result = Some(Err("Open a gateway connection first.".into())); return Task::none(); }
             };
             state.provider_revision = state.provider_revision.wrapping_add(1);
             let revision = state.provider_revision;
             state.provider.loading = true;
             state.provider.result = None;
-            let (root, allow) = (root.clone(), state.config.allow_insecure_http);
-            return Task::perform(provider_get(root, url, token, allow),
+            return Task::perform(async move { conn.request("provider.get", serde_json::json!({})).await },
                 move |result| Message::Connection(Action::ProviderLoaded(revision, result)));
         }
         Action::ProviderLoaded(revision, result) if revision == state.provider_revision => {
@@ -407,9 +358,10 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.result = None; }
         Action::ProviderApiKey(value) => { changed = false; state.provider.api_key = value; }
         Action::ProviderSave => {
-            let (url, token) = match provider_target(state, &root) {
-                Ok(target) => target,
-                Err(error) => { state.provider.result = Some(Err(error)); return Task::none(); }
+            let conn = match provider_connection {
+                Some(Ok(conn)) => conn,
+                Some(Err(error)) => { state.provider.result = Some(Err(error)); return Task::none(); }
+                None => { state.provider.result = Some(Err("Open a gateway connection first.".into())); return Task::none(); }
             };
             let base_url = state.provider.base_url.trim().to_owned();
             let model = state.provider.model.trim().to_owned();
@@ -425,8 +377,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let revision = state.provider_revision;
             state.provider.saving = true;
             state.provider.result = None;
-            let (root, allow) = (root.clone(), state.config.allow_insecure_http);
-            return Task::perform(provider_save(root, url, token, allow, body),
+            return Task::perform(async move { conn.request("provider.set", body).await },
                 move |result| Message::Connection(Action::ProviderSaved(revision, result)));
         }
         Action::ProviderSaved(revision, result) if revision == state.provider_revision => {

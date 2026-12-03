@@ -135,7 +135,7 @@ mod bot_deletion_tests {
         let live = gateway.shared.session(&chat.id).await.unwrap();
         lock(&live.view).running = true;
         let (tx, _rx) = mpsc::channel(8);
-        let peer = Peer { id: "bot-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "bot-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
 
         let refused = gateway.shared.dispatch("catalog.bot.delete", &json!({"name":ada.name}), &peer).await;
         assert!(refused.is_err());
@@ -164,10 +164,10 @@ mod bot_deletion_tests {
         let chat = gateway.shared.library.bot_chat(&bot.name).unwrap();
         let live = gateway.shared.session(&chat.id).await.unwrap();
         let (tx, _rx) = mpsc::channel(8);
-        let viewer = Peer { id: "viewer".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let viewer = Peer { id: "viewer".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
         lock(&live.peers).insert(viewer.id.clone(), viewer.clone());
         let (tx, _rx) = mpsc::channel(8);
-        let caller = Peer { id: "caller".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let caller = Peer { id: "caller".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
         gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &caller).await.unwrap();
         assert!(!viewer.stop.is_cancelled(), "the viewer's connection still serves its other chats");
         assert!(lock(&live.peers).is_empty(), "the deleted bot's chat has no viewers left");
@@ -186,7 +186,7 @@ mod bot_deletion_tests {
         let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
         let bot = gateway.shared.library.create_bot("Ada", "", "", "🤖").unwrap();
         let (tx, _rx) = mpsc::channel(8);
-        let mut peer = Peer { id: "remote-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: false };
+        let mut peer = Peer { id: "remote-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: false, provider_admin: false };
         assert!(gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &peer).await.is_err());
         assert!(gateway.shared.library.bots().unwrap().iter().any(|candidate| candidate.name == bot.name));
         peer.local_native = true;
@@ -218,7 +218,7 @@ mod bot_deletion_tests {
         std::fs::write(&locator, b"legacy data must be retained").unwrap();
         std::fs::write(profile.join("important.txt"), b"ordinary profile data").unwrap();
         let (tx, _rx) = mpsc::channel(8);
-        let peer = Peer { id: "legacy-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "legacy-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
 
         let reply = gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &peer).await.unwrap();
         assert_eq!(reply["deleted"], true);

@@ -184,6 +184,7 @@ pub async fn dispatch(
         stop: CancellationToken::new(),
         canonical: true,
         local_native,
+        provider_admin: local_native,
     };
     gateway
         .shared

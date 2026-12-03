@@ -312,10 +312,10 @@ mod tests {
 
     #[test]
     fn remote_plain_http_requires_explicit_permission() {
-        assert!(origin("http://cachyos-pc.local:6969", false).is_err());
-        assert!(origin("http://cachyos-pc.local:6969", true).is_ok());
+        assert!(origin("http://gateway.lan:6969", false).is_err());
+        assert!(origin("http://gateway.lan:6969", true).is_ok());
         assert!(origin("http://127.0.0.1:6969", false).is_ok());
         assert!(origin("https://hermes.example.com", false).is_ok());
-        assert!(origin("ws://cachyos-pc.local:6969", true).is_err());
+        assert!(origin("ws://gateway.lan:6969", true).is_err());
     }
 }

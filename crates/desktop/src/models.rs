@@ -327,11 +327,8 @@ impl Hermes {
             self.models.error = Some("Nous Portal sign-in stays local; save the remote gateway's own endpoint and key instead.".into());
             return Task::none();
         }
-        let Some(root) = self.library.as_ref().map(|library| library.root().to_owned()) else {
-            return Task::none();
-        };
-        let (url, token) = match connections::provider_target(&self.connections, &root) {
-            Ok(target) => target,
+        let conn = match self.chat_connection() {
+            Ok(conn) => conn,
             Err(error) => {
                 self.models.error = Some(error);
                 return Task::none();
@@ -343,13 +340,7 @@ impl Hermes {
             "api_key": self.config.api_key.clone(),
         });
         Task::perform(
-            connections::provider_save(
-                root,
-                url,
-                token,
-                self.connections.config.allow_insecure_http,
-                body,
-            ),
+            async move { conn.request("provider.set", body).await },
             |result| Message::Models(Action::ProviderPushed(result)),
         )
     }

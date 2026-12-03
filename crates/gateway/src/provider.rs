@@ -48,16 +48,32 @@ fn value(shared: &Shared) -> Value {
     })
 }
 
-fn invalid(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::BAD_REQUEST, error.to_string())
+#[derive(Debug)]
+pub(super) enum Error {
+    Invalid(String),
+    Busy(String),
+    Internal(String),
+}
+impl From<Error> for RpcError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Invalid(message) => RpcError::invalid(message),
+            Error::Busy(message) => RpcError::new(4001, "provider_busy", message),
+            Error::Internal(message) => RpcError::internal(message),
+        }
+    }
 }
 
-fn internal(error: impl std::fmt::Display) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+fn invalid(error: impl std::fmt::Display) -> Error {
+    Error::Invalid(error.to_string())
 }
 
-pub(super) async fn get(_access: auth::Access, State(shared): State<Arc<Shared>>) -> Response {
-    auth::protected(value(&shared))
+fn internal(error: impl std::fmt::Display) -> Error {
+    Error::Internal(error.to_string())
+}
+
+pub(super) fn get(shared: &Shared) -> Value {
+    value(shared)
 }
 
 #[derive(Deserialize)]
@@ -70,24 +86,14 @@ pub(super) struct Configure {
     api_key: Option<String>,
 }
 
-pub(super) async fn post(
-    access: auth::Access,
-    State(shared): State<Arc<Shared>>,
-    Json(body): Json<Configure>,
-) -> Response {
-    if !access.provider_admin() {
-        return auth::error(
-            StatusCode::FORBIDDEN,
-            "Provider changes require the deployment token",
-        );
-    }
-    match apply(&shared, body).await {
-        Ok(()) => auth::protected(value(&shared)),
-        Err((status, detail)) => auth::error(status, &detail),
-    }
+pub(super) async fn set(shared: &Shared, params: &Value) -> RpcResult {
+    let body = serde_json::from_value::<Configure>(params.clone())
+        .map_err(|error| RpcError::invalid(format!("Invalid provider settings: {error}")))?;
+    apply(shared, body).await?;
+    Ok(value(shared))
 }
 
-async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), (StatusCode, String)> {
+async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Error> {
     if body.base_url.trim().len() > MAX_URL {
         return Err(invalid("Enter a provider base URL up to 2048 characters"));
     }
@@ -138,8 +144,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), (Sta
             .map_err(internal)?
             .is_empty()
     {
-        return Err((
-            StatusCode::CONFLICT,
+        return Err(Error::Busy(
             "provider_busy: wait for active turns or scheduled work to finish".into(),
         ));
     }
@@ -158,8 +163,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), (Sta
             .flatten()
             .any(|receipt| receipt["status"] != "terminal");
         if pending {
-            return Err((
-                StatusCode::CONFLICT,
+            return Err(Error::Busy(
                 "provider_busy: wait for active turns or scheduled work to finish".into(),
             ));
         }
@@ -168,8 +172,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), (Sta
             let queued = !queue["entries"].as_array().is_none_or(Vec::is_empty)
                 || !queue["in_flight"].is_null();
             if queued {
-                return Err((
-                    StatusCode::CONFLICT,
+                return Err(Error::Busy(
                     "provider_busy: wait for active turns or scheduled work to finish".into(),
                 ));
             }
@@ -244,6 +247,53 @@ mod tests {
         }
     }
 
+    fn assert_busy(error: Error) {
+        match error {
+            Error::Busy(message) => assert!(message.contains("provider_busy")),
+            _ => panic!("expected provider_busy"),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_writes_require_the_provider_admin_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let viewer = Peer {
+            id: "viewer".into(),
+            tx,
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: false,
+            provider_admin: false,
+        };
+
+        let read = gateway
+            .shared
+            .dispatch("provider.get", &json!({}), &viewer)
+            .await
+            .unwrap();
+        assert_eq!(read["model"], "first-model");
+
+        let error = gateway
+            .shared
+            .dispatch(
+                "provider.set",
+                &json!({
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "second-model",
+                    "api_key": "second-key",
+                }),
+                &viewer,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, 4403);
+        assert_eq!(error.data["reason"], "permission_denied");
+        assert_eq!(gateway.shared.provider().model, "first-model");
+        gateway.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn provider_selection_persists_across_a_remote_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -288,7 +338,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(new_endpoint.0, StatusCode::BAD_REQUEST);
+        assert!(matches!(new_endpoint, Error::Invalid(_)));
 
         apply(
             &gateway.shared,
@@ -333,8 +383,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(busy.0, StatusCode::CONFLICT);
-        assert!(busy.1.contains("provider_busy"));
+        assert_busy(busy);
 
         let (writer, _history) =
             hermes_engine::ConversationWriter::open(&summary.directory).unwrap();
@@ -387,8 +436,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(busy.0, StatusCode::CONFLICT);
-        assert!(busy.1.contains("provider_busy"));
+        assert_busy(busy);
         assert_eq!(gateway.shared.provider().model, "first-model");
 
         fs::write(&queue, br#"{"entries":[],"in_flight":null}"#).unwrap();
@@ -414,6 +462,30 @@ mod tests {
         let session = gateway.shared.session(&summary.id).await.unwrap();
 
         lock(&session.view).running = true;
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let admin = Peer {
+            id: "provider-admin".into(),
+            tx,
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: true,
+            provider_admin: true,
+        };
+        let rpc_busy = gateway
+            .shared
+            .dispatch(
+                "provider.set",
+                &json!({
+                    "base_url": "https://api.openai.com/v1",
+                    "model": "second-model",
+                    "api_key": "second-key",
+                }),
+                &admin,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rpc_busy.code, 4001);
+        assert_eq!(rpc_busy.data["reason"], "provider_busy");
         let busy = apply(
             &gateway.shared,
             body(
@@ -424,8 +496,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(busy.0, StatusCode::CONFLICT);
-        assert!(busy.1.contains("provider_busy"));
+        assert_busy(busy);
         assert_eq!(gateway.shared.provider().model, "first-model");
 
         lock(&session.view).running = false;

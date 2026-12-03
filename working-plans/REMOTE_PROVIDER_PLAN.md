@@ -1,157 +1,94 @@
 # Remote provider configuration plan
 
+Status: implemented on `feature/remote-gateway-mode`. The desktop and gateway
+speak the same JSON-RPC control plane.
+
 ## Goal
 
-A Mercury Desktop connected to a remote gateway configures that gateway's model
-provider (endpoint, model and API key) through the existing authenticated
-gateway connection. No shell session on the remote host, no environment-variable
-edits and no manual restart after the initial gateway upgrade.
+From a connected Mercury Desktop, set the remote gateway's provider base URL,
+model and API key. The gateway persists and applies them without a shell on the
+remote host, an environment edit or a gateway restart after the initial upgrade.
 
-The desktop treats the remote gateway as the owner of provider configuration.
-The gateway stores and applies it; the desktop is only a client.
+## Protocol
 
-One unavoidable prerequisite: the remote gateway must run a build containing
-these RPCs once, and be restarted once. Afterwards all provider changes happen
-from the desktop.
+Provider control uses the authenticated gateway WebSocket, not a REST route.
+Two methods are added:
 
-## 1. Server-side provider store
-
-Reuse the existing `hermes_engine::credentials::EndpointStore` format on the
-remote profile:
-
-- `providers/endpoints.json` — saved endpoints and sealed API keys.
-- `providers/selection.json` — `{ "endpoint_id": "...", "revision": N }`.
-- Startup precedence: saved selection, then `HERMES_RUST_*` environment, then
-  the unset default. `provider.list` reports the source (`profile`,
-  `environment`, `unset`) and whether it is write-protected.
-- Extend secret storage so a gateway profile outside the desktop app-data
-  directory still seals keys (OS keychain when available, otherwise a 0600
-  profile key). Keys are never returned; only `has_key`.
-
-## 2. New gateway RPCs
-
-Add these to `METHODS` and `rpc.discover`:
-
-| Method | Params | Returns |
+| Method | Params | Result |
 | --- | --- | --- |
-| `provider.list` | `{}` | `revision`, `source`, `selected`, `current`, `endpoints[]` (`id`, `name`, `base_url`, `model`, `has_key`) |
-| `provider.save` | `request_id`, `expected_revision`, `id?`, `name`, `base_url`, `model`, `api_key?` | `revision`, `endpoint` |
-| `provider.probe` | `request_id`, `id?` or `base_url`/`model`/`api_key` | models, authenticated, warning (no secret echo) |
-| `provider.select` | `request_id`, `expected_revision`, `id` | `revision`, `applied`, `model`, optional models |
-| `provider.remove` | `request_id`, `expected_revision`, `id` | `revision` |
+| `provider.get` | `{}` | `{base_url, model, has_key, source}` |
+| `provider.set` | `{base_url, model, api_key?}` | the same provider object |
 
-- `api_key` is write-only; omitting it on update keeps the saved key.
-- `expected_revision` provides optimistic concurrency so two desktops cannot
-  silently overwrite each other.
-- Add `provider-admin-v1` to `runtime.describe.capabilities`.
-- Emit `provider.changed` with `{revision, selected, model}` — never the key.
+- `api_key` is write-only. Omitting it keeps the saved key when the endpoint is
+  unchanged.
+- `provider.get` is readable by any authenticated connection.
+- `provider.set` requires the local owner or the deployment token. Password and
+  OAuth sessions receive `4403 permission_denied`.
+- Active turns, queued prompts and scheduled work return
+  `4001 provider_busy`; the change waits instead of interrupting work.
+- Validation errors use `-32602`; internal failures use `-32603`.
+- Both methods are advertised by `rpc.discover`.
 
-## 3. Apply without restarting the gateway
+The former `GET/POST /api/provider` route is removed. There is one control
+surface, so the gateway and desktop cannot drift into two provider APIs.
 
-Replace `Shared.provider: Config` with a provider slot:
+## Authorization
 
-```rust
-struct ProviderSlot {
-    current: RwLock<ProviderState>, // config, endpoint id, revision, source
-}
-```
+The WS ticket carries whether its credential may administer providers:
 
-All existing `self.provider` reads (`model.options`, `setup.status`, session
-creation, info and model defaults) go through a snapshot accessor.
+- local owner tickets: admin;
+- deployment-token tickets: admin;
+- password/OAuth tickets: read-only.
 
-`provider.select`:
+`Peer.provider_admin` is set from the redeemed ticket and checked by
+`provider.set`. This keeps the pre-RPC behavior: only loopback or the deployment
+token can change the provider.
 
-1. Validate and persist the selection atomically.
-2. Take the existing admission and session locks.
-3. Refuse with `provider_busy` if any turn is running, queued or scheduled; do
-   not kill work.
-4. Update the slot and every idle `LiveSession.config` (base URL, key, default
-   model).
-5. Update idle sessions' `settings.model`, so the old placeholder model does not
-   override the new provider.
-6. Emit `provider.changed`.
+## Storage and apply
 
-New turns immediately use the new endpoint. This reuses the fencing logic
-already implemented for the local `rust.configure-provider` path.
+- One active provider is stored in the profile's
+  `providers/endpoints.json` under the fixed id `active`, using the existing
+  `EndpointStore` locking and permissions.
+- Startup precedence: saved profile provider, then `HERMES_RUST_*`, then the
+  default. Local-only gateways continue to use the environment exactly as before.
+- `provider.set` validates the URL and model, keeps the old key only for the same
+  endpoint, fences active work, persists, then updates the in-memory provider and
+  every idle live session. Per-session model choices that differ from the old
+  default are preserved.
+- Running turns keep their captured configuration. New and resumed idle turns
+  use the new provider. No gateway restart is needed.
+- Keys are never returned in responses, events, snapshots or errors.
 
-## 4. Desktop behavior
+## Desktop
 
-In **Settings → Models / Provider settings**, make the page route-aware:
+- The **Remote provider** card under Settings, Gateways, Remote/SSH loads and
+  saves through the active `GatewayClient` connection.
+- The normal Provider settings page also pushes a saved/selected local endpoint
+  to the connected remote via `provider.set`, so the user does not have to
+  re-enter the key in a separate card.
+- A successful change refreshes the open remote chat.
+- Plain HTTP keeps the existing warning: the token and provider key cross the
+  network unencrypted. This is an explicit trusted-network choice.
 
-- **Local mode:** current behavior.
-- **Remote, SSH or Cloud:** fetch `provider.list` over the connected gateway.
-  Add/Edit/Save/Use/Test call the RPCs. Never write a remote endpoint into the
-  local store.
-- The API key field shows `saved · paste to replace` when `has_key` is true.
-- The provider list shows the source (`cachyos-pc.local · profile` versus
-  `environment`) and warns when the remote is an old build without the
-  capability.
-- Saving over plain HTTP shows the same explicit warning as “Allow plain HTTP”.
-- After `provider.select`, refresh the session snapshot and apply the new model
-  to the current remote session using the existing `session.mutate` model path.
-- Fix `sync_selected_settings`: it currently returns early for remote mode, so
-  remote model and generation changes are never sent. Split it into local and
-  remote branches.
+## Tests
 
-## 5. Authorization and security
+- Local owner `provider.get` / `provider.set` over a native ticket.
+- Remote deployment-token management over a real non-loopback peer, including
+  persistence across restart.
+- Read-only peer is refused `provider.set` with `4403` and can still call
+  `provider.get`.
+- Key preservation when `api_key` is omitted; a new endpoint requires a key.
+- Running, queued and stored non-terminal work returns `provider_busy`.
+- The next turn reaches a fake provider with the newly saved URL, key and model.
+- `rpc.discover` contains both methods; `/api/provider` is gone.
+- No response or event contains the key.
 
-- **Who may write:** the local owner and the remote deployment-token identity.
-  Password or OAuth user sessions get read-only `provider.list`.
-- Secrets never cross the wire back to a client; redact keys from errors, logs,
-  audit entries and events.
-- Validate URL scheme and host, model and name lengths, and key header safety;
-  reuse `Config::validate`. Add timeout, body-size and redirect limits to
-  probes.
-- Block link-local and metadata addresses by default; keep loopback and LAN
-  endpoints allowed with a warning.
-- Audit every mutation as `{time, identity, endpoint id, action, revision}` with
-  no key.
-- Use atomic file writes with locks, 0700/0600 permissions and no symlinks.
+## Rollout
 
-## 6. Tests and acceptance
+1. Build and restart the remote gateway once with this revision.
+2. Build the desktop from the same revision.
+3. Add or select a provider in the desktop; the next turn uses it.
+4. Restart the gateway and confirm the saved provider remains active.
 
-Gateway tests:
-
-- Save, update, remove and list; key preservation, redaction and permissions.
-- Revision conflicts and idempotent `request_id`.
-- `provider_busy` with a running or queued turn.
-- Live swap: a synthetic provider server receives the next turn with the new
-  base URL and key.
-- Restart persistence and startup precedence.
-- Capability gating; no secret in any response, event or log.
-
-Integration:
-
-- Start a remote-mode gateway on a real non-loopback peer, connect as the
-  desktop client, add a provider via RPC, select it, run a turn, restart, and
-  run another.
-- Live check against `cachyos-pc.local:6969`: add an endpoint from the desktop,
-  verify the remote session uses it, then verify the selection survives a remote
-  restart.
-
-Acceptance criteria:
-
-1. From the desktop, connected to the remote with the deployment token, add an
-   endpoint and click Save and Use. No terminal on the remote.
-2. The gateway persists the endpoint; `provider.list` shows it and the key is
-   never returned.
-3. The next turn runs against the new endpoint.
-4. A gateway restart preserves the selection without environment variables.
-5. An active turn blocks the change with a clear error; no work is lost.
-6. A password or OAuth user cannot mutate providers.
-7. An older gateway falls back to read-only provider settings.
-8. Tests pass and secrets are absent from logs, events and audit records.
-
-## 7. Delivery order
-
-1. Provider store, selection file, startup loading and `provider.list`.
-2. Save, probe, select and remove, plus capability gating and atomic
-   persistence.
-3. Live apply, fencing, events and session model updates.
-4. Desktop remote UI and the remote model-settings fix.
-5. End-to-end and security tests, docs, then deploy the new gateway to
-   `cachyos-pc.local` once.
-
-Recommended defaults: the deployment token may write; environment-configured
-providers are read-only in the UI; provider changes wait for active turns
-instead of interrupting them.
+The old REST build and the new desktop are not wire-compatible for provider
+control; update both sides together.

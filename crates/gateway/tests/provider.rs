@@ -2,8 +2,10 @@ mod support;
 
 use axum::response::IntoResponse;
 use hermes_engine::Config;
-use hermes_gateway::{Gateway, GatewayConfig};
-use reqwest::StatusCode;
+use hermes_gateway::{
+    Gateway, GatewayConfig,
+    client::{ClientError, ClientOptions, GatewayClient},
+};
 use serde_json::{Value, json};
 use std::{
     net::UdpSocket,
@@ -18,6 +20,14 @@ const KEY: &str = "sk-remote-provider-integration-secret";
 
 fn http() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+fn client() -> GatewayClient {
+    GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        ..ClientOptions::default()
+    })
 }
 
 fn provider_config() -> Config {
@@ -86,49 +96,33 @@ async fn local_owner_reads_and_replaces_the_provider_without_echoing_the_key() {
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider("first-model")))
         .await
         .unwrap();
-    let client = http();
-    let base = gateway.http_url();
-    let token = gateway.token();
-
-    assert_eq!(
-        client
-            .get(format!("{base}/api/provider"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let current: Value = client
-        .get(format!("{base}/api/provider"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
+    let client = client();
+    client
+        .connect_native(&gateway.http_url(), gateway.token())
         .await
         .unwrap();
+
+    let current = client.request("provider.get", json!({})).await.unwrap();
     assert_eq!(current["model"], "first-model");
     assert_eq!(current["has_key"], true);
     assert_eq!(current["source"], "environment");
     assert!(!current.to_string().contains("local-key"));
 
-    let saved: Value = client
-        .post(format!("{base}/api/provider"))
-        .bearer_auth(token)
-        .json(&json!({
-            "base_url": "https://api.openai.com/v1",
-            "model": "second-model",
-            "api_key": KEY,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
+    let methods = client.request("rpc.discover", json!({})).await.unwrap();
+    assert!(methods["methods"].as_array().is_some_and(|methods| {
+        methods.iter().any(|method| method == "provider.get")
+            && methods.iter().any(|method| method == "provider.set")
+    }));
+
+    let saved = client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": "https://api.openai.com/v1",
+                "model": "second-model",
+                "api_key": KEY,
+            }),
+        )
         .await
         .unwrap();
     assert_eq!(saved["base_url"], "https://api.openai.com/v1");
@@ -136,19 +130,35 @@ async fn local_owner_reads_and_replaces_the_provider_without_echoing_the_key() {
     assert_eq!(saved["source"], "profile");
     assert!(!saved.to_string().contains(KEY));
 
-    let error = client
-        .post(format!("{base}/api/provider"))
-        .bearer_auth(token)
-        .json(&json!({
-            "base_url": "https://openrouter.ai/api/v1",
-            "model": "third-model",
-        }))
+    let refused = client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": "https://openrouter.ai/api/v1",
+                "model": "third-model",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        ClientError::Rpc {
+            code: Some(-32602),
+            ..
+        }
+    ));
+    assert!(!refused.to_string().contains(KEY));
+
+    // The REST provider route is gone; provider control is RPC only.
+    let response = http()
+        .get(format!("{}/api/provider", gateway.http_url()))
+        .bearer_auth(gateway.token())
         .send()
         .await
         .unwrap();
-    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-    assert!(!error.text().await.unwrap().contains(KEY));
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
 
+    client.close();
     gateway.shutdown().await.unwrap();
 }
 
@@ -169,52 +179,43 @@ async fn deployment_token_manages_the_provider_over_a_real_remote_peer_and_survi
         .parse::<u16>()
         .unwrap();
     let remote = format!("http://{ip}:{port}");
-    let client = http();
 
-    let anonymous = client
-        .get(format!("{remote}/api/provider"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-
+    assert!(client().connect_remote_http(&remote, "").await.is_err());
     let local_token = owner.local_token().await.unwrap();
-    assert_eq!(
-        client
-            .post(format!("{remote}/api/provider"))
-            .bearer_auth(&local_token)
-            .json(&json!({
-                "base_url": "https://api.openai.com/v1",
-                "model": "local-token-model",
-                "api_key": KEY,
-            }))
-            .send()
+    assert!(
+        client()
+            .connect_remote_http(&remote, &local_token)
             .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
+            .is_err()
     );
 
-    let saved: Value = client
-        .post(format!("{remote}/api/provider"))
-        .bearer_auth(DEPLOYMENT)
-        .json(&json!({
-            "base_url": "https://api.openai.com/v1",
-            "model": "remote-model",
-            "api_key": KEY,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
+    let remote_client = client();
+    remote_client
+        .connect_remote_http(&remote, DEPLOYMENT)
         .await
         .unwrap();
-    assert_eq!(saved["base_url"], "https://api.openai.com/v1");
+    let current = remote_client
+        .request("provider.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(current["model"], "environment-model");
+    assert_eq!(current["source"], "environment");
+
+    let saved = remote_client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": "https://api.openai.com/v1",
+                "model": "remote-model",
+                "api_key": KEY,
+            }),
+        )
+        .await
+        .unwrap();
     assert_eq!(saved["model"], "remote-model");
-    assert_eq!(saved["has_key"], true);
+    assert_eq!(saved["source"], "profile");
     assert!(!saved.to_string().contains(KEY));
+    remote_client.close();
 
     owner.stop().await.unwrap();
     drop(_process);
@@ -229,22 +230,20 @@ async fn deployment_token_manages_the_provider_over_a_real_remote_peer_and_survi
         .parse::<u16>()
         .unwrap();
     let remote = format!("http://{ip}:{port}");
-    let persisted: Value = client
-        .get(format!("{remote}/api/provider"))
-        .bearer_auth(DEPLOYMENT)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
+    let persisted_client = client();
+    persisted_client
+        .connect_remote_http(&remote, DEPLOYMENT)
         .await
         .unwrap();
-    assert_eq!(persisted["base_url"], "https://api.openai.com/v1");
+    let persisted = persisted_client
+        .request("provider.get", json!({}))
+        .await
+        .unwrap();
     assert_eq!(persisted["model"], "remote-model");
-    assert_eq!(persisted["has_key"], true);
     assert_eq!(persisted["source"], "profile");
+    assert_eq!(persisted["has_key"], true);
     assert!(!persisted.to_string().contains(KEY));
+    persisted_client.close();
 
     owner.stop().await.unwrap();
 }
@@ -324,38 +323,33 @@ impl FakeProvider {
 }
 
 #[tokio::test]
-async fn the_next_turn_uses_the_provider_saved_over_the_gateway_api() {
-    use hermes_gateway::client::{ClientMessage, ClientOptions, GatewayClient};
+async fn the_next_turn_uses_the_provider_saved_over_the_gateway_rpc() {
+    use hermes_gateway::client::ClientMessage;
 
     let provider = FakeProvider::start().await;
     let dir = TempDir::new().unwrap();
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config()))
         .await
         .unwrap();
-    let client = http();
-    let base = gateway.http_url();
-    let token = gateway.token().to_owned();
-    client
-        .post(format!("{base}/api/provider"))
-        .bearer_auth(&token)
-        .json(&json!({
-            "base_url": format!("http://{}/v1", provider.address),
-            "model": "saved-model",
-            "api_key": "saved-key",
-        }))
-        .send()
+
+    let gateway_client = client();
+    gateway_client
+        .connect_native(&gateway.http_url(), gateway.token())
         .await
-        .unwrap()
-        .error_for_status()
+        .unwrap();
+    gateway_client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": format!("http://{}/v1", provider.address),
+                "model": "saved-model",
+                "api_key": "saved-key",
+            }),
+        )
+        .await
         .unwrap();
 
-    let gateway_client = GatewayClient::new(ClientOptions {
-        heartbeat_interval: Duration::ZERO,
-        heartbeat_deadline: Duration::ZERO,
-        ..ClientOptions::default()
-    });
     let mut events = gateway_client.subscribe();
-    gateway_client.connect_remote(&base, &token).await.unwrap();
     let sid = gateway_client
         .request("session.create", json!({"source":"gui"}))
         .await

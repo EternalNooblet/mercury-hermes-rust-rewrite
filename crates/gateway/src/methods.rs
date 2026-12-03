@@ -670,7 +670,7 @@ mod tests {
 
     fn peer(local_native: bool) -> Peer {
         let (tx, _rx) = mpsc::channel(64);
-        Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native }
+        Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native }
     }
 
     #[tokio::test]
