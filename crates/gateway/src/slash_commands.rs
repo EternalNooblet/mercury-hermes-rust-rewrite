@@ -380,6 +380,7 @@ mod tests {
             stop: crate::CancellationToken::new(),
             canonical: true,
             local_native: true,
+            provider_admin: true,
         }
     }
 

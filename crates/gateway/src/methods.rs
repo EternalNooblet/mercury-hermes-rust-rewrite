@@ -371,13 +371,16 @@ impl Shared {
             }
             "model.options" => self.model_catalog_options(params, peer).await,
             "setup.status" => {
-                let ready = self.provider.validate().is_ok();
+                let ready = self.provider().validate().is_ok();
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true}))
             }
-            "setup.runtime_check" => Ok(match self.provider.validate() {
-                Ok(()) => json!({"ok":true,"model":self.provider.model,"source":"profile","profile":self.profile_name}),
-                Err(error) => json!({"ok":false,"error":error.to_string(),"error_code":"provider_unconfigured","profile":self.profile_name}),
-            }),
+            "setup.runtime_check" => {
+                let provider = self.provider();
+                Ok(match provider.validate() {
+                    Ok(()) => json!({"ok":true,"model":provider.model,"source":"profile","profile":self.profile_name}),
+                    Err(error) => json!({"ok":false,"error":error.to_string(),"error_code":"provider_unconfigured","profile":self.profile_name}),
+                })
+            },
             "config.show" => {
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
                 let value = serde_json::to_value(settings).map_err(RpcError::internal)?;
@@ -390,7 +393,7 @@ impl Shared {
                 if input.is_empty() || input.len() + instructions.len() > 256 * 1024 {
                     return Err(RpcError::invalid("Enter up to 256 KiB of input"));
                 }
-                let text = hermes_engine::oneshot(self.provider.clone(), &instructions, &input).await.map_err(RpcError::internal)?;
+                let text = hermes_engine::oneshot(self.provider(), &instructions, &input).await.map_err(RpcError::internal)?;
                 Ok(json!({"text":text}))
             }
             "cron.manage" => self.manage_cron(params).await,
@@ -780,7 +783,7 @@ mod tests {
 
     fn peer(local_native: bool) -> Peer {
         let (tx, _rx) = mpsc::channel(64);
-        Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native }
+        Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native }
     }
 
     #[tokio::test]

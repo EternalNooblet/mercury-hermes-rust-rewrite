@@ -62,7 +62,7 @@ fn claim_due(shared: &Shared, store: &Store, now: chrono::DateTime<chrono::Utc>)
     let _admissions = lock(&shared.admissions);
     if !shared.shutdown.is_cancelled() {
         // Script-only jobs never call a model, so a broken model setting must not stop them.
-        let model_ready = shared.provider.validate().is_ok();
+        let model_ready = shared.provider().validate().is_ok();
         let due = store.claim_due_matching(now, |job| model_ready || job.no_agent());
         match due { Ok(due) => claims.extend(due), Err(error) => eprintln!("scheduler claim: {error:#}") }
     }
@@ -479,7 +479,7 @@ mod tests {
         let store = &gateway.shared.scheduler;
         let job = store.create(draft, chrono::Utc::now()).unwrap();
         let claim = store.claim_gateway_now(&job.id, "manual", chrono::Utc::now()).unwrap();
-        let mut config = gateway.shared.provider.clone();
+        let mut config = gateway.shared.provider();
         let workspace = prepare_workspace(store, &claim, &mut config).unwrap();
         let session = session_for(&gateway.shared, store, &claim, &workspace, &config.model).await.unwrap();
         store.begin(&claim, chrono::Utc::now()).unwrap();
