@@ -1,8 +1,7 @@
 # Remote provider plan - KISS v1
 
-Status: implemented 2026-12-02. Gateway side is deployed and tested; the desktop
-card type-checks but cannot be linked on this host until `webkit2gtk-4.1` is
-installed (see the rollout note).
+Status: implemented and verified 2026-12-02. Gateway deployed; desktop builds
+and its test suite passes (89 passed, 0 failed, 14 ignored).
 
 ## Goal
 
@@ -173,8 +172,9 @@ Plain HTTP already works in the current client build with its existing warning.
   restart, key redaction, real next turn against a fake provider), unit tests in
   `provider.rs` and `auth.rs`.
 - `cargo test -p hermes-gateway`: all suites pass.
-- Desktop type-check: `cargo check -p hermes-desktop` passes using a local
-  pkg-config stub. A real link on this host is blocked by the missing Arch
-  package `webkit2gtk-4.1` (which provides `javascriptcoregtk-4.1`);
-  `sudo pacman -S --needed webkit2gtk-4.1` is required here. The client machine
-  that already runs Mercury Desktop has this dependency.
+- Desktop: `cargo build -p hermes-desktop` succeeds after installing
+  `webkit2gtk-4.1` 2.54.3. `cargo test -p hermes-desktop` passes: 89 passed,
+  0 failed, 14 ignored.
+- Remaining manual gate: rebuild the desktop on the client machine and enter
+  the real provider (URL, model, key) through the new card. That GUI acceptance
+  cannot be driven from this headless host.
