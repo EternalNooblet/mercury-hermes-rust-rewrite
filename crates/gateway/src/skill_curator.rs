@@ -93,9 +93,6 @@ impl Shared {
         if self.shutdown.is_cancelled() {
             return Ok(false);
         }
-        let Some(elapsed_idle) = self.skill_curator.elapsed_idle() else {
-            return Ok(false);
-        };
         let Ok(sessions) = self.sessions.try_lock() else {
             return Ok(false);
         };
@@ -112,6 +109,10 @@ impl Shared {
             return Ok(false);
         }
         drop(sessions);
+        // Settlement updates activity before clearing the running flag.
+        let Some(elapsed_idle) = self.skill_curator.elapsed_idle() else {
+            return Ok(false);
+        };
         store.curate_if_idle(now_ms(), elapsed_idle.as_secs())?;
         Ok(true)
     }
