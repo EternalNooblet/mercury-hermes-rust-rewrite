@@ -66,8 +66,7 @@ const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
-    "free_tier.status", "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
-    // The screen shows and takes what the bot is doing; its status alone is public.
+    "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
@@ -553,7 +552,15 @@ impl Shared {
             // Nous free tier (tui_gateway/methods_free_tier.py): status is a pure local read.
             "free_tier.status" => {
                 let install = self.free_tier_install();
-                Ok(blocking(move || Ok(FreeTier::local()?.status(install).to_json())).await?)
+                let private = peer.local_native;
+                blocking(move || {
+                    let mut status = FreeTier::local()?.status(install);
+                    // Only the private profile client can complete an active browser challenge.
+                    if !private {
+                        status.challenge = None;
+                    }
+                    Ok(status.to_json())
+                }).await
             }
             "free_tier.provision" => {
                 let install = self.free_tier_install();
