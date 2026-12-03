@@ -204,7 +204,7 @@ async fn mcp_turn_fixture(
     hermes_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
     let changes = json!({"approval_mode":"off", "max_turns":max_turns});
     hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
-    (Config { base_url: format!("{origin}/v1"), model:"mcp-turn-fixture".into(), api_key:String::new() }, profile, state, server)
+    (Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{origin}/v1"), model:"mcp-turn-fixture".into(), api_key:String::new() }, profile, state, server)
 }
 
 async fn assert_one_delete(state: &McpTurnState) {
