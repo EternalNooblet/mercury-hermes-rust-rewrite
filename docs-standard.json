@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "profile": "application",
+  "capabilities": [
+    "stateful",
+    "protocol"
+  ],
+  "docs_root": "docs",
+  "root_index": "docs/INDEX.md",
+  "folder_index": "INDEX.md",
+  "required_paths": [
+    "README.md",
+    "CONTRIBUTING.md",
+    "AGENTS.md",
+    "demon-docs.toml",
+    "docs/INDEX.md",
+    "docs/architecture.md",
+    "docs/decisions/INDEX.md",
+    "docs/first-chat.md",
+    "docs/local-runtime.md",
+    "docs/maintainer-map.md",
+    "docs/verification.md",
+    "docs/development.md",
+    "docs/limits.md",
+    "docs/documentation-policy.md",
+    "docs/documentation-procedure.md",
+    "BACKEND_PARITY_PLAN.md",
+    "crates/gateway/README.md",
+    "crates/library/README.md",
+    "crates/python-host/README.md",
+    ".github/workflows/standards.yml",
+    "assets/docs/first-launch.png",
+    "assets/docs/first-chat.png",
+    "assets/docs/tool-approval.png",
+    "assets/docs/keyboard-shortcuts.png"
+  ],
+  "section_exemptions": [
+    "docs/first-chat.md"
+  ],
+  "required_sections": [
+    "Purpose",
+    "Overview",
+    "Related docs",
+    "Notes"
+  ],
+  "coverage": [
+    {
+      "paths": [
+        "crates/desktop/**"
+      ],
+      "docs": [
+        "docs/architecture.md",
+        "docs/first-chat.md"
+      ]
+    },
+    {
+      "paths": [
+        "crates/engine/**"
+      ],
+      "docs": [
+        "docs/architecture.md",
+        "docs/verification.md"
+      ]
+    },
+    {
+      "paths": [
+        "crates/library/**"
+      ],
+      "docs": [
+        "crates/library/README.md",
+        "docs/local-runtime.md"
+      ]
+    },
+    {
+      "paths": [
+        "crates/gateway/**",
+        "crates/telegram/**",
+        "crates/plugins/**"
+      ],
+      "docs": [
+        "crates/gateway/README.md",
+        "crates/gateway/ADAPTER_CONTRACT.md"
+      ]
+    },
+    {
+      "paths": [
+        "crates/python-host/**"
+      ],
+      "docs": [
+        "README.md",
+        "crates/python-host/README.md"
+      ]
+    },
+    {
+      "paths": [
+        "scripts/**",
+        "packaging/**",
+        ".github/workflows/**"
+      ],
+      "docs": [
+        "docs/development.md",
+        "README.md"
+      ]
+    }
+  ],
+  "change_rules": [
+    {
+      "paths": [
+        "crates/gateway/src/authority.rs",
+        "crates/engine/src/db.rs",
+        "crates/engine/src/history.rs",
+        "crates/library/src/native_backup.rs"
+      ],
+      "docs": [
+        "docs/architecture.md",
+        "docs/local-runtime.md",
+        "docs/verification.md",
+        "crates/gateway/README.md",
+        "crates/library/README.md"
+      ]
+    },
+    {
+      "paths": [
+        "scripts/check_crate_boundaries.py",
+        "scripts/check_semantic_architecture.py",
+        "scripts/test_standards.py",
+        "tools/pitlord/*.json"
+      ],
+      "docs": [
+        "docs/architecture.md",
+        "docs/development.md",
+        "docs/verification.md",
+        "tools/pitlord/README.md"
+      ]
+    },
+    {
+      "paths": [
+        ".github/workflows/**"
+      ],
+      "docs": [
+        "docs/development.md"
+      ]
+    },
+    {
+      "paths": [
+        "scripts/package-linux.sh",
+        "scripts/package-macos.sh",
+        "scripts/package-windows.ps1",
+        "scripts/python-runtime.sh",
+        "scripts/python-runtime.ps1"
+      ],
+      "docs": [
+        "README.md",
+        "docs/development.md"
+      ]
+    }
+  ]
+}

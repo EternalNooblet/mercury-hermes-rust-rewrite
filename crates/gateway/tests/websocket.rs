@@ -1556,6 +1556,9 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
         .to_owned();
     let generation = approval["execution_generation"].as_u64().unwrap();
     assert_eq!(approval["payload"]["choices"], json!(["once", "deny"]));
+    let edits = json!({"approval_mode":"off"});
+    hermes_engine::settings::ProfileSettings::update(root.path(), edits.as_object().unwrap())
+        .unwrap();
     assert_eq!(
         client.ok("gateway.ping", json!({})).await["ok"],
         true,
@@ -1569,6 +1572,7 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
         .ok("session.resume", json!({"session_id":sid}))
         .await;
     assert_eq!(snapshot["running"], true);
+    assert_eq!(snapshot["info"]["approval_mode"], "manual");
     assert_eq!(snapshot["prompts"][0]["prompt_id"], prompt);
     assert_eq!(
         resumed
@@ -1630,6 +1634,7 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
     assert_eq!(snapshot["messages"], json!([]));
     assert_eq!(snapshot["message_count"], 4);
     assert_eq!(snapshot["running"], false);
+    assert_eq!(snapshot["info"]["approval_mode"], "off");
     let mutation = json!({"session_id":sid,"request_id":"rename-once","operation":"rename","expected_revision":snapshot["revision"],"payload":{"title":"Renamed clock"}});
     let renamed = resumed.ok("session.mutate", mutation.clone()).await;
     assert_eq!(resumed.ok("session.mutate", mutation).await, renamed);
@@ -2300,6 +2305,112 @@ async fn crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_a
 }
 
 #[tokio::test]
+async fn queued_submission_retry_keeps_original_identity_after_edits_and_restart() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Queued retry"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"queued-retry-head","text":"slow"}),
+        )
+        .await;
+    client.event("message.delta").await;
+
+    let original = json!({
+        "session_id":sid,
+        "submission_id":"queued-retry-follower",
+        "text":"original queued text",
+        "queued":true
+    });
+    let queued = client.ok("prompt.submit", original.clone()).await;
+    assert_eq!(queued["status"], "queued");
+    let first_edit = client
+        .ok(
+            "prompt.replace_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"],"text":"first edited text"}),
+        )
+        .await;
+    assert_eq!(first_edit["admission_id"], queued["admission_id"]);
+    assert_eq!(first_edit["sequence"], queued["sequence"]);
+    let latest_text = "latest edited text";
+    let latest_edit = client
+        .ok(
+            "prompt.replace_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"],"text":latest_text}),
+        )
+        .await;
+    assert_eq!(latest_edit["admission_id"], queued["admission_id"]);
+    assert_eq!(latest_edit["sequence"], queued["sequence"]);
+
+    let retried = client.ok("prompt.submit", original.clone()).await;
+    assert_eq!(retried["admission_id"], queued["admission_id"]);
+    assert_eq!(retried["sequence"], queued["sequence"]);
+    assert_eq!(retried["status"], "queued");
+    let changed = json!({
+        "session_id":sid,
+        "submission_id":"queued-retry-follower",
+        "text":latest_text,
+        "queued":true
+    });
+    assert_eq!(
+        client.call("prompt.submit", changed.clone()).await["error"]["data"]["reason"],
+        "admission_conflict"
+    );
+
+    client
+        .ok(
+            "prompt.cancel",
+            json!({"session_id":sid,"admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "complete"
+    );
+    let completed = client.ok("session.resume", session.clone()).await;
+    let turns = completed["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "the queued submission commits exactly once");
+    assert_eq!(turns[1]["prompt"], latest_text);
+    assert!(completed["pending"].as_array().unwrap().is_empty());
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    let gateway = provider.gateway(&root).await;
+    let mut restarted = Client::native(&gateway).await;
+    restarted.ok("session.resume", session).await;
+    let after_restart = restarted.ok("prompt.submit", original).await;
+    assert_eq!(after_restart["admission_id"], queued["admission_id"]);
+    assert_eq!(after_restart["sequence"], queued["sequence"]);
+    assert_eq!(after_restart["status"], "terminal");
+    assert_eq!(
+        restarted.call("prompt.submit", changed).await["error"]["data"]["reason"],
+        "admission_conflict"
+    );
+    let final_state = restarted
+        .ok("session.resume", json!({"session_id":sid}))
+        .await;
+    let turns = final_state["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1]["prompt"], latest_text);
+    restarted.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn due_routine_runs_and_publishes_with_no_desktop() {
     use hermes_engine::cron::{Draft, RunStatus, Store};
     let provider = Provider::start().await;
@@ -2334,11 +2445,18 @@ async fn due_routine_runs_and_publishes_with_no_desktop() {
 
 #[tokio::test]
 async fn manual_routine_retry_reuses_run_and_accepts_approval() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus, Store};
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let store = Store::open_view(root.path()).unwrap();
-    let job = store.create(Draft { name: "Manual".into(), prompt: "Read the clock".into(), paused: true, ..Draft::default() }, chrono::Utc::now()).unwrap();
+    let route = format!("route-{}", "a".repeat(64));
+    let job = store.create(Draft {
+        name: "Manual".into(),
+        prompt: "Read the clock".into(),
+        deliver: format!("channel:{route}"),
+        paused: true,
+        ..Draft::default()
+    }, chrono::Utc::now()).unwrap();
     let gateway = provider.gateway(&root).await;
     let mut client = Client::native(&gateway).await;
     let request = json!({"job_id":job.id,"request_id":"trigger-once"});
@@ -2353,7 +2471,10 @@ async fn manual_routine_retry_reuses_run_and_accepts_approval() {
     let generation = if snapshot["execution_generation"].as_u64().unwrap_or(0) > 0 { snapshot["execution_generation"].as_u64().unwrap() } else { 1 };
     client.ok("approval.respond", json!({"session_id":sid,"prompt_id":prompt,"execution_generation":generation,"choice":"once"})).await;
     timeout(Duration::from_secs(20), async { loop {
-        if store.runs(&job.id).unwrap().iter().any(|run| run.status == RunStatus::Completed) { break; }
+        if store.runs(&job.id).unwrap().iter().any(|run| {
+            run.status == RunStatus::Completed
+                && run.delivery.as_ref().is_some_and(|delivery| delivery.status == DeliveryStatus::MissingRoute)
+        }) { break; }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }}).await.unwrap();
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
@@ -2363,6 +2484,9 @@ async fn manual_routine_retry_reuses_run_and_accepts_approval() {
     let mut client = Client::native(&gateway).await;
     let retried = client.ok("cron.trigger", request).await;
     assert_eq!(retried["run_id"], first["run_id"]);
+    assert_eq!(retried["status"], "completed");
+    assert_eq!(retried["delivery"]["status"], "missing_route");
+    assert_eq!(retried["delivery"]["route"], route);
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
@@ -2634,6 +2758,8 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
         ('ancestor','user','Repeated equal text',8.0,1,0,'repeat-a','repeat-uid-a',NULL),
         ('ancestor','user','Repeated equal text',9.0,1,0,'repeat-b','repeat-uid-b',NULL),
         ('ancestor','user','Absorbed source copy',10.0,1,0,'absorbed-source','absorbed-uid',NULL),
+        ('ancestor','user','Same timestamp',13.0,1,0,NULL,'same-time-live',NULL),
+        ('ancestor','user','Same timestamp',13.0,1,0,'same-time-removed','same-time-removed',NULL),
         ('ancestor','user','Mixed migrated copy',12.0,1,0,NULL,NULL,NULL),
         ('compressed','user','Rewound prompt',1.0,0,0,'prompt-display','prompt-uid',NULL),
         ('compressed','assistant','Rewound response',2.0,0,0,'response-display','response-uid',NULL),
@@ -2645,6 +2771,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
         ('compressed','user','Mixed migrated copy',12.0,1,0,NULL,'backfilled-copy-one',NULL),
         ('rewound','user','Later surviving copy',6.0,1,0,'later-display','later-uid',NULL),
         ('rewound','user','Added after rewind',11.0,1,0,'after-rewind','after-rewind-uid',NULL),
+        ('rewound','user','Same timestamp',13.0,0,0,'same-time-removed','same-time-removed',NULL),
         ('rewound','user','Mixed migrated copy',12.0,0,0,NULL,'backfilled-copy-two',NULL);
     "#).unwrap();
     drop(connection);
@@ -2657,7 +2784,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
     let archive: Value =
         serde_json::from_slice(&std::fs::read(&imported.archive_path).unwrap()).unwrap();
     let archived_messages = archive["messages"].as_array().unwrap();
-    assert_eq!(archived_messages.len(), 22);
+    assert_eq!(archived_messages.len(), 25);
     assert!(
         archived_messages
             .iter()
@@ -2689,6 +2816,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
             "Compacted ancestor",
             "Repeated equal text",
             "Repeated equal text",
+            "Same timestamp",
             "Added after rewind",
         ]
     );
@@ -2736,6 +2864,7 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
                 "Compacted ancestor",
                 "Repeated equal text",
                 "Repeated equal text",
+                "Same timestamp",
                 "Added after rewind",
                 "Continue after rewind",
             ]
