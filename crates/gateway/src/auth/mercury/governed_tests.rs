@@ -12,7 +12,9 @@ use reliquary_governance::{
     PolicyMutation, RelOwnerId, RequestId, RoleDefinition, RoleId, ScopeDefinition, ScopeKind,
 };
 
-struct FixtureInference;
+struct FixtureInference {
+    release_first_import: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
 
 impl GeneralEndpoint for FixtureInference {
     fn model(&self) -> &str {
@@ -37,6 +39,12 @@ impl GeneralEndpoint for FixtureInference {
             return Ok(json!({"version":1,"approved":approved}));
         }
         if schema_name == "insomnia_authority_disposition_ledger" {
+            let release = lock(&self.release_first_import).take();
+            if let Some(release) = release {
+                release
+                    .recv()
+                    .map_err(|error| GeneralEndpointError::Failure(error.to_string()))?;
+            }
             let turns: serde_json::Map<String, Value> = schema["properties"]["turns"]["required"]
                 .as_array()
                 .unwrap()
@@ -98,6 +106,15 @@ impl EmbeddingEndpoint for FixtureInference {
 
 #[tokio::test]
 async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() {
+    check_governed_roster_capture(false).await;
+}
+
+#[tokio::test]
+async fn governed_capture_recovers_a_previously_settled_open_import() {
+    check_governed_roster_capture(true).await;
+}
+
+async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
     let (fixture, provider) = Fixture::start().await;
     let home = tempfile::tempdir().unwrap();
     // Reliquary appends a profile ID to the socket path. On macOS, the
@@ -290,7 +307,6 @@ async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() 
                     Permission::Access,
                     Permission::CaptureTurn,
                     Permission::Recall,
-                    Permission::AdmitWork,
                     Permission::RewindSource,
                     Permission::WithdrawSource,
                     Permission::Host(HostAction::new("mercury.archive_session").unwrap()),
@@ -362,9 +378,13 @@ async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() 
         .to_string(),
     )
     .unwrap();
+    let (release_bot, wait_for_group) = std::sync::mpsc::channel();
+    let inference = Arc::new(FixtureInference {
+        release_first_import: StdMutex::new(Some(wait_for_group)),
+    });
     let runtime = ConfiguredRuntime::hosted(
-        Arc::new(FixtureInference),
-        Arc::new(FixtureInference),
+        inference.clone(),
+        inference,
         HostedInferenceIdentity::new(
             "fixture",
             "governance-fixture-chat",
@@ -494,41 +514,31 @@ async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() 
         rpc("prompt.submit", json!({"session_id":chat.id,"text":text}))
             .await
             .unwrap();
+        // The bot holds the member's PHY lease while the group stages its first import.
+        await_capture_marker(chat, 0, |marker| marker.receipt.is_some()).await;
     }
+    if legacy_settled_receipt {
+        // Recreate the durable state an older gateway left on the first group turn.
+        {
+            let session = shared.session(&group.id).await.unwrap();
+            let mut view = lock(&session.view);
+            let mut authority = view.authority.clone();
+            let first = authority.receipts.front_mut().unwrap().capture.as_mut().unwrap();
+            assert!(first.receipt.is_some() && !first.settled);
+            first.settled = true;
+            authority.persist(&session.writer, None).unwrap();
+            view.authority = authority;
+        }
+        // The worker has moved past the old receipt and committed to staging its suffix.
+        await_capture_marker(&group, 1, |marker| marker.staging).await;
+    }
+    release_bot.send(()).unwrap();
     let bot_source = await_capture(&bot, 1).await;
     let group_source = await_capture(&group, 2).await;
     assert_eq!(bot_source.owner, bot_rel);
     assert_eq!(group_source.owner, group_rel);
 
-    for (chat, route, target, source, text) in [
-        (&bot, &bot_route, bot_target, &bot_source, bot_text),
-        (
-            &group,
-            &group_route,
-            group_target,
-            &group_source,
-            group_text,
-        ),
-    ] {
-        let mut latest = Value::Null;
-        tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                latest = probe(
-                    target,
-                    GovernedRelOperation::ResumeCapture {
-                        import_id: source.import_id.clone(),
-                        source_identity: route.source_identity(),
-                    },
-                )
-                .await;
-                if latest["state"] == "ready" {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("copied source {} did not finish: {latest}", chat.id));
+    for (chat, source, text) in [(&bot, &bot_source, bot_text), (&group, &group_source, group_text)] {
         let exact = rpc(
             "plugins.memory.source_read",
             json!({"session_id":chat.id,"admission_id":source.first_admission}),
@@ -712,8 +722,29 @@ struct CapturedSource {
     first_admission: String,
     first_message: String,
     last_message: String,
-    import_id: String,
     head: [u8; 32],
+}
+
+async fn await_capture_marker(
+    summary: &SessionSummary,
+    index: usize,
+    ready: impl Fn(&PendingMemoryCapture) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(record) = memory_capture::read_committed(summary).unwrap()
+                && let Some(authority) = record.authority
+                && authority.receipts.get(index)
+                    .and_then(|receipt| receipt.capture.as_ref())
+                    .is_some_and(&ready)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("capture did not reach the expected staging state");
 }
 
 async fn await_capture(summary: &SessionSummary, count: usize) -> CapturedSource {
@@ -758,7 +789,6 @@ async fn await_capture(summary: &SessionSummary, count: usize) -> CapturedSource
                     first_admission: first.admission_id.clone(),
                     first_message: row.message_uid,
                     last_message,
-                    import_id: receipt.import_id.clone(),
                     head: receipt.source_sha256,
                 };
             }
