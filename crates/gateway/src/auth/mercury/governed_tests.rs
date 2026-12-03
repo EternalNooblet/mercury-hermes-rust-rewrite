@@ -100,6 +100,11 @@ impl EmbeddingEndpoint for FixtureInference {
 async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() {
     let (fixture, provider) = Fixture::start().await;
     let home = tempfile::tempdir().unwrap();
+    // Reliquary appends a profile ID to the socket path. On macOS, the
+    // default temporary directory can leave too little room for that suffix.
+    #[cfg(unix)]
+    let service_directory = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
     let service_directory = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     {
