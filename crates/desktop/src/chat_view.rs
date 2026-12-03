@@ -15,7 +15,7 @@ pub(super) struct View {
     audience_available: bool,
     generation: u64,
     pub pending_queue: Vec<Queued>,
-    pending: Option<(String, Value)>,
+    pending: Option<PendingSubmission>,
     pub submitting: bool,
     pub settings_explicit: bool,
     settings_revision: u64,
@@ -65,6 +65,12 @@ impl View {
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
         self.connection.as_ref().is_some_and(|connection| connection.has_startup_provider(provider))
     }
+}
+
+struct PendingSubmission {
+    id: String,
+    params: Value,
+    from_composer: bool,
 }
 
 impl Hermes {
@@ -229,6 +235,7 @@ impl Hermes {
         self.chat = View::default();
         self.slash.invalidate();
         self.run_id = self.run_id.wrapping_add(1);
+        self.message_menu = None;
         self.composer_menu = false;
         self.current = None;
         self.session = None;
@@ -415,6 +422,7 @@ impl Hermes {
         self.history = History::default();
         self.rebuild_markdown();
         self.session_menu = None;
+        self.message_menu = None;
         self.composer_menu = false;
         self.rename = None;
         self.follow_stream = true;
@@ -652,6 +660,10 @@ impl Hermes {
         )
     }
     pub fn submit_gateway(&mut self, prompt: String) -> Task<Message> {
+        self.submit_gateway_prompt(prompt, true)
+    }
+
+    pub(super) fn submit_gateway_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
         if self.chat.submitting {
             return Task::none();
         }
@@ -659,12 +671,15 @@ impl Hermes {
             self.error("Wait for the chat to connect before sending.");
             return Task::none();
         }
-        let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.as_ref()) else {
+        let (Some(conn), Some(sid), Some(current)) =
+            (self.chat.connection.clone(), self.chat.sid.as_ref(), self.current.as_ref())
+        else {
             return Task::none();
         };
+        let files = if from_composer { self.draft_files.files.clone() } else { Vec::new() };
         let mut params = json!({"session_id":sid,"text":prompt});
-        if !self.draft_files.files.is_empty() {
-            params["attachments"] = json!(self.draft_files.files);
+        if !files.is_empty() {
+            params["attachments"] = json!(files);
         }
         let local = conn.route == remote::Route::Local;
         let provider = self.config.clone();
@@ -681,10 +696,10 @@ impl Hermes {
             .chat
             .pending
             .as_ref()
-            .filter(|(_, previous)| *previous == params)
-            .map(|(id, _)| id.clone())
+            .filter(|pending| pending.params == params && pending.from_composer == from_composer)
+            .map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.chat.pending = Some((id.clone(), params.clone()));
+        self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), from_composer });
         self.chat.submitting = true;
         let selection = conn.select_settings();
         let sid = sid.clone();
@@ -697,8 +712,7 @@ impl Hermes {
         if self.running {
             params["queued"] = json!(true);
         }
-        let files = self.draft_files.files.clone();
-        let directory = self.current.as_ref().unwrap().directory.clone();
+        let directory = current.directory.clone();
         let epoch = self.run_id;
         Task::perform(
             async move {
@@ -1085,15 +1099,18 @@ impl Hermes {
                     self.error(e);
                     return Task::none();
                 }
-                if let Some((key, params)) = self.chat.pending.take()
-                    && key == id
+                if let Some(pending) = self.chat.pending.take()
+                    && pending.id == id
                 {
-                    let same_files = params
+                    let same_files = pending.params
                         .get("attachments")
                         .cloned()
                         .unwrap_or_else(|| json!([]))
                         == json!(self.draft_files.files);
-                    if params["text"].as_str() == Some(self.composer.text().trim()) && same_files {
+                    if pending.from_composer
+                        && pending.params["text"].as_str() == Some(self.composer.text().trim())
+                        && same_files
+                    {
                         self.composer = text_editor::Content::new();
                         self.clear_draft_files();
                         if let Err(e) = self.save_draft() {
@@ -1116,4 +1133,68 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
     let target=connection.clone();let target_session=session_id.clone();
     Task::perform(async move{connection.request("slash.exec",json!({"session_id":session_id,"command":format!("/{name} {args}").trim_end()})).await},
         move |result|Message::Slash(super::slash::Action::PluginFinished(target,target_session,epoch,result)))
+}
+
+#[cfg(test)]
+mod transcript_resend_tests {
+    use super::*;
+    use iced::futures::StreamExt;
+
+    #[test]
+    fn resends_the_original_prompt_and_preserves_the_composer() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+                let (mut app, _boot) = Hermes::new();
+                let root = app.library.as_ref().unwrap().root().to_owned();
+                let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+                let gateway = hermes_gateway::Gateway::start(hermes_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
+                let origin = gateway.http_url();
+                connections::save_test_token(&root, &origin, gateway.token()).unwrap();
+                let route = remote::Route::remote(&root, &origin, "").unwrap();
+                let connection = remote::Connection::new(root, route, config.clone());
+
+                let created = connection.request("session.create", json!({})).await.unwrap();
+                let id = created["session_id"].as_str().unwrap().to_owned();
+                app.current = app.library.as_ref().unwrap().list_sessions(&SessionQuery::default()).unwrap()
+                    .into_iter().find(|session| session.id == id);
+                assert!(app.current.is_some());
+                app.config = config;
+                app.chat.connection = Some(connection.clone());
+                app.chat.sid = Some(id.clone());
+                app.chat.ready = true;
+
+                let prompt = "Repeat the prompt from the transcript";
+                app.history.turns.push(hermes_engine::Turn {
+                    attachments: Vec::new(), prompt: prompt.into(), context: String::new(),
+                    model: "fixture".into(), entries: Vec::new(), status: hermes_engine::Status::Complete,
+                });
+                app.composer = text_editor::Content::with_text(prompt);
+                let task = app.update(Message::Resend(app.run_id, 0));
+                let pending = app.chat.pending.as_ref().expect("the transcript action submits a prompt");
+                assert_eq!(pending.params["text"], prompt);
+                assert!(!pending.from_composer);
+                let mut admission = None;
+                let mut stream = iced_runtime::task::into_stream(task).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while let Some(action) = stream.next().await {
+                        if let iced_runtime::Action::Output(message) = action {
+                            if let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                                let response = result.as_ref().expect("fixture gateway accepts the resend");
+                                admission = response["admission_id"].as_str().map(str::to_owned);
+                            }
+                            let _ = app.update(message);
+                        }
+                    }
+                }).await.expect("transcript resend did not complete");
+                assert!(!app.chat.submitting);
+                assert!(app.chat.pending.is_none());
+                assert_eq!(app.composer.text().trim(), prompt);
+                let admission = admission.expect("the gateway acknowledges the prompt with an admission ID");
+                let receipt = connection.request("prompt.receipt", json!({"session_id":id,"admission_id":admission})).await.unwrap();
+                assert_eq!(receipt["admission_id"], admission);
+                connection.close();
+                gateway.shutdown().await.unwrap();
+            });
+        });
+    }
 }
