@@ -83,8 +83,9 @@ struct Settings {
     burst_ms: u16,
     #[serde(default)]
     home: Option<String>,
-    #[cfg(test)]
-    #[serde(default)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(test, serde(default))]
+    #[cfg_attr(not(test), serde(skip))]
     fixture_script: Option<PathBuf>,
 }
 
@@ -141,7 +142,7 @@ impl Settings {
     }
 
     fn bridge_source(&self) -> Result<PathBuf, ConnectionFailure> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(path) = &self.fixture_script {
             return Ok(path.clone());
         }
@@ -178,7 +179,10 @@ impl Settings {
 }
 
 fn configure(root: &Path, settings: Value) -> Result<StockConfiguration> {
-    let settings: Settings = serde_json::from_value(settings)?;
+    configuration(root, serde_json::from_value(settings)?)
+}
+
+fn configuration(root: &Path, settings: Settings) -> Result<StockConfiguration> {
     settings.validate()?;
     Ok(StockConfiguration {
         settings: serde_json::to_value(&settings)?,
@@ -189,6 +193,23 @@ fn configure(root: &Path, settings: Value) -> Result<StockConfiguration> {
             status: Arc::new(Mutex::new(json!({"bridge":"setup_required"}))),
             pending: tokio::sync::Mutex::new(None),
         }),
+    })
+}
+
+#[cfg(feature = "test-support")]
+pub fn fixture_linked_adapter(
+    root: &Path,
+    name: &str,
+    settings: Value,
+    fixture: PathBuf,
+) -> Result<hermes_gateway_core::messaging::AdapterConfig> {
+    let mut settings: Settings = serde_json::from_value(settings)?;
+    settings.fixture_script = Some(fixture);
+    let config = configuration(root, settings)?;
+    Ok(hermes_gateway_core::messaging::AdapterConfig {
+        name: name.into(),
+        policy: config.policy,
+        factory: config.factory,
     })
 }
 

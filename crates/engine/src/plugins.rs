@@ -204,6 +204,7 @@ pub fn install(root: &Path, entry: &CatalogEntry) -> Result<Installed> {
 fn install_python_dependencies(target: &Path, requirements: &[String]) -> Result<()> {
     let host = python_host().context("This plugin needs Python packages, and this build of Hermes has no Python runtime")?;
     let output = Command::new(host)
+        .env_remove(crate::cliproxyapi::SETTINGS_ENV)
         .arg("install")
         .arg(target)
         .args(requirements)

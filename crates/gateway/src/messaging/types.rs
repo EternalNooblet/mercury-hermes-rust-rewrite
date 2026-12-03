@@ -377,9 +377,16 @@ pub struct DeliveryIntent {
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryBody {
     Reply(Message),
+    ModelMenu { text: String, buttons: Vec<ModelMenuButton> },
     Prompt { action_id: String, prompt: Prompt },
     Progress { text: String, reply_id: String },
     Retire { marker: MarkerRef },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelMenuButton {
+    pub label: String,
+    pub args: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -191,6 +191,8 @@ impl SkillProvider {
             base_url: format!("http://{}/v1", self.address),
             model: "managed-skills-fixture".into(),
             api_key: String::new(),
+            kind: Default::default(),
+            cliproxyapi: None,
         }
     }
 

@@ -288,7 +288,7 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                     }
                 }
             }
-            let mut config = shared.provider.clone();
+            let mut config = shared.profile_model().config;
             let workspace = match prepare_workspace(&store, &claim, &mut config) {
                 Ok(workspace) => workspace,
                 Err(error) => { fail_unadmitted(&store, &claim, format!("{error:#}"))?; return Ok(()); }
@@ -303,7 +303,7 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                 fail_unadmitted(&store, &claim, format!("{error:#}"))?;
                 return Ok(());
             }
-            if let Err(error) = shared.submit_background(session.clone(), prompt, submission.clone(), !claim.run.manual).await {
+            if let Err(error) = shared.submit_background(session.clone(), prompt, submission.clone(), !claim.run.manual, claim.job.provider_pinned()).await {
                 // A failed directory sync can follow a successful atomic write.
                 // Re-read the receipt before declaring that no work was admitted.
                 let record = read_record(&session.dir)?;
@@ -373,7 +373,7 @@ mod tests {
             script: "tick.py".into(), no_agent: true, repeat: Some(2),
             schedule: "* * * * * *".into(), ..Default::default()
         }, chrono::Utc::now()).unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let completed = timeout(Duration::from_secs(9), async {
             loop {
@@ -412,7 +412,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, Router::new().route("/v1/chat/completions", post(model))).await.unwrap();
         });
-        let config = Config { base_url: base, model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: base, model: "fixture".into(), api_key: String::new() };
         let mut gateway = Gateway::start(GatewayConfig::new(root, config)).await.unwrap();
         let scheduler = gateway.scheduler_task.take().unwrap();
         scheduler.abort();
@@ -567,7 +567,7 @@ mod tests {
         fs::remove_dir(&workspace).unwrap();
         drop(store);
         let view = Store::open_view(dir.path()).unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let mut gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         timeout(Duration::from_secs(5), async {
             loop {
@@ -596,8 +596,8 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let (claim, session) = bound_claim(&gateway).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "slow".into(), submission.clone(), false).await.unwrap();
-        gateway.shared.submit_background(session.clone(), "slow".into(), "followup".into(), false).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "slow".into(), submission.clone(), false, false).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "slow".into(), "followup".into(), false, false).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "started").await;
         wait_for_receipt(&gateway.shared, &session, "followup", "queued").await;
         gateway.shared.scheduler.cancel(&claim.run.id).unwrap();
@@ -620,8 +620,8 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let (claim, session) = bound_claim(&gateway).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "slow".into(), "active-user".into(), false).await.unwrap();
-        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "slow".into(), "active-user".into(), false, false).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, false).await.unwrap();
         gateway.shared.scheduler.cancel(&claim.run.id).unwrap();
         timeout(Duration::from_secs(5), run(gateway.shared.clone(), gateway.shared.scheduler.clone(), claim.clone())).await.unwrap().unwrap();
         {
@@ -641,7 +641,7 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let (claim, session) = bound_claim(&gateway).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, false).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "terminal").await;
         for worker in std::mem::take(&mut *gateway.shared.turns.lock().await) { worker.await.unwrap(); }
         let id = lock(&session.summary).id.clone();
@@ -676,11 +676,11 @@ mod tests {
         fs::create_dir(&workspace).unwrap();
         let view = Store::open_view(dir.path()).unwrap();
         let job = view.create(Draft { name: "Recovery".into(), prompt: "scheduled".into(), workdir: Some(workspace.clone()), paused: true, ..Draft::default() }, chrono::Utc::now()).unwrap();
-        let config = Config { base_url: base, model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: base, model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let routine = routine_for(&gateway.shared, &job.id, job.title()).await.unwrap();
         let routine_id = lock(&routine.summary).id.clone();
-        gateway.shared.submit_background(routine.clone(), "slow".into(), "block-routine".into(), false).await.unwrap();
+        gateway.shared.submit_background(routine.clone(), "slow".into(), "block-routine".into(), false, false).await.unwrap();
         let claim = gateway.shared.scheduler.claim_gateway_now(&job.id, "manual-once", chrono::Utc::now()).unwrap();
         gateway.shared.scheduler_notify.notify_one();
         timeout(Duration::from_secs(20), async { loop {
@@ -695,7 +695,7 @@ mod tests {
         drop(routine);
         gateway.shutdown().await.unwrap();
         fs::remove_dir(&workspace).unwrap();
-        let invalid = Config { base_url: String::new(), model: "fixture".into(), api_key: String::new() };
+        let invalid = Config { kind: Default::default(), cliproxyapi: None, base_url: String::new(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), invalid)).await.unwrap();
         timeout(Duration::from_secs(20), async { loop {
             if view.runs(&job.id).unwrap().iter().any(|run| run.status == RunStatus::Completed) { break; }
@@ -722,7 +722,7 @@ mod tests {
         let draft = job.draft();
         assert!(draft.no_agent && draft.script == "report.py");
         // Nothing listens here: a model request would fail the run.
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         gateway.shared.scheduler.claim_gateway_now(&job.id, "manual-script", chrono::Utc::now()).unwrap();
         gateway.shared.scheduler_notify.notify_one();
@@ -745,7 +745,7 @@ mod tests {
             ..Default::default()
         }).await;
         let submission = format!("cron:{}", claim.run.id);
-        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false).await.unwrap();
+        gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, false).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "terminal").await;
         run(gateway.shared.clone(), gateway.shared.scheduler.clone(), claim.clone()).await.unwrap();
         assert_eq!(gateway.shared.scheduler.runs(&claim.job.id).unwrap()[0].status, RunStatus::Completed);
@@ -765,7 +765,7 @@ mod tests {
         let job = view.create(cron::Draft {
             script: "slow.py".into(), no_agent: true, paused: true, ..Default::default()
         }, chrono::Utc::now()).unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone())).await.unwrap();
         gateway.shared.scheduler.claim_gateway_now(&job.id, "manual-script", chrono::Utc::now()).unwrap();
         gateway.shared.scheduler_notify.notify_one();

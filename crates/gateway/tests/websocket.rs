@@ -210,6 +210,8 @@ impl Provider {
     }
     fn config(&self) -> Config {
         Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{}/v1", self.address),
             model: "fixture-model".into(),
             api_key: String::new(),
@@ -734,7 +736,7 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     let ids: Vec<_> = (0..65).map(|index| {
         library.create_session(None, Some(&format!("Saved chat {index}"))).unwrap().id
     }).collect();
-    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
     let mut viewer = Client::native(&gateway).await;
     let mut other = Client::native(&gateway).await;
@@ -1723,6 +1725,43 @@ async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_oper
 }
 
 #[tokio::test]
+async fn native_slash_commands_preserve_busy_and_approval_controls() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let created = client.ok("slash.exec", json!({"command":"/new Command fixture"})).await;
+    let sid = created["result"]["session_id"].as_str().unwrap();
+    client.ok("prompt.submit", json!({"session_id":sid,"text":"Read the clock"})).await;
+    let approval = client.event("approval.request").await;
+    for command in ["/compact", "/model another-fixture"] {
+        let blocked = client.call("slash.exec", json!({"session_id":sid,"command":command})).await;
+        assert_eq!(blocked["error"]["data"]["reason"], "session_busy", "{blocked}");
+    }
+
+    let queued = client.ok("slash.exec", json!({"session_id":sid,"command":"/q Next question"})).await;
+    assert_eq!(queued["result"]["status"], "queued");
+    let cancel = client.ok("prompt.cancel", json!({
+        "session_id":sid,"admission_id":queued["result"]["admission_id"]
+    })).await;
+    assert_eq!(cancel["outcome"], "cancelled");
+
+    let stale = client.call("slash.exec", json!({
+        "session_id":sid,"command":"/deny","execution_generation":0
+    })).await;
+    assert_eq!(stale["error"]["data"]["reason"], "stale_generation", "{stale}");
+    let denied = client.ok("slash.exec", json!({"session_id":sid,"command":"/DENY"})).await;
+    assert_eq!(denied["result"]["status"], "resolved");
+    let settled = client.event("approval.settled").await;
+    assert_eq!(settled["payload"]["prompt_id"], approval["payload"]["prompt_id"]);
+    assert_eq!(client.event("message.complete").await["payload"]["text"], "Tool denied.");
+
+    let compacted = client.ok("slash.exec", json!({"session_id":sid,"command":"/compact"})).await;
+    assert!(compacted["result"]["compressed"].is_boolean());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn denial_provider_errors_and_shutdown_persist_their_real_outcomes() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
@@ -2452,7 +2491,7 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", address.local_addr().unwrap());
     let provider = tokio::spawn(async move { axum::serve(address, router).await.unwrap(); });
-    let config = Config { base_url, model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url, model: "fixture".into(), api_key: String::new() };
 
     let binary = Path::new(env!("CARGO_BIN_EXE_hermes-gateway"));
     let gateway = PortableGateway::start(binary, &home, &config).await;

@@ -409,6 +409,16 @@ pub struct Identity {
     pub username: String,
     pub name: String,
 }
+impl Identity {
+    pub fn cpa_args<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let mut parts = text.trim().splitn(2, char::is_whitespace);
+        let address = parts.next()?.strip_prefix('/')?;
+        let (name, username) = address.split_once('@').unwrap_or((address, self.username.as_str()));
+        (name.eq_ignore_ascii_case("cpa") && username.eq_ignore_ascii_case(&self.username))
+            .then(|| parts.next().unwrap_or_default().trim())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Bot {
     pub identity: Identity,

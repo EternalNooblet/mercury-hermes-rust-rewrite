@@ -3118,6 +3118,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "hermes-cliproxyapi-plugin"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "axum",
+ "chrono",
+ "fs2",
+ "futures-util",
+ "glob",
+ "hermes-desktop",
+ "hermes-discord-plugin",
+ "hermes-engine",
+ "hermes-gateway",
+ "hermes-gateway-core",
+ "hermes-slack-plugin",
+ "hermes-telegram",
+ "hermes-telegram-plugin",
+ "hermes-whatsapp-plugin",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "hermes-desktop"
 version = "0.2.0"
 dependencies = [
@@ -3220,6 +3250,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures-util",
+ "glob",
  "herdr-core",
  "image",
  "keyring",
@@ -3390,6 +3421,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "hermes-engine",
  "hermes-gateway-core",
  "hermes-telegram",
  "pulldown-cmark",

@@ -154,7 +154,7 @@ impl Telegram {
                 ingress
                     .report_transport_ready(true)
                     .map_err(gateway_failure)?;
-                self.sync_menu(&cancel).await;
+                self.sync_menu(&ingress, &cancel).await;
                 tokio::select! {
                     outcome = self.poll(&ingress, &cancel) => Ok(outcome),
                     _ = media::resume(&self.0, &ingress, &cancel) => Ok(ConnectionFailure::Stopped),
@@ -228,7 +228,7 @@ impl Telegram {
                 ingress
                     .report_transport_ready(true)
                     .map_err(gateway_failure)?;
-                self.sync_menu(&cancel).await;
+                self.sync_menu(&ingress, &cancel).await;
                 media::resume(&self.0, &ingress, &cancel).await;
                 Ok(ConnectionFailure::Stopped)
             }
@@ -298,14 +298,16 @@ impl Telegram {
         }
     }
 
-    async fn sync_menu(&self, cancel: &CancellationToken) {
+    async fn sync_menu(&self, ingress: &Ingress, cancel: &CancellationToken) {
         if !self.0.settings.sync_commands {
             return;
         }
+        let cpa = ingress.cpa_command_enabled();
         let menu: Vec<_> = [
             ("status", "Show conversation status"),
             ("queue", "Show queued work"),
             ("history", "Show recent turns"),
+            ("cpa", "Show CLIProxyAPI health or live quota"),
             ("model", "Choose a model"),
             ("voice", "Set spoken replies"),
             ("bg", "Start a background turn"),
@@ -317,6 +319,7 @@ impl Telegram {
             ("redirect", "Redirect the active turn"),
         ]
         .into_iter()
+        .filter(|(command, _)| *command != "cpa" || cpa)
         .map(|(command, description)| json!({"command":command,"description":description}))
         .collect();
         let result = self
