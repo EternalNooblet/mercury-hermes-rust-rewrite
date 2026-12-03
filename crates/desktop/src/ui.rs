@@ -194,6 +194,7 @@ impl Hermes {
                 .push(container(models::picker(self)).width(Fill).height(Fill).center_x(Fill).center_y(Fill).padding(24));
         }
         if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(reasoning::overlay(self,anchor,false));}
+        if self.tls_prompt.is_some() { layers = layers.push(super::tls_prompt::view(self)); }
         layers.width(Fill).height(Fill).into()
     }
 

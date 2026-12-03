@@ -5,7 +5,7 @@ use iced::futures::{SinkExt, StreamExt, channel::mpsc::Sender};
 use serde::Deserialize;
 use std::{path::PathBuf, time::Duration};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_tls_with_config, tungstenite::Message};
 
 #[derive(Clone)]
 pub(super) enum Access {
@@ -17,6 +17,8 @@ pub(super) enum Access {
         root: PathBuf,
         url: String,
         token: String,
+        tls_ca: Option<PathBuf>,
+        tls_pin: Option<Vec<u8>>,
     },
 }
 
@@ -66,7 +68,7 @@ impl Access {
                 let (http, ticket) = owner.terminal_ticket().await.map_err(|e| e.to_string())?;
                 Ok((origin(&http)?, ticket))
             }
-            Self::Remote { root, url, token } => {
+            Self::Remote { root, url, token, tls_ca, tls_pin } => {
                 let base = origin(url)?;
                 let mut endpoint = base.clone();
                 endpoint.set_path(&format!(
@@ -81,10 +83,23 @@ impl Access {
                 } else {
                     token.clone()
                 };
-                let client = reqwest::Client::builder()
+                let mut builder = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
-                    .timeout(WAIT)
-                    .build()
+                    .timeout(WAIT);
+                if let Some(pin) = tls_pin.as_deref() {
+                    builder = builder.use_preconfigured_tls(
+                        hermes_gateway::client::tls_client_config(None, Some(pin))
+                            .map_err(|_| "Could not configure terminal TLS")?,
+                    );
+                } else if let Some(ca) = tls_ca {
+                    let pem = std::fs::read(ca).map_err(|e| format!("Could not read the CA certificate: {e}"))?;
+                    for cert in reqwest::Certificate::from_pem_bundle(&pem)
+                        .map_err(|_| "Could not parse the CA certificate".to_owned())?
+                    {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
+                let client = builder.build()
                     .map_err(|_| "Could not initialize terminal authentication")?;
                 let response = client
                     .post(endpoint)
@@ -156,11 +171,20 @@ impl Request {
                 query.append_pair("action", "close");
             }
         }
+        let (tls_ca, tls_pin) = match &self.access {
+            Access::Local { .. } => (None, None),
+            Access::Remote { tls_ca, tls_pin, .. } => (tls_ca.as_deref(), tls_pin.as_deref()),
+        };
+        let connector = hermes_gateway::client::tls_connector(tls_ca, tls_pin)
+            .map_err(|_| "Could not configure terminal TLS")?;
         // Errors from the WebSocket library can contain the ticketed URL.
-        let (mut socket, _) = tokio::time::timeout(WAIT, connect_async(url.as_str()))
-            .await
-            .map_err(|_| "Terminal connection timed out")?
-            .map_err(|_| "Terminal socket unavailable")?;
+        let (mut socket, _) = tokio::time::timeout(
+            WAIT,
+            connect_async_tls_with_config(url.as_str(), None, false, connector),
+        )
+        .await
+        .map_err(|_| "Terminal connection timed out")?
+        .map_err(|_| "Terminal socket unavailable")?;
         let metadata = tokio::time::timeout(WAIT, async {
             while let Some(frame) = socket.next().await {
                 match frame.map_err(|_| "Terminal connection lost during attach")? {

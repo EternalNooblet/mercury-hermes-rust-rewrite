@@ -37,7 +37,26 @@ pub(crate) fn local_origin(origin: &str) -> Result<reqwest::Url, ClientError> {
     Ok(url)
 }
 
-fn client_config(ca: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+fn build_client_config(
+    ca: Option<&Path>,
+    pin: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, ClientError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ClientError::Transport("could not configure gateway TLS"))?;
+    if let Some(der) = pin {
+        let verifier = Arc::new(PinnedVerifier {
+            der: der.to_vec(),
+            provider,
+        });
+        return Ok(
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth(),
+        );
+    }
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(path) = ca {
@@ -51,13 +70,196 @@ fn client_config(ca: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, ClientE
                 .map_err(|_| ClientError::Transport("gateway CA certificate is not a valid root"))?;
         }
     }
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+}
+
+fn client_config(
+    ca: Option<&Path>,
+    pin: Option<&[u8]>,
+) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+    Ok(Arc::new(build_client_config(ca, pin)?))
+}
+
+/// A TLS connector for a private gateway CA or a pinned certificate, or the
+/// default WebPKI roots when neither is configured.
+pub fn tls_connector(
+    ca: Option<&Path>,
+    pin: Option<&[u8]>,
+) -> Result<Option<Connector>, ClientError> {
+    if ca.is_none() && pin.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Connector::Rustls(client_config(ca, pin)?)))
+}
+
+/// A preconfigured rustls client for a private CA or pinned certificate.
+pub fn tls_client_config(
+    ca: Option<&Path>,
+    pin: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, ClientError> {
+    build_client_config(ca, pin)
+}
+
+/// A certificate a gateway presented before the user trusted it.
+#[derive(Clone, Debug)]
+pub struct TlsCertificate {
+    pub origin: String,
+    pub fingerprint: String,
+    pub der: Vec<u8>,
+}
+
+fn certificate_fingerprint(der: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, der)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Complete a TLS handshake without verifying trust and return the leaf
+/// certificate. Used only to ask the user before any credential is sent.
+pub async fn probe_tls(origin: &str) -> Result<TlsCertificate, ClientError> {
+    let base = reqwest::Url::parse(origin)
+        .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
+    if base.scheme() != "https" || base.host_str().is_none() {
+        return Err(ClientError::Transport("gateway TLS probe requires an HTTPS URL"));
+    }
+    let capture = Arc::new(Mutex::new(None));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| ClientError::Transport("could not configure gateway TLS"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+    let verifier = Arc::new(CaptureVerifier {
+        capture: capture.clone(),
+        provider,
+    });
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| ClientError::Transport("could not configure gateway TLS"))?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(config)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|_| ClientError::Transport("could not create gateway TLS probe"))?;
+    let health = format!("{}/health", origin.trim_end_matches('/'));
+    let _ = client.get(health).send().await;
+    let der = lock(&capture).take()
+        .ok_or(ClientError::Transport("gateway did not present a TLS certificate"))?;
+    Ok(TlsCertificate {
+        origin: origin.trim_end_matches('/').to_owned(),
+        fingerprint: certificate_fingerprint(&der),
+        der,
+    })
+}
+
+#[derive(Debug)]
+struct PinnedVerifier {
+    der: Vec<u8>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() == self.der.as_slice() {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "gateway certificate changed; approve the new certificate".into(),
+            ))
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct CaptureVerifier {
+    capture: Arc<Mutex<Option<Vec<u8>>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for CaptureVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        *lock(&self.capture) = Some(end_entity.as_ref().to_vec());
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -175,6 +377,8 @@ pub struct ClientOptions {
     pub heartbeat_deadline: Duration,
     /// Additional PEM root certificate for a private gateway CA.
     pub tls_ca: Option<PathBuf>,
+    /// Exact leaf certificate (DER) accepted by the user on first use.
+    pub tls_pin: Option<Vec<u8>>,
 }
 impl Default for ClientOptions {
     fn default() -> Self {
@@ -186,6 +390,7 @@ impl Default for ClientOptions {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_deadline: DEFAULT_HEARTBEAT_DEADLINE,
             tls_ca: None,
+            tls_pin: None,
         }
     }
 }
@@ -324,10 +529,12 @@ impl GatewayClient {
         self.connect_ticketed(origin, token, true).await
     }
     fn connector(&self) -> Result<Option<Connector>, ClientError> {
-        match self.inner.options.tls_ca.as_deref() {
-            Some(ca) => Ok(Some(Connector::Rustls(client_config(Some(ca))?))),
-            None => Ok(None),
+        let ca = self.inner.options.tls_ca.as_deref();
+        let pin = self.inner.options.tls_pin.as_deref();
+        if ca.is_none() && pin.is_none() {
+            return Ok(None);
         }
+        Ok(Some(Connector::Rustls(client_config(ca, pin)?)))
     }
     async fn connect_ticketed(
         &self,
@@ -359,7 +566,9 @@ impl GatewayClient {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.inner.options.connect_timeout);
-        if let Some(ca) = self.inner.options.tls_ca.as_deref() {
+        if let Some(pin) = self.inner.options.tls_pin.as_deref() {
+            builder = builder.use_preconfigured_tls(build_client_config(None, Some(pin))?);
+        } else if let Some(ca) = self.inner.options.tls_ca.as_deref() {
             let pem = std::fs::read(ca)
                 .map_err(|_| ClientError::Transport("could not read gateway CA certificate"))?;
             for cert in reqwest::Certificate::from_pem_bundle(&pem)

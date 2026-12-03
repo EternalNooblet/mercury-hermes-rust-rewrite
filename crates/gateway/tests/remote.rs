@@ -286,6 +286,59 @@ async fn remote_mode_authenticates_remote_peers_with_the_deployment_token() {
 }
 
 #[tokio::test]
+async fn a_probed_certificate_can_be_pinned_and_a_changed_pin_is_refused() {
+    let Some(ip) = local_address() else {
+        return;
+    };
+    let home = TempDir::new().unwrap();
+    let (cert, key) = tls_material(home.path(), ip);
+    let _process = Process(
+        remote_command(home.path(), &cert, &key)
+            .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+            .spawn()
+            .unwrap(),
+    );
+    let owner = support::wait_for_owner(home.path(), Duration::from_secs(15)).await;
+    let remote = format!("https://{}", authority(ip, port(&owner.origin)));
+
+    // Trust on first use: the same handshake the desktop prompt uses.
+    let certificate = hermes_gateway::client::probe_tls(&remote).await.unwrap();
+    assert_eq!(certificate.fingerprint.len(), 64);
+    let pinned = GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        tls_pin: Some(certificate.der),
+        ..ClientOptions::default()
+    });
+    pinned.connect_remote(&remote, TOKEN).await.unwrap();
+    let reply = pinned.request("rpc.discover", json!({})).await.unwrap();
+    assert_eq!(reply["implementation"], "hermes-rust");
+    pinned.close();
+
+    // A different pin cannot silently accept another certificate.
+    let wrong = GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        tls_pin: Some(vec![0; 64]),
+        ..ClientOptions::default()
+    });
+    assert!(wrong.connect_remote(&remote, TOKEN).await.is_err());
+
+    // The CLI accepts the probed certificate without a CA file.
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        .args(["client", "--url", &remote, "--accept-cert", "--method", "rpc.discover"])
+        .env("HERMES_DASHBOARD_SESSION_TOKEN", TOKEN)
+        .env_remove("HERMES_GATEWAY_URL")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("presented certificate SHA-256"));
+    assert!(stdout.contains("hermes-rust"));
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn remote_client_uses_the_deployment_token_and_requires_https() {
     let Some(ip) = local_address() else {
         return;
@@ -351,10 +404,9 @@ async fn remote_client_uses_the_deployment_token_and_requires_https() {
         .output()
         .unwrap();
     assert!(!untrusted.status.success());
+    let stderr = String::from_utf8_lossy(&untrusted.stderr).to_ascii_lowercase();
     assert!(
-        String::from_utf8_lossy(&untrusted.stderr)
-            .to_ascii_lowercase()
-            .contains("could not connect"),
+        stderr.contains("not trusted") || stderr.contains("could not connect"),
         "{}",
         String::from_utf8_lossy(&untrusted.stderr)
     );

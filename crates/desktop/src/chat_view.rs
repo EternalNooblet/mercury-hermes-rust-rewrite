@@ -118,6 +118,15 @@ impl Hermes {
     }
     /// Re-open the current remote session so its model label reflects a
     /// provider change saved from Settings. The route itself is unchanged.
+    /// Drop the current remote connection so the selected route is rebuilt
+    /// with the newly accepted certificate pin.
+    pub fn reset_gateway_connection(&mut self) {
+        if let Some(detach) = self.chat.detach.take() {
+            detach.cancel();
+        }
+        self.chat.connection = None;
+        self.chat.ready = false;
+    }
     pub fn refresh_gateway_chat(&mut self) -> Task<Message> {
         let (Some(conn), Some(sid)) = (self.chat.connection.clone(), self.chat.sid.clone()) else {
             return Task::none();

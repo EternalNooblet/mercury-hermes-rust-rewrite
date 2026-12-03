@@ -5,7 +5,7 @@
 use crate::client::{ClientOptions, GatewayClient};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{env, fs, io::{IsTerminal, Write}, path::PathBuf, time::Duration};
 
 const USAGE: &str = "Mercury gateway client
 
@@ -16,6 +16,7 @@ Options:
   --token TOKEN            Deployment or session token
   --token-file PATH        Read the token from a file
   --tls-ca PATH            Additional PEM root certificate for a private gateway CA
+  --accept-cert            Accept the gateway certificate without prompting
   --method NAME            JSON-RPC method to call (default: rpc.discover)
   --params JSON            JSON object of method parameters (default: {})
   --timeout SECONDS        Request timeout (default: 120)
@@ -29,6 +30,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let mut token = None;
     let mut token_file = None;
     let mut tls_ca = None;
+    let mut accept_cert = false;
     let mut method = "rpc.discover".to_owned();
     let mut params = json!({});
     let mut timeout = 120;
@@ -45,6 +47,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 ))
             }
             "--tls-ca" => tls_ca = Some(PathBuf::from(args.next().context("--tls-ca requires a path")?)),
+            "--accept-cert" => accept_cert = true,
             "--method" => method = args.next().context("--method requires a name")?,
             "--params" => {
                 let raw = args.next().context("--params requires JSON")?;
@@ -92,9 +95,36 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let token = token.trim();
     ensure!(!token.is_empty(), "The gateway token must not be empty");
 
+    let tls_pin = if url.starts_with("https://") && tls_ca.is_none() {
+        let certificate = crate::client::probe_tls(&url)
+            .await
+            .with_context(|| format!("Could not read the certificate from {url}"))?;
+        println!(
+            "{} presented certificate SHA-256 {}",
+            certificate.origin, certificate.fingerprint
+        );
+        if !accept_cert {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "This certificate is not trusted yet. Run interactively, or pass --accept-cert or --tls-ca"
+            );
+            print!("Accept this certificate? [y/N] ");
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            ensure!(
+                matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+                "Gateway certificate was not accepted"
+            );
+        }
+        Some(certificate.der)
+    } else {
+        None
+    };
     let client = GatewayClient::new(ClientOptions {
         request_timeout: Duration::from_secs(timeout),
         tls_ca,
+        tls_pin,
         ..ClientOptions::default()
     });
     client

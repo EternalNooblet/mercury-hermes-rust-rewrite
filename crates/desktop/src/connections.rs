@@ -20,15 +20,15 @@ pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pu
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Saved { pub name: String, pub mode: Mode, pub url: String, pub ssh: Ssh }
+pub(super) struct Saved { pub name: String, pub mode: Mode, pub url: String, pub ssh: Ssh, pub tls_ca: String }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub saved: Vec<Saved> }
+pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub saved: Vec<Saved>, pub tls_ca: String }
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    Mode(Mode), Url(String), Token(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
+    Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(u64, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), RemoveSaved(usize), OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(String, Result<(), String>), GatewaySignOut, AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String),
@@ -138,7 +138,7 @@ fn ssh_aliases() -> Vec<String> {
 }
 
 /// GET {url}/api/status with the saved session token (fetchConnectionStatus).
-async fn test_remote(url: String, token: String) -> Result<String, String> {
+async fn test_remote(url: String, token: String, tls_ca: String) -> Result<String, String> {
     let base = url.trim().trim_end_matches('/').to_owned();
     if base.is_empty() { return Err("Enter a remote URL first.".into()); }
     let parsed = reqwest::Url::parse(&base).map_err(|_| "That URL is not valid.".to_owned())?;
@@ -147,7 +147,14 @@ async fn test_remote(url: String, token: String) -> Result<String, String> {
     if parsed.scheme() == "http" && !loopback {
         return Err("Use an https:// URL for a remote gateway.".into());
     }
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build().map_err(|e| e.to_string())?;
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8));
+    if !tls_ca.trim().is_empty() {
+        let pem = std::fs::read(tls_ca.trim()).map_err(|e| format!("Could not read the CA certificate: {e}"))?;
+        for cert in reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| "Could not parse the CA certificate".to_owned())? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(format!("{base}/api/status"));
     if !token.trim().is_empty() { request = request.bearer_auth(token.trim()); }
     let response = request.send().await.map_err(|e| if e.is_timeout() { "The gateway did not answer within 8 seconds.".to_owned() } else { "Could not reach that gateway.".to_owned() })?;
@@ -267,6 +274,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::Url(v) => state.config.url = v,
         Action::Token(v) => state.token = v,
+        Action::TlsCa(v) => state.config.tls_ca = v,
         Action::Host(v) => state.config.ssh.host = if v == "Custom (enter manually)…" { String::new() } else { v },
         Action::User(v) => state.config.ssh.user = v,
         Action::Port(v) => state.config.ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
@@ -278,12 +286,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             changed = false;
             let name = state.name.trim().to_owned();
             if name.is_empty() { state.result = Some(Err("Name this connection first.".into())); return Task::none(); }
-            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone() };
+            let entry = Saved { name: name.clone(), mode: state.config.mode, url: state.config.url.clone(), ssh: state.config.ssh.clone(), tls_ca: state.config.tls_ca.clone() };
             state.config.saved.retain(|s| s.name != name); state.config.saved.push(entry); state.name.clear();
             state.result = Some(state.save(&root).map(|_| format!("Saved “{name}”.")));
         }
         Action::UseSaved(i) => if let Some(saved) = state.config.saved.get(i).cloned() {
-            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh;
+            state.config.mode = saved.mode; state.config.url = saved.url; state.config.ssh = saved.ssh; state.config.tls_ca = saved.tls_ca;
             state.provider = ProviderForm::default();
             state.result = Some(state.save(&root).map(|_| format!("Using “{}”.", saved.name)));
             changed = false;
@@ -300,7 +308,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             };
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
             let url = state.config.url.clone();
-            return Task::perform(test_remote(url, token), move |r| Message::Connection(Action::Tested(rev, r)));
+            let tls_ca = state.config.tls_ca.clone();
+            return Task::perform(test_remote(url, token, tls_ca), move |r| Message::Connection(Action::Tested(rev, r)));
         }
         Action::TestSsh => {
             state.revision += 1; let rev = state.revision; state.testing = true; state.result = None;
@@ -477,6 +486,8 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Session token", "The dashboard session token used for REST and WebSocket access. Leave blank to keep the saved token.",
                     text_input(token_hint, &state.token).secure(true).size(13).padding([7, 10]).width(280).style(settings::field_style(dark))
                         .on_input(|v| Message::Connection(Action::Token(v))).into(), dark),
+                settings::card_row("CA certificate", "Optional PEM root for a private or self-signed gateway certificate. Leave blank for public roots.",
+                    input("/path/to/gateway-ca.crt", &state.config.tls_ca, Action::TlsCa).into(), dark),
             ], dark));
             let url = state.config.url.trim().to_owned();
             let status = app.library.as_ref().map(|l| gateway_oauth::status(l.root(), &url)).unwrap_or_default();
@@ -528,6 +539,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Port", "Blank = 22 or the ~/.ssh/config port.", input("22", &state.config.ssh.port, Action::Port).into(), dark),
                 settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.config.ssh.key, Action::Key).into(), dark),
                 settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.config.ssh.hermes_path, Action::HermesPath).into(), dark),
+                settings::card_row("CA certificate", "Optional PEM root when the tunneled gateway uses a private certificate.", input("/path/to/gateway-ca.crt", &state.config.tls_ca, Action::TlsCa).into(), dark),
             ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
             body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
