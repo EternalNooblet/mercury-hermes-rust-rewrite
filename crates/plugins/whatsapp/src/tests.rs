@@ -34,7 +34,7 @@ async fn configure(gateway: &RunningGateway, platform: &str, name: &str, setting
 
 async fn enroll(gateway: &RunningGateway, name: &str, credential: String) -> anyhow::Result<()> {
     let lease = gateway
-        .begin_adapter_enrollment(name, Duration::from_secs(15))
+        .begin_adapter_enrollment(name, Duration::from_secs(60))
         .await?;
     gateway
         .complete_adapter_enrollment(name, &lease.id, EnrollmentCredential::new(credential)?)
