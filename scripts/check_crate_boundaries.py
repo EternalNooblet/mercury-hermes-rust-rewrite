@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FOUNDATIONS = {"engine", "library", "support"}
 INTEGRATIONS = {"desktop", "gateway", "plugins", "python-host", "telegram"}
 PYTHON_FFI = {"pyo3", "pyo3-build-config"}
+# Plugins that ship their own gateway or desktop binaries assemble the app, so they may depend on
+# it; a messaging adapter may not depend on them.
+ASSEMBLY_PLUGINS = {"cliproxyapi"}
 
 
 def read_metadata(repo: Path) -> dict:
@@ -62,9 +65,10 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
     foundation = {name for name, parts in roles.items() if len(parts) >= 2 and parts[0] == "crates" and parts[1] in FOUNDATIONS}
     integration = {name for name, parts in roles.items() if len(parts) >= 2 and parts[0] == "crates" and parts[1] in INTEGRATIONS}
     stock = {name: parts[2] for name, parts in roles.items()
-             if len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] != "reliquary"}
+             if len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] not in {"reliquary", *ASSEMBLY_PLUGINS}}
     gateway_core = {name for name, parts in roles.items() if parts[:3] == ("crates", "gateway", "core")}
-    assembly = {name for name, parts in roles.items() if parts == ("crates", "gateway") or parts[:2] == ("crates", "desktop")}
+    assembly = {name for name, parts in roles.items() if parts == ("crates", "gateway") or parts[:2] == ("crates", "desktop")
+                or (len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] in ASSEMBLY_PLUGINS)}
     for source in sorted(foundation):
         for path in paths_from(source, edges):
             if path[-1] in integration:
