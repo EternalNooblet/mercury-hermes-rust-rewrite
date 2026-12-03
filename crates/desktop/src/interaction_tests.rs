@@ -110,7 +110,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert!(std::env::var_os("HERMES_RUST_BASE_URL").is_none());
     assert!(std::env::var_os("HERMES_RUST_API_KEY").is_none());
     assert!(std::env::var_os("HERMES_RUST_MODEL").is_none());
-    let config = Config { base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
     let vault = hermes_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
     vault.save(None, "Saved provider", &config).unwrap();
     Preferences::save(&config, None).unwrap();
@@ -189,6 +189,8 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     changes.insert("approval_mode".into(), json!("manual"));
     hermes_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
     let config = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: format!("http://{addr}/v1"),
         model: "fixture-model".into(),
         api_key: String::new(),
@@ -367,6 +369,8 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
 async fn nous_qwen_send_approve_stream_and_reopen() {
     let _ = test_root();
     Preferences::save(&Config {
+        kind: Default::default(),
+        cliproxyapi: None,
         base_url: portal::INFERENCE.into(),
         model: "qwen/qwen4-max:free".into(),
         api_key: String::new(),

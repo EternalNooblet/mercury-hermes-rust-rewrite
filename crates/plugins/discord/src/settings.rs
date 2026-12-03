@@ -967,7 +967,7 @@ pub(crate) struct DiscordFactory {
     settings: DiscordSettings,
     root: PathBuf,
     status: Mutex<VerificationStatus>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fixture_api: Option<Url>,
 }
 
@@ -979,12 +979,12 @@ impl DiscordFactory {
             settings,
             root,
             status: Mutex::new(status),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             fixture_api: None,
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn for_fixture(root: PathBuf, settings: DiscordSettings, api: Url) -> Result<Self> {
         let mut factory = Self::new(root, settings)?;
         factory.fixture_api = Some(api);
@@ -996,7 +996,7 @@ impl DiscordFactory {
             credential.secret().bytes().all(|c| c.is_ascii_graphic()),
             "Invalid Discord bot credential"
         );
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(api) = &self.fixture_api {
             return DiscordClient::for_fixture(credential, api.clone());
         }

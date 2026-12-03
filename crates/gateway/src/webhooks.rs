@@ -154,7 +154,7 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
         Ok(session) => session,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    match shared.submit_background(session.clone(), prompt, submission_id, true).await {
+    match shared.submit_background(session.clone(), prompt, submission_id, true, false).await {
         Ok(receipt) => {
             watch(&shared, session, hook.name.clone(), hook.secret.clone(), delivery_id.clone(), destination).await;
             (StatusCode::ACCEPTED, axum::Json(serde_json::json!({"delivery_id":delivery_id,"receipt":receipt}))).into_response()
@@ -294,7 +294,7 @@ mod tests {
     #[tokio::test]
     async fn an_archived_webhook_chat_gets_a_successor_and_keeps_its_retries() {
         let dir = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
         let gateway = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), config)).await.unwrap();
         let library = gateway.shared.library.clone();
         let hook = library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), ..Default::default() }).unwrap();
@@ -379,7 +379,7 @@ mod tests {
     }
 
     fn test_config() -> hermes_engine::Config {
-        hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
+        hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() }
     }
 
     async fn until(ready: impl Fn() -> bool) {
@@ -391,7 +391,7 @@ mod tests {
     #[tokio::test]
     async fn an_unsigned_delivery_is_refused_without_waiting_for_chat_creation() {
         let dir = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = hermes_engine::Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), config)).await.unwrap();
         let hook = gateway.shared.library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), ..Default::default() }).unwrap();
         // A chat being created elsewhere holds the creation lock.
