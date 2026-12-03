@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FOUNDATIONS = {"engine", "library", "support"}
-INTEGRATIONS = {"desktop", "gateway", "plugins", "python-host", "telegram"}
+INTEGRATIONS = {"desktop", "gateway", "plugins", "providers", "python-host", "telegram"}
 PYTHON_FFI = {"pyo3", "pyo3-build-config"}
 
 
