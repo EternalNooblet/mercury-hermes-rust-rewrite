@@ -338,6 +338,7 @@ pub enum ClientError {
     NotConnected,
     Cancelled,
     Timeout,
+    Unauthorized,
     Transport(&'static str),
     Rpc {
         code: Option<i64>,
@@ -349,6 +350,7 @@ impl ClientError {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Rpc { data, .. } => data["reason"].as_str(),
+            Self::Unauthorized => Some("unauthorized"),
             _ => None,
         }
     }
@@ -359,6 +361,7 @@ impl fmt::Display for ClientError {
             Self::NotConnected => f.write_str("gateway not connected"),
             Self::Cancelled => f.write_str("request cancelled"),
             Self::Timeout => f.write_str("gateway request timed out"),
+            Self::Unauthorized => f.write_str("gateway credentials expired or were withdrawn"),
             Self::Transport(message) => f.write_str(message),
             Self::Rpc { message, .. } => f.write_str(message),
         }
@@ -589,6 +592,9 @@ impl GatewayClient {
             .send()
             .await
             .map_err(|_| ClientError::Transport("native gateway ticket request failed"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(ClientError::Unauthorized);
+        }
         if !response.status().is_success() {
             return Err(ClientError::Transport("native gateway ticket was refused"));
         }
@@ -696,6 +702,12 @@ impl GatewayClient {
                                     if frame["method"]=="event" && frame["params"]["type"]=="gateway.ready" && frame["params"]["payload"]["heartbeat"]==true {heartbeat=true;}
                                     inner.frame(generation,frame);
                                 }
+                            }
+                            Some(Ok(Message::Close(close))) => {
+                                if close.is_some_and(|close| u16::from(close.code) == 4403 && close.reason == "teams_membership_withdrawn") {
+                                    inner.frame(generation, json!({"method":"event","params":{"type":"teams.membership.withdrawn","payload":{}}}));
+                                }
+                                break;
                             }
                             Some(Ok(_))=>{last_inbound=Instant::now();}
                             Some(Err(_))|None=>break,

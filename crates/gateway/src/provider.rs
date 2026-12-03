@@ -273,6 +273,8 @@ mod tests {
             canonical: true,
             local_native: false,
             provider_admin: false,
+            verified_identity: None,
+            member: None,
         };
 
         let read = gateway
@@ -477,6 +479,8 @@ mod tests {
             canonical: true,
             local_native: true,
             provider_admin: true,
+            verified_identity: None,
+            member: None,
         };
         let rpc_busy = gateway
             .shared

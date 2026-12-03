@@ -36,7 +36,8 @@ pub(super) async fn ticket(
     }
     let tickets = match req.socket.as_str() {
         "gateway" => &shared.tickets,
-        "host-terminal" => &shared.terminal.tickets,
+        "host-terminal" if access.member().is_none() => &shared.terminal.tickets,
+        "host-terminal" => return StatusCode::FORBIDDEN.into_response(),
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     tickets.mint(access)
@@ -63,14 +64,17 @@ pub(super) async fn upgrade(
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
-    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience) else {
+    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience)
+        .filter(|ticket| ticket.member().is_none() && shared.auth.permits_ticket(ticket))
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let handler = shared.gateway_tasks.token();
     ws.max_frame_size(1 << 20)
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
-            serve(shared, socket, req, ticket.revocation()).await;
+            let (revoked, _finished) = ticket.watch_session();
+            serve(shared, socket, req, revoked).await;
             drop(handler);
         })
 }

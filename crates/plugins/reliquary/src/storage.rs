@@ -507,6 +507,45 @@ fn check_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the existing owner IDs without taking their storage leases. The
+/// caller still needs the actual plain mount or protected service to use one.
+pub(super) fn registered_capture_owner(home: &Path, project: Option<&str>) -> Result<Option<[u8; 16]>> {
+    let home = fs::canonicalize(home)?;
+    let topology = match Location::load(&home)? {
+        Some(location) => {
+            ensure!(location.belongs_to(&home), "Reliquary registration belongs to another profile");
+            ensure!(location.staging_folder.is_none() && location.rename.is_none() && location.deletion.is_none(),
+                "Reliquary registration is being updated");
+            let directory = location.profile_directory();
+            check_directory(&directory)?;
+            Topology::load(&directory, &location.profile_id(), true)?
+        }
+        None => {
+            let directory = home.join("reliquary");
+            if regular_file(&directory.join(ENROLLMENT))?.is_none() {
+                return Ok(None);
+            }
+            check_directory(&directory)?;
+            Topology::read(&directory)?
+        }
+    };
+    let owner = if topology.persistent_agent || project.is_none() {
+        Some(topology.main_rel)
+    } else {
+        project.and_then(|id| topology.project_owners().get(id).copied())
+    };
+    Ok(owner.map(|owner| owner.as_bytes()))
+}
+
+#[cfg(feature = "test-support")]
+pub fn enrolled_fixture_rel(home: &Path) -> Result<PathBuf> {
+    let location = Location::load(home)?.context("The fixture profile is not enrolled")?;
+    let directory = location.profile_directory();
+    let topology = Topology::load(&directory, &location.profile_id(), true)?;
+    let owner = topology.owners.get(&topology.main_rel).context("Fixture REL is not registered")?;
+    topology.owner_path(&directory, owner)
+}
+
 pub(super) fn open(library: &Library, name: &str, enroll: bool) -> Result<Option<EmbeddedMemory>> {
     open_at(library, name, enroll, &data_root(library.root()))
 }

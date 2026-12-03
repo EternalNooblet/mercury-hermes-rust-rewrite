@@ -18,6 +18,11 @@ pub trait MemoryPlugin: Send + Sync {
         enroll: bool,
     ) -> Result<Option<Arc<dyn MemoryStore>>>;
 
+    /// Inspect the existing profile registration without mounting or enrolling memory.
+    fn registered_capture_owner(&self, _home: &std::path::Path, _project: Option<&str>) -> Result<Option<[u8; 16]>> {
+        Ok(None)
+    }
+
     /// Update an existing installation's project files while capture is disabled.
     fn sync_inactive_projects(&self, library: &Library, profile_name: &str) -> Result<()>;
 
@@ -62,6 +67,10 @@ pub trait MemoryStore: Send + Sync {
 
     /// Called before binding a new chat. Existing chats retain their stored binding.
     fn binding_for_new_session(&self, summary: &SessionSummary) -> Result<Option<CaptureBinding>>;
+    /// Bind future turns of the canonical roster chat to this already enrolled bot.
+    fn binding_for_bot_chat(&self, _summary: &SessionSummary) -> Result<Option<CaptureBinding>> {
+        Ok(None)
+    }
     fn projects_changed(&self, projects: &[Project]) -> bool;
     fn prepare_memory_retention(
         &self, _binding: &CaptureBinding, _key: [u8; 32],

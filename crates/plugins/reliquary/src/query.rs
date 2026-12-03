@@ -1,6 +1,6 @@
 //! Explicit read-only model queries against one admitted native conversation.
 mod context;
-pub(super) use context::ContextHistory;
+pub use context::ContextHistory;
 #[cfg(test)]
 mod tests;
 

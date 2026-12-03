@@ -10,12 +10,52 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Audience {
+    General,
+    Project { project_id: String },
+    Bot { registration_id: String, profile_name: String },
+    Group { group_id: String },
+    Retired,
+}
+impl Audience {
+    pub fn for_roster(roster: &hermes_library::RosterAudience) -> Self {
+        match roster {
+            hermes_library::RosterAudience::Bot { registration_id, profile_name } => Self::Bot { registration_id: registration_id.clone(), profile_name: profile_name.clone() },
+            hermes_library::RosterAudience::Group { group_id } => Self::Group { group_id: group_id.clone() },
+        }
+    }
+}
+pub(super) fn audience(value: &Value) -> Option<Audience> { serde_json::from_value(value.get("audience")?.clone()).ok() }
+pub(super) fn in_project_scope(value: &Value, scope: Option<&str>) -> bool {
+    if !value["roster_audience"].is_null() { return false; }
+    match audience(value) {
+        Some(Audience::General) => scope.is_none() && value["project_id"].is_null(),
+        Some(Audience::Project { project_id }) => scope == Some(project_id.as_str()) && value["project_id"].as_str() == Some(project_id.as_str()),
+        _ => false,
+    }
+}
+pub(super) fn snapshot_in_scope(value:&Value, scope:Option<&str>, roster:Option<&hermes_library::RosterAudience>, advertised:bool)->bool {
+    let expected=roster.map(Audience::for_roster).unwrap_or_else(||scope.map(|id|Audience::Project{project_id:id.into()}).unwrap_or(Audience::General));
+    match audience(value) {
+        Some(actual)=>actual==expected,
+        None=>!advertised && roster.is_none(),
+    }
+}
+
+const POLICY_INVALID: &str = "Gateway permission changed";
+fn resume_error(error: ClientError) -> String {
+    if matches!(error.reason(), Some("permission_denied" | "policy_changed")) { POLICY_INVALID.into() } else { error.to_string() }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Route {
     Local,
     Remote {
         origin: String,
         token: String,
+        binding: String,
         tls_ca: Option<PathBuf>,
         tls_pin: Option<Vec<u8>>,
     },
@@ -26,6 +66,15 @@ fn tls_ca(value: &str) -> Option<PathBuf> {
 }
 
 impl Route {
+    pub fn remote(root: &Path, origin: &str, ca: &str) -> Result<Self, String> {
+        let origin = origin.trim().trim_end_matches('/').to_owned();
+        if origin.is_empty() { return Err("Select a gateway URL before opening a chat.".into()); }
+        let token = connections::saved_token(root, &origin)?;
+        let binding = if token.is_empty() { super::gateway_oauth::view_binding(root, &origin)? } else { token_binding(&token) };
+        let tls_ca = tls_ca(ca);
+        let tls_pin = tls_ca.is_none().then(|| crate::tls_trust::pin(root, &origin)).flatten();
+        Ok(Self::Remote { origin, token, binding, tls_ca, tls_pin })
+    }
     pub fn selected(root: &Path, state: &connections::State) -> Result<Self, String> {
         match state.config.mode {
             connections::Mode::Local => Ok(Self::Local),
@@ -37,21 +86,26 @@ impl Route {
                 Ok(Self::Remote {
                     origin: tunnel.url.clone(),
                     token: tunnel.token.clone(),
+                    binding: token_binding(&tunnel.token),
                     tls_ca: tls_ca(&state.config.tls_ca),
                     tls_pin: pin,
                 })
             }
             connections::Mode::Remote | connections::Mode::Cloud => {
-                let origin = state.config.url.trim().trim_end_matches('/').to_owned();
-                if origin.is_empty() {
-                    return Err("Select a gateway URL before opening a chat.".into());
-                }
-                let token = connections::saved_token(root)?;
-                let ca = tls_ca(&state.config.tls_ca);
-                let pin = ca.is_none().then(|| crate::tls_trust::pin(root, &origin)).flatten();
-                Ok(Self::Remote { origin, token, tls_ca: ca, tls_pin: pin })
+                Self::remote(root, &state.config.url, &state.config.tls_ca)
             }
         }
+    }
+}
+
+fn token_binding(token: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref())
+}
+
+impl Route {
+    pub fn view_key(&self) -> Option<String> {
+        match self { Self::Remote { origin, binding, .. } => Some(format!("{}:{}:{}", origin.len(), origin, binding)), Self::Local => None }
     }
 }
 
@@ -64,6 +118,7 @@ pub(super) struct Connection {
     configuration: tokio::sync::Mutex<()>,
     owner_instance: Mutex<Option<String>>,
     selection: AtomicU64,
+    stop: CancellationToken,
 }
 
 impl Connection {
@@ -81,7 +136,29 @@ impl Connection {
             configuration: Default::default(),
             owner_instance: Mutex::new(None),
             selection: AtomicU64::new(0),
+            stop: CancellationToken::new(),
         })
+    }
+    pub fn close(&self) { self.stop.cancel(); self.client.close(); }
+    pub fn is_open(&self) -> bool { self.client.connection_state() == ConnectionState::Open }
+    pub fn watch_policy(self: Arc<Self>) -> Task<Message> {
+        let mut events = self.client.subscribe();
+        let stop = self.stop.clone();
+        let route = self.route.clone();
+        let stream = iced::stream::channel::<Option<bool>>(4, async move |mut out| loop {
+            let message = tokio::select! { _ = stop.cancelled() => return, result = events.recv() => result };
+            match message {
+                Ok(ClientMessage::Event(frame)) => {
+                    let event = frame.get("params").unwrap_or(&frame);
+                    let withdrawn = event["type"] == "teams.membership.withdrawn";
+                    if (withdrawn || event["type"] == "teams.policy.changed") && out.send(Some(withdrawn)).await.is_err() { return; }
+                }
+                Ok(ClientMessage::State(ConnectionState::Closed | ConnectionState::Error)) => { if out.send(None).await.is_err() {return;} }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
+        });
+        Task::run(stream, move |event| match event {Some(withdrawn)=>Message::GatewayPolicy(route.clone(), withdrawn),None=>Message::GatewayOffline(route.clone())})
     }
     pub fn matches(&self, root: &Path, route: &Route) -> bool {
         self.root == root && self.route == *route
@@ -100,7 +177,7 @@ impl Connection {
         if self.selection.load(Ordering::SeqCst) == selection { Ok(()) }
         else { Err("The selected settings changed before they were applied".into()) }
     }
-    async fn connect(&self) -> Result<(), String> {
+    pub async fn connect(&self) -> Result<(), String> {
         let _guard = self.connecting.lock().await;
         if self.client.connection_state() == ConnectionState::Open {
             return Ok(());
@@ -118,8 +195,8 @@ impl Connection {
                 *self.owner_instance.lock().unwrap() = Some(owner.instance_id().to_owned());
                 Ok(())
             }
-            Route::Remote { origin, token, tls_ca, tls_pin } => {
-                if tls_ca.is_none() {
+            Route::Remote { origin, token, tls_ca, tls_pin, .. } => {
+                if origin.starts_with("https://") && tls_ca.is_none() {
                     let certificate = hermes_gateway::client::probe_tls(origin)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -138,10 +215,13 @@ impl Connection {
                 } else {
                     token.clone()
                 };
-                self.client
-                    .connect_remote(origin, &bearer)
-                    .await
-                    .map_err(|e| e.to_string())
+                match self.client.connect_remote(origin, &bearer).await {
+                    Err(error) if token.is_empty() && error.reason() == Some("unauthorized") => {
+                        let fresh = super::gateway_oauth::refresh_rejected(&self.root, origin, &bearer).await?;
+                        self.client.connect_remote(origin, &fresh).await.map_err(|e| e.to_string())
+                    }
+                    result => result.map_err(|e| e.to_string()),
+                }
             }
         }
     }
@@ -151,6 +231,13 @@ impl Connection {
             .request(method, params)
             .await
             .map_err(|e| format!("{method}: {e}"))
+    }
+    pub async fn request_reason(&self, method: &str, params: Value) -> Result<Value, (String, Option<String>)> {
+        self.connect().await.map_err(|error| (error, None))?;
+        self.client.request(method, params).await.map_err(|error| {
+            let reason = error.reason().map(str::to_owned);
+            (format!("{method}: {error}"), reason)
+        })
     }
     async fn selected_settings(
         &self, sid: &str, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,
@@ -235,13 +322,13 @@ impl Connection {
             let reply = self.client.request("session.resume", json!({"session_id":sid,"detach_others":true})).await;
             // Older gateways may reject the optional parameter.
             if !matches!(&reply, Err(ClientError::Rpc { code: Some(-32602), .. })) {
-                return reply.map_err(|e| e.to_string());
+                return reply.map_err(resume_error);
             }
         }
         self.client
             .request("session.resume", json!({"session_id":sid}))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(resume_error)
     }
     pub fn watch(
         self: Arc<Self>,
@@ -339,6 +426,14 @@ impl Connection {
                         }
                     }
                 };
+                if error == POLICY_INVALID {
+                    let _ = out.send(Update::PolicyChanged).await;
+                    return;
+                }
+                if super::gateway_oauth::expired(&error) {
+                    let _ = out.send(Update::AccessWithdrawn).await;
+                    return;
+                }
                 if out.send(Update::Offline(error)).await.is_err() {
                     return;
                 }
@@ -355,11 +450,15 @@ pub(super) enum Update {
     Snapshot(Value),
     Event(Value),
     Offline(String),
+    PolicyChanged,
+    AccessWithdrawn,
+    SignedOut,
     Created(Result<String, String>),
     Submitted(String, Result<Value, String>),
     Renamed(Result<String, String>),
     Controlled(Result<Value, String>),
     Listed(Result<Value, String>),
+    Projects(Result<Value, String>),
     Configured(u64, Result<Value, String>),
 }
 
@@ -406,7 +505,13 @@ pub fn remote_summary(
         source: hermes_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
         pinned: false,
+        member_readable: None,
+        roster_audience: row.get("roster_audience").and_then(|value|serde_json::from_value(value.clone()).ok()),
     })
+}
+
+pub(super) fn scoped_sessions(sessions: Vec<hermes_library::SessionSummary>, scope: Option<&str>) -> Vec<hermes_library::SessionSummary> {
+    sessions.into_iter().filter(|session| session.roster_audience.is_none() && session.project_id.as_deref() == scope).collect()
 }
 
 pub(super) fn history(snapshot: &Value) -> Result<History, String> {
@@ -494,6 +599,135 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn two_gateway_connections_remain_independent() {
+        use axum::{Router, Json, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, http::HeaderMap, routing::{get, post}};
+        async fn fixture(label: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().route("/api/auth/ws-ticket", post(|State(label): State<&'static str>, headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], format!("Bearer {label}"));
+                Json(json!({"ticket":label}))
+            })).route("/api/ws", get(|State(label): State<&'static str>, ws: WebSocketUpgrade| async move {
+                ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                        let request: Value = serde_json::from_str(&text).unwrap();
+                        let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"gateway":label}});
+                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                    }
+                })
+            })).with_state(label);
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+            base
+        }
+        let first = fixture("first").await;
+        let second = fixture("second").await;
+        let root = tempfile::tempdir().unwrap();
+        let a = Connection::new(root.path().to_owned(), Route::Remote { origin:first, token:"first".into(), binding:"a".into(), tls_ca: None, tls_pin: None }, Config::default());
+        let b = Connection::new(root.path().to_owned(), Route::Remote { origin:second, token:"second".into(), binding:"b".into(), tls_ca: None, tls_pin: None }, Config::default());
+        let (a_result, b_result) = tokio::join!(a.request("session.list", json!({})), b.request("session.list", json!({})));
+        assert_eq!(a_result.unwrap()["gateway"], "first");
+        assert_eq!(b_result.unwrap()["gateway"], "second");
+        assert!(a.is_open() && b.is_open());
+        assert_eq!(a.request("session.list", json!({})).await.unwrap()["gateway"], "first");
+        a.close(); b.close();
+    }
+
+    #[test]
+    fn remote_cache_isolated_by_gateway_and_sign_in() {
+        let root = tempfile::tempdir().unwrap();
+        let route = |origin: &str, binding: &str| Route::Remote { origin: origin.into(), token: String::new(), binding: binding.into(), tls_ca: None, tls_pin: None };
+        let a = route("https://a.example", "member-one");
+        let b = route("https://b.example", "member-one");
+        let c = route("https://a.example", "member-two");
+        let path = |route: &Route| remote_summary(root.path(), &route.view_key().unwrap(), &json!({"id":"same"})).unwrap().directory;
+        assert_ne!(path(&a), path(&b));
+        assert_ne!(path(&a), path(&c));
+    }
+    #[test]
+    fn scope_selection_uses_the_gateway_project_id() {
+        let root = tempfile::tempdir().unwrap();
+        let rows = [json!({"id":"general","project_id":null}), json!({"id":"project","project_id":"p1"}), json!({"id":"other","project_id":"p2"})];
+        let sessions: Vec<_> = rows.iter().map(|row| remote_summary(root.path(), "binding", row).unwrap()).collect();
+        assert_eq!(scoped_sessions(sessions.clone(), None)[0].id, "general");
+        let selected = scoped_sessions(sessions, Some("p1"));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "project");
+    }
+    #[test]
+    fn typed_audiences_never_put_roster_or_retired_chats_in_general() {
+        let general=json!({"project_id":null,"audience":{"kind":"general"},"roster_audience":null});
+        let project=json!({"project_id":"p1","audience":{"kind":"project","project_id":"p1"},"roster_audience":null});
+        let bot=json!({"project_id":null,"audience":{"kind":"bot","registration_id":"b1","profile_name":"ada"}});
+        let group=json!({"project_id":null,"audience":{"kind":"group","group_id":"g1"}});
+        let retired=json!({"project_id":null,"audience":{"kind":"retired"}});
+        assert!(in_project_scope(&general,None)); assert!(in_project_scope(&project,Some("p1")));
+        for row in [&bot,&group,&retired,&json!({"project_id":null})] {assert!(!in_project_scope(row,None));}
+        let expected=hermes_library::RosterAudience::Bot{registration_id:"b1".into(),profile_name:"ada".into()};
+        assert!(snapshot_in_scope(&bot,None,Some(&expected),true));
+        assert!(!snapshot_in_scope(&group,None,Some(&expected),true));
+        assert!(!snapshot_in_scope(&json!({}),None,Some(&expected),false));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires HERMES_TEST_GATEWAY_EXE pointing at the bundled gateway worker"]
+    async fn real_gateway_roster_opens_typed_bot_and_group_chats() {
+        struct Worker(std::process::Child);
+        impl Drop for Worker { fn drop(&mut self) {let _=self.0.kill();let _=self.0.wait();} }
+        let home=tempfile::tempdir().unwrap();
+        let library=hermes_library::Library::open(home.path()).unwrap();
+        let a=library.create_bot("Ada", "", "", "").unwrap();
+        let b=library.create_bot("Bo", "", "", "").unwrap();
+        let a_id=library.bot_registration(&a.name).unwrap();
+        let b_id=library.bot_registration(&b.name).unwrap();
+        let workspace=home.path().join("project"); std::fs::create_dir(&workspace).unwrap();
+        let project=library.add_project(&workspace).unwrap();
+        let provider = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+        let executable=std::env::var_os("HERMES_TEST_GATEWAY_EXE").expect("set HERMES_TEST_GATEWAY_EXE");
+        let mut command=std::process::Command::new(executable);
+        command.args(["gateway","run","--ephemeral-token","--port","0","--data-dir"]).arg(home.path())
+            .env("HERMES_HOME",home.path().join("stock-home")).env("HERMES_RUST_BASE_URL","http://127.0.0.1:1/v1").env("HERMES_RUST_MODEL","fixture")
+            .env_remove("HERMES_RUST_API_KEY").env_remove("OPENAI_API_KEY").env_remove("OPENROUTER_API_KEY").env_remove("ANTHROPIC_API_KEY")
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
+        let _worker=Worker(command.spawn().unwrap());
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(15);
+        loop {if hermes_gateway::owner::discover(home.path()).await.unwrap().is_some(){break;} assert!(tokio::time::Instant::now()<deadline,"gateway did not start");tokio::time::sleep(Duration::from_millis(50)).await;}
+        let conn=Connection::new(home.path().to_owned(),Route::Local,provider);
+        let bots=conn.request("bots.list",json!({})).await.unwrap();
+        assert!(bots["bots"].as_array().unwrap().iter().any(|row|row["id"]==a_id));
+        let opened=conn.request("bots.open",json!({"bot_id":a_id})).await.unwrap();
+        let bot_session=opened["session_id"].as_str().unwrap();
+        let bot=conn.request("session.resume",json!({"session_id":bot_session})).await.unwrap();
+        let expected=hermes_library::RosterAudience::Bot{registration_id:a_id.clone(),profile_name:a.name};
+        assert!(snapshot_in_scope(&bot,None,Some(&expected),true));
+        let group=conn.request("groups.create",json!({"name":"Research","members":[a_id,b_id]})).await.unwrap();
+        let group_id=group["group"]["id"].as_str().unwrap().to_owned();
+        let updated=conn.request("groups.update",json!({"group_id":group_id,"name":"Research team","members":[a_id,b_id]})).await.unwrap();
+        assert_eq!(updated["group"]["name"],"Research team");
+        let groups=conn.request("groups.list",json!({})).await.unwrap();
+        assert!(groups["groups"].as_array().unwrap().iter().any(|row|row["id"]==group_id));
+        let opened=conn.request("groups.open",json!({"group_id":group_id})).await.unwrap();
+        let group_session=opened["session_id"].as_str().unwrap();
+        let snapshot=conn.request("session.resume",json!({"session_id":group_session})).await.unwrap();
+        let audience=hermes_library::RosterAudience::Group{group_id:group_id.clone()};
+        assert!(snapshot_in_scope(&snapshot,None,Some(&audience),true));
+        let general=conn.request("session.create",json!({"source":"gui","title":"General"})).await.unwrap();
+        let project_chat=conn.request("session.create",json!({"source":"gui","title":"Project","project_id":project.id})).await.unwrap();
+        let list=conn.request("session.list",json!({"scope":"stored"})).await.unwrap();
+        assert_eq!(list["audience_available"],true);
+        let rows=list["sessions"].as_array().unwrap();
+        let general_row=rows.iter().find(|row|row["id"]==general["session_id"]).unwrap();
+        let project_row=rows.iter().find(|row|row["id"]==project_chat["session_id"]).unwrap();
+        assert!(in_project_scope(general_row,None)); assert!(!in_project_scope(project_row,None));
+        assert!(in_project_scope(project_row,Some(&project.id)));
+        for row in list["sessions"].as_array().unwrap() { if row["id"]==bot_session || row["id"]==group_session {assert!(!in_project_scope(row,None));} }
+        conn.request("groups.delete",json!({"group_id":group_id})).await.unwrap();
+        let archived=conn.request("session.list",json!({"scope":"stored","archive":"all"})).await.unwrap();
+        let retired=archived["sessions"].as_array().unwrap().iter().find(|row|row["id"]==group_session).expect("deleted group chat is retained");
+        assert_eq!(retired["audience"]["kind"],"retired"); assert!(!in_project_scope(retired,None));
+        conn.close();
+    }
     #[test]
     fn failed_and_interrupted_completions_keep_their_outcomes() {
         assert_eq!(
