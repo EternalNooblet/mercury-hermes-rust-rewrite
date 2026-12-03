@@ -56,8 +56,9 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
+    "session.search.rebuild",
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.delete", "session.search.rebuild", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
