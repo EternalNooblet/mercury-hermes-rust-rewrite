@@ -1,6 +1,6 @@
 # Native Rust gateway
 
-This crate runs the Rust `hermes_engine::Session::turn` over real HTTP and WebSocket transports. It does not spawn the Python gateway. It shares the desktop's `hermes-library` catalog, native transcript files, configured providers, approved workspace tools and optional MCP adapter.
+This crate runs the Rust `hermes_engine::Session::turn` over real HTTP and WebSocket transports. It does not spawn the Python gateway. It shares the desktop's `hermes-library` catalog and native SQLite history, configured providers, approved workspace tools and optional MCP adapter.
 
 It implements a **scoped subset**, checked against the supplied Hermes upstream checkout's `apps/shared/src/gateway-contract.openrpc.json`, `tui_gateway/ws.py`, `tui_gateway/contracts/canonical_sessions.py`, and Desktop `canonical-protocol.ts`. The gateway owns chat execution and serves the native Desktop over its local owner connection. Its upstream compatibility covers the documented client surfaces.
 
@@ -100,14 +100,16 @@ The mounted listener selects the profile. Each request uses the existing full-pr
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other session attachments before opening the target. No upstream title lookup or SQLite runtime session is impersonated. |
 | `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope; request `scope: "stored"` for saved sessions. |
 | `session.history`, `session.info`, `session.status` | Native transcript projection and current engine state. Row IDs identify projected rows and are stable while the append-only transcript is unchanged. Rewind is not implemented. |
-| `prompt.submit` | Admit one plain-text Rust turn and stream real model deltas. Native replies carry an admission receipt; legacy replies have `status: "streaming"`. One turn runs per session. Busy or explicit queued submissions are refused. |
+| `prompt.submit` | Admit a turn and stream model deltas. One turn runs per session. Native clients can set `queued: true` to add work behind the active turn and receive a durable receipt with `status: "queued"`. A busy submission without that flag returns `session_busy`. Legacy clients receive `status: "streaming"` for an accepted turn and an unsupported-operation error for explicit queueing. |
 | `prompt.receipt`, `prompt.cancel` | Read the retained admission's outcome, or request interruption of its active turn. Cancellation ACKs describe current state; wait for terminal receipt/event to observe completion. |
+| `prompt.resolve_unknown` | Settle an unknown admission after reconciling any external effects. An attached native client supplies `session_id`, `admission_id`, and the receipt's `execution_generation`. A different generation returns `stale_generation`. |
 | `approval.pending`, `approval.received`, `approval.respond` | Real engine tool approval. Only the offered `once` and `deny` choices are accepted. Pending approvals survive socket reconnects; unanswered approvals expire after five minutes. Native responses require prompt ID and execution generation. No standing approval is granted. |
 | `session.interrupt` | Cancel streaming/model/tool approval work and persist interruption. Native controls require the current execution generation, so an older control cannot stop a newer turn. |
 | `session.events.since` | Bounded ordered event replay with sequence and restart epoch. A gap or different epoch explicitly requests a fresh snapshot. |
 | `session.title`, `session.mutate` | Rename; canonical `session.mutate` also changes the model at an idle boundary. Canonical edits require revision fences and request IDs. Model changes and the private profile client's `rewind` also require execution generation. Rewind keeps `payload.keep_turns` committed turns and stores its retry receipt with the shortened transcript. Rename and model retries are deduplicated within retained process state. |
 | `shell.exec` | Capture local composer commands from a private native attachment to a locally created session with a frozen local backend. See the supported command forms below. |
 | `session.close` | Detach this socket from an idle session; release its engine lock when its last attachment closes it. It never deletes history. |
+| `cron.trigger` | Start a saved job by `job_id` and `request_id`. Retrying the same request ID returns the same run, including its computation and channel delivery status. |
 
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
 
@@ -134,11 +136,19 @@ Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","
 
 Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
 
-Replay is at most 512 events and 512 KiB per loaded session; admissions and mutation receipts retain the last 256 entries. Those caches reset on process restart. Clients must refetch history after a replay gap/restart and must not blindly resend an old ambiguous tool-producing turn outside the retained admission window. Unfinished saved turns recover as interrupted through the engine. This crate does not claim upstream's durable admission ledger or exactly-once semantics across process death.
+The per-session event replay buffer holds up to 512 events or 512 KiB. Fetch a fresh snapshot after a replay gap or gateway restart. Native `prompt.submit` admissions are stored with the transcript in `mercury.db`. A retry with the same submission ID and payload returns the saved admission. Reusing that ID with a different payload returns `admission_conflict`. A started admission with an unproven outcome reopens as `unknown`. The unknown admission holds the queue until it is resolved. See [the chat lifecycle](../../docs/architecture.md#reconnect-and-recover).
+
+Resume the session and get the admission with `prompt.receipt`. Check any possible external effects before calling `prompt.resolve_unknown` with the receipt's admission ID and execution generation. A successful response records a terminal `interrupted` receipt with `result.unknown_execution: true` and lets the gateway start the next eligible queued turn. Repeating the resolution with the same generation returns the existing receipt. If the generation has changed, reload the session and confirm the current receipt before acting.
 
 At most 64 sessions are loaded and 32 sockets connected. WebSocket frames/messages are capped at 1 MiB and prompts at 256 KiB. A slow client is disconnected when its bounded outgoing queue fills and can reconcile from history and replay. Closing a socket leaves its active turn running, so a short transport failure does not abandon an approval. The approval deadline and explicit interruption still apply. Drain gives active work time to finish before the gateway persists interruption or recoverable state for work still in progress.
 
-Unsupported: queued/steered/redirected inputs, multimodal attachments, edit/regenerate/rewind/branch/reset mutations, cross-profile routing, legacy server-to-client request RPCs, tool and plugin management, process/control-socket discovery, bot/room transports, billing, voice, screen/browser control, dashboard settings REST and automatic handoff to a Python gateway. Any optional MCP server is external to Rust; it is connected through the engine, not a fallback to Python.
+Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation. Optional MCP servers connect through the engine.
+
+## Scheduled output
+
+The gateway commits a successful script or agent result to run history before publishing it to the saved channel. The scheduler can resume publication after restart from that record and reuse its outbox intent by run ID.
+
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
 
 ## Headless Telegram
 

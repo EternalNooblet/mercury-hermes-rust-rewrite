@@ -2,7 +2,7 @@
 
 use crate::{
     Config, accounts,
-    credentials::{EndpointStore, scope},
+    credentials::{EndpointStore, scope_for},
     models::GenerationOptions,
     portal,
     provider::Provider,
@@ -30,6 +30,10 @@ impl InferenceTarget {
         if key == "chat" {
             return Ok(Self::Chat);
         }
+        if key.starts_with("cpa-") {
+            validate_endpoint_id(key)?;
+            return Ok(Self::Endpoint(key.into()));
+        }
         if let Some(id) = key.strip_prefix("endpoint:") {
             validate_endpoint_id(id)?;
             return Ok(Self::Endpoint(id.into()));
@@ -49,28 +53,33 @@ impl InferenceTarget {
         }
     }
 
-    fn config(&self, home: &Path, chat: Option<&Config>, model: Option<&str>) -> Result<Config> {
-        let mut config = match self {
-            Self::Chat => chat
-                .cloned()
-                .context("Select an explicit embedding endpoint")?,
+    pub(crate) fn config(&self, home: &Path, chat: Option<&Config>, model: Option<&str>) -> Result<Config> {
+        self.model_route(home, chat, model).map(|(config, _)| config)
+    }
+
+    pub(crate) fn model_route(&self, home: &Path, chat: Option<&Config>, model: Option<&str>) -> Result<(Config, Option<String>)> {
+        let (mut config, group) = match self {
+            Self::Chat => (chat.cloned().context("Select an explicit embedding endpoint")?, None),
             Self::Endpoint(id) => {
                 validate_endpoint_id(id)?;
-                EndpointStore::open(&home.join("providers"))?.config(id)?
+                let (_, config, group) = EndpointStore::open(&home.join("providers"))?.model_route(id)?;
+                (config, group)
             }
             Self::Account(id) => {
                 let (base_url, default_model) = account_endpoint(id)?;
-                Config {
+                (Config {
+                    kind: Default::default(),
+                    cliproxyapi: None,
                     base_url: base_url.into(),
                     model: default_model.into(),
                     api_key: String::new(),
-                }
+                }, None)
             }
         };
-        config.base_url = scope(&config.base_url)?;
+        config.base_url = scope_for(&config.base_url, config.kind)?;
         config.model = model.unwrap_or(&config.model).trim().to_owned();
         config.validate()?;
-        Ok(config)
+        Ok((config, group))
     }
 }
 
@@ -128,7 +137,7 @@ impl TaskProvider {
 
 fn model_identity(config: &Config) -> Result<ModelIdentity> {
     Ok(ModelIdentity {
-        provider: scope(&config.base_url)?,
+        provider: scope_for(&config.base_url, config.kind)?,
         model: config.model.trim().to_owned(),
     })
 }
@@ -169,7 +178,8 @@ impl CompletionInference {
         options.reasoning_object =
             reqwest::Url::parse(&config.base_url)?.host_str() == Some("openrouter.ai");
         options.validate()?;
-        let route = TaskProvider::open(config, options).await?;
+        let mut route = TaskProvider::open(config, options).await?;
+        route.provider = route.provider.with_model_route().await?;
         route.provider.validate_structured_options()?;
         Ok(Self(route))
     }
@@ -186,10 +196,7 @@ impl CompletionInference {
         model: Option<&str>,
     ) -> Result<bool> {
         let current = InferenceTarget::Endpoint(id.to_owned()).config(home, None, model)?;
-        let bound = self.0.provider.config();
-        Ok(current.base_url == bound.base_url
-            && current.model == bound.model
-            && current.api_key == bound.api_key)
+        Ok(&current == self.0.provider.config())
     }
 
     pub async fn complete_json(

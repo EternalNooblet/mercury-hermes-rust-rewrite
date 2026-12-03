@@ -1,26 +1,150 @@
 //! Read-only model discovery and supported request options for native providers.
-use crate::{Config, accounts, portal, provider::Provider};
+use crate::{Config, ProviderKind, accounts, portal, provider::Provider};
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+mod cliproxyapi;
+pub use cliproxyapi::{
+    ConfiguredEndpoint, ModelRoute, ProviderCatalog, catalog_storage_root, cliproxyapi_command_enabled,
+    cliproxyapi_credential_variables,
+    configured_cliproxyapi, group_label as provider_group_label, identity as cliproxyapi_scope, register_cliproxyapi,
+};
+pub use cliproxyapi::{
+    command as run_cliproxyapi_command, endpoint_key as cliproxyapi_endpoint_key, report as cliproxyapi_status,
+    management_root as cliproxyapi_management_root,
+};
+pub(crate) use cliproxyapi::{cliproxyapi_fallbacks, context_length as cliproxyapi_context_length, resolve_route as resolve_cliproxyapi_route};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_groups: Vec<String>,
+    /// A separate billing key may list this model only inside a group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_pdf: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_structured_output: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
     pub context_length: Option<u64>,
     pub max_output_tokens: Option<u64>,
     #[serde(default)]
     pub supported_parameters: Vec<String>,
     #[serde(default)]
     pub free: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_metadata: BTreeMap<String, ModelMetadata>,
 }
 impl Model {
     pub fn supports(&self, parameter: &str) -> bool {
         self.supported_parameters
             .iter()
             .any(|name| name == parameter)
+    }
+
+    pub fn for_provider_group(mut self, group: Option<&str>) -> Self {
+        if let Some(metadata) = group.and_then(|group| self.group_metadata.get(group)).cloned() {
+            metadata.apply(&mut self);
+        }
+        self
+    }
+}
+
+/// Published model capabilities. An absent field has no claim about support.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMetadata {
+    pub context_length: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub supports_vision: Option<bool>,
+    pub supports_pdf: Option<bool>,
+    pub supports_structured_output: Option<bool>,
+    pub supports_tools: Option<bool>,
+    pub supports_reasoning: Option<bool>,
+    pub reasoning_efforts: Option<Vec<String>>,
+    pub model_family: Option<String>,
+}
+
+impl From<&Model> for ModelMetadata {
+    fn from(model: &Model) -> Self {
+        Self {
+            context_length: model.context_length,
+            max_output_tokens: model.max_output_tokens,
+            supports_vision: model.supports_vision,
+            supports_pdf: model.supports_pdf,
+            supports_structured_output: model.supports_structured_output,
+            supports_tools: model.supports_tools,
+            supports_reasoning: model.supports_reasoning.or_else(|| {
+                (model.supports("reasoning") || model.supports("reasoning_effort")).then_some(true)
+            }),
+            reasoning_efforts: (!model.reasoning_efforts.is_empty())
+                .then(|| model.reasoning_efforts.clone()),
+            model_family: model.model_family.clone(),
+        }
+    }
+}
+
+impl ModelMetadata {
+    pub fn merge(&mut self, preferred: Self) {
+        self.context_length = preferred.context_length.or(self.context_length);
+        self.max_output_tokens = preferred.max_output_tokens.or(self.max_output_tokens);
+        self.supports_vision = preferred.supports_vision.or(self.supports_vision);
+        self.supports_pdf = preferred.supports_pdf.or(self.supports_pdf);
+        self.supports_structured_output =
+            preferred.supports_structured_output.or(self.supports_structured_output);
+        self.supports_tools = preferred.supports_tools.or(self.supports_tools);
+        self.supports_reasoning = preferred.supports_reasoning.or(self.supports_reasoning);
+        if let Some(efforts) = preferred.reasoning_efforts {
+            self.reasoning_efforts = Some(efforts);
+        }
+        if let Some(family) = preferred.model_family {
+            self.model_family = Some(family);
+        }
+    }
+
+    pub fn efforts(&self) -> &[String] {
+        if self.supports_reasoning == Some(false) {
+            &[]
+        } else {
+            self.reasoning_efforts.as_deref().unwrap_or_default()
+        }
+    }
+
+    pub fn apply(&self, model: &mut Model) {
+        model.context_length = self.context_length;
+        model.max_output_tokens = self.max_output_tokens;
+        model.supports_vision = self.supports_vision;
+        model.supports_pdf = self.supports_pdf;
+        model.supports_structured_output = self.supports_structured_output;
+        model.supports_tools = self.supports_tools;
+        model.supports_reasoning = self.supports_reasoning.or_else(|| {
+            (!self.efforts().is_empty()).then_some(true)
+        });
+        model.model_family.clone_from(&self.model_family);
+        model.reasoning_efforts = self.efforts().to_vec();
+        if model.supports_reasoning == Some(true) && !model.supports("reasoning_effort") {
+            model.supported_parameters.push("reasoning_effort".into());
+        } else if model.supports_reasoning != Some(true) {
+            model.supported_parameters.retain(|name| {
+                !matches!(name.as_str(), "reasoning" | "reasoning_effort")
+            });
+        }
+        if model.max_output_tokens.is_some() && !model.supports("max_tokens") {
+            model.supported_parameters.push("max_tokens".into());
+        }
     }
 }
 
@@ -30,6 +154,9 @@ pub struct GenerationOptions {
     pub temperature: Option<f64>,
     pub max_output_tokens: Option<u32>,
     pub reasoning_effort: Option<String>,
+    /// Optional provider group for a CLIProxyAPI model, carried with queued session settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_group: Option<String>,
     #[serde(default)] pub fast:bool,
     #[serde(default)]
     pub reasoning_object: bool,
@@ -38,6 +165,10 @@ pub struct GenerationOptions {
 }
 impl GenerationOptions {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.provider_group.as_deref().is_none_or(crate::cliproxyapi::valid_group),
+            "Invalid CLIProxyAPI group"
+        );
         if let Some(value) = self.temperature {
             ensure!(
                 value.is_finite() && (0.0..=2.0).contains(&value),
@@ -93,8 +224,11 @@ impl GenerationOptions {
         Ok(())
     }
 
-    pub(crate) fn apply_responses_reasoning(&self, body: &mut Value) -> Result<()> {
+    pub(crate) fn apply_responses(&self, body: &mut Value) -> Result<()> {
         self.validate()?;
+        if let Some(value) = self.max_output_tokens {
+            body["max_output_tokens"] = json!(value);
+        }
         if let Some(effort) = &self.reasoning_effort {
             let effort = if effort == "ultra" { "max" } else { effort };
             body["reasoning"] = json!({"effort": effort});
@@ -103,11 +237,25 @@ impl GenerationOptions {
     }
 }
 
+/// The last successful CLIProxyAPI listing for this endpoint and credential.
+pub fn cached_catalog(config: &Config) -> Option<Vec<Model>> {
+    cliproxyapi::cached_catalog(config)
+}
+
 /// GET /models only: selecting or inspecting a model never invokes inference.
 pub async fn discover(config: Config) -> Result<Vec<Model>> {
+    list_catalog(config, true).await
+}
+
+/// List available models, observing the CLIProxyAPI catalog TTL unless refreshed explicitly.
+pub async fn list_catalog(config: Config, refresh: bool) -> Result<Vec<Model>> {
     let config = catalog_config(config, accounts::access_token).await?;
-    let provider = Provider::new_with_options(config, GenerationOptions::default())?;
-    discover_catalog(provider.catalog_requests()?).await
+    let kind = config.kind;
+    let provider = Provider::for_catalog(config)?;
+    if kind == ProviderKind::CliProxyApi {
+        return cliproxyapi::discover(&provider, refresh).await;
+    }
+    discover_catalog(provider.catalog_requests()?, |_, _| None).await
 }
 
 async fn catalog_config<F, Fut>(config: Config, token: F) -> Result<Config>
@@ -120,12 +268,19 @@ where
         config.model = "catalog-discovery".into();
     }
     config.validate()?;
+    if config.kind == ProviderKind::CliProxyApi {
+        return Ok(config);
+    }
     accounts::resolve_with(portal::catalog_credentials(config).await?, token).await
 }
 
-async fn discover_catalog(requests: Vec<reqwest::RequestBuilder>) -> Result<Vec<Model>> {
+/// Read a bounded provider catalog using the provider's grouping rule.
+pub async fn discover_catalog(
+    requests: Vec<reqwest::RequestBuilder>,
+    group: impl Fn(&str, Option<&str>) -> Option<String>,
+) -> Result<Vec<Model>> {
     for request in requests {
-        let models = read_catalog(request).await?;
+        let models = read_catalog_response(request, &group, false).await?;
         if !models.is_empty() {
             return Ok(models);
         }
@@ -133,7 +288,19 @@ async fn discover_catalog(requests: Vec<reqwest::RequestBuilder>) -> Result<Vec<
     anyhow::bail!("Provider returned an empty model catalog")
 }
 
-async fn read_catalog(request: reqwest::RequestBuilder) -> Result<Vec<Model>> {
+/// Read one authoritative catalog. A valid listing may contain no models.
+pub async fn read_catalog(
+    request: reqwest::RequestBuilder,
+    group: impl Fn(&str, Option<&str>) -> Option<String>,
+) -> Result<Vec<Model>> {
+    read_catalog_response(request, &group, true).await
+}
+
+async fn read_catalog_response(
+    request: reqwest::RequestBuilder,
+    group: &impl Fn(&str, Option<&str>) -> Option<String>,
+    authoritative: bool,
+) -> Result<Vec<Model>> {
     let mut models = Vec::new();
     let mut total_bytes = 0;
     let mut seen = HashSet::new();
@@ -164,13 +331,14 @@ async fn read_catalog(request: reqwest::RequestBuilder) -> Result<Vec<Model>> {
         }
         let value: Value =
             serde_json::from_slice(&bytes).context("Provider returned an invalid model catalog")?;
-        let entries = value
-            .get("data")
-            .and_then(Value::as_array)
-            .or_else(|| value.get("models").and_then(Value::as_array))
-            .context("Provider returned no model list")?;
+        let entries = if authoritative {
+            value.get("data").or_else(|| value.get("models")).and_then(Value::as_array)
+        } else {
+            value.get("data").and_then(Value::as_array)
+                .or_else(|| value.get("models").and_then(Value::as_array))
+        }.context("Provider returned no model list")?;
         total_bytes += bytes.len();
-        models.extend(catalog_entries(entries));
+        models.extend(catalog_entries(entries, group, authoritative)?);
         ensure!(models.len() <= 20_000, "Model catalog exceeded the model limit");
         if value["has_more"] != true { break; }
         let next = value["last_id"].as_str().filter(|id| !id.is_empty()).context("Missing model catalog cursor")?;
@@ -179,12 +347,17 @@ async fn read_catalog(request: reqwest::RequestBuilder) -> Result<Vec<Model>> {
     }
     let mut ids = HashSet::new();
     models.retain(|model| ids.insert(model.id.clone()));
-    models.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+    models.sort_by_cached_key(|model| (model.name.to_lowercase(), model.id.clone()));
     Ok(models)
 }
 
-fn catalog_entries(entries: &[Value]) -> Vec<Model> {
+fn catalog_entries(
+    entries: &[Value],
+    group: &impl Fn(&str, Option<&str>) -> Option<String>,
+    authoritative: bool,
+) -> Result<Vec<Model>> {
     let mut models = Vec::new();
+    let mut valid_list = entries.is_empty();
     for entry in entries.iter().take(20_000) {
         let Some(id) = entry
             .get("id")
@@ -195,11 +368,13 @@ fn catalog_entries(entries: &[Value]) -> Vec<Model> {
         else {
             continue;
         };
+        valid_list = true;
         if entry.get("visibility").and_then(Value::as_str).is_some_and(|value| {
             value.eq_ignore_ascii_case("hide") || value.eq_ignore_ascii_case("hidden")
         }) {
             continue;
         }
+        let provider_groups = group(id, entry["owned_by"].as_str()).into_iter().collect();
         let mut supported_parameters: Vec<String> = entry
             .get("supported_parameters")
             .and_then(Value::as_array)
@@ -234,6 +409,7 @@ fn catalog_entries(entries: &[Value]) -> Vec<Model> {
                 .filter(|name| name.len() < 2048)
                 .unwrap_or(id)
                 .into(),
+            provider_groups,
             context_length: entry
                 .get("context_length")
                 .or_else(|| entry.get("max_input_tokens"))
@@ -245,9 +421,11 @@ fn catalog_entries(entries: &[Value]) -> Vec<Model> {
                 .and_then(Value::as_u64),
             supported_parameters,
             free: zero("prompt") && zero("completion"),
+            ..Model::default()
         });
     }
-    models
+    ensure!(!authoritative || valid_list, "Provider returned an invalid model list");
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -265,7 +443,7 @@ mod tests {
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(), api_key:String::new() };
+        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(), api_key:String::new(), kind:Default::default(), cliproxyapi:None };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let rows = discover(config).await.unwrap();
         assert_eq!(rows.iter().filter(|model| model.id == "same").count(), 1);
@@ -277,6 +455,8 @@ mod tests {
     async fn managed_catalog_configuration_resolves_account_tokens() {
         for account in accounts::CATALOG.iter().filter(|account| accounts::for_base_url(account.base_url).is_some()) {
             let config = catalog_config(Config {
+                kind: Default::default(),
+                cliproxyapi: None,
                 base_url: account.base_url.into(), model: String::new(), api_key: String::new(),
             }, |selected| {
                 assert_eq!(selected, account.id);
@@ -310,6 +490,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         let catalog = discover(Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{address}/v1/chat/completions"),
             model: String::new(),
             api_key: "catalog-fixture-token".into(),
@@ -350,7 +532,7 @@ mod tests {
                 .query(&[("client_version", version)])
                 .bearer_auth("catalog-fixture-token")
         }).collect();
-        let catalog = discover_catalog(requests).await.unwrap();
+        let catalog = discover_catalog(requests, |_, _| None).await.unwrap();
         assert_eq!(catalog[0].id, "fallback-fixture-model");
         assert_eq!(seen.load(Ordering::SeqCst), 2);
         server.abort();
@@ -380,7 +562,7 @@ mod tests {
                 client.get(format!("http://{address}/models?status={status}")),
                 client.get(format!("http://{address}/models?status=200")),
             ];
-            let error = discover_catalog(requests).await.unwrap_err().to_string();
+            let error = discover_catalog(requests, |_, _| None).await.unwrap_err().to_string();
             assert!(error.contains(&format!("HTTP {status}")));
             assert_eq!(seen.load(Ordering::SeqCst), 1);
         }
@@ -390,7 +572,7 @@ mod tests {
             client.get(format!("http://{address}/models?status=200")),
             client.get(format!("http://{address}/models?status=200")),
         ];
-        assert!(discover_catalog(requests).await.is_err());
+        assert!(discover_catalog(requests, |_, _| None).await.is_err());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
         server.abort();
     }

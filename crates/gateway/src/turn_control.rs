@@ -204,7 +204,7 @@ impl Shared {
                     &view,
                 ));
             }
-            receipt.text = text.to_owned();
+            receipt.replace_queued_text(text);
             let result = receipt.value(&self.profile_id, &sid, self.authority_epoch, false);
             next.persist(&session.writer, None)
                 .map_err(RpcError::internal)?;

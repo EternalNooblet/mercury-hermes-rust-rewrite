@@ -14,6 +14,8 @@ pub(super) async fn advance(
     scope: &Ingress,
     adapter: &dyn Adapter,
     stop: &CancellationToken,
+    cpa_checks: &mut tokio::task::JoinSet<Result<(), GatewayError>>,
+    model_checks: &mut tokio::task::JoinSet<Result<(), GatewayError>>,
 ) -> Result<(), GatewayError> {
     db(scope.store.expire_preparations(&scope.connection, chrono::Utc::now().timestamp_millis()))?;
     for input in db(scope.store.inputs(&scope.connection))? {
@@ -28,6 +30,26 @@ pub(super) async fn advance(
             }
             InboundBody::Command(Command::UseSkill { .. } | Command::Background { .. })
             | InboundBody::Message(_) | InboundBody::Wake => advance_message(owner, scope, adapter, input).await,
+            InboundBody::Command(Command::Cpa { args, private }) => {
+                if cpa_checks.is_empty() && let Ok(admitted) = owner.admit_operation() {
+                    let (owner, scope, args, private) = (owner.clone(), scope.clone(), args.clone(), *private);
+                    cpa_checks.spawn(async move {
+                        let _admitted = admitted;
+                        apply_cpa(&owner, &scope, &input, &args, private).await
+                    });
+                }
+                Ok(())
+            }
+            InboundBody::Command(Command::ChannelModel { args }) => {
+                if model_checks.is_empty() && let Ok(admitted) = owner.admit_operation() {
+                    let (owner, scope, args) = (owner.clone(), scope.clone(), args.clone());
+                    model_checks.spawn(async move {
+                        let _admitted = admitted;
+                        super::channel_models::apply(&owner, &scope, &input, &args).await
+                    });
+                }
+                Ok(())
+            }
             InboundBody::Command(command) if owner.is_accepting_work() => {
                 apply_command(owner, scope, &input, command).await
             }
@@ -181,16 +203,16 @@ async fn advance_message(
                 && scope.effective_sender(&state.policy, room, &work.event.sender)?.is_some()
                 && !scope.authorize_sender(&state.policy, room, &work.event.sender)?;
             if !quote_revoked && !participant_removed { return Ok(false); }
+            let reason = if quote_revoked { "quote_authorization_changed" } else { "source_authorization_changed" };
             let settled = match &session {
                 Some(session) => {
                     let receipt = owner.submission_receipt(session, &native_id);
                     let unstarted = receipt.as_ref().map_or(unadmitted, |r| r["status"] == "queued");
-                    (quote_revoked || unstarted) && db(owner.retire_channel_submission(session, &native_id))?
+                    (quote_revoked || unstarted) && db(owner.retire_channel_submission(session, &native_id, reason))?
                 }
                 None => work.route.session.is_none() && unadmitted,
             };
             if settled {
-                let reason = if quote_revoked { "quote_authorization_changed" } else { "source_authorization_changed" };
                 db(scope.store.refuse_withdrawn_input(&work.route, &work.event.id, reason))?;
             }
             Ok(settled || quote_revoked)
@@ -338,9 +360,37 @@ async fn advance_message(
                 } else {
                     work.route.id.clone()
                 };
-                let model = policy.model.or(db(scope.store.route_model(
-                    &model_route, &scope.model_provider_scope()?,
-                ))?);
+                let model_route_pinned = policy.model.is_some();
+                let selection = if model_route_pinned { None } else {
+                    db(scope.store.route_model(&model_route, &scope.model_provider_scope()?))?
+                };
+                let (model, provider, provider_group) = if let Some(selection) = selection {
+                    let Some(provider) = selection.provider(owner) else {
+                        let reason = "The selected model endpoint changed. Ask a channel operator to reopen /model and select a model.";
+                        if db(owner.retire_channel_submission(&session, &native_id, reason))? {
+                            if wake {
+                                let session_id = lock(&session.summary).id.clone();
+                                db(scope.store.wake_activity(
+                                    &scope.connection, &work.event.id, &session_id, super::WakeStatus::Error,
+                                ))?;
+                                db(scope.store.mark(&work.route, &work.event.id, "done", None))?;
+                            } else {
+                                let intent = DeliveryIntent {
+                                    id: db(store::key("reply", &native_id))?,
+                                    room: work.route.room.clone(),
+                                    reply_anchor: work.event.reply_anchor.clone(),
+                                    edit_target: None,
+                                    body: DeliveryBody::Reply(Message::text(reason)),
+                                };
+                                db(scope.store.publish_reply(&work.route, &work.event, &intent))?;
+                            }
+                        }
+                        return Ok(());
+                    };
+                    (Some(selection.model), Some(provider), selection.group)
+                } else {
+                    (policy.model, None, None)
+                };
                 let selected_skill = match &work.event.body {
                     InboundBody::Command(Command::UseSkill { skill, .. }) => Some(skill.clone()),
                     _ => None,
@@ -357,6 +407,9 @@ async fn advance_message(
                         tools,
                         interactive: individual && !background && scope.capabilities().interactive_prompts,
                         model,
+                        provider,
+                        provider_group,
+                        model_route_pinned,
                         first_tool_feedback: if tools { feedback } else { None },
                         approval_context: (individual && !background && !wake && tools).then(|| super::ToolApprovalContext {
                             ingress: scope.clone(),
@@ -528,6 +581,33 @@ fn publish_prompts(
             .prompt(&work.route, &work.event, &action, prompt))?;
     }
     Ok(())
+}
+
+async fn apply_cpa(
+    owner: &Shared, scope: &Ingress, work: &PendingInput, args: &str, private: bool,
+) -> Result<(), GatewayError> {
+    let permitted = |state: &super::runtime::State| {
+        Ok(authorized(scope, state, work)?
+            && scope.authorize_operator(&state.policy, &work.event.room, &work.event.sender)?)
+    };
+    let admitted = scope.checked(true, |state| {
+        if !permitted(state)? {
+            commands::complete_cpa(scope, work, private, None)?;
+            return Ok(false);
+        }
+        if db(scope.store.conversation_busy(&work.route, &work.event.id))? {
+            commands::complete_cpa(scope, work, private, Some(crate::cpa_status::BUSY.into()))?;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    if !admitted {
+        return Ok(());
+    }
+    let output = owner.cpa_report(args).await.unwrap_or_else(|error| error.to_string());
+    scope.checked(true, |state| {
+        commands::complete_cpa(scope, work, private, permitted(state)?.then_some(output))
+    })
 }
 
 async fn apply_command(

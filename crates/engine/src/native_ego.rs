@@ -1,7 +1,7 @@
 //! Native profile Identity, standing context and scoped Pins.
 
 use crate::{
-    Config, Event, ToolCall, context, models::GenerationOptions, request_approval,
+    Config, Event, ToolCall, context, provider::Provider, request_approval,
     settings::ProfileSettings,
 };
 use anyhow::{Result, ensure};
@@ -111,7 +111,7 @@ pub(crate) async fn invoke(
     }
     if !settings.memory_tool
         || call.arguments.len() > 10_000
-        || (!config.api_key.is_empty() && call.arguments.contains(&config.api_key))
+        || config.contains_credential(&call.arguments)
         || crate::memory_capture::contains_inline_data(&call.arguments)
     {
         return Ok(failed(
@@ -124,7 +124,7 @@ pub(crate) async fn invoke(
     if let Some(text) = arguments.get("text").and_then(Value::as_str)
         && (text.trim().is_empty()
             || text.len() > 8192
-            || crate::privacy::redact_capture(text, &[&config.api_key]) != text)
+            || config.contains_credential(text) || crate::privacy::redact_capture(text, &[]) != text)
     {
         return Ok(failed("Pin text is invalid"));
     }
@@ -158,8 +158,7 @@ pub(crate) struct PersonaSlot(pub Range<usize>);
 pub(crate) async fn apply(
     ego: &Arc<dyn EgoAccess>,
     query: &str,
-    config: &Config,
-    options: &GenerationOptions,
+    provider: &Provider,
     profile: &Path,
     messages: &mut [Value],
     tools: &[Value],
@@ -176,7 +175,7 @@ pub(crate) async fn apply(
     }) {
         return;
     }
-    let remaining = context::ego_budget(config, options, context::estimate(messages, tools));
+    let remaining = context::ego_budget(provider, context::estimate(messages, tools));
     let budget = remaining.saturating_sub(4);
     if budget == 0 {
         return;
@@ -184,7 +183,7 @@ pub(crate) async fn apply(
     let query = if query.len() <= 8192
         && !crate::memory_capture::contains_inline_data(query)
         && crate::references::parse(query).is_empty()
-        && (config.api_key.is_empty() || !query.contains(&config.api_key))
+        && !provider.config().contains_credential(query)
     {
         crate::native_memory::redact_text(query)
     } else {
