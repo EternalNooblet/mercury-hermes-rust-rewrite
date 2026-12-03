@@ -157,9 +157,13 @@ fn newest(releases: Vec<Release>) -> Option<Release> {
     releases.into_iter().filter(|release| !release.draft).filter_map(|release| Some((version(&release.tag_name)?, release))).max_by_key(|(key, _)| *key).map(|(_, release)| release)
 }
 
-async fn download(update: Update) -> Result<PathBuf, String> {
+/// Where downloaded updates are saved: the person's Downloads folder, else their home folder.
+fn downloads() -> Result<PathBuf, String> {
     let dirs = directories::UserDirs::new().ok_or("No Downloads folder was found.")?;
-    let folder = dirs.download_dir().unwrap_or_else(|| dirs.home_dir()).to_path_buf();
+    Ok(dirs.download_dir().unwrap_or_else(|| dirs.home_dir()).to_path_buf())
+}
+
+async fn download(update: Update, folder: PathBuf) -> Result<PathBuf, String> {
     let mut response = client().map_err(|e| e.to_string())?.get(&update.url).send().await.and_then(reqwest::Response::error_for_status)
         .map_err(|_| "The update could not be downloaded.".to_owned())?;
     let mut file = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
@@ -243,7 +247,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 return Task::done(Message::Link(found.page));
             }
             (state.busy, state.note) = (true, Some("Downloading…".into()));
-            return Task::perform(download(found), |result| Message::Updates(Action::Downloaded(result)));
+            let folder = match downloads() { Ok(folder) => folder, Err(error) => { (state.busy, state.note) = (false, Some(error)); return Task::none(); } };
+            return Task::perform(download(found, folder), |result| Message::Updates(Action::Downloaded(result)));
         }
         Action::Downloaded(result) => {
             state.busy = false;
@@ -331,5 +336,36 @@ mod tests {
         assert_eq!((found.version.as_str(), found.url.is_empty()), ("0.2.0-main.58", false));
         assert!(newer(at("v0.2.0-main.57"), "0.2.0-main.57", "Hermes-macOS.dmg").is_none(), "the build already installed");
         assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Hermes-macOS.dmg").is_some(), "a release install takes later merges");
+    }
+
+    /// A published file is fetched, checked against its SHA-256 and kept; a file that does not match
+    /// is thrown away. A local server stands in for GitHub's download address.
+    #[test]
+    fn a_downloaded_update_is_kept_only_when_it_matches_its_published_checksum() {
+        use std::io::{Read, Write};
+        let body = b"pretend installer bytes".repeat(4096);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = body.clone();
+        std::thread::spawn(move || for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len());
+            let _ = stream.write_all(&served);
+        });
+        let digest: String = ring::digest::digest(&ring::digest::SHA256, &body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let folder = tempfile::tempdir().unwrap();
+        let update = |sha256: String| Update { version: "0.2.0-main.58".into(), page: String::new(), name: "Hermes-macOS.dmg".into(), url: format!("http://{address}/Hermes-macOS.dmg"), sha256 };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let saved = runtime.block_on(download(update(digest), folder.path().to_owned())).unwrap();
+        assert_eq!(saved, folder.path().join("0.2.0-main.58-Hermes-macOS.dmg"));
+        assert_eq!(std::fs::read(&saved).unwrap(), body, "the whole file is kept");
+
+        std::fs::remove_file(&saved).unwrap();
+        let refused = runtime.block_on(download(update("0".repeat(64)), folder.path().to_owned()));
+        assert!(refused.unwrap_err().contains("does not match"));
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0, "nothing is left behind");
     }
 }
