@@ -1625,7 +1625,8 @@ impl Hermes {
             Message::Bot(action)=>return bots::update(self,action),
             Message::Connection(action) => {
                 let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_)
-                    | connections::Action::GatewaySignedIn(_, Ok(())) | connections::Action::GatewaySignOut
+                    | connections::Action::Mode(connections::Mode::Local)
+                    | connections::Action::GatewaySignedIn(_, _, Ok(())) | connections::Action::GatewaySignOut
                     | connections::Action::ResetUnreadableGatewaySignIns
                     | connections::Action::SshConnected(_, Ok(_)) | connections::Action::DisconnectSsh);
                 let connection = connections::update(self, action);
