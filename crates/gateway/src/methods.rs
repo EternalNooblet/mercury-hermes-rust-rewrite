@@ -71,6 +71,13 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
     tokio::task::spawn_blocking(work).await.map_err(RpcError::internal)?.map_err(RpcError::internal)
 }
 
+fn plugin_records(root: &Path) -> Result<Vec<(plugins::Installed, plugins::ProvenanceStatus)>> {
+    Ok(plugins::installed(root)?.into_iter().map(|plugin| {
+        let status = plugins::provenance_status(root, &plugin);
+        (plugin, status)
+    }).collect())
+}
+
 pub(super) async fn model_choices(config: hermes_engine::Config) -> (Vec<String>, Option<String>) {
     match listed_models(config.clone(), false).await {
         Ok(models) => (models.into_iter().filter(|model| !model.group_only).map(|model| model.id).collect(), None),
@@ -421,13 +428,18 @@ impl Shared {
                 Ok(json!({"toolsets":toolsets(&settings)}))
             }
             "plugins.list" => {
-                let installed = blocking(move || plugins::installed(library.root())).await?;
+                let installed = blocking(move || plugin_records(library.root())).await?;
                 let inventory = self.plugins.inventory().await;
-                Ok(json!({"plugins":installed.iter().map(|plugin| {
+                Ok(json!({"plugins":installed.iter().map(|(plugin, provenance)| {
                     let live = inventory.iter().find(|status| status.id == plugin.name);
                     json!({"name":plugin.name,"version":plugin.version,"enabled":plugin.enabled,"key":plugin.name,
-                        "commands":live.map_or(0, |status| status.commands.len()),"error":live.and_then(|status| status.issue.clone())})
-                }).collect::<Vec<_>>(),"toolsets":[],"portable_mcp_servers":installed.iter().filter(|p| p.enabled).flat_map(|p| p.servers.clone()).filter(|kind| kind != "python").collect::<Vec<_>>()}))
+                        "commands":if provenance.state == plugins::ProvenanceState::Trusted { live.map_or(0, |status| status.commands.len()) } else { 0 },
+                        "error":provenance.reason.clone().or_else(|| live.and_then(|status| status.issue.clone())),
+                        "source_pin":plugin.provenance.as_ref().map(|evidence| &evidence.source),
+                        "provenance":provenance})
+                }).collect::<Vec<_>>(),"toolsets":[],"portable_mcp_servers":installed.iter()
+                    .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
+                    .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }
             "mcp.servers.list" => {
                 let mut servers = Vec::new();
@@ -436,9 +448,11 @@ impl Shared {
                 if !summary.url.is_empty() {
                     servers.push(json!({"name":"mcp","transport":"http","url":summary.url,"args":[],"env":[],"auth":if summary.has_token {"bearer"} else {"none"},"enabled":true,"source":"profile"}));
                 }
-                for plugin in blocking(move || plugins::installed(library.root())).await? {
+                for (plugin, provenance) in blocking(move || plugin_records(library.root())).await? {
                     for server in plugin.servers.iter().filter(|kind| *kind != "python") {
-                        servers.push(json!({"name":server,"transport":"plugin","args":[],"env":[],"enabled":plugin.enabled,"source":"plugin","plugin":plugin.name}));
+                        let enabled = plugin.enabled && provenance.state == plugins::ProvenanceState::Trusted;
+                        servers.push(json!({"name":server,"transport":"plugin","args":[],"env":[],"enabled":enabled,
+                            "source":"plugin","plugin":plugin.name,"provenance":provenance}));
                     }
                 }
                 Ok(json!({"servers":servers}))
