@@ -87,6 +87,8 @@ pub struct TurnControls {
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
     pub clarify: bool,
     pub channel_tools: bool,
+    /// Receives the mode selected for the turn before the first tool can run.
+    pub on_approval_mode: Option<Box<dyn FnOnce(&str) + Send + Sync>>,
     pub channel_policy: ChannelTurnPolicy,
     pub model_route_pinned: bool,
 }
@@ -310,7 +312,7 @@ impl Session {
         self.execute(config, options, prompt, attachments, events, cancel, false, controls).await
     }
 
-    async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, controls: TurnControls) -> Result<()> {
+    async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         let python_memory = self.python_memory.take();
         options.validate()?;
         Attachment::validate_set(&attachments)?;
@@ -333,6 +335,9 @@ impl Session {
         }
         self.tools.configure(&latest);
         self.settings=latest;
+        if let Some(on_approval_mode) = controls.on_approval_mode.take() {
+            on_approval_mode(&self.settings.approval_mode);
+        }
         if let Some(memory) = &mut self.memory { memory.reset_turn(); }
         let model = config.model.clone();
         let index = self.history.turns.len();

@@ -1556,6 +1556,9 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
         .to_owned();
     let generation = approval["execution_generation"].as_u64().unwrap();
     assert_eq!(approval["payload"]["choices"], json!(["once", "deny"]));
+    let edits = json!({"approval_mode":"off"});
+    hermes_engine::settings::ProfileSettings::update(root.path(), edits.as_object().unwrap())
+        .unwrap();
     assert_eq!(
         client.ok("gateway.ping", json!({})).await["ok"],
         true,
@@ -1569,6 +1572,7 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
         .ok("session.resume", json!({"session_id":sid}))
         .await;
     assert_eq!(snapshot["running"], true);
+    assert_eq!(snapshot["info"]["approval_mode"], "manual");
     assert_eq!(snapshot["prompts"][0]["prompt_id"], prompt);
     assert_eq!(
         resumed
@@ -1630,6 +1634,7 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
     assert_eq!(snapshot["messages"], json!([]));
     assert_eq!(snapshot["message_count"], 4);
     assert_eq!(snapshot["running"], false);
+    assert_eq!(snapshot["info"]["approval_mode"], "off");
     let mutation = json!({"session_id":sid,"request_id":"rename-once","operation":"rename","expected_revision":snapshot["revision"],"payload":{"title":"Renamed clock"}});
     let renamed = resumed.ok("session.mutate", mutation.clone()).await;
     assert_eq!(resumed.ok("session.mutate", mutation).await, renamed);

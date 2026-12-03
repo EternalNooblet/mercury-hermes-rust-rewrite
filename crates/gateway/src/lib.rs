@@ -594,6 +594,7 @@ impl Settings {
 struct LiveSession {
     summary: StdMutex<SessionSummary>,
     dir: PathBuf,
+    profile_root: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
     engine: Mutex<Session>,
@@ -605,6 +606,25 @@ struct LiveSession {
     peers: StdMutex<HashMap<String, Peer>>,
 }
 
+impl LiveSession {
+    // Read the saved fallback before taking session locks.
+    fn configured_approval_mode(&self) -> String {
+        hermes_engine::settings::ProfileSettings::load(&self.profile_root)
+            .map(|settings| settings.approval_mode)
+            .unwrap_or_else(|_| "unknown".into())
+    }
+}
+
+fn with_approval_mode(mut info: Value, view: &View, configured: &str) -> Value {
+    let mode = if view.running {
+        view.turn_approval_mode.as_deref().unwrap_or("unknown")
+    } else {
+        configured
+    };
+    info["approval_mode"] = json!(mode);
+    info
+}
+
 struct View {
     history: History,
     running: bool,
@@ -613,6 +633,7 @@ struct View {
     started: Option<f64>,
     cancel: Option<CancellationToken>,
     current_admission: Option<String>,
+    turn_approval_mode: Option<String>,
     corrections: Option<(async_channel::Sender<hermes_engine::TurnCorrection>, async_channel::Receiver<hermes_engine::TurnCorrection>)>,
     correction_receipts: VecDeque<(String, ring::digest::Digest)>,
     clarifications: BTreeMap<String, Clarification>,
@@ -897,6 +918,7 @@ impl Shared {
         let session = Arc::new(LiveSession {
             summary: StdMutex::new(summary),
             dir,
+            profile_root: profile,
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
             writer,
@@ -913,6 +935,7 @@ impl Shared {
                 started: None,
                 cancel: None,
                 current_admission: None,
+                turn_approval_mode: None,
                 corrections: None,
                 correction_receipts: VecDeque::new(),
                 clarifications: BTreeMap::new(),
@@ -976,11 +999,13 @@ impl Shared {
     }
 
     fn info(&self, session: &LiveSession) -> Value {
+        let configured_approval_mode = session.configured_approval_mode();
         let summary = lock(&session.summary);
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        self.session_info(&summary, &settings, &config, &view)
+        let info = self.session_info(&summary, &settings, &config, &view);
+        with_approval_mode(info, &view, &configured_approval_mode)
     }
 
     fn session_info(&self, summary: &SessionSummary, settings: &Settings, config: &Config, view: &View) -> Value {
@@ -1003,7 +1028,7 @@ impl Shared {
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
-            "approval_mode":"manual","yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
+            "yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
             "terminal_backend":"rust","replay_epoch":self.epoch,"last_sequence":view.sequence,
             "credential_warning": if provider_changed {
                 Some(provider_catalog::PROVIDER_CHANGED)
@@ -1014,11 +1039,13 @@ impl Shared {
     }
 
     fn snapshot(&self, session: &LiveSession, peer: &Peer, omit: bool) -> Value {
+        let configured_approval_mode = session.configured_approval_mode();
         let summary = lock(&session.summary);
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
         let info = self.session_info(&summary, &settings, &config, &view);
+        let info = with_approval_mode(info, &view, &configured_approval_mode);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
         let prompts: Vec<_> = view.approvals.values().map(|p| p.payload.clone()).collect();
@@ -2197,6 +2224,20 @@ impl Shared {
                     && lock(&session.settings).source == "scheduled"
             }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
+            on_approval_mode: Some(Box::new({
+                let shared = self.clone();
+                let session = session.clone();
+                let admission_id = admission.id.clone();
+                move |mode: &str| {
+                    let mut view = lock(&session.view);
+                    if !view.running || view.current_admission.as_deref() != Some(admission_id.as_str()) {
+                        return;
+                    }
+                    view.turn_approval_mode = Some(mode.to_owned());
+                    drop(view);
+                    shared.emit(&session, "session.info", shared.info(&session));
+                }
+            })),
         };
         let feedback_stop = cancel.child_token();
         let _feedback_lifetime = feedback_stop.clone().drop_guard();

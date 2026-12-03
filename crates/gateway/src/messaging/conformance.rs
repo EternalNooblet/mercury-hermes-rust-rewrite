@@ -752,6 +752,85 @@ async fn push_delivery_reconciles_rate_limits_and_uncertainty_in_order() {
 }
 
 #[tokio::test]
+async fn channel_room_approval_override_is_reported_while_running_then_profile_mode_at_idle() {
+    let root = TempDir::new().unwrap();
+    hermes_engine::settings::ProfileSettings::update(
+        root.path(),
+        json!({"approval_mode":"smart"}).as_object().unwrap(),
+    )
+    .unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "approval-mode", false);
+    let mut access = policy();
+    access.direct_tools = true;
+    // Account policy says off, but this room explicitly tightens it to manual.
+    access.scope.direct.turn.approval = Some(ApprovalPolicy::Off);
+    access.scope.rooms.insert(
+        "a".into(),
+        RoomRules {
+            turn: TurnPolicy {
+                approval: Some(ApprovalPolicy::Manual),
+                ..TurnPolicy::default()
+            },
+            ..RoomRules::default()
+        },
+    );
+    let gateway = model.gateway(root.path(), vec![push.config(access)]).await;
+    push.ready().await;
+
+    push.push(dm("room-override", "a", "approval")).await;
+    let ask = push.sent().await;
+    assert!(matches!(
+        ask.attempt.payload.body,
+        DeliveryBody::Prompt {
+            prompt: Prompt::Approval { .. },
+            ..
+        }
+    ));
+    let state = status(&gateway, |state| {
+        input(state, "room-override").is_some_and(|row| row["session"].is_string())
+    })
+    .await;
+    let session_id = input(&state, "room-override").unwrap()["session"]
+        .as_str()
+        .unwrap();
+    let session = gateway.shared.session(session_id).await.unwrap();
+
+    let active = gateway.shared.info(&session);
+    assert_eq!(active["approval_mode"], "manual");
+    assert_eq!(active["running"], true);
+    {
+        let view = lock(&session.view);
+        let mut updates = view.replay.iter().filter(|event| {
+            event["type"] == "session.info" && event["payload"]["running"] == true
+        });
+        let preparing = updates.next().expect("session info while preparing");
+        assert_eq!(preparing["payload"]["approval_mode"], "unknown");
+        let executing = updates.next_back().expect("session info after selecting settings");
+        assert_eq!(executing["payload"]["approval_mode"], "manual");
+    }
+
+    push.push(control(
+        "approve-room-override",
+        "a",
+        Control::Respond {
+            action_id: prompt_id(&ask.attempt).to_owned(),
+            response: Response::Approve,
+        },
+    ))
+    .await;
+    assert!(reply(&push.sent().await.attempt).starts_with("answer"));
+    status(&gateway, |state| {
+        input(state, "room-override").is_some_and(|row| row["state"] == "done")
+    })
+    .await;
+    let idle = gateway.shared.info(&session);
+    assert_eq!(idle["running"], false);
+    assert_eq!(idle["approval_mode"], "smart");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn prompt_actions_are_bound_to_actor_route_and_execution() {
     let root = TempDir::new().unwrap();
     hermes_engine::settings::ProfileSettings::update(
