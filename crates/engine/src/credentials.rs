@@ -1,9 +1,8 @@
 //! Private named endpoint credentials. A credential is only returned to its
 //! exact canonical endpoint scope, never copied when a URL or host changes.
-use crate::Config;
+use crate::{Config, ProviderKind};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,6 +21,8 @@ pub struct EndpointProfile {
     pub base_url: String,
     pub model: String,
     pub has_key: bool,
+    #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
+    pub kind: ProviderKind,
 }
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -31,6 +32,10 @@ struct Record {
     model: String,
     scope: String,
     api_key: String,
+    #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
+    kind: ProviderKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cliproxyapi: String,
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Document {
@@ -43,16 +48,13 @@ pub struct EndpointStore {
 }
 
 pub fn scope(base: &str) -> Result<String> {
-    let mut config = Config {
-        base_url: base.into(),
-        model: "scope".into(),
-        api_key: "scope-validation".into(),
-    };
-    config.validate()?;
-    let mut url = Url::parse(config.base_url.trim())?;
+    scope_for(base, ProviderKind::Auto)
+}
+
+pub fn scope_for(base: &str, kind: ProviderKind) -> Result<String> {
+    let mut url = Config { base_url: base.into(), kind, ..Default::default() }.validated_base_url()?;
     let path = url.path().trim_end_matches('/').to_owned();
     url.set_path(&path);
-    config.api_key.clear();
     Ok(url.to_string().trim_end_matches('/').to_owned())
 }
 impl EndpointStore {
@@ -84,26 +86,95 @@ impl EndpointStore {
         if changed {
             self.write(&doc)?;
         }
-        Ok(doc.endpoints.iter().map(public).collect())
+        let mut endpoints: Vec<_> = doc.endpoints.iter().map(public).collect();
+        drop(_guard);
+        let configured = self.configured();
+        for entry in configured {
+            if !endpoints.iter().any(|profile| profile.id == entry.id) {
+                endpoints.push(EndpointProfile {
+                    id: entry.id, name: entry.name, base_url: entry.config.base_url,
+                    model: entry.config.model, has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
+                });
+            }
+        }
+        Ok(endpoints)
     }
+
+    fn configured(&self) -> Vec<crate::models::ConfiguredEndpoint> {
+        self.dir.parent().map_or_else(Vec::new, crate::models::configured_cliproxyapi)
+    }
+
     pub fn config(&self, id: &str) -> Result<Config> {
         let _guard = self.lock()?;
         let doc = self.read()?;
-        let record = doc
-            .endpoints
-            .iter()
-            .find(|record| record.id == id)
-            .context("Saved endpoint no longer exists")?;
+        let Some(record) = doc.endpoints.iter().find(|record| record.id == id) else {
+            drop(_guard);
+            return self.configured().into_iter().find(|entry| entry.id == id)
+                .map(|entry| entry.config).context("Saved endpoint no longer exists");
+        };
         ensure!(
-            scope(&record.base_url)? == record.scope,
+            scope_for(&record.base_url, record.kind)? == record.scope,
             "Saved credential scope does not match its endpoint"
         );
         Ok(Config {
             base_url: record.base_url.clone(),
             model: record.model.clone(),
             api_key: crate::secret::unseal(&record.api_key)?,
+            kind: record.kind,
+            cliproxyapi: if record.cliproxyapi.is_empty() {
+                None
+            } else {
+                let json = crate::secret::unseal(&record.cliproxyapi)?;
+                Some(std::sync::Arc::new(serde_json::from_str(&json)
+                    .context("Saved CLIProxyAPI settings could not be read")?))
+            },
         })
     }
+    /// Resolve a saved endpoint, a legacy pool/group profile name, or an explicit endpoint/group.
+    pub fn model_route(&self, name: &str) -> Result<(String, Config, Option<String>)> {
+        if let Some(explicit) = name.strip_prefix("endpoint:") {
+            let (id, group) = explicit.split_once(':')
+                .map_or((explicit, None), |(id, group)| (id, Some(group)));
+            ensure!(group.is_none_or(crate::cliproxyapi::valid_group), "Invalid CLIProxyAPI group");
+            let config = self.config(id)?;
+            ensure!(group.is_none() || config.kind == ProviderKind::CliProxyApi, "The endpoint has no provider groups");
+            return Ok((id.to_owned(), config, group.map(str::to_owned)));
+        }
+
+        let mut profiles = self.list()?;
+        profiles.sort_by_key(|profile| std::cmp::Reverse(profile.id.len()));
+        let mut known = None;
+        let mut dynamic = None;
+        for profile in profiles {
+            let group = if profile.id == name {
+                None
+            } else if profile.kind == ProviderKind::CliProxyApi {
+                let Some(group) = name.strip_prefix(&profile.id).and_then(|tail| tail.strip_prefix('-'))
+                    .filter(|group| crate::cliproxyapi::valid_group(group))
+                else { continue; };
+                Some(group)
+            } else {
+                continue;
+            };
+            let config = self.config(&profile.id)?;
+            let recognized = group.is_none_or(|group| {
+                config.cliproxyapi.as_deref().is_some_and(|settings| settings.groups.contains_key(group))
+                    || crate::models::cached_catalog(&config).is_some_and(|models| {
+                        models.iter().any(|model| model.provider_groups.iter().any(|id| id == group))
+                    })
+            });
+            let route = (profile.id, config, group.map(str::to_owned));
+            if recognized {
+                ensure!(known.is_none(),
+                    "That CLIProxyAPI provider name is ambiguous. Select the endpoint and group separately.");
+                known = Some(route);
+            } else if dynamic.is_none() {
+                dynamic = Some(route);
+            }
+        }
+        known.or(dynamic).context("Saved endpoint no longer exists")
+    }
+
     pub fn credential(&self, base: &str) -> Result<Option<String>> {
         let wanted = scope(base)?;
         let _guard = self.lock()?;
@@ -126,7 +197,7 @@ impl EndpointStore {
             !name.trim().is_empty() && name.len() <= 128,
             "Enter an endpoint name up to 128 characters"
         );
-        let scope = scope(&config.base_url)?;
+        let scope = scope_for(&config.base_url, config.kind)?;
         let _guard = self.lock()?;
         let mut doc = self.read()?;
         let id = id.map(str::to_owned).unwrap_or_else(|| {
@@ -135,6 +206,11 @@ impl EndpointStore {
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
             )
         });
+        ensure!(
+            doc.endpoints.iter().any(|record| record.id == id)
+                || !self.configured().iter().any(|entry| entry.id == id),
+            "Edit this CLIProxyAPI instance in config.yaml",
+        );
         let record = Record {
             id: id.clone(),
             name: name.trim().into(),
@@ -142,6 +218,12 @@ impl EndpointStore {
             model: config.model.trim().into(),
             scope,
             api_key: crate::secret::seal(&self.dir, config.api_key.trim())?,
+            kind: config.kind,
+            cliproxyapi: match (config.kind, &config.cliproxyapi) {
+                (ProviderKind::CliProxyApi, Some(settings)) =>
+                    crate::secret::seal(&self.dir, &serde_json::to_string(settings.as_ref())?)?,
+                _ => String::new(),
+            },
         };
         let result = public(&record);
         if let Some(index) = doc.endpoints.iter().position(|existing| existing.id == id) {
@@ -156,6 +238,11 @@ impl EndpointStore {
     pub fn remove(&self, id: &str) -> Result<()> {
         let _guard = self.lock()?;
         let mut doc = self.read()?;
+        ensure!(
+            doc.endpoints.iter().any(|record| record.id == id)
+                || !self.configured().iter().any(|entry| entry.id == id),
+            "Edit this CLIProxyAPI instance in config.yaml",
+        );
         doc.endpoints.retain(|record| record.id != id);
         self.write(&doc)
     }
@@ -223,6 +310,7 @@ fn public(record: &Record) -> EndpointProfile {
         base_url: record.base_url.clone(),
         model: record.model.clone(),
         has_key: !record.api_key.is_empty(),
+        kind: record.kind,
     }
 }
 fn reject_link(path: &Path) -> Result<()> {
@@ -240,6 +328,43 @@ fn reject_link(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cliproxyapi_settings_use_private_endpoint_storage() {
+        use crate::cliproxyapi::{BillingGateway, CliproxyApiOptions, GroupOverride, Wire};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let mut settings = CliproxyApiOptions::default();
+        settings.management_api_key = "management-fixture".into();
+        settings.billing = Some(BillingGateway {
+            base_url: "https://billing.example/v1".into(),
+            api_key: "billing-default-fixture".into(),
+        });
+        settings.groups.insert("xai".into(), GroupOverride {
+            display_name: "Grok".into(),
+            api_mode: Some(Wire::CodexResponses),
+            billing_api_key: "billing-group-fixture".into(),
+            ..Default::default()
+        });
+        let config = Config {
+            base_url: "http://127.0.0.1:8317/v1".into(),
+            model: "sample".into(),
+            api_key: "proxy-client-fixture".into(),
+            kind: ProviderKind::CliProxyApi,
+            cliproxyapi: Some(std::sync::Arc::new(settings)),
+        };
+        let public = store.save(Some("proxy"), "CLIProxyAPI", &config).unwrap();
+        let public = serde_json::to_string(&public).unwrap();
+        let document = fs::read_to_string(dir.path().join("endpoints.json")).unwrap();
+        for key in ["management-fixture", "billing-default-fixture", "billing-group-fixture", "proxy-client-fixture"] {
+            assert!(!public.contains(key) && !document.contains(key));
+        }
+        let restored = store.config("proxy").unwrap();
+        assert!(restored.cliproxyapi == config.cliproxyapi);
+        assert_eq!(restored.api_key, config.api_key);
+    }
 
     #[test]
     fn a_brief_holder_is_waited_for() {

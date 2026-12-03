@@ -393,6 +393,27 @@ async fn one(f: &Fixture, url: &str, message: Value) {
 }
 
 #[tokio::test]
+async fn whatsapp_cpa_refuses_requests_without_the_provider_plugin() {
+    let root = tempfile::tempdir().unwrap();
+    let graph = Fixture::start().await;
+    let model = model().await;
+    let gateway = model.gateway(root.path(), vec![]).await;
+    graph.add(&gateway, "cloud-one", graph.settings(ACCOUNT1, PHONE1, true)).await;
+    let url = graph.url(&gateway).await;
+    one(&graph, &url, event(BOB, "cpa-denied", "/cpa quota", now())).await;
+    one(&graph, &url, event(ALICE, "cpa-allowed", "/cpa quota", now())).await;
+    state(&gateway, |status| {
+        status["input"].as_array().is_some_and(|inputs| {
+            inputs.iter().filter(|row| row["id"].as_str().is_some_and(|id| id.starts_with("whatsapp-cloud-inbound-"))
+                && row["state"] == "refused").count() == 2
+        })
+    }).await;
+    assert!(graph.sends().is_empty());
+    assert!(model.requests().is_empty());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cloud_challenge_authentication_and_multibinding_signed_replay() {
     let root = tempfile::tempdir().unwrap();
     let graph = Fixture::start().await;

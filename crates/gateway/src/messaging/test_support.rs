@@ -30,6 +30,10 @@ struct ModelState {
     steer_release: Arc<Semaphore>,
 }
 
+pub fn set_telegram_transport(config: &mut GatewayConfig, transport: Arc<dyn hermes_telegram::Transport>) {
+    config.telegram_transport = Some(transport);
+}
+
 pub struct Model {
     state: ModelState,
     stock_adapters: Vec<StockAdapter>,
@@ -92,6 +96,7 @@ impl Model {
                 base_url: self.url.clone(),
                 model: "fixture".into(),
                 api_key: String::new(),
+                ..Default::default()
             },
         );
         config.adapters = adapters;

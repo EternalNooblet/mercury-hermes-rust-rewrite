@@ -1,7 +1,7 @@
 //! Native Telegram settings, connection ownership, and per-bot inbox storage.
 mod inbox;
 
-pub use inbox::{DeliveryOutcome, DeliveryResolution, TurnOutcome, Work, WorkStage, incoming_identity};
+pub use inbox::{CpaReply, DeliveryOutcome, DeliveryResolution, TurnOutcome, Work, WorkStage, incoming_identity};
 use super::telegram::{Identity, Token};
 use fs2::FileExt;
 use hermes_engine::secret;
@@ -27,6 +27,8 @@ pub struct Settings {
     pub enabled: bool,
     #[serde(default)]
     pub agent_replies: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cpa_operators: BTreeSet<i64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -107,6 +109,9 @@ impl Store {
         Ok(Some(settings))
     }
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
+        if !settings.cpa_operators.is_subset(&settings.allowed) {
+            return Err("CLIProxyAPI operators must be allowed Telegram users".into());
+        }
         let _lock = self.lock("settings.lock")?;
         let mut saved = serde_json::to_value(settings).map_err(|error| error.to_string())?;
         if let Some(token) = saved["token"].as_str() {
@@ -251,6 +256,13 @@ impl Store {
         }
         self.has_native_inbox(bot_id)
     }
+    /// Check current CLIProxyAPI permission for a connected private chat.
+    pub fn cpa_operator(&self, bot: &Identity, token: &Token, user: i64) -> Result<bool, String> {
+        let _lock = self.lock("settings.lock")?;
+        let settings = self.connection_settings(bot, token)?;
+        Ok(settings.allowed.contains(&user) && settings.cpa_operators.contains(&user))
+    }
+
     /// Check current policy while taking a durable step toward execution or delivery.
     pub fn with_agent_policy<T>(
         &self,
@@ -352,6 +364,7 @@ mod tests {
             bot: None,
             enabled: false,
             agent_replies: false,
+            cpa_operators: Default::default(),
         };
         let run_gateway = || {
             let child = std::process::Command::new(std::env::current_exe().unwrap())

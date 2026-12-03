@@ -204,6 +204,7 @@ pub fn install(root: &Path, entry: &CatalogEntry) -> Result<Installed> {
 fn install_python_dependencies(target: &Path, requirements: &[String]) -> Result<()> {
     let host = python_host().context("This plugin needs Python packages, and this build of Hermes has no Python runtime")?;
     let output = Command::new(host)
+        .env_remove(crate::cliproxyapi::SETTINGS_ENV)
         .arg("install")
         .arg(target)
         .args(requirements)
@@ -317,15 +318,24 @@ pub fn set_enabled(root: &Path, name: &str, on: bool) -> Result<()> {
     let _lock = lock_installation(root)?;
     let mut list = installed(root)?;
     let plugin = list.iter_mut().find(|p| p.name == name).context("That plugin is not installed")?;
-    if plugin.enabled != on {
-        crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
+    let changed = plugin.enabled != on;
+    if changed {
         plugin.revision = plugin.revision.saturating_add(1);
         plugin.enabled = on;
     }
     let ids: Vec<String> = plugin.skills.iter().map(|s| format!("plugin/{name}/{s}")).collect();
-    save(root, &list)?;
-    for id in ids { crate::skill_catalog::enable(root, &id, on)?; }
-    Ok(())
+    let commit = || -> Result<()> {
+        if changed {
+            crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
+            save(root, &list)?;
+        }
+        Ok(())
+    };
+    if on {
+        crate::skill_catalog::commit_plugin_enable(root, &ids, commit)
+    } else {
+        commit()
+    }
 }
 
 /// The streamable-http servers of an installed plugin, for sign-in: (server name, url).

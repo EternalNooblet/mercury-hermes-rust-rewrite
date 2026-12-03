@@ -47,7 +47,7 @@ impl Host {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn with_transport(
         root: &Path,
         shutdown: CancellationToken,
@@ -211,9 +211,7 @@ impl Host {
         *lock(&last_error) = None;
         let task = tokio::spawn(async move {
             let _lease = lease;
-            let result = connector
-                .run(owner.filter(|_| settings.agent_replies))
-                .await;
+            let result = connector.run(owner).await;
             if let Err(error) = result {
                 *lock(&last_error) = Some(error);
             }
@@ -399,6 +397,7 @@ mod tests {
                 bot: None,
                 enabled: false,
                 agent_replies: false,
+                cpa_operators: Default::default(),
             })
             .unwrap();
         store
