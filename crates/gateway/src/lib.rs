@@ -479,6 +479,7 @@ impl Gateway {
             .route("/api/host-terminal", get(terminal::upgrade))
             .route("/webhooks/{name}", post(webhooks::receive))
             .route("/api/messaging/webhooks/{key}", get(messaging::webhook_receiver::challenge).post(messaging::webhook_receiver::receive))
+            .layer(axum::middleware::from_fn(restore_authority_host))
             .with_state(shared.clone());
         let stop = shared.shutdown.clone();
         let on_stop = shared.clone();
@@ -526,6 +527,21 @@ impl Gateway {
             profile_released,
         })
     }
+}
+
+/// HTTP/2 carries the requested authority in `:authority`, not a `Host`
+/// header. Authentication and origin checks use `Host`, so put it back.
+async fn restore_authority_host(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !request.headers().contains_key(header::HOST)
+        && let Some(authority) = request.uri().authority()
+        && let Ok(value) = axum::http::HeaderValue::from_str(authority.as_str())
+    {
+        request.headers_mut().insert(header::HOST, value);
+    }
+    next.run(request).await
 }
 
 fn new_id() -> String {
