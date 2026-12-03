@@ -88,8 +88,8 @@ fn private_dir(dir: &Path) -> Result<()> {
 fn started(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    if fields.next()? == "Z" { return None; }
-    fields.nth(18)?.parse().ok()
+    if fields.next()? == "Z" || fields.nth(1)?.parse::<u32>().ok()? != pid { return None; }
+    fields.nth(16)?.parse().ok()
 }
 
 /// One agent's screen.
@@ -139,6 +139,13 @@ impl Desktop {
         Ok(number)
     }
 
+    fn clear_runtime_files(&self) {
+        let dir = self.dir();
+        for name in ["launcher.pid", "env", "rfb.sock"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+
     /// Starts this agent's desktop (idempotent) and waits for it to publish its display.
     pub fn start(&self, wait: Duration) -> Result<Status> {
         if !supported_host() { bail!("Bot screens run on Linux hosts"); }
@@ -152,9 +159,10 @@ impl Desktop {
         let _start_lock = lock_file(&dir.join("start.lock"))?;
         if self.running() { return Ok(self.status()); }
         // The host-wide band of display numbers is shared by every agent: pick under one lock.
-        let allocation = lock_file(&std::env::temp_dir().join("hermes-bot-desktop-display.lock"))?;
+        let mut allocation = Some(lock_file(&std::env::temp_dir().join("hermes-bot-desktop-display.lock"))?);
         let number = self.pick_display()?;
-        for name in ["env", "rfb.sock", "launcher.pid"] { let _ = std::fs::remove_file(dir.join(name)); }
+        self.clear_runtime_files();
+        lease::release(&self.home, "", true)?;
         std::fs::write(dir.join("launcher.sh"), LAUNCHER)?;
         std::fs::write(dir.join("wallpaper.png"), WALLPAPER)?;
         let log = std::fs::File::create(dir.join("launcher.log"))?;
@@ -169,14 +177,32 @@ impl Desktop {
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command.spawn().context("could not run the screen's launcher")?;
         let pid = child.id();
-        std::fs::write(dir.join("launcher.pid"), format!("{pid} {}", started(pid).unwrap_or(0)))?;
+        let recorded = started(pid).context("could not identify the screen launcher").and_then(|started| {
+            std::fs::write(dir.join("launcher.pid"), format!("{pid} {started}")).context("could not record the screen launcher")
+        });
+        if let Err(error) = recorded {
+            terminate_child(&mut child);
+            self.clear_runtime_files();
+            return Err(error);
+        }
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
-            if Path::new(&format!("/tmp/.X{number}-lock")).exists() { let _ = fs2::FileExt::unlock(&allocation); }
-            if let Some(code) = child.try_wait()? {
-                let log = std::fs::read(dir.join("launcher.log")).unwrap_or_default();
-                let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(2000)..]).into_owned();
-                bail!("The screen's launcher exited with {code}:\n{tail}");
+            if allocation.is_some() && Path::new(&format!("/tmp/.X{number}-lock")).exists() {
+                drop(allocation.take());
+            }
+            match child.try_wait() {
+                Ok(Some(code)) => {
+                    self.clear_runtime_files();
+                    let log = std::fs::read(dir.join("launcher.log")).unwrap_or_default();
+                    let tail = String::from_utf8_lossy(&log[log.len().saturating_sub(2000)..]).into_owned();
+                    bail!("The screen's launcher exited with {code}:\n{tail}");
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_child(&mut child);
+                    self.clear_runtime_files();
+                    return Err(error).context("could not wait for the screen launcher");
+                }
             }
             if dir.join("env").exists() && self.socket_path().exists() {
                 // Reaped whenever it ends, by stop() or on its own, so it never lingers as a zombie.
@@ -186,9 +212,8 @@ impl Desktop {
             std::thread::sleep(Duration::from_millis(100));
         }
         // Giving up takes the launch down, or it would come up later as a screen whose start failed.
-        signal_group(pid, "TERM");
-        let _ = child.wait();
-        for name in ["launcher.pid", "env", "rfb.sock"] { let _ = std::fs::remove_file(dir.join(name)); }
+        terminate_child(&mut child);
+        self.clear_runtime_files();
         bail!("The screen did not start within {}s (see {})", wait.as_secs(), dir.join("launcher.log").display())
     }
 
@@ -200,10 +225,13 @@ impl Desktop {
         if let Some(pid) = self.launcher_pid() {
             signal_group(pid, "TERM");
             let deadline = Instant::now() + Duration::from_secs(2);
-            while started(pid).is_some() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
-            if started(pid).is_some() { signal_group(pid, "KILL"); }
+            while self.launcher_pid() == Some(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if self.launcher_pid() == Some(pid) { signal_group(pid, "KILL"); }
         }
-        for name in ["launcher.pid", "env", "rfb.sock"] { let _ = std::fs::remove_file(dir.join(name)); }
+        self.clear_runtime_files();
+        lease::release(&self.home, "", true)?;
         Ok(self.status())
     }
 
@@ -237,6 +265,20 @@ pub fn jpeg(frame: &rfb::Frame, max: (u32, u32)) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 72).encode_image(&image)?;
     Ok(out.into_inner())
+}
+
+fn terminate_child(child: &mut std::process::Child) {
+    let pid = child.id();
+    signal_group(pid, "TERM");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        signal_group(pid, "KILL");
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 fn signal_group(pid: u32, signal: &str) {

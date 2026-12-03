@@ -361,11 +361,12 @@ impl Hermes {
 
     /// The strip under the last pinned chat during a drag: dropping on it moves the chat to the end.
     fn pin_end_slot<'a>(&self) -> Element<'a, Message> {
-        let over = matches!(&self.pin_drag, Some((_, Some(PinSlot::End))));
+        let over = self.pin_drag.as_ref().is_some_and(|drag| drag.target == Some(PinSlot::End));
         let brand = shell_art::accent().fill();
         let line = container(Space::new().height(2)).width(Fill).style(move |_| panel(if over { brand } else { Color::TRANSPARENT }, 1.0, None));
         mouse_area(container(line).height(12).center_y(12).width(Fill))
-            .on_enter(Message::PinDrag(PinDrag::Over(Some(PinSlot::End))))
+            .on_enter(Message::PinDrag(PinDrag::Over(PinSlot::End)))
+            .on_exit(Message::PinDrag(PinDrag::Leave(PinSlot::End)))
             .interaction(iced::mouse::Interaction::Grabbing).into()
     }
 
@@ -376,11 +377,13 @@ impl Hermes {
         let age = (now - date_groups::millis(summary.recency())).max(0) / 1000;
         let age = match age { s if s < 3600 => format!("{}m", (s / 60).max(1)), s if s < 86_400 => format!("{}h", s / 3600), s => format!("{}d", s / 86_400) };
         // A pinned chat's pin is its grip (reorderable-list.tsx): press it and drag over the list.
-        let dragging = self.pin_drag.as_ref().is_some_and(|(id, _)| id == &summary.id);
-        let dot: Element<'_, Message> = if summary.pinned {
+        let dragging = self.pin_drag.as_ref().is_some_and(|drag| drag.id == summary.id);
+        let dot: Element<'_, Message> = if summary.pinned && !self.chat.is_remote() {
             tooltip(mouse_area(icon("pinned", 11, if dragging { shell_art::accent().ink(dark) } else { roles::ink(dark, 0.6) }))
                 .on_press(Message::PinDrag(PinDrag::Start(summary.id.clone()))).interaction(iced::mouse::Interaction::Grab),
                 text("Drag to reorder").size(11), tooltip::Position::Bottom).into()
+        } else if summary.pinned {
+            icon("pinned", 11, roles::ink(dark, 0.6)).into()
         } else {
             container(Space::new().width(5).height(5)).style(move |_| panel(if selected { shell_art::accent().ink(dark) } else { roles::ink(dark, 0.4) }, 3.0, None)).into()
         };
@@ -394,11 +397,16 @@ impl Hermes {
         if !self.running || selected { chat = chat.on_press(Message::SelectChat(summary.id.clone())); }
         let mut row_area = mouse_area(chat).on_right_press(Message::SessionMenu(summary.id.clone()));
         if summary.pinned && self.pin_drag.is_some() {
-            row_area = row_area.on_enter(Message::PinDrag(PinDrag::Over(Some(PinSlot::Before(summary.id.clone()))))).interaction(iced::mouse::Interaction::Grabbing);
+            let slot = PinSlot::Before(summary.id.clone());
+            row_area = row_area.on_enter(Message::PinDrag(PinDrag::Over(slot.clone())))
+                .on_exit(Message::PinDrag(PinDrag::Leave(slot)))
+                .interaction(iced::mouse::Interaction::Grabbing);
         }
         let mut rows = column![];
         // The drop line: where the dragged chat will land, above the row the pointer is on.
-        if summary.pinned && let Some((id, Some(PinSlot::Before(over)))) = &self.pin_drag && over == &summary.id && id != &summary.id {
+        if summary.pinned && let Some(drag) = &self.pin_drag
+            && drag.target.as_ref().is_some_and(|slot| matches!(slot, PinSlot::Before(over) if over == &summary.id))
+            && drag.id != summary.id {
             let brand = shell_art::accent().fill();
             rows = rows.push(container(Space::new().height(2)).width(Fill).style(move |_| panel(brand, 1.0, None)));
         }

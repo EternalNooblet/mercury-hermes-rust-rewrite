@@ -3,11 +3,10 @@
 //! sealed providers store), the same ones its window reads when it starts. Upstream edits them
 //! through the agent's backend; here no other agent's process is needed, as the files are local.
 //! This window's own model, voice and keys are never touched.
-use super::{Message, settings, ui, voice};
+use super::{Message, Preferences, credential_files, settings, ui, voice};
 use crate::appearance::text;
 use hermes_engine::{Config, credentials::{EndpointProfile, EndpointStore}, portal};
 use iced::{Alignment, Element, Fill, widget::{Space, button, column, container, row, scrollable, slider, text_input}};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -31,10 +30,11 @@ pub(super) enum Action {
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            // A key typed into the form never reaches a log.
+            // These fields can contain credentials before validation.
             Self::FormKey(_) => f.write_str("FormKey(..)"),
+            Self::FormUrl(_) => f.write_str("FormUrl(..)"),
             Self::Route(id) => write!(f, "Route({id:?})"),
-            Self::ModelId(v) | Self::Locale(v) | Self::FormName(v) | Self::FormUrl(v) | Self::FormModel(v) | Self::Remove(v) => write!(f, "{v:?}"),
+            Self::ModelId(v) | Self::Locale(v) | Self::FormName(v) | Self::FormModel(v) | Self::Remove(v) => write!(f, "{v:?}"),
             Self::SaveModel => f.write_str("SaveModel"), Self::Add => f.write_str("Add"),
             Self::AutoRead(on) | Self::WakeWord(on) => write!(f, "{on}"),
             Self::Speed(speed) => write!(f, "Speed({speed})"),
@@ -42,25 +42,12 @@ impl std::fmt::Debug for Action {
     }
 }
 
-/// The agent's model choice, as its window saves it (main.rs `Preferences`); no key is stored here.
-#[derive(Clone, Serialize, Deserialize)]
-struct Model {
-    base_url: String,
-    model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    endpoint: Option<String>,
-}
-
-impl Default for Model {
-    fn default() -> Self { Self { base_url: portal::INFERENCE.into(), model: portal::AUTO_MODEL.into(), endpoint: None } }
-}
-
 #[derive(Default)]
 struct Form { name: String, base_url: String, model: String, key: String }
 
 pub(super) struct State {
     root: PathBuf,
-    model: Model,
+    model: Preferences,
     model_draft: String,
     voice: voice::Preferences,
     endpoints: Vec<EndpointProfile>,
@@ -71,16 +58,18 @@ pub(super) struct State {
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> { serde_json::from_slice(&std::fs::read(path).ok()?).ok() }
 
-fn write(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let folder = path.parent().ok_or("No folder for the settings file.")?;
-    let file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
-    serde_json::to_writer_pretty(file.as_file(), value).map_err(|e| e.to_string())?;
-    file.persist(path).map(|_| ()).map_err(|e| e.to_string())
+fn select_portal(saved: &mut Preferences) {
+    if !portal::is_portal(&saved.base_url) || saved.endpoint.is_some() {
+        saved.model = portal::AUTO_MODEL.into();
+    }
+    saved.base_url = portal::INFERENCE.into();
+    saved.kind = Default::default();
+    saved.endpoint = None;
 }
 
 impl State {
     pub(super) fn load(root: &Path) -> Self {
-        let model: Model = read(&root.join("desktop-preferences.json")).unwrap_or_default();
+        let model: Preferences = read(&root.join("desktop-preferences.json")).unwrap_or_default();
         let voice = read::<voice::Preferences>(&root.join("voice-settings.json"))
             .filter(|p| p.speed.is_finite() && (0.5..=2.0).contains(&p.speed) && p.locale.len() <= 64).unwrap_or_default();
         let mut state = Self { root: root.to_path_buf(), model_draft: model.model.clone(), model, voice, endpoints: Vec::new(), form: Form::default(), note: None, error: None };
@@ -94,8 +83,19 @@ impl State {
             Err(error) => self.error = Some(error),
         }
     }
-    fn save_model(&mut self) { self.done(write(&self.root.join("desktop-preferences.json"), &self.model), "Model saved."); }
-    fn save_voice(&mut self) { self.done(write(&self.root.join("voice-settings.json"), &self.voice), "Voice saved."); }
+    fn save_model(&mut self, edit: impl FnOnce(&mut Preferences)) {
+        let result = Preferences::update_at(&self.root.join("desktop-preferences.json"), edit).map(|saved| {
+            self.model_draft.clone_from(&saved.model);
+            self.model = saved;
+        });
+        self.done(result, "Model saved.");
+    }
+
+    fn save_voice(&mut self, edit: impl FnOnce(&mut voice::Preferences)) {
+        let result = credential_files::update_json(&self.root.join("voice-settings.json"), edit)
+            .map(|saved| self.voice = saved);
+        self.done(result, "Voice saved.");
+    }
     fn done(&mut self, result: Result<(), String>, note: &str) {
         (self.note, self.error) = match result { Ok(()) => (Some(note.into()), None), Err(error) => (None, Some(error)) };
     }
@@ -103,28 +103,27 @@ impl State {
 
 pub(super) fn update(state: &mut State, action: Action) {
     match action {
-        Action::Route(None) => {
-            state.model = Model { model: if state.model.endpoint.is_some() { portal::AUTO_MODEL.into() } else { state.model.model.clone() }, ..Model::default() };
-            state.model_draft = state.model.model.clone();
-            state.save_model();
-        }
+        Action::Route(None) => state.save_model(select_portal),
         Action::Route(Some(id)) => {
-            let Some(endpoint) = state.endpoints.iter().find(|e| e.id == id) else { return };
-            state.model = Model { base_url: endpoint.base_url.clone(), model: endpoint.model.clone(), endpoint: Some(id) };
-            state.model_draft = state.model.model.clone();
-            state.save_model();
+            let Some(endpoint) = state.endpoints.iter().find(|e| e.id == id).cloned() else { return };
+            state.save_model(|saved| {
+                saved.base_url = endpoint.base_url;
+                saved.model = endpoint.model;
+                saved.kind = endpoint.kind;
+                saved.endpoint = Some(id);
+            });
         }
         Action::ModelId(value) => state.model_draft = value,
         Action::SaveModel => {
             let id = state.model_draft.trim();
             if id.is_empty() { state.error = Some("Enter a model ID.".into()); return; }
-            state.model.model = id.to_owned();
-            state.save_model();
+            let id = id.to_owned();
+            state.save_model(|saved| saved.model = id);
         }
-        Action::AutoRead(on) => { state.voice.auto_read = on; state.save_voice(); }
-        Action::WakeWord(on) => { state.voice.wake_word = on; state.save_voice(); }
-        Action::Speed(speed) => { state.voice.speed = (speed * 10.0).round() / 10.0; state.save_voice(); }
-        Action::Locale(locale) => { if locale.len() <= 64 { state.voice.locale = locale; state.save_voice(); } }
+        Action::AutoRead(on) => state.save_voice(|saved| saved.auto_read = on),
+        Action::WakeWord(on) => state.save_voice(|saved| saved.wake_word = on),
+        Action::Speed(speed) => state.save_voice(|saved| saved.speed = (speed * 10.0).round() / 10.0),
+        Action::Locale(locale) => if locale.len() <= 64 { state.save_voice(|saved| saved.locale = locale); },
         Action::FormName(v) => state.form.name = v,
         Action::FormUrl(v) => state.form.base_url = v,
         Action::FormModel(v) => state.form.model = v,
@@ -145,7 +144,12 @@ pub(super) fn update(state: &mut State, action: Action) {
                     state.reload_endpoints();
                     state.note = Some("Endpoint removed.".into());
                     // An agent left pointing at a removed endpoint goes back to Nous Portal.
-                    if state.model.endpoint.as_deref() == Some(id.as_str()) { update(state, Action::Route(None)); }
+                    let path = state.root.join("desktop-preferences.json");
+                    if let Some(saved) = read::<Preferences>(&path) && saved.endpoint.as_deref() == Some(id.as_str()) {
+                        state.save_model(|saved| {
+                            if saved.endpoint.as_deref() == Some(id.as_str()) { select_portal(saved); }
+                        });
+                    }
                 }
                 Err(error) => state.error = Some(error),
             }

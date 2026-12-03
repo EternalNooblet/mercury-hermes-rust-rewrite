@@ -123,6 +123,7 @@ fn local_git_checkout_uses_the_exact_pin_and_records_that_source() {
         &profile,
         &entry(&a, "plugin"),
         &checkout.join("plugin"),
+        None,
         |_, _| panic!("a dependency-free fixture must not invoke dependency installation"),
     )
     .unwrap();
@@ -161,7 +162,7 @@ fn unapproved_dependency_update_is_refused_before_installer_and_keeps_old_runtim
     .unwrap();
     fs::write(old_source.join("__init__.py"), "OLD_MARKER = 'old'\n").unwrap();
     let old_entry = entry(&"1".repeat(40), "");
-    let old = install_checkout(&root, &old_entry, &old_source, |_, _| {
+    let old = install_checkout(&root, &old_entry, &old_source, None, |_, _| {
         panic!("no requirements")
     })
     .unwrap();
@@ -183,7 +184,7 @@ fn unapproved_dependency_update_is_refused_before_installer_and_keeps_old_runtim
     .unwrap();
     fs::write(update.join("__init__.py"), "NEW_MARKER = 'new'\n").unwrap();
     let mut installer_called = false;
-    let result = install_checkout(&root, &entry(&"2".repeat(40), ""), &update, |_, _| {
+    let result = install_checkout(&root, &entry(&"2".repeat(40), ""), &update, None, |_, _| {
         installer_called = true;
         Ok(())
     });
@@ -230,7 +231,7 @@ fn dependency_policy_is_rechecked_after_staging_before_update_publication() {
     let root_thread = root.clone();
     let source_thread = source.clone();
     let result = std::thread::spawn(move || {
-        install_checkout(&root_thread, &catalog, &source_thread, |stage, _| {
+        install_checkout(&root_thread, &catalog, &source_thread, None, |stage, _| {
             fs::write(stage.join("fixture.marker"), "staged")?;
             staged_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
@@ -297,7 +298,7 @@ fn missing_evidence_and_changed_files_are_review_states_and_plugin_revocation_wi
         r#"{"name":"tiny","version":"0.1.0"}"#,
     )
     .unwrap();
-    let reviewed = install_checkout(root, &entry(&"4".repeat(40), ""), &source, |_, _| {
+    let reviewed = install_checkout(root, &entry(&"4".repeat(40), ""), &source, None, |_, _| {
         panic!("no requirements")
     })
     .unwrap();
@@ -334,7 +335,7 @@ fn updating_a_disabled_plugin_preserves_its_preferences_and_failed_publication_r
     let update = |commit: &str, text: &str| {
         fs::write(source.join("plugin.json"), r#"{"name":"tiny"}"#).unwrap();
         fs::write(skill.join("SKILL.md"), text).unwrap();
-        install_checkout(&root, &entry(&commit.repeat(40), ""), &source, |_, _| {
+        install_checkout(&root, &entry(&commit.repeat(40), ""), &source, None, |_, _| {
             panic!("no requirements")
         })
     };
@@ -390,7 +391,7 @@ def register(ctx):
     )
     .unwrap();
     let marker = root.join("plugin-data/tiny/registration-count");
-    let record = install_checkout(&root, &entry(&"5".repeat(40), ""), &package, |_, _| {
+    let record = install_checkout(&root, &entry(&"5".repeat(40), ""), &package, None, |_, _| {
         panic!("no requirements")
     })
     .unwrap();

@@ -155,10 +155,11 @@ fn a_real_screen_starts_shows_its_picture_hides_it_under_a_human_and_stops() {
     let jpeg = desktop.thumbnail().unwrap().expect("a running screen has a picture");
     let picture = image::load_from_memory(&jpeg).unwrap();
     assert_eq!((picture.width(), picture.height()), (960, 600), "1440×900 scaled to fit");
-    lease::acquire(home.path(), "viewer", "").unwrap();
+    let held = lease::acquire(home.path(), "viewer", "").unwrap();
     assert_eq!(desktop.thumbnail().unwrap(), None);
-    lease::release(home.path(), "viewer", false).unwrap();
     let stopped = desktop.stop().unwrap();
+    let released = lease::get(home.path());
+    assert!(!released.human() && released.epoch > held.epoch, "stopping gives control back to the agent");
     assert!(!stopped.running && desktop.launcher_pid().is_none());
     assert!(started(status.pid.unwrap()).is_none(), "the launcher's process group is gone");
 }

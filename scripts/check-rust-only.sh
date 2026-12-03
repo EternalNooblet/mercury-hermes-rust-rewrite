@@ -38,9 +38,11 @@ allowed() {
 
 problems=()
 rust_changed=0
-while IFS=$'\t' read -r status path renamed; do
-  [[ "$status" == R* ]] && path=$renamed
-  [[ "$path" == *.rs ]] && [[ "$status" != D ]] && rust_changed=1
+while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+  if [[ "$status" == R* || "$status" == C* ]]; then
+    IFS= read -r -d '' path
+  fi
+  [[ "$path" == crates/*.rs ]] && [[ "$status" != D ]] && rust_changed=1
   [[ "$status" == A* || "$status" == R* || "$status" == C* ]] || continue
   name=${path##*/}
   if [[ "$name" =~ ^($foreign_manifest)$ ]] && ! allowed "$path"; then
@@ -48,7 +50,7 @@ while IFS=$'\t' read -r status path renamed; do
   elif [[ "$name" =~ \.($foreign_ext)$ ]] && ! allowed "$path"; then
     problems+=("$path: new ${name##*.} source; Mercury is Rust (port it, or list it in $allow_file with why)")
   fi
-done < <(git diff --name-status -M --diff-filter=ACMRD "$base" "$head")
+done < <(git diff --name-status -z -M --diff-filter=ACMRD "$base" "$head")
 
 while IFS= read -r manifest; do
   allowed "$manifest" && continue
@@ -61,7 +63,7 @@ while IFS= read -r manifest; do
 done < <(git diff --name-only --diff-filter=AM "$base" "$head" -- '*Cargo.toml')
 
 if [[ "$branch" == upstream-sync/* ]] && (( rust_changed == 0 )); then
-  if ! git diff "$base" "$head" -- 'upstream/ports/*.md' | grep -qE '^\+Port: none needed'; then
+  if ! git diff "$base" "$head" -- 'upstream/ports/*.md' | grep -E '^\+Port: none needed[[:space:][:punct:]]+[^[:space:][:punct:]]' >/dev/null; then
     problems+=("upstream port with no Rust change: port the upstream change into crates/, or start a line of its brief with \"Port: none needed\" and why")
   fi
 fi

@@ -59,7 +59,7 @@ pub(super) enum Action {
     Stream(u64, Event),
     TakeOver,
     HandBack(bool),
-    Leased(PathBuf, Result<Lease, String>),
+    Leased(PathBuf, String, Result<Lease, String>),
     Pointer(u16, u16),
     Button(u8, bool),
     Scroll(bool),
@@ -80,7 +80,7 @@ struct Live {
 }
 
 pub(super) struct State {
-    /// This window's viewer id: what the lease names when it takes over.
+    /// The current pane's viewer id. Reopening creates a different viewer.
     viewer: String,
     /// The bot whose screen was last looked at, and what was found.
     seen: Option<(PathBuf, Snapshot)>,
@@ -274,16 +274,28 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let at = home.clone();
             return Task::perform(blocking(move || look(name, home, thumbnail)), move |found| act(Action::Looked(at.clone(), found)));
         }
-        Action::Looked(home, found) => match found {
-            Ok(mut snapshot) => {
-                // Keep the last picture while the screen runs and nobody has taken it over.
-                if snapshot.thumbnail.is_none() && snapshot.status.running && !snapshot.lease.human()
-                    && let Some(previous) = state.snapshot(&home) { snapshot.thumbnail = previous.thumbnail.clone(); }
-                state.stale = false;
-                state.seen = Some((home, snapshot));
+        Action::Looked(home, found) => {
+            if target(app).is_none_or(|(_, current)| home != current) { return Task::none(); }
+            let state = &mut app.bot_screen;
+            match found {
+                Ok(mut snapshot) => {
+                    if let Some(previous) = state.snapshot(&home) {
+                        let unreadable_lease = snapshot.lease.human() && snapshot.lease.viewer_id.is_none();
+                        if snapshot.lease.epoch < previous.lease.epoch && !unreadable_lease {
+                            return Task::none();
+                        }
+                        if snapshot.thumbnail.is_none() && snapshot.status.running && !snapshot.lease.human()
+                            && snapshot.lease.epoch == previous.lease.epoch
+                        {
+                            snapshot.thumbnail = previous.thumbnail.clone();
+                        }
+                    }
+                    state.stale = false;
+                    state.seen = Some((home, snapshot));
+                }
+                Err(_) => state.stale = state.snapshot(&home).is_some(),
             }
-            Err(_) => state.stale = state.snapshot(&home).is_some(),
-        },
+        }
         Action::Start(name, home) => {
             state.busy = true; state.error = None;
             let at = home.clone();
@@ -301,36 +313,38 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             match result {
                 Ok(status) => {
                     let lease = lease::get(&home);
-                    state.seen = Some((home, Snapshot { status, lease, thumbnail: None }));
-                    if let Some(live) = &mut state.live {
+                    if let Some(live) = &mut state.live && live.home == home {
                         live.lost = None;
                         live.frame = None;
                         live.input = None;
                         live.generation = state.next_generation;
                         state.next_generation = state.next_generation.wrapping_add(1);
                     }
+                    state.seen = Some((home, Snapshot { status, lease, thumbnail: None }));
                     return update(app, Action::Tick);
                 }
                 Err(error) => state.error = Some(error),
             }
         }
         Action::OpenLive(name, home) => {
+            let close_previous = update(app, Action::CloseLive);
+            let state = &mut app.bot_screen;
+            state.viewer = uuid::Uuid::new_v4().to_string();
             state.error = None;
             state.live = Some(Live { name, home, generation: state.next_generation, frame: None, input: None, lost: None, buttons: 0, at: (0, 0) });
             state.next_generation = state.next_generation.wrapping_add(1);
-            return Task::batch([release_focus(), update(app, Action::Tick)]);
+            return Task::batch([close_previous, release_focus(), update(app, Action::Tick)]);
         }
         Action::CloseLive => {
             let Some(live) = state.live.take() else { return Task::none() };
-            // Leaving with control hands it back, or the agent would stay locked out.
-            if let Some(snapshot) = state.snapshot(&live.home)
-                && snapshot.lease.held_by(&state.viewer)
-            {
-                let viewer = state.viewer.clone();
-                let home = live.home.clone();
-                let epoch = snapshot.lease.epoch;
-                return Task::perform(blocking(move || lease::release_after_close(&home, &viewer, epoch).map_err(|e| format!("{e:#}"))), move |r| act(Action::Leased(live.home.clone(), r)));
-            }
+            let viewer = state.viewer.clone();
+            return Task::future(blocking(move || {
+                let lease = lease::get(&live.home);
+                if lease.held_by(&viewer) {
+                    lease::release_after_close(&live.home, &viewer, lease.epoch).map_err(|e| format!("{e:#}"))?;
+                }
+                Ok(())
+            })).discard();
         }
         Action::Reconnect => if let Some(live) = &mut state.live {
             live.lost = None;
@@ -350,34 +364,36 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::TakeOver | Action::HandBack(_) => {
             let Some(live) = &state.live else { return Task::none() };
             let (viewer, home) = (state.viewer.clone(), live.home.clone());
-            let at = home.clone();
+            let (for_viewer, at) = (viewer.clone(), home.clone());
             return Task::perform(blocking(move || match action {
                 Action::TakeOver => lease::acquire(&home, &viewer, "take over"),
                 Action::HandBack(force) => lease::release(&home, &viewer, force),
                 _ => unreachable!("only lease actions reach here"),
-            }.map_err(|e| format!("{e:#}"))), move |r| act(Action::Leased(at.clone(), r)));
+            }.map_err(|e| format!("{e:#}"))), move |r| act(Action::Leased(at.clone(), for_viewer.clone(), r)));
         }
-        Action::Leased(home, result) => match result {
-            Ok(lease) => {
-                state.error = None;
-                let taken = lease.held_by(&state.viewer);
-                if taken && state.live.as_ref().is_none_or(|live| live.home != home) {
-                    let at = home.clone();
-                    let viewer = state.viewer.clone();
-                    let epoch = lease.epoch;
-                    return Task::perform(
-                        blocking(move || lease::release_after_close(&home, &viewer, epoch).map_err(|e| format!("{e:#}"))),
-                        move |r| act(Action::Leased(at.clone(), r)),
-                    );
+        Action::Leased(home, viewer, result) => {
+            if state.viewer != viewer || state.live.as_ref().is_none_or(|live| live.home != home) {
+                if let Ok(lease) = result && lease.held_by(&viewer) {
+                    return Task::future(blocking(move || {
+                        lease::release_after_close(&home, &viewer, lease.epoch).map_err(|e| format!("{e:#}"))
+                    })).discard();
                 }
-                if let Some((at, snapshot)) = &mut state.seen && *at == home {
-                    if lease.human() { snapshot.thumbnail = None; }
-                    snapshot.lease = lease;
-                }
-                if taken { return release_focus(); }
+                return Task::none();
             }
-            Err(error) => state.error = Some(error),
-        },
+            match result {
+                Ok(lease) => {
+                    let taken = lease.held_by(&viewer);
+                    if let Some((at, snapshot)) = &mut state.seen && *at == home {
+                        if lease.epoch < snapshot.lease.epoch { return Task::none(); }
+                        if lease.human() { snapshot.thumbnail = None; }
+                        snapshot.lease = lease;
+                    }
+                    state.error = None;
+                    if taken { return release_focus(); }
+                }
+                Err(error) => state.error = Some(error),
+            }
+        }
         Action::Pointer(x, y) => if let Some(live) = &mut state.live {
             live.at = (x, y);
             let buttons = live.buttons;

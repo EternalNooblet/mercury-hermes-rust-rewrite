@@ -1,6 +1,6 @@
 //! Native model/account flows from stock0284ce17 model-picker and model settings.
 use crate::appearance::text;
-use super::{Config, Hermes, Message, Preferences, Screen, Session, settings, ui};
+use super::{Config, Hermes, Message, Preferences, Screen, Session, connections, settings, ui};
 use hermes_engine::{
     CLIPROXYAPI, ProviderKind,
     credentials::{EndpointProfile, EndpointStore, scope_for},
@@ -41,6 +41,7 @@ pub(super) enum Action {
     Reasoning(String),
     SaveOptions,
     ResetOptions,
+    ProviderPushed(Result<serde_json::Value, String>),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -376,6 +377,34 @@ impl Hermes {
             move |result| Message::Models(Action::Loaded(generation, key.clone(), result)),
         )
     }
+    /// Saving or selecting a provider while connected remotely also applies it
+    /// to the gateway that is actually running the chats.
+    fn push_provider_to_remote(&mut self) -> Task<Message> {
+        match self.connections.config.mode {
+            connections::Mode::Local | connections::Mode::Cloud => return Task::none(),
+            connections::Mode::Remote | connections::Mode::Ssh => {}
+        }
+        if self.is_portal() {
+            self.models.error = Some("Nous Portal sign-in stays local; save the remote gateway's own endpoint and key instead.".into());
+            return Task::none();
+        }
+        let conn = match self.chat_connection() {
+            Ok(conn) => conn,
+            Err(error) => {
+                self.models.error = Some(error);
+                return Task::none();
+            }
+        };
+        let body = serde_json::json!({
+            "base_url": self.config.base_url.clone(),
+            "model": self.config.model.clone(),
+            "api_key": self.config.api_key.clone(),
+        });
+        Task::perform(
+            async move { conn.request("provider.set", body).await },
+            |result| Message::Models(Action::ProviderPushed(result)),
+        )
+    }
     fn refresh_perception_runtime(&self) -> Task<Message> {
         #[cfg(feature = "reliquary")]
         if let Some(library) = self.library.as_ref()
@@ -479,12 +508,14 @@ impl Hermes {
                         }
                         Ok(())
                     });
-                    if let Err(error) = result {
+                    let push = if let Err(error) = result {
                         self.models.error = Some(error);
+                        Task::none()
                     } else {
                         self.note("Model selected");
-                    }
-                    return restore;
+                        self.push_provider_to_remote()
+                    };
+                    return Task::batch([restore, push]);
                 }
             }
             Action::CliproxyApi(action) if !self.running && self.config.kind == ProviderKind::CliProxyApi => {
@@ -559,9 +590,13 @@ impl Hermes {
                         if let Err(error) = Preferences::save(&self.config, Some(&id)) {
                             self.models.error = Some(error);
                         }
-                        if self.models.catalog_scope.is_none() {
-                            return self.discover_models();
-                        }
+                        let discover = if self.models.catalog_scope.is_none() {
+                            self.discover_models()
+                        } else {
+                            Task::none()
+                        };
+                        let push = self.push_provider_to_remote();
+                        return Task::batch([discover, push]);
                     }
                     Err(error) => self.models.error = Some(error),
                 }
@@ -595,10 +630,11 @@ impl Hermes {
                     Ok(()) => {
                         self.note("Provider settings saved");
                         let refresh = self.refresh_perception_runtime();
+                        let push = self.push_provider_to_remote();
                         if !close {
-                            return Task::batch([self.discover_models(), refresh]);
+                            return Task::batch([self.discover_models(), refresh, push]);
                         }
-                        return refresh;
+                        return Task::batch([refresh, push]);
                     }
                     Err(error) => self.models.error = Some(error),
                 }
@@ -711,6 +747,13 @@ impl Hermes {
                     Err(error) => self.models.error = Some(error),
                 }
             }
+            Action::ProviderPushed(result) => match result {
+                Ok(_) => {
+                    self.note("Provider applied to the remote gateway");
+                    return self.refresh_gateway_chat();
+                }
+                Err(error) => self.models.error = Some(error),
+            },
             _ => {}
         }
         Task::none()
