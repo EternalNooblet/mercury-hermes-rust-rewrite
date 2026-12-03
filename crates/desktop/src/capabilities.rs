@@ -30,6 +30,7 @@ pub(super) enum Action {
     PluginCategory(Facet), Toolset(&'static str, bool),
     PluginInstall(String), PluginInstalled(String, Result<String, String>), PluginEnable(String, bool), PluginRemove(String), PluginsInstalledOnly(bool),
     PluginsCheck, PluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
+    LaunchPluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
     PluginOpen(String), PluginClose, PluginField(String, String), PluginSaveConfig, PluginSignIn(String), PluginSignedIn(String, Result<usize, String>),
     DiscoverSkills, SkillsReady(u64, Result<Value, String>), RuntimePlugins(Result<Value,String>),
     Url(String), Token(String), Save(bool), DiscoverTools, ToolsReady(u64, Result<Vec<String>, String>),
@@ -57,7 +58,7 @@ pub(super) struct State {
 }
 
 // ---------------------------------------------------------------- plugins snapshot
-/// A catalog row: the bundled catalog, or the newer one the daily update fetched.
+/// A catalog row: the bundled catalog, or the newer one fetched at launch or by the daily update.
 type Plugin = hermes_engine::plugins::updates::Row;
 
 // ---------------------------------------------------------------- artwork
@@ -118,6 +119,15 @@ fn load_plugins(state: &mut State, root: &std::path::Path) {
     state.plugin_catalog = hermes_engine::plugins::updates::catalog(root);
     state.plugin_updates = hermes_engine::plugins::updates::status(root);
     state.plugin_pages = super::plugin_pages::discover(root, &state.plugins_installed);
+}
+
+/// Refresh the plugin catalog and apply plugin updates when the app starts. The gateway does the
+/// same when it starts, but it may still be running from an earlier launch.
+pub(super) fn at_launch(app: &Hermes) -> Task<Message> {
+    let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else { return Task::none() };
+    if !app.profile_settings.saved.plugin_auto_update { return Task::none(); }
+    Task::perform(async move { hermes_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
+        |result| pressed(Action::LaunchPluginsChecked(result)))
 }
 
 fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; }
@@ -272,6 +282,15 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                     if updated { return refresh_runtime_plugins(app); }
                 }
                 Err(e) => { state.notice = None; state.error = Some(e); }
+            }
+        }
+        // A launch refresh speaks only when something changed; a failed fetch keeps the cached catalog.
+        Action::LaunchPluginsChecked(result) => {
+            let Ok(status) = result else { return Task::none() };
+            if let Some(root) = &root { load_plugins(state, root); }
+            if let Some(line) = hermes_engine::plugins::updates::summary(&status.outcomes) { app.note(line); }
+            if status.outcomes.iter().any(|o| matches!(o, hermes_engine::plugins::updates::Outcome::Updated { .. })) {
+                return refresh_runtime_plugins(app);
             }
         }
         Action::PluginEnable(name, on) => if let Some(root) = &root {
@@ -641,12 +660,12 @@ fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
     container(body).padding(16).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(Color { a: 0.4, ..p.accent }))).into()
 }
 
-/// "Plugins update daily · checked 3 hours ago  [Check now]" above the catalog.
+/// "Plugins update at launch and daily · checked 3 hours ago  [Check now]" above the catalog.
 fn update_line(app: &Hermes, p: ui::Palette) -> Element<'_, Message> {
     let state = &app.capabilities;
     let auto = app.profile_settings.saved.plugin_auto_update;
     let checked = state.plugin_updates.checked_at.map_or_else(|| "not checked yet".to_owned(), |at| format!("checked {}", ago(chrono::Utc::now().timestamp() - at)));
-    let mut line = format!("{} · {checked}", if auto { "Plugins update daily to the catalog’s reviewed versions" } else { "Daily plugin updates are off" });
+    let mut line = format!("{} · {checked}", if auto { "Plugins update at launch and daily to the catalog’s versions" } else { "Automatic plugin updates are off" });
     if let Some(error) = &state.plugin_updates.catalog_error { line.push_str(&format!(" · newest catalog unavailable ({error})")); }
     row![
         text(line).size(12).color(p.muted).width(Fill),

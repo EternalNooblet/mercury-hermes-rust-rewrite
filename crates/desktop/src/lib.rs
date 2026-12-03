@@ -512,7 +512,7 @@ impl Hermes {
         // A free-tier guest is not signed in yet, but Portal still lists its models; without the list
         // the composer cannot tell the model takes an effort level, so the reasoning control is hidden.
         if app.ready() || app.is_portal() {initial.push(Task::done(Message::Models(models::Action::Refresh)));}
-        if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); }
+        if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); initial.push(capabilities::at_launch(&app)); }
         let (main_window, open) = iced::window::open(window_settings());
         app.webview.window = Some(main_window);
         initial.insert(0, open.map(|id| Message::WindowId(Some(id))));
