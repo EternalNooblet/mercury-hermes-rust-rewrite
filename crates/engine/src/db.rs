@@ -18,7 +18,7 @@ use std::{
 pub const FILE: &str = "mercury.db";
 /// Appended to a JSON file whose contents are now in the database.
 pub const MIGRATED: &str = "before-sqlite";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -133,7 +133,10 @@ pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
     if !exists(&path)? {
         return Ok(None);
     }
-    Ok(Some(connect(&path)?))
+    let mut db = connect(&path)?;
+    ensure_extension(&mut db, "skill_proposal_sources", SKILL_SCHEMA)
+        .context("Could not set up managed skill history")?;
+    Ok(Some(db))
 }
 
 /// The profile's database, created if needed.
@@ -149,7 +152,10 @@ pub fn open(root: &Path) -> Result<Connection> {
         }
         options.open(&path).context("Could not create the chat database")?;
     }
-    connect(&path)
+    let mut db = connect(&path)?;
+    ensure_extension(&mut db, "skill_proposal_sources", SKILL_SCHEMA)
+        .context("Could not set up managed skill history")?;
+    Ok(db)
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -179,21 +185,16 @@ fn connect(path: &Path) -> Result<Connection> {
         setup.lock_exclusive().context("Could not set up the chat database")?;
         db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
         let change = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found = version(&change)?;
-        ensure!(
-            (0..=SCHEMA_VERSION).contains(&found),
-            "The chat database was made by a newer version of Hermes (format {found})"
-        );
-        if found == 0 {
-            change
-                .execute_batch(SCHEMA)
-                .context("Could not set up the chat database")?;
-        }
-        if found < 2 {
-            change
-                .execute_batch(SKILL_SCHEMA)
-                .context("Could not set up managed skill history")?;
-            change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        match version(&change)? {
+            0 => {
+                change.execute_batch(SCHEMA).context("Could not set up the chat database")?;
+                change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            1 | 2 => {
+                change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            newer => anyhow::bail!("The chat database was made by a newer version of Hermes (format {newer})"),
         }
         change.commit()?;
     }
@@ -202,6 +203,27 @@ fn connect(path: &Path) -> Result<Connection> {
 
 fn version(db: &Connection) -> Result<i64> {
     db.query_row("PRAGMA user_version", [], |row| row.get(0)).context("Could not read the chat database")
+}
+
+/// Install an additive schema once, independently of the profile format number.
+pub(crate) fn ensure_extension(db: &mut Connection, marker: &str, schema: &str) -> Result<()> {
+    let installed = |db: &Connection| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [marker],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if installed(db)? {
+        return Ok(());
+    }
+
+    let change = writing(db)?;
+    if !installed(&change)? {
+        change.execute_batch(schema)?;
+    }
+    change.commit()?;
+    Ok(())
 }
 
 /// Remove what was deleted from the log too.
@@ -376,6 +398,39 @@ mod tests {
         let twice = Document { body: "{}".into(), records: vec![row("a", "1", "x"), row("a", "1", "x")] };
         assert!(write_document(&mut db, "d", Some(&second), &twice).is_err());
         assert_eq!(read_document(&mut db, "d").unwrap(), Some(second));
+    }
+
+    #[test]
+    fn installs_skill_history_in_a_version_two_profile_without_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 2;
+             INSERT INTO conversations (id, format) VALUES ('sessions/example', 1);",
+        )
+        .unwrap();
+        drop(db);
+
+        let db = open_existing(dir.path()).unwrap().unwrap();
+        db.execute("INSERT INTO skill_proposal_sources VALUES ('review', 'agent_authored', NULL)", []).unwrap();
+        drop(db);
+
+        let db = open(dir.path()).unwrap();
+        assert_eq!(version(&db).unwrap(), SCHEMA_VERSION);
+        let origin: String = db.query_row(
+            "SELECT origin FROM skill_proposal_sources WHERE review_id = 'review'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(origin, "agent_authored");
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM conversations WHERE id = 'sessions/example'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]
