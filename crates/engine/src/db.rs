@@ -18,7 +18,7 @@ use std::{
 pub const FILE: &str = "mercury.db";
 /// Appended to a JSON file whose contents are now in the database.
 pub const MIGRATED: &str = "before-sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -131,6 +131,11 @@ fn connect(path: &Path) -> Result<Connection> {
         match version(&change)? {
             0 => {
                 change.execute_batch(SCHEMA).context("Could not set up the chat database")?;
+                crate::history_search::install(&change)?;
+                change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            1 => {
+                crate::history_search::install(&change)?;
                 change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             SCHEMA_VERSION => {}
