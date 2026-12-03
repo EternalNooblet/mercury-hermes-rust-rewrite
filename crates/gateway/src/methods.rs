@@ -1,7 +1,7 @@
 //! Profile-level methods of the published gateway contract, over the native library.
 //! Reading needs a native session; changing the profile needs its private local client.
 use super::*;
-use hermes_engine::{cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
+use hermes_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
@@ -10,6 +10,13 @@ pub(super) const METHODS: &[&str] = &[
     "complete.path",
     "config.show",
     "cron.manage",
+    "display.install",
+    "display.lease.acquire",
+    "display.lease.release",
+    "display.start",
+    "display.status",
+    "display.stop",
+    "display.thumbnail",
     "free_tier.ack_notice",
     "free_tier.challenge_result",
     "free_tier.provision",
@@ -60,6 +67,7 @@ const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
+    "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
 
@@ -67,6 +75,8 @@ const PRIVATE: &[&str] = &[
 const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
 
 impl Shared {
+    fn desktop(&self) -> bot_desktop::Desktop { bot_desktop::Desktop::new(self.library.root(), self.profile_name.clone()) }
+
     /// What the free tier needs to know about this profile: a Nous sign-in, or another provider.
     fn free_tier_install(&self) -> free_tier::Install {
         let provider = self.provider();
@@ -77,6 +87,23 @@ impl Shared {
         }
     }
 }
+
+fn display_status(desktop: &bot_desktop::Desktop, private: bool) -> Value {
+    let mut status = desktop.status();
+    if !private {
+        status.pid = None;
+        status.display = None;
+        status.socket = None;
+    }
+    let mut status = serde_json::to_value(status).unwrap_or_default();
+    status["lease"] = bot_desktop::lease::public_view(&bot_desktop::lease::get(desktop.home()));
+    status
+}
+
+#[cfg(unix)]
+fn thumbnail(desktop: &bot_desktop::Desktop) -> Result<Option<Vec<u8>>> { desktop.thumbnail() }
+#[cfg(not(unix))]
+fn thumbnail(_: &bot_desktop::Desktop) -> Result<Option<Vec<u8>>> { Ok(None) }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> std::result::Result<T, RpcError> {
     tokio::task::spawn_blocking(work).await.map_err(RpcError::internal)?.map_err(RpcError::internal)
@@ -483,6 +510,45 @@ impl Shared {
                 Ok(json!({"servers":servers}))
             }
             "model.options" => self.model_catalog_options(params, peer).await,
+            // Bot Desktop (tui_gateway/methods_display.py): this profile's own screen.
+            "display.status" => {
+                let desktop = self.desktop();
+                let private = peer.local_native;
+                blocking(move || Ok(display_status(&desktop, private))).await
+            }
+            "display.start" => {
+                let desktop = self.desktop();
+                blocking(move || desktop.start(std::time::Duration::from_secs(30)).map(|_| display_status(&desktop, true))).await
+            }
+            "display.stop" => {
+                let desktop = self.desktop();
+                blocking(move || desktop.stop().map(|_| display_status(&desktop, true))).await
+            }
+            "display.thumbnail" => {
+                let desktop = self.desktop();
+                let jpeg = blocking(move || thumbnail(&desktop)).await?;
+                Ok(match jpeg {
+                    Some(bytes) => json!({"available":true,"mime":"image/jpeg","data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)}),
+                    None => json!({"available":false}),
+                })
+            }
+            "display.lease.acquire" => {
+                let viewer = required_string(params, "viewer_id")?.to_owned();
+                let reason = optional_string(params, "reason")?.unwrap_or("take over").to_owned();
+                let home = library.root().to_owned();
+                let lease = blocking(move || bot_desktop::lease::acquire(&home, &viewer, &reason)).await?;
+                Ok(json!({"lease":bot_desktop::lease::public_view(&lease)}))
+            }
+            "display.lease.release" => {
+                let viewer = optional_string(params, "viewer_id")?.unwrap_or_default().to_owned();
+                let force = params["force"].as_bool().unwrap_or(false);
+                let home = library.root().to_owned();
+                let lease = blocking(move || bot_desktop::lease::release(&home, &viewer, force)).await?;
+                Ok(json!({"lease":bot_desktop::lease::public_view(&lease)}))
+            }
+            // Installing needs root on the host, which the person grants there: the command to run.
+            "display.install" => Ok(json!({"installed":bot_desktop::missing_binaries().is_empty() && bot_desktop::supported_host(),
+                "supported":bot_desktop::supported_host(),"command":bot_desktop::install_command()})),
             // Nous free tier (tui_gateway/methods_free_tier.py): status is a pure local read.
             "free_tier.status" => {
                 let install = self.free_tier_install();
@@ -1040,6 +1106,14 @@ mod tests {
 
         // Its url and outcome are required, as upstream's FreeTierChallengeResultParams.
         assert!(call("free_tier.challenge_result", json!({"url":"https://challenge.example/a","outcome":"closed"})).await.unwrap()["accepted"].is_boolean());
+        // The screen's lease: one viewer takes over, and the public view never carries its id.
+        let taken = call("display.lease.acquire", json!({"viewer_id":"viewer-a"})).await.unwrap();
+        assert_eq!(taken["lease"]["holder"], "human");
+        assert!(taken["lease"]["viewer_id"].is_null());
+        assert_eq!(call("display.status", json!({})).await.unwrap()["lease"]["holder"], "human");
+        assert_eq!(call("display.thumbnail", json!({})).await.unwrap()["available"], false);
+        assert_eq!(call("display.lease.release", json!({"viewer_id":"viewer-a"})).await.unwrap()["lease"]["holder"], "agent");
+        // Starting needs a Linux host with Xvnc and Xfce, which this test does not assume.
         let store = Store::new(shared.library.root());
         let propose = |name: &str| {
             store
@@ -1073,7 +1147,7 @@ mod tests {
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
 
-        let unanswered = ["llm.oneshot", "command.resolve", "free_tier.challenge_result"];
+        let unanswered = ["llm.oneshot", "command.resolve", "free_tier.challenge_result", "display.start", "display.lease.acquire"];
         let exercised_with_arguments = [
             "profiles.create", "projects.create", "projects.update", "projects.get",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",

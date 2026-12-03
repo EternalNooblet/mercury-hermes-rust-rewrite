@@ -45,6 +45,7 @@ pub mod credentials;
 pub mod secret;
 pub mod transcribe;
 pub mod portal;
+pub mod bot_desktop;
 pub mod free_tier;
 pub mod accounts;
 pub mod references;

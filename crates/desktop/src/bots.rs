@@ -1,5 +1,5 @@
-//! Bot Mode screens: port of plugins/hermes-bots roster pane, screen hero,
-//! create dialog and edit-profile dialog. A bot row always opens that bot's
+//! Bot Mode screens: port of plugins/hermes-bots roster pane, create dialog
+//! and edit-profile dialog; the open bot's Screen card heads the roster (`bot_screen`). A bot row always opens that bot's
 //! canonical "Bot Chat" (resolved by name in the library, every time).
 use super::{Hermes, Message, Screen, ui};
 use crate::appearance::text;
@@ -462,6 +462,9 @@ pub(super) fn sidebar(app: &Hermes) -> Element<'_, Message> {
         iced::widget::tooltip(tool("add", Message::Bot(Action::Menu)), text("New bot or group chat").size(11), iced::widget::tooltip::Position::Bottom),
     ].spacing(2).align_y(Alignment::Center).padding(iced::Padding { top: 10.0, right: 10.0, bottom: 6.0, left: 10.0 });
     let mut col = column![header];
+    if let Some(bot) = state.active(app) && let Some(home) = app.library.as_ref().and_then(|l| l.bot_profile(&bot.name).ok()) {
+        col = col.push(container(super::bot_screen::hero(app, &bot.name, &home)).padding([4, 10]));
+    }
     if state.menu {
         let item = |glyph: &'static str, label: &'static str, message: Option<Message>| button(row![ui::icon(glyph, 13, p.muted), text(label).size(12)].spacing(8).align_y(Alignment::Center))
             .padding([6, 8]).width(Fill).style(ui::quiet_button).on_press_maybe(message);

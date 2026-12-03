@@ -51,6 +51,21 @@ jobs:
       - run: cargo audit
       - name: Audit Git-pinned glib against RustSec
         run: python3 scripts/audit-glib-backport.py
+  # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
+  bot-screen:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: >
+          sudo apt-get update && sudo apt-get install -y
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          tigervnc-standalone-server xfce4-panel xfwm4 xfdesktop4 xfce4-settings xfce4-terminal
+          dbus-x11 x11-xserver-utils x11-utils x11-xkb-utils xauth fonts-dejavu-core
+      - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - run: cargo test --locked -p hermes-engine bot_desktop -- --include-ignored
   build:
     strategy:
       fail-fast: false
