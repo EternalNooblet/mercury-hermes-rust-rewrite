@@ -28,6 +28,8 @@ flowchart LR
 3. **Run the turn.** The [gateway](../crates/gateway/src/lib.rs) drives [the engine session](../crates/engine/src/lib.rs), which builds model requests, handles tools and streams progress. The gateway tracks the live turn and routes approval and cancellation to that execution. A channel adapter supplies normalized input to the same owner through [the messaging contract](../crates/gateway/ADAPTER_CONTRACT.md).
 4. **Persist the result.** The [engine writer](../crates/engine/src/history.rs) uses the [SQLite store](../crates/engine/src/db.rs) for the transcript and gateway authority. The [library](../crates/library/src/lib.rs) owns catalog entries such as titles and project membership. Settings, drafts, and attachments have their own files. The [storage guide](../crates/library/README.md#storage-and-concurrency) covers layout, locks and migration.
 
+The engine saves the system instructions and ordered tool definitions before a conversation's first model request for each acting profile and access scope. Later turns and gateway restarts reuse that snapshot. Recall, attachments and channel context follow the current turn. Owner-authored channel policy and explicitly selected skills can supply instructions for that request. Each tool call still needs a current implementation and permission to run. The private profile client can request a fresh snapshot at an idle boundary. Automatic transcript compaction preserves the snapshot while updating the conversation summary.
+
 ## Reconnect and recover
 
 - A client disconnect releases its connection. The gateway can continue a turn and serve a reconnecting client. Fetch a current session snapshot if the event cursor falls out of the replay window or belongs to a previous gateway instance.

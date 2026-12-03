@@ -302,9 +302,11 @@ pub(crate) fn messages(history: &History, directory: &std::path::Path) -> Result
     conversation_messages(history, directory, None)
 }
 
+pub(crate) const SYSTEM_PROMPT: &str = "You are Hermes, a helpful desktop agent. Use available tools when needed to answer accurately or complete the user's request. Report actual tool results. Respect a tool denial and do not request the denied action again in the same turn. Do not claim to have read or changed files without a successful tool result.";
+
 pub(crate) fn conversation_messages(history: &History, directory: &std::path::Path, route: Option<&str>) -> Result<Vec<Value>> {
     let mut messages = vec![
-        json!({"role":"system","content":"You are Hermes, a helpful desktop agent. Use available tools when needed to answer accurately or complete the user's request. Report actual tool results. Respect a tool denial and do not request the denied action again in the same turn. Do not claim to have read or changed files without a successful tool result."}),
+        json!({"role":"system","content":SYSTEM_PROMPT}),
     ];
     let mut skipped = 0;
     if let Some(summary) = history.active_summary() {

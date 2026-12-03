@@ -36,7 +36,7 @@ pub(crate) async fn memory_notice(
 pub(crate) async fn attach_context(
     backend: &Arc<dyn MemoryQuery>,
     messages: &mut [Value],
-    advertised: &mut Vec<Value>,
+    advertised: &[Value],
     provider: &Provider,
     settings: &ProfileSettings,
 ) -> Option<ContextHandoff> {
@@ -93,23 +93,9 @@ pub(crate) async fn attach_context(
     if offered.is_empty() {
         return None;
     }
-    let mut projected_tools = advertised.clone();
-    if !offered
-        .iter()
-        .all(|(_, _, projection)| projection.delivered)
-    {
-        for tool in MemoryTool::context_tools(true) {
-            if !projected_tools
-                .iter()
-                .any(|existing| existing["function"]["name"] == tool.name())
-            {
-                projected_tools.push(tool.spec());
-            }
-        }
-    }
-    let size = context::estimate(messages, &projected_tools);
+    let size = context::estimate(messages, advertised);
     let budget = context::budget(provider, size).await;
-    context::shorten_tool_results(messages, &projected_tools, budget);
+    context::shorten_tool_results(messages, advertised, budget);
     let mut retained = Vec::new();
     for (index, previous, projection) in &offered {
         if messages[*index]["content"].as_str() != Some(projection.content.as_str()) {
@@ -132,14 +118,6 @@ pub(crate) async fn attach_context(
         }
         return None;
     };
-    for tool in &prepared.tools {
-        if !advertised
-            .iter()
-            .any(|existing| existing["function"]["name"] == tool.name())
-        {
-            advertised.push(tool.spec());
-        }
-    }
     Some(prepared)
 }
 

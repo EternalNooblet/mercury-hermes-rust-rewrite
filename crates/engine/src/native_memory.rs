@@ -77,6 +77,14 @@ impl MemoryTool {
         tools
     }
 
+    pub(crate) fn catalog(context_mode: bool) -> Vec<Self> {
+        if context_mode {
+            Self::context_tools(true)
+        } else {
+            vec![Self::Query, Self::Refine, Self::Traverse, Self::ArchiveSearch, Self::ArchiveRead, Self::EchoRead]
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Query => "memory_query",
@@ -306,6 +314,7 @@ pub(crate) async fn invoke(
     config: &Config,
     events: &Sender<Event>,
     settings: &ProfileSettings,
+    authorized: impl FnOnce() -> bool,
 ) -> Result<Reply> {
     let Ok((request, reviewed_arguments)) = parse(call, config) else {
         return Ok(Reply::error("Invalid memory tool arguments"));
@@ -318,6 +327,9 @@ pub(crate) async fn invoke(
         && !crate::request_approval(reviewed, events, settings.approval_timeout).await?
     {
         return Ok(Reply::error("Memory query denied or approval expired"));
+    }
+    if !authorized() {
+        return Ok(Reply::error("Native memory query unavailable in this turn"));
     }
     let config = config.clone();
     let task = tokio::task::spawn_blocking(move || backend.invoke(request, &config));

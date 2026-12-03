@@ -30,6 +30,7 @@ pub(super) const METHODS: &[&str] = &[
     "rollback.restore",
     "session.archive",
     "session.compress",
+    "session.context.refresh",
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
@@ -45,8 +46,17 @@ pub(super) const METHODS: &[&str] = &[
 /// Methods that change the profile or the computer's files.
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
 ];
+
+fn require_idle_context(view: &View) -> std::result::Result<(), RpcError> {
+    if view.running || view.authority.receipts.iter().any(|receipt| receipt.status != "terminal") {
+        return Err(RpcError::fenced(
+            "session_busy", "Finish or settle outstanding turns before changing the session context", view,
+        ));
+    }
+    Ok(())
+}
 
 /// Languages with a translation in the desktop app.
 const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
@@ -241,6 +251,7 @@ impl Shared {
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
             "session.compress" => self.compress_session(params, peer).await,
+            "session.context.refresh" => self.refresh_session_context(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
                 let session = self.resolve(params).await?;
                 let config = lock(&session.config).clone();
@@ -480,9 +491,28 @@ impl Shared {
         }
     }
 
+    async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let session = self.attached(params, peer).await?;
+        let _catalog_order = self.catalog_edits.lock().await;
+        let _admissions = lock(&self.admissions);
+        let summary = lock(&session.summary);
+        if summary.archived {
+            return Err(RpcError::new(4001, "session_archived", "Restore the conversation before refreshing its context"));
+        }
+        let view = lock(&session.view);
+        require_idle_context(&view)?;
+        let cleared = session.writer.clear_prompt_snapshots().map_err(RpcError::internal)?;
+        Ok(json!({"status":"refresh_pending","session_id":summary.id,"cleared":cleared}))
+    }
+
     async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
+        let (revision, generation) = {
+            let view = lock(&session.view);
+            require_idle_context(&view)?;
+            (view.revision, view.generation)
+        };
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
@@ -490,11 +520,20 @@ impl Shared {
         let changed = hermes_engine::compress_history_with_group(&mut history, config, self.library.root(), &session.dir, provider_group)
             .await.map_err(RpcError::internal)?;
         if changed {
+            let _catalog_order = self.catalog_edits.lock().await;
+            let _admissions = lock(&self.admissions);
+            let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
             let mut view = lock(&session.view);
-            if view.running || view.history.turns != history.turns {
-                return Err(RpcError::new(4001, "session_busy", "The conversation changed while it was being summarized"));
+            require_idle_context(&view)?;
+            if view.revision != revision || view.generation != generation || view.history.turns != history.turns {
+                return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
             }
-            view.authority.persist(&session.writer, Some(&history)).map_err(RpcError::internal)?;
+            if refresh_prompt {
+                let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
+                session.writer.commit_refreshing_prompt(Some(&history), &authority).map_err(RpcError::internal)?;
+            } else {
+                view.authority.persist(&session.writer, Some(&history)).map_err(RpcError::internal)?;
+            }
             engine.accept_committed_history(history.clone());
             view.history = history.clone();
             view.revision += 1;

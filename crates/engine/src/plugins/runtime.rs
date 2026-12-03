@@ -65,6 +65,13 @@ impl PythonPlugin {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    pub(crate) fn memory_tool_owner(&self, selection_revision: u64) -> String {
+        crate::prompt_snapshot::identity(&[
+            "Python memory", self.id(), &self.0.key.sha, &self.0.key.revision.to_string(),
+            &selection_revision.to_string(),
+        ])
+    }
+
     pub fn for_chat(&self, chat: Config) -> Self { Self(self.0.clone(), Some(chat)) }
 
     /// Associate nested inference with the session that issued a callback.
@@ -307,19 +314,39 @@ impl PluginRuntime {
         let (mut live, mut errors) = connect_mcp(&self.root, reserved).await;
         for candidate in candidates {
             let Some(slot) = candidate.activation else { continue };
-            match slot.open(self).await {
+            let connection = match slot.open(self).await {
                 Ok(running) => {
-                    if let Some(connection) = running.connection.plugin_view().await {
-                        live.push(connection);
-                    }
+                    running.connection.plugin_view().await
                 }
                 Err(error) if !candidate.exclusive => {
                     match slot.bridge(self).await {
-                        Ok(bridge) => live.push(bridge),
-                        Err(bridge) => errors.push(format!("{}: {error}; {bridge}", candidate.installed.title)),
+                        Ok(bridge) => Some(bridge),
+                        Err(bridge) => {
+                            errors.push(format!("{}: {error}; {bridge}", candidate.installed.title));
+                            None
+                        }
                     }
                 }
-                Err(error) => errors.push(format!("{}: {error}", candidate.installed.title)),
+                Err(error) => {
+                    errors.push(format!("{}: {error}", candidate.installed.title));
+                    None
+                }
+            };
+            if let Some(connection) = connection {
+                let plugin = candidate.installed;
+                let exclusive = candidate.exclusive;
+                let stamp = super::tool_config_stamp(&self.root, &plugin.name).ok();
+                let owner = super::tool_owner(&plugin.name, "python", &plugin.sha, plugin.revision,
+                    stamp.as_ref().and_then(|expected| expected.as_deref()));
+                live.push(connection.bound(&self.root, owner, move |root, settings| {
+                    slot.active.load(Ordering::Acquire)
+                        && super::tool_install_is_current(root, &plugin)
+                        && stamp.as_ref().is_some_and(|expected| {
+                            super::tool_config_stamp(root, &plugin.name).is_ok_and(|actual| actual == *expected)
+                        })
+                        && python_env(root, &plugin.name) == slot.key.env
+                        && (!exclusive || matches!(&settings.memory_provider, MemoryProvider::Plugin(id) if id == &plugin.name))
+                }));
             }
         }
         (live, errors)
