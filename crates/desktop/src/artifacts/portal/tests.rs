@@ -32,3 +32,17 @@ fn a_long_path_keeps_its_start_and_its_file_name_on_one_line() {
     assert_eq!(long.chars().count(), 34);
     assert!(long.starts_with("/var/folder") && long.ends_with("folder/itinerary.md") && long.contains('…'), "{long}");
 }
+
+#[test]
+fn a_files_type_comes_from_its_name_on_every_platform() {
+    for (value, want) in [
+        (r"\\?\C:\Users\a\trip-output\itinerary.md", Some("md")),
+        (r"C:\trip\budget.csv", Some("csv")),
+        ("/home/a/trip/rail-pass.pdf", Some("pdf")),
+        ("https://example.com/maps/kyoto.png?size=2#top", Some("png")),
+        ("https://example.com/v1.2/download", None),
+        (r"\\?\C:\trip.d\README", None),
+    ] {
+        assert_eq!(extension(value), want, "{value}");
+    }
+}

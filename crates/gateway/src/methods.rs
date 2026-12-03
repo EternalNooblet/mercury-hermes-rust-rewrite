@@ -795,7 +795,9 @@ mod tests {
         assert_eq!(call("session.archive", of()).await.unwrap()["archived"], true);
         assert_eq!(call("session.delete", of()).await.unwrap()["deleted"], session);
 
-        let unanswered = ["llm.oneshot", "command.resolve"];
+        // Its url and outcome are required, as upstream's FreeTierChallengeResultParams.
+        assert!(call("free_tier.challenge_result", json!({"url":"https://challenge.example/a","outcome":"closed"})).await.unwrap()["accepted"].is_boolean());
+        let unanswered = ["llm.oneshot", "command.resolve", "free_tier.challenge_result"];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
             && !["profiles.create", "projects.create", "projects.update", "projects.get"].contains(name))
         {

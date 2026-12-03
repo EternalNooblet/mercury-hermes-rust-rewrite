@@ -331,16 +331,21 @@ fn save(item: &Artifact) -> Result<Option<PathBuf>, String> {
 // ── Labels (library-collections.tsx, lib/external-link.tsx) ──
 
 /// The short type tag a row wears (LINK, MD, PNG): the extension, else the kind.
+/// A path's or address's extension. The last segment is taken first: a Windows path such as
+/// `\\?\C:\trip\itinerary.md` holds a `?` that is not a query.
+pub(super) fn extension(value: &str) -> Option<&str> {
+    let last = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    let name = last.split(['?', '#']).next().unwrap_or_default();
+    name.rsplit_once('.').map(|(_, ext)| ext).filter(|ext| (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
 pub(super) fn type_tag(item: &Artifact) -> String {
     if item.kind == Kind::Link { return "link".into(); }
-    let name = item.value.split(['?', '#']).next().unwrap_or_default();
-    if let Some((_, ext)) = name.rsplit_once('.') && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return ext.into();
-    }
     if let Some(inline) = item.value.strip_prefix("data:image/") {
         let kind = inline.split([';', ',']).next().unwrap_or_default();
         return if kind.is_empty() { "image".into() } else { kind.into() };
     }
+    if let Some(ext) = extension(&item.value) { return ext.into(); }
     match item.kind { Kind::Image => "image", Kind::File => "file", Kind::Link => "link" }.into()
 }
 
