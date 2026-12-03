@@ -27,6 +27,7 @@ pub async fn serve(
 ) -> Result<()> {
     let mut port = 8765;
     let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut allow_remote = false;
     let mut root = None;
     let mut ephemeral = false;
     let mut token_file = None;
@@ -49,10 +50,11 @@ pub async fn serve(
             "--host" => {
                 host = args
                     .next()
-                    .context("--host requires a loopback IP address")?
+                    .context("--host requires an IP address")?
                     .parse()
                     .context("Invalid IP address")?
             }
+            "--allow-remote" => allow_remote = true,
             "--data-dir" => {
                 root = Some(PathBuf::from(
                     args.next().context("--data-dir requires a path")?,
@@ -65,7 +67,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust loopback gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote permits a non-loopback --host and requires HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
                 );
                 return Ok(());
             }
@@ -73,8 +75,8 @@ pub async fn serve(
         }
     }
     ensure!(
-        host.is_loopback(),
-        "Only loopback gateway listeners are supported"
+        host.is_loopback() || allow_remote,
+        "Only loopback gateway listeners are supported unless --allow-remote is present"
     );
     let root = match root {
         Some(root) => root,
@@ -91,6 +93,7 @@ pub async fn serve(
     let mut config = GatewayConfig::new(&root, Config::from_env());
     config.stock_adapters = stock_adapters;
     config.bind = (host, port).into();
+    config.allow_remote = allow_remote;
     let token_path = if ephemeral {
         None
     } else if let Ok(token) = std::env::var("HERMES_RUST_GATEWAY_TOKEN") {

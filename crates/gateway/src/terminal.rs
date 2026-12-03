@@ -59,7 +59,7 @@ pub(super) async fn upgrade(
     Query(req): Query<Request>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(&shared, &headers, peer) {
+    let audience = match shared.auth.audience(shared.address, &headers, peer) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };

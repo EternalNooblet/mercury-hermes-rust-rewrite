@@ -53,7 +53,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{self, File},
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex,
@@ -157,6 +157,8 @@ pub struct GatewayConfig {
     pub library_root: PathBuf,
     /// Empty generates a random 256-bit token. Supply a saved token for native clients.
     pub token: String,
+    /// Explicit opt-in to serve non-loopback peers. A remote credential is required.
+    pub allow_remote: bool,
     pub provider: Config,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
@@ -171,6 +173,7 @@ impl GatewayConfig {
             bind: ([127, 0, 0, 1], 0).into(),
             library_root: library_root.into(),
             token: String::new(),
+            allow_remote: false,
             provider,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
@@ -303,8 +306,8 @@ impl Gateway {
         owner_lock: owner::ProfileLock,
     ) -> Result<RunningGateway> {
         ensure!(
-            config.bind.ip().is_loopback(),
-            "The Rust gateway only binds to a loopback address"
+            config.bind.ip().is_loopback() || config.allow_remote,
+            "The Rust gateway only binds to a loopback address unless remote mode is explicitly enabled"
         );
         if config.token.is_empty() {
             config.token = format!("{}{}", new_id(), new_id());
@@ -326,8 +329,29 @@ impl Gateway {
         let listener = TcpListener::bind(config.bind)
             .await
             .context("Could not bind gateway")?;
-        let address = listener.local_addr()?;
-        let auth = auth::Auth::load(library.root(), &config.token, address)?;
+        let bound = listener.local_addr()?;
+        // A wildcard bind serves remote peers, but the local control plane and
+        // native clients still address loopback.
+        let address = if bound.ip().is_unspecified() {
+            let ip = if bound.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            };
+            SocketAddr::new(ip, bound.port())
+        } else {
+            bound
+        };
+        let auth = auth::Auth::load(
+            library.root(),
+            &config.token,
+            address,
+            config.allow_remote,
+        )?;
+        ensure!(
+            bound.ip().is_loopback() || auth.has_remote_credential(),
+            "Remote mode requires HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
+        );
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
         #[cfg(not(test))]
@@ -2566,17 +2590,7 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
     messages
 }
 
-// HTTP/upgrade auth. No proxy or forwarded headers can widen the loopback boundary.
-fn boundary(
-    shared: &Shared,
-    headers: &HeaderMap,
-    remote: SocketAddr,
-) -> std::result::Result<(), StatusCode> {
-    if shared.auth.audience(shared, headers, remote)? != auth::Audience::Local {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(())
-}
+// HTTP/upgrade auth. No proxy or forwarded headers can widen the local authority.
 fn header_token(headers: &HeaderMap) -> Option<&str> {
     let bearer = headers
         .get(header::AUTHORIZATION)
@@ -2596,8 +2610,18 @@ async fn health(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(status) = boundary(&shared, &headers, remote) {
-        return status.into_response();
+    match shared.auth.audience(shared.address, &headers, remote) {
+        Ok(auth::Audience::Local) => {}
+        Ok(auth::Audience::Remote) => {
+            if let Err(response) =
+                shared
+                    .auth
+                    .authorize(&shared.token, shared.address, &headers, remote)
+            {
+                return response;
+            }
+        }
+        Err(status) => return status.into_response(),
     }
     Json(json!({"status":"ok","implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION")}))
         .into_response()
@@ -2637,7 +2661,7 @@ async fn upgrade(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(&shared, &headers, remote) {
+    let audience = match shared.auth.audience(shared.address, &headers, remote) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
