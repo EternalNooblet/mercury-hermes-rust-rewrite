@@ -35,6 +35,8 @@ pub(super) struct Receipt {
     pub(super) id: String,
     pub(super) input_id: Option<String>,
     pub(super) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_text_digest: Option<[u8; 32]>,
     pub(super) attachments: Vec<Attachment>,
     pub(super) model: String,
     pub(super) options: GenerationOptions,
@@ -72,6 +74,22 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    fn matches_submission(&self, candidate: &Receipt) -> bool {
+        let text_matches = match self.original_text_digest {
+            Some(original) => ring::digest::digest(&ring::digest::SHA256, candidate.text.as_bytes()).as_ref() == original,
+            None => self.text == candidate.text,
+        };
+        text_matches && self.attachments == candidate.attachments && self.unattended == candidate.unattended
+    }
+
+    pub(super) fn replace_queued_text(&mut self, text: &str) {
+        if self.input_id.is_some() && self.original_text_digest.is_none() {
+            let digest = ring::digest::digest(&ring::digest::SHA256, self.text.as_bytes());
+            self.original_text_digest = Some(digest.as_ref().try_into().expect("SHA-256 digest has 32 bytes"));
+        }
+        self.text = text.to_owned();
+    }
+
     pub(super) fn value(&self, profile: &str, sid: &str, authority_epoch: u64, include_result: bool) -> Value {
         // The claim remains attributable to its original owner after recovery.
         // Earlier Rust records used epoch 1 and did not serialize it.
@@ -185,6 +203,7 @@ impl Authority {
                 input_id: Some(format!("legacy-queue-v1-{}", entry.id)),
                 sequence: self.receipts.len() as u64 + 1,
                 text: entry.text,
+                original_text_digest: None,
                 attachments: entry.attachments,
                 options: settings.generation_options.clone(),
                 model: settings.model.clone().unwrap_or_default(),
@@ -492,7 +511,7 @@ impl Shared {
         let mut authority = view.authority.clone();
         authority.generation += 1;
         authority.receipts.push_back(Receipt {
-            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), attachments: turn.attachments.clone(),
+            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), original_text_digest: None, attachments: turn.attachments.clone(),
             model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
@@ -558,6 +577,7 @@ impl Shared {
             id: new_id(),
             input_id: input,
             text,
+            original_text_digest: None,
             attachments,
             options,
             model: config.model.clone(),
@@ -597,7 +617,7 @@ impl Shared {
                     .iter()
                     .find(|r| r.input_id.as_ref() == Some(input))
             {
-                if existing.text != candidate.text || existing.attachments != candidate.attachments || existing.unattended != candidate.unattended
+                if !existing.matches_submission(&candidate)
                 {
                     return Err(RpcError::new(
                         4001,
@@ -668,6 +688,7 @@ impl Shared {
                 child.id = new_id();
                 child.input_id = Some(format!("group-child:{}:{}", candidate.id, next.receipts.len()));
                 child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
+                child.original_text_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
                 child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
@@ -876,6 +897,7 @@ impl Shared {
                     child.id = new_id();
                     child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
                     child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
+                    child.original_text_digest = None;
                     child.attachments.clear();
                     child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
                     children.push(child);
@@ -983,6 +1005,39 @@ impl Shared {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+
+    #[test]
+    fn legacy_receipt_retry_identity_survives_edits() {
+        let legacy = json!({"id":"a", "input_id":"once", "text":"original", "attachments":[],
+            "model":"model", "options":GenerationOptions::default(), "sequence":1, "generation":0,
+            "status":"queued", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1});
+        let mut receipt: Receipt = serde_json::from_value(legacy).unwrap();
+        let original = receipt.clone();
+        assert!(receipt.matches_submission(&original));
+        let mut changed = original.clone();
+        changed.text = "other".into();
+        assert!(!receipt.matches_submission(&changed));
+        changed = original.clone();
+        changed.unattended = true;
+        assert!(!receipt.matches_submission(&changed));
+        changed = original.clone();
+        changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
+        assert!(!receipt.matches_submission(&changed));
+        receipt.replace_queued_text("first edit");
+        receipt.replace_queued_text("second edit");
+        let persisted = serde_json::to_value(&receipt).unwrap();
+        let recovered: Receipt = serde_json::from_value(persisted).unwrap();
+        assert!(recovered.matches_submission(&original));
+        changed = original.clone();
+        changed.text = "second edit".into();
+        assert!(!recovered.matches_submission(&changed));
+        changed = original.clone();
+        changed.unattended = true;
+        assert!(!recovered.matches_submission(&changed));
+        changed = original.clone();
+        changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
+        assert!(!recovered.matches_submission(&changed));
+    }
     #[tokio::test]
     async fn selected_model_admission_is_fenced_and_retryable() {
         let requests = Arc::new(StdMutex::new(Vec::<Value>::new()));
