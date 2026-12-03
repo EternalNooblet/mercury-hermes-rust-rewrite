@@ -101,6 +101,11 @@ async fn governed_roster_reuses_bot_memory_and_captures_group_with_revocation() 
     let (fixture, provider) = Fixture::start().await;
     let home = tempfile::tempdir().unwrap();
     let service_directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(service_directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let model_addr = listener.local_addr().unwrap();
     let model_router = Router::new()
