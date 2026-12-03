@@ -320,13 +320,14 @@ impl Hermes {
             pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text("Shift-click a chat to pin").size(12).color(p.muted)].spacing(7)).padding([4, 8]));
         }
         let count = format!("{}", self.sessions.iter().filter(|s| !s.pinned && self.visible_session(s)).count());
+        let projects_label = if self.chat.is_remote() { "Gateway scopes" } else { "New project" };
         let sessions_header = row![section_label(if self.search.is_empty() { "SESSIONS" } else { "RESULTS" }, Some(count), p),
-            Space::new().width(Fill), icon_button("add", "New project", Message::Navigate(Screen::Workspaces), p),
+            Space::new().width(Fill), icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
             icon_button("list-filter", "Session filters", Message::ToggleSessionFilter, p)].align_y(Alignment::Center);
         let rail = row![
-            button(icon("home", 14, p.foreground)).on_press(Message::SelectWorkspace(None)).padding(4).style(move |theme, status| nav_button(theme, status, true)),
+            button(icon("home", 14, p.foreground)).on_press(if self.connections.config.mode == super::connections::Mode::Local { Message::SelectWorkspace(None) } else { Message::GatewayScope(None) }).padding(4).style(move |theme, status| nav_button(theme, status, true)),
             Space::new().width(Fill),
-            icon_button("add", "New project", Message::Navigate(Screen::Workspaces), p),
+            icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
             icon_button("cloud", "Gateways", Message::SettingsView(settings::View::Gateways), p),
             icon_button("ellipsis", "Import sessions", Message::Navigate(Screen::Import), p),
             icon_button("plug", "Backend", Message::Statusbar(statusbar::Action::Backend), p),
@@ -864,6 +865,20 @@ impl Hermes {
 
     fn workspaces(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
+        if self.connections.config.mode != super::connections::Mode::Local {
+            let mut scopes = column![text("Gateway scopes").size(18).font(medium())].spacing(8);
+            if self.chat.scopes_available {
+                scopes = scopes.push(button(text(if self.chat.scope.is_none() { "General · selected" } else { "General" }).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then_some(Message::GatewayScope(None))));
+                for (id, name) in &self.chat.remote_projects {
+                    let label = if self.chat.scope.as_ref() == Some(id) { format!("{name} · selected") } else { name.clone() };
+                    scopes = scopes.push(button(text(label).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then(|| Message::GatewayScope(Some(id.clone())))));
+                }
+            } else {
+                scopes = scopes.push(text("This gateway does not advertise project-scoped chat lists.").size(13).color(p.muted));
+            }
+            scopes = scopes.push(button(text("Close").size(12)).style(quiet_button).on_press(Message::Navigate(Screen::Chat)));
+            return container(container(scopes).padding(24).width(560).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into();
+        }
         let mut list = column![].spacing(6);
         for project in &self.projects {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {

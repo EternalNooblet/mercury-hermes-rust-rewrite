@@ -3252,6 +3252,7 @@ dependencies = [
  "hermes-library",
  "hermes-reliquary-plugin",
  "hermes-slack-plugin",
+ "hermes-teams-plugin",
  "hermes-telegram-plugin",
  "hermes-whatsapp-plugin",
  "reqwest",
@@ -3271,15 +3272,18 @@ dependencies = [
  "async-channel",
  "axum",
  "base64 0.22.1",
+ "blake3",
  "chrono",
  "futures-util",
  "hermes-engine",
  "hermes-library",
  "hermes-reliquary-plugin",
+ "hermes-teams-plugin",
  "hermes-telegram",
  "libc",
  "ogg",
  "opus2",
+ "reliquary-governance",
  "reqwest",
  "ring",
  "rusqlite",
@@ -3294,6 +3298,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3363,6 +3368,15 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "url",
+]
+
+[[package]]
+name = "hermes-teams-plugin"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "reliquary-governance",
+ "tempfile",
 ]
 
 [[package]]
@@ -6874,7 +6888,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "reliquary-application"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -6901,7 +6915,7 @@ dependencies = [
 [[package]]
 name = "reliquary-archive"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "aho-corasick",
  "regex",
@@ -6914,7 +6928,7 @@ dependencies = [
 [[package]]
 name = "reliquary-chronos"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "regex",
  "time",
@@ -6923,18 +6937,21 @@ dependencies = [
 [[package]]
 name = "reliquary-container"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "blake3",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.4.3",
  "serde",
  "sha2 0.10.9",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "reliquary-context-engine"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-archive",
 ]
@@ -6942,7 +6959,7 @@ dependencies = [
 [[package]]
 name = "reliquary-dream"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-chronos",
  "reliquary-graph",
@@ -6955,7 +6972,7 @@ dependencies = [
 [[package]]
 name = "reliquary-ego"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-memory-audit",
  "serde",
@@ -6965,7 +6982,7 @@ dependencies = [
 [[package]]
 name = "reliquary-ego-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-container",
  "rmp-serde",
@@ -6975,7 +6992,7 @@ dependencies = [
 [[package]]
 name = "reliquary-entity-resolution"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-memory-core",
  "reliquary-perception-store",
@@ -6987,7 +7004,7 @@ dependencies = [
 [[package]]
 name = "reliquary-freshness"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-freshness-store",
  "reliquary-graph",
@@ -6998,7 +7015,7 @@ dependencies = [
 [[package]]
 name = "reliquary-freshness-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7006,9 +7023,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "reliquary-governance"
+version = "0.2.3"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
+dependencies = [
+ "blake3",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "reliquary-graph"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "leiden-rs",
  "reliquary-container",
@@ -7019,7 +7049,7 @@ dependencies = [
 [[package]]
 name = "reliquary-insomnia"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-archive",
  "reliquary-memory-core",
@@ -7031,7 +7061,7 @@ dependencies = [
 [[package]]
 name = "reliquary-insomnia-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7041,9 +7071,14 @@ dependencies = [
 [[package]]
 name = "reliquary-memory"
 version = "0.2.3"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
+ "chacha20poly1305 0.10.1",
+ "getrandom 0.4.3",
+ "hex",
+ "libc",
  "reliquary-application",
  "reliquary-archive",
  "reliquary-chronos",
@@ -7053,6 +7088,7 @@ dependencies = [
  "reliquary-entity-resolution",
  "reliquary-freshness",
  "reliquary-freshness-store",
+ "reliquary-governance",
  "reliquary-graph",
  "reliquary-insomnia",
  "reliquary-insomnia-store",
@@ -7065,15 +7101,23 @@ dependencies = [
  "reliquary-switchboard",
  "reliquary-vector-store",
  "reliquary-vectors",
+ "reqwest",
+ "ring",
+ "rusqlite",
  "serde",
  "serde_json",
+ "subtle",
+ "tempfile",
+ "tokio",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
 name = "reliquary-memory-audit"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-switchboard",
  "serde",
@@ -7083,7 +7127,7 @@ dependencies = [
 [[package]]
 name = "reliquary-memory-core"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7093,7 +7137,7 @@ dependencies = [
 [[package]]
 name = "reliquary-owner-session"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "blake3",
  "directories",
@@ -7112,13 +7156,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "reliquary-perception"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "blake3",
  "reliquary-memory-audit",
@@ -7130,7 +7175,7 @@ dependencies = [
 [[package]]
 name = "reliquary-perception-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7150,7 +7195,7 @@ dependencies = [
 [[package]]
 name = "reliquary-retrieval"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-archive",
  "reliquary-graph",
@@ -7164,7 +7209,7 @@ dependencies = [
 [[package]]
 name = "reliquary-runtime-gateway"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "blake3",
  "reliquary-application",
@@ -7174,13 +7219,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "reliquary-switchboard"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -7196,7 +7242,7 @@ dependencies = [
 [[package]]
 name = "reliquary-vector-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "lodestone-core",
  "lodestone-packed",
@@ -7208,7 +7254,7 @@ dependencies = [
 [[package]]
 name = "reliquary-vectors"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=7a9743578f2728340ac3909974bc2ade3a4d1a33#7a9743578f2728340ac3909974bc2ade3a4d1a33"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
 dependencies = [
  "reliquary-switchboard",
  "reliquary-vector-store",

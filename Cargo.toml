@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary"]
+members = ["crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/plugins/teams"]
 default-members = ["crates/desktop"]
 exclude = ["vendor"]
 resolver = "2"
@@ -9,6 +9,7 @@ edition = "2024"
 version = "0.2.0"
 
 [workspace.dependencies]
+reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "9c07d3d4bb26ecec54b644add0e97d3f371c9127" }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
 async-channel = "2"

@@ -99,6 +99,10 @@ python3 benchmarks/summarize.py
 
 The [backend parity plan](BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
 
+## Team gateways
+
+Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. Teams can use Reliquary for governed RELs when enabled. [Gateway setup](crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](docs/teams-governance-spec-2026-12-02.md)
+
 ## Python plugins
 
 Hermes plugins written in Python (`plugin.yaml` + `__init__.py` with `register(ctx)`) run without installing Python or the Python Hermes agent:

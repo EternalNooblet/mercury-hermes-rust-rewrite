@@ -32,6 +32,8 @@ jobs:
       - name: Audit Git-pinned glib against RustSec
         run: python3 scripts/audit-glib-backport.py
   build:
+    env:
+      MERCURY_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
     strategy:
       fail-fast: false
       matrix:

@@ -99,7 +99,10 @@ impl Shared {
             return Err(RpcError::unsupported("A native session is required"));
         }
         let changes = method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list");
-        if !peer.local_native && (changes || PRIVATE.contains(&method)) {
+        if !peer.local_native
+            && (changes || PRIVATE.contains(&method))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "llm.oneshot"))
+        {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
         let library = self.library.clone();
@@ -121,7 +124,7 @@ impl Shared {
             }
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;
-                let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none()).max_by(|a, b| a.recency().cmp(b.recency()))
+                let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none() && peer.member.is_none_or(|actor| self.member_views_session(&actor, s))).max_by(|a, b| a.recency().cmp(b.recency()))
                     .ok_or_else(|| RpcError::new(4004, "not_found", "There are no conversations"))?;
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
@@ -161,7 +164,7 @@ impl Shared {
             }
             "profiles.list" => {
                 let profiles = blocking(move || library.registry()?.profiles()).await?;
-                Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
+                Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot && (peer.member.is_none() || p.name == self.profile_name)).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
             }
             "profiles.create" => {
                 let name = required_string(params, "name")?.to_owned();
@@ -189,7 +192,11 @@ impl Shared {
                 }).await
             }
             "projects.list" => {
-                let (projects, active) = blocking(move || Ok((library.projects()?, library.selected_project()?))).await?;
+                let (mut projects, mut active) = blocking(move || Ok((library.projects()?, library.selected_project()?))).await?;
+                if let Some(actor) = peer.member {
+                    projects.retain(|project| self.member_views_project(&actor, &project.id));
+                    active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
+                }
                 Ok(json!({"projects":projects.iter().map(project).collect::<Vec<_>>(),"active_id":active.map(|p| p.id)}))
             }
             "projects.get" => {
@@ -257,7 +264,10 @@ impl Shared {
             "model.options" => {
                 let config = self.provider.clone();
                 let (listed, warning, authenticated) = model_catalog(config.clone()).await;
-                Ok(json!({"providers":[{"slug":"current","name":config.base_url,"total_models":listed.len(),"models":listed,"is_current":true,"api_url":config.base_url,"authenticated":authenticated,"warning":warning}],"model":config.model,"provider":"current"}))
+                let endpoint = if peer.member.is_none() { json!(config.base_url) } else { Value::Null };
+                let name = if peer.member.is_none() { config.base_url.as_str() } else { "Current provider" };
+                let warning = warning.map(|warning| if peer.member.is_none() { warning } else { "Model discovery is unavailable".to_owned() });
+                Ok(json!({"providers":[{"slug":"current","name":name,"total_models":listed.len(),"models":listed,"is_current":true,"api_url":endpoint,"authenticated":authenticated,"warning":warning}],"model":config.model,"provider":"current"}))
             }
             "setup.status" => {
                 let ready = self.provider.validate().is_ok();
@@ -270,7 +280,10 @@ impl Shared {
             "config.show" => {
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
                 let value = serde_json::to_value(settings).map_err(RpcError::internal)?;
-                let rows = value.as_object().into_iter().flatten().map(|(key, value)| json!([key, value.as_str().map_or_else(|| value.to_string(), str::to_owned)])).collect::<Vec<_>>();
+                let member = peer.member.is_some();
+                let rows = value.as_object().into_iter().flatten().filter(|(key, _)| !member || matches!(key.as_str(),
+                    "memory_provider" | "checkpoints_enabled" | "redact_secrets" | "auto_archive" | "auto_archive_days"))
+                    .map(|(key, value)| json!([key, value.as_str().map_or_else(|| value.to_string(), str::to_owned)])).collect::<Vec<_>>();
                 Ok(json!({"sections":[{"title":"Profile","rows":rows}]}))
             }
             "llm.oneshot" => {
@@ -667,7 +680,7 @@ mod tests {
 
     fn peer(local_native: bool) -> Peer {
         let (tx, _rx) = mpsc::channel(64);
-        Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native }
+        Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native, verified_identity: None, member: None }
     }
 
     #[tokio::test]

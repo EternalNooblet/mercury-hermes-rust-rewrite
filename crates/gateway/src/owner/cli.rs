@@ -23,7 +23,7 @@ pub fn dispatch_role() -> Option<i32> {
 
 pub async fn serve(
     args: impl IntoIterator<Item = String>,
-    stock_adapters: Vec<crate::messaging::StockAdapter>,
+    configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
 ) -> Result<()> {
     let mut port = 8765;
     let mut host: IpAddr = "127.0.0.1".parse()?;
@@ -89,7 +89,7 @@ pub async fn serve(
         return Ok(());
     }
     let mut config = GatewayConfig::new(&root, Config::from_env());
-    config.stock_adapters = stock_adapters;
+    configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
     let token_path = if ephemeral {
         None

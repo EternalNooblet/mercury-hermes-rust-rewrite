@@ -70,6 +70,10 @@ mod routines;
 mod pets;
 mod routine_chats;
 mod gateway_oauth;
+mod teams;
+mod handoff_ipc;
+#[cfg(target_os = "macos")] mod macos_uri;
+static HANDOFF_PRIMARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 use hermes_engine::{CancellationToken, Config, Entry, History, Session, ToolCall, portal};
 use hermes_library::{ArchiveFilter, Library, Project, SessionQuery, SessionSource, SessionSummary};
@@ -115,6 +119,16 @@ fn main() -> iced::Result {
         if let Err(error) = result { eprintln!("Gateway startup failed: {error:#}"); std::process::exit(1); }
         return Ok(());
     }
+    let root = Session::default_dir().ok();
+    let handoff_guard = root.as_deref().and_then(handoff_ipc::acquire);
+    if handoff_guard.is_none() {
+        if let (Some(root), Some(uri)) = (root.as_deref(), std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?"))) {
+            if handoff_ipc::send(root, &uri).is_ok() { return Ok(()); }
+        }
+    }
+    HANDOFF_PRIMARY.store(handoff_guard.is_some(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    let _macos_url_handler = macos_uri::install();
     // A daemon: the app window plus the HUD band (its own window, as in Electron).
     iced::daemon(Hermes::new, Hermes::update_synced, Hermes::view_window)
         .title(|app: &Hermes, id: iced::window::Id| if app.hud.window == Some(id) { "Hermes HUD".to_owned() } else { "Hermes".to_owned() })
@@ -208,8 +222,8 @@ impl Preferences {
 enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalArtwork(shell_art::Artwork), Connection(connections::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action),
     Edit(text_editor::Action), Send, Stop,
-    Approve(String, u64, bool), Gateway(u64, remote::Update),
-    NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayQueue(String, String, chat_view::QueueAction),
+    Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
+    NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
     ChoosePortal(bool), BaseUrl(String), Model(String), ApiKey(String), SaveProvider,
     Models(models::Action),
     Voice(voice::Action),
@@ -222,7 +236,7 @@ enum Message {
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
     SystemTheme(iced::theme::Mode), ToggleSidebar, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
-    SettingsView(settings::View), ToggleSettingsNavigation,
+    SettingsView(settings::View), ToggleSettingsNavigation, HandoffTick,
     SettingsSearch(String), ProfileSetting(profile_settings::Action), Checkpoint(checkpoint_ui::Action),
     Terminal(terminal::Action), OpenAgentTerminal(String), Artifacts(artifacts::Message), Scheduled(scheduled::Action), Messaging(messaging::Message), LocalGateway(local_gateway::Action), Backup(backup::Action),
     Attachment(attachments::Action),
@@ -230,8 +244,8 @@ enum Message {
     DraftIdle(u64), IntroSize(iced::Size),
     QueueCurrent, QueueResume, QueuePause,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
-    CatalogPinned(String, bool, Result<serde_json::Value, String>),
-    CatalogSessionChanged(String, bool, Result<serde_json::Value, String>),
+    CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
+    CatalogSessionChanged(u64, String, bool, Result<serde_json::Value, String>),
     RenameFor(String),
     CommandSearch(String), CommandSource(command_center::Source), CommandRefresh, CommandOpenSession(String),
     ToggleSessionFilter, ArchiveFilter(ArchiveFilter),
@@ -252,8 +266,8 @@ impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
-            Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway",
-            Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayQueue(..) => "GatewayQueue",
+            Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
+            Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
             Self::Model(_) => "Model", Self::SaveProvider => "SaveProvider", Self::PortalStart => "PortalStart",
             Self::Models(_) => "ProviderAction",
@@ -270,7 +284,7 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
@@ -301,6 +315,7 @@ struct ArchiveScope {
     profile_root: PathBuf,
     session_id: Option<String>,
     project_id: Option<String>,
+    gateway: Option<(String, u64)>,
 }
 
 struct Hermes {
@@ -348,6 +363,8 @@ struct Hermes {
     shortcuts: shortcuts::State,
     vault: vault::State,
     scheduled: scheduled::Scheduled,
+    gateway_pool: std::collections::HashMap<remote::Route, Arc<remote::Connection>>,
+    teams: teams::State,
     local_gateway: local_gateway::State,
     checkpoints: checkpoint_ui::State,
     messaging: messaging::Messaging,
@@ -382,6 +399,8 @@ impl Hermes {
             shortcuts: shortcuts::State::default(),
             vault: vault::State::default(),
             scheduled: scheduled::Scheduled::new(),
+            gateway_pool: std::collections::HashMap::new(),
+            teams: teams::State::default(),
             local_gateway: local_gateway::State::default(),
             checkpoints: checkpoint_ui::State::default(),
             messaging: messaging::Messaging::default(),
@@ -463,6 +482,9 @@ impl Hermes {
             initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1800)).await; }, |_| Message::Capture));
         }
         if app.backdrop { initial.push(Self::load_backdrop()); }
+        if std::env::args().any(|argument| argument.starts_with("mercury://gateway-sign-in?")) {
+            app.screen = Screen::Provider; app.settings_view = settings::View::Gateways;
+        }
         if std::env::args().any(|argument| argument == "--sign-in") {
             app.config = app.portal_config();
             app.screen = Screen::Provider; app.settings_view = settings::View::Accounts;
@@ -480,7 +502,7 @@ impl Hermes {
         let preview=if self.screen==Screen::Artifacts && self.artifacts.html_preview().is_some() {iced::time::every(std::time::Duration::from_millis(500)).map(|_|Message::WebviewTick)}else{Subscription::none()};
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
-        Subscription::batch([tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.hud.subscription().map(Message::Hud)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.hud.subscription().map(Message::Hud)])
     }
     fn error(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: true }); }
     fn note(&mut self, text: impl Into<String>) { self.banner = Some(Banner { text: text.into(), error: false }); }
@@ -498,10 +520,12 @@ impl Hermes {
     }
     fn ready(&self) -> bool { self.config.validate().is_ok() && (!self.is_portal() || self.portal_connected) }
     fn workspace(&self) -> Option<PathBuf> {
+        if self.chat.is_remote() { return None; }
         self.current.as_ref().and_then(|session| self.library.as_ref().and_then(|library| library.workspace_for_session(&session.id).ok().flatten())
             .or_else(|| Some(session.directory.join("workspace"))))
     }
     fn chat_project(&self) -> Option<&Project> {
+        if self.chat.is_remote() { return None; }
         self.current.as_ref().and_then(|current| current.project_id.as_ref()).and_then(|id| self.projects.iter().find(|project| &project.id == id))
     }
     fn archive_scope(&self) -> Option<ArchiveScope> {
@@ -509,10 +533,17 @@ impl Hermes {
             Some(session) => (Some(session.id.clone()), None),
             None => (None, self.project.as_ref().map(|project| project.id.clone())),
         };
+        let gateway = if self.chat.is_remote() {
+            if !self.chat.ready || session_id.is_none() { return None; }
+            Some((self.chat.route_key()?, self.run_id))
+        } else {
+            None
+        };
         Some(ArchiveScope {
             profile_root: self.library.as_ref()?.root().to_owned(),
             session_id,
             project_id,
+            gateway,
         })
     }
     fn load_backdrop() -> Task<Message> {
@@ -523,6 +554,7 @@ impl Hermes {
         Task::perform(async move { tokio::time::sleep(std::time::Duration::from_millis(180)).await; revision }, Message::DraftIdle)
     }
     fn save_draft(&self) -> Result<(), String> {
+        if self.chat.remote_not_ready() { return Ok(()); }
         if let Some(current) = &self.current {
             let draft = self.composer.text();
             let path = current.directory.join("draft.txt");
@@ -617,6 +649,7 @@ impl Hermes {
         if matches!(self.screen, Screen::CommandCenter | Screen::Agents) { self.refresh_command_center(); }
     }
     fn refresh_command_center(&mut self) {
+        if self.chat.is_remote() { self.command_sessions.clear(); self.command_error = None; return; }
         let result = self.library.as_ref().ok_or_else(|| "Local library is unavailable".to_owned())
             .and_then(|library| library.list_sessions(&SessionQuery { archive: ArchiveFilter::All, ..Default::default() }).map_err(|error| format!("Could not list local sessions: {error:#}")));
         match result {
@@ -1025,6 +1058,22 @@ impl Hermes {
             Message::Attachment(action) => return self.attachment_action(action),
             Message::Send => return self.send(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
+            Message::GatewayPolicy(route, withdrawn) => {
+                teams::invalidate(self, &route);
+                let selected = route.view_key().is_some_and(|key| self.chat.route_key().as_deref()==Some(key.as_str()));
+                if selected { self.bots.clear_remote(); }
+                let policy=self.gateway_policy(route, withdrawn);
+                let roster=if selected && !withdrawn && self.bots.roster && self.chat.is_remote() { bots::update_remote(self,bots::Action::RemoteRefresh) } else { Task::none() };
+                return Task::batch([policy,roster]);
+            }
+            Message::GatewayOffline(route) => {
+                if self.gateway_pool.contains_key(&route) && route.view_key().is_some_and(|key|self.chat.route_key().as_deref()==Some(key.as_str())) {
+                    self.bots.clear_remote(); teams::disconnected(self,&route);
+                    return self.gateway_update(remote::Update::Offline("Gateway disconnected".into()));
+                }
+            }
+            Message::Teams(action) => return teams::update(self, action),
+            Message::GatewayScope(scope) => return self.select_gateway_scope(scope),
             Message::GatewayQueue(sid, id, resume) => return self.change_pending(sid, id, resume),
             Message::Stop => return self.interrupt_gateway(),
             Message::Approve(prompt, generation, approved) => {
@@ -1053,7 +1102,9 @@ impl Hermes {
             Message::CommandOpenSession(id) => {
                 if self.current.as_ref().is_some_and(|current| current.id == id) { self.screen = Screen::Chat; }
                 else if self.running { self.command_error = Some("Stop the current response before switching sessions.".into()); }
-                else if let Some(library) = &self.library {
+                else if self.chat.is_remote() {
+                    if let Some(summary) = self.find_chat(&id) { self.open_chat(summary); }
+                } else if let Some(library) = &self.library {
                     match library.session(&id) {
                         Ok(summary) => { self.banner = None; self.open_chat(summary); }
                         Err(error) => self.command_error = Some(format!("Could not open that session: {error:#}")),
@@ -1082,7 +1133,7 @@ impl Hermes {
                     }
                 }
             }
-            Message::CatalogPinned(id, pinned, result) => match result {
+            Message::CatalogPinned(epoch, id, pinned, result) if epoch == self.run_id => match result {
                 Ok(_) => {
                     if let Some(current) = self.current.as_mut().filter(|current| current.id == id) {
                         current.pinned = pinned;
@@ -1096,7 +1147,7 @@ impl Hermes {
                 let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
                 if self.running && is_current { self.note("Stop the current response before archiving this session."); return Task::none(); }
                 if is_current && let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
-                let summary = self.find_chat(&id).or_else(|| self.library.as_ref().and_then(|library| library.session(&id).ok()));
+                let summary = self.find_chat(&id).or_else(|| (!self.chat.is_remote()).then(|| self.library.as_ref().and_then(|library| library.session(&id).ok())).flatten());
                 if summary.as_ref().is_some_and(|summary| summary.source == SessionSource::Native) {
                     match self.set_gateway_archive(id.clone(), archived) {
                         Ok(task) => return task,
@@ -1104,7 +1155,7 @@ impl Hermes {
                     }
                     return Task::none();
                 }
-                if let Some(library) = &self.library {
+                if !self.chat.is_remote() && let Some(library) = &self.library {
                     match library.set_archived(&id, archived) {
                         Ok(_) => {
                             self.session_menu = None;
@@ -1119,7 +1170,7 @@ impl Hermes {
                     }
                 }
             }
-            Message::CatalogSessionChanged(id, archived, result) => match result {
+            Message::CatalogSessionChanged(epoch, id, archived, result) if epoch == self.run_id => match result {
                 Ok(_) => {
                     let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
                     self.session_menu = None;
@@ -1134,6 +1185,7 @@ impl Hermes {
                 }
                 Err(error) => self.error(format!("Could not archive session: {error}")),
             },
+            Message::CatalogPinned(..) | Message::CatalogSessionChanged(..) => {},
             Message::RenameFor(id) => {
                 if !self.running && let Some(summary) = self.find_chat(&id) {
                     self.open_chat(summary); self.rename = self.current.as_ref().map(|summary| summary.title.clone()); self.session_menu = None;
@@ -1262,7 +1314,7 @@ impl Hermes {
                     }
                 }
             }
-            Message::SelectWorkspace(id) if !self.running => {
+            Message::SelectWorkspace(id) if !self.running && self.connections.config.mode == connections::Mode::Local => {
                 if let Some(library) = &self.library {
                     match library.select_project(id.as_deref()) {
                         Ok(()) => {
@@ -1593,14 +1645,50 @@ impl Hermes {
             Message::Notification(action)=>return notifications::update(self,action),
             Message::Billing(action)=>return billing::update(self,action),
             Message::Capability(action)=>return capabilities::update(self,action),
-            Message::Bot(action)=>return bots::update(self,action),
+            Message::Bot(action) => {
+                if self.chat.is_remote() || self.connections.config.mode != connections::Mode::Local { return bots::update_remote(self, action); }
+                return bots::update(self, action);
+            }
+            Message::HandoffTick => {
+                if let Some(uri) = self.library.as_ref().and_then(|l| handoff_ipc::receive(l.root())) {
+                    self.screen = Screen::Provider; self.settings_view = settings::View::Gateways;
+                    let focus = self.webview.window.map(iced::window::gain_focus).unwrap_or_else(Task::none);
+                    return Task::batch([connections::update(self, connections::Action::HandoffUri(uri)), focus]);
+                }
+            }
             Message::Connection(action) => {
+                let disconnecting = matches!(&action, connections::Action::DisconnectSaved(_));
+                let mut purge = Vec::new();
+                if matches!(action, connections::Action::ResetUnreadableGatewaySignIns) {
+                    let routes: Vec<_> = self.gateway_pool.keys().filter(|route| matches!(route, remote::Route::Remote { .. })).cloned().collect();
+                    for route in routes {
+                        self.discard_signed_out(&route);
+                        if let (Some(library), Some(key)) = (&self.library, route.view_key()) { purge.push(remote::cache(&library.root().join("gateway-views"), &key)); }
+                        if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
+                    }
+                }
+                if let connections::Action::GatewaySignedIn(url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) = &action {
+                    let stale: Vec<_> = self.gateway_pool.keys().filter(|route| matches!(route, remote::Route::Remote { origin, .. } if origin == url.trim().trim_end_matches('/'))).cloned().collect();
+                    for route in stale {
+                        if matches!(action, connections::Action::GatewaySignedOut(..)) {
+                            self.discard_signed_out(&route);
+                            if let (Some(library), Some(key)) = (&self.library, route.view_key()) {
+                                purge.push(remote::cache(&library.root().join("gateway-views"), &key));
+                            }
+                        }
+                        if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
+                    }
+                }
                 let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_)
-                    | connections::Action::GatewaySignedIn(_, Ok(())) | connections::Action::GatewaySignOut
                     | connections::Action::ResetUnreadableGatewaySignIns
-                    | connections::Action::SshConnected(_, Ok(_)) | connections::Action::DisconnectSsh);
+                    | connections::Action::SshConnected(_, Ok(_)) | connections::Action::DisconnectSsh)
+                    || matches!(&action, connections::Action::GatewaySignedIn(url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) if url.trim().trim_end_matches('/') == self.connections.config.url.trim().trim_end_matches('/'));
                 let connection = connections::update(self, action);
-                if switch { self.refresh_gateway_route(); }
+                if switch { self.refresh_gateway_route(); teams::clear(self); }
+                else if disconnecting { teams::clear(self); }
+                for path in purge {
+                    if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound { self.error(format!("Could not remove the signed-out gateway cache: {error}")); }
+                }
                 return connection;
             }
             Message::Onboarding(action)=>onboarding::update(self,action),
@@ -1673,6 +1761,7 @@ impl Hermes {
                 if view==settings::View::Safety{return checkpoint_ui::update(self,checkpoint_ui::Action::Refresh);}
                 if view==settings::View::Billing{return billing::update(self,billing::Action::Refresh);}
                 if view==settings::View::Memory{return profile_settings::load_memory_providers(self);}
+                if view==settings::View::Teams{return teams::update(self,teams::Action::Refresh);}
                 if view==settings::View::Models && self.models.catalog.is_empty() && !self.models.loading && self.ready() {return self.update(Message::Models(models::Action::Refresh));} }
             Message::SettingsSearch(query) => self.settings_query = query,
             Message::ToggleSettingsNavigation => {

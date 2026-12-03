@@ -15,6 +15,10 @@ use ring::{
 };
 use std::net::IpAddr;
 
+pub(super) mod mercury;
+use crate::{stock_plugins::TeamsPlugin, teams::TeamsPolicy};
+use reliquary_governance::PolicyActor;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Audience {
     Local,
@@ -25,6 +29,17 @@ pub(super) struct Access {
     pub audience: Audience,
     identity: Identity,
     pub revoked: Option<CancellationToken>,
+    expires: Option<Instant>,
+}
+
+impl Access {
+    pub(super) fn verified_identity(&self) -> Option<&mercury::VerifiedLogin> {
+        self.identity.verified.as_ref()
+    }
+
+    pub(super) fn member(&self) -> Option<PolicyActor> {
+        self.identity.member
+    }
 }
 
 #[derive(Clone)]
@@ -33,12 +48,23 @@ struct Identity {
     user: String,
     label: String,
     expires_at: u64,
+    verified: Option<mercury::VerifiedLogin>,
+    member: Option<PolicyActor>,
 }
 
 impl Identity {
     fn value(&self) -> Value {
-        json!({"user_id":self.user,"display_name":self.label,"email":"","org_id":"",
-            "provider":self.provider,"expires_at":self.expires_at})
+        let mut value = json!({"user_id":self.user,"display_name":self.label,"email":"","org_id":"",
+            "provider":self.provider,"expires_at":self.expires_at});
+        if let Some(member) = self.member {
+            value["member_id"] = json!(member.member());
+            value["policy_profile_id"] = json!(member.profile());
+        }
+        if let Some(verified) = &self.verified {
+            value["issuer"] = json!(verified.identity().issuer);
+            value["subject"] = json!(verified.identity().subject);
+        }
+        value
     }
 }
 
@@ -202,6 +228,22 @@ struct LoginSession {
     identity: Identity,
     expires: Instant,
     revoked: CancellationToken,
+    audience: Audience,
+}
+
+impl LoginSession {
+    fn live(&self) -> bool {
+        self.expires > Instant::now() && !self.revoked.is_cancelled()
+    }
+
+    fn access(&self) -> Access {
+        Access {
+            audience: self.audience,
+            identity: self.identity.clone(),
+            revoked: Some(self.revoked.clone()),
+            expires: self.identity.verified.as_ref().map(|_| self.expires),
+        }
+    }
 }
 struct NativeRequest {
     challenge: String,
@@ -222,16 +264,22 @@ struct SignIns {
     pending: HashMap<String, NativeRequest>,
     codes: HashMap<String, Code>,
     attempts: VecDeque<Instant>,
+    mercury: HashMap<String, mercury::Challenge>,
+    handoffs: HashMap<String, mercury::Handoff>,
+    pending_members: HashMap<String, mercury::PendingMember>,
 }
 
 impl SignIns {
     fn prune(&mut self) {
         let now = Instant::now();
-        self.browser.retain(|_, session| session.expires > now);
-        self.native.retain(|_, session| session.expires > now);
+        self.browser.retain(|_, session| session.live());
+        self.native.retain(|_, session| session.live());
         self.refresh.retain(|_, grant| grant.expires > now);
         self.pending.retain(|_, request| request.expires > now);
         self.codes.retain(|_, code| code.expires > now);
+        self.mercury.retain(|_, challenge| challenge.live());
+        self.handoffs.retain(|_, handoff| handoff.live());
+        self.pending_members.retain(|_, account| account.live());
     }
 }
 
@@ -239,6 +287,10 @@ struct RefreshGrant {
     expires: Instant,
     // The access token this grant issued; a refresh retires it.
     access: String,
+    identity: Identity,
+    audience: Audience,
+    revoked: CancellationToken,
+    session_ttl: Duration,
 }
 
 pub(super) struct Auth {
@@ -246,6 +298,8 @@ pub(super) struct Auth {
     deployment_token: Option<String>,
     password: Option<Arc<Password>>,
     cookie: String,
+    oauth: mercury::OAuth,
+    pub(super) teams: TeamsPolicy,
     sign_ins: StdMutex<SignIns>,
 }
 
@@ -254,7 +308,13 @@ impl Auth {
         self.deployment_token.as_deref()
     }
 
-    pub(super) fn load(root: &Path, local_token: &str, address: SocketAddr) -> Result<Self> {
+    pub(super) fn load(
+        root: &Path,
+        local_token: &str,
+        address: SocketAddr,
+        teams_plugin: Option<TeamsPlugin>,
+        #[cfg(test)] oauth_fixture: Option<&str>,
+    ) -> Result<Self> {
         let config: ConfigFile = match File::open(root.join("config.yaml")) {
             Ok(file) => serde_yaml::from_reader::<_, Option<ConfigFile>>(file)
                 .map_err(|_| anyhow::anyhow!("Could not parse dashboard settings in config.yaml"))?
@@ -324,8 +384,16 @@ impl Auth {
                 .transpose()?
         };
         let password = Password::load(config.dashboard.basic_auth)?.map(Arc::new);
+        let oauth = mercury::OAuth::load(
+            root,
+            #[cfg(test)]
+            oauth_fixture,
+        )?;
         ensure!(
-            published.is_none() || deployment_token.is_some() || password.is_some(),
+            published.is_none()
+                || deployment_token.is_some()
+                || password.is_some()
+                || oauth.configured(),
             "Configure dashboard authentication before setting a Webapp public URL"
         );
         let hash = digest::digest(&digest::SHA256, root.as_os_str().as_encoded_bytes());
@@ -339,6 +407,8 @@ impl Auth {
             deployment_token,
             password,
             cookie,
+            oauth,
+            teams: TeamsPolicy::load(root, teams_plugin)?,
             sign_ins: StdMutex::new(SignIns::default()),
         })
     }
@@ -402,67 +472,150 @@ impl Auth {
         if credentials > 1 {
             return Err(unauthorized());
         }
-        if audience == Audience::Local {
-            if header_token(headers).is_some_and(|token| same_secret(token, &shared.token)) {
-                return Ok(Access {
-                    audience,
-                    revoked: None,
-                    identity: Identity {
-                        provider: "loopback",
-                        user: "local".into(),
-                        label: "Local".into(),
-                        expires_at: 0,
-                    },
-                });
-            }
-            return Err(unauthorized());
+        if audience == Audience::Local && private_owner(shared, headers) {
+            return Ok(Access {
+                audience,
+                revoked: None,
+                expires: None,
+                identity: Identity {
+                    provider: "loopback",
+                    user: "local".into(),
+                    label: "Local".into(),
+                    expires_at: 0,
+                    verified: None,
+                    member: None,
+                },
+            });
         }
-        if credentials == 1 {
-            if let Some(token) = header_token(headers) {
-                if self
+        if credentials == 1
+            && let Some(token) = header_token(headers)
+        {
+            if audience == Audience::Remote
+                && self
                     .deployment_token
                     .as_deref()
                     .is_some_and(|secret| same_secret(token, secret))
-                {
-                    return Ok(Access {
-                        audience,
-                        revoked: None,
-                        identity: Identity {
-                            provider: "session-token",
-                            user: "deployment-token".into(),
-                            label: "Deployment session token".into(),
-                            expires_at: unix_seconds() + 86_400,
-                        },
-                    });
-                }
-                if headers.contains_key(header::AUTHORIZATION)
-                    && let Some(session) = lock(&self.sign_ins)
-                        .native
-                        .get(token)
-                        .filter(|s| s.expires > Instant::now())
-                        .cloned()
-                {
-                    return Ok(Access {
-                        audience,
-                        revoked: Some(session.revoked),
-                        identity: session.identity,
-                    });
-                }
+            {
+                return Ok(Access {
+                    audience,
+                    revoked: None,
+                    expires: None,
+                    identity: Identity {
+                        provider: "session-token",
+                        user: "deployment-token".into(),
+                        label: "Deployment session token".into(),
+                        expires_at: unix_seconds() + 86_400,
+                        verified: None,
+                        member: None,
+                    },
+                });
             }
-        } else if let Some(token) = self.read_cookie(headers, &self.cookie)
+            if headers.contains_key(header::AUTHORIZATION)
+                && let Some(session) = lock(&self.sign_ins).native.get(token)
+                && session.audience == audience
+                && session.live()
+            {
+                self.require_session(&session.identity)?;
+                return Ok(session.access());
+            }
+        } else if credentials == 0
+            && audience == Audience::Remote
+            && let Some(token) = self.read_cookie(headers, &self.cookie)
             && let Some(session) = lock(&self.sign_ins)
                 .browser
                 .get(token)
-                .filter(|s| s.expires > Instant::now())
-                .cloned()
+                .filter(|session| session.live())
         {
-            return Ok(Access {
-                audience,
-                revoked: Some(session.revoked),
-                identity: session.identity,
-            });
+            self.require_session(&session.identity)?;
+            return Ok(session.access());
         }
         Err(unauthorized())
+    }
+
+    fn require_session(&self, identity: &Identity) -> Result<(), Response> {
+        use reliquary_governance::PolicyError;
+        if let Some(member) = identity.member {
+            return match self.teams.current(&member) {
+                Ok(_) => Ok(()),
+                Err(PolicyError::Denied) => Err(unauthorized()),
+                Err(_) => Err(error(StatusCode::SERVICE_UNAVAILABLE, "Teams policy is unavailable")),
+            };
+        }
+        if identity.verified.as_ref().is_none_or(|verified| self.oauth.admits(verified.identity())) {
+            Ok(())
+        } else {
+            Err(unauthorized())
+        }
+    }
+
+    fn admits(&self, identity: &Identity) -> bool {
+        self.require_session(identity).is_ok()
+    }
+
+    pub(super) fn permits_ticket(&self, ticket: &Ticket) -> bool {
+        match ticket.member() {
+            Some(member) => self.teams.current(&member).is_ok(),
+            None => ticket.verified_identity().is_none_or(|login| self.oauth.admits(login.identity())),
+        }
+    }
+
+    pub(super) fn oauth_owner(&self) -> Option<mercury::VerifiedIdentity> {
+        self.oauth.owner()
+    }
+
+    pub(super) fn is_oauth_owner(&self, identity: &mercury::VerifiedIdentity) -> bool {
+        self.oauth.admits(identity)
+    }
+
+    pub(super) fn verified_login_is_live(&self, login: &mercury::VerifiedLogin) -> bool {
+        let sessions = lock(&self.sign_ins);
+        sessions.native.values().chain(sessions.browser.values()).any(|session| {
+            session.live()
+                && session.identity.verified.as_ref().is_some_and(|current| current == login)
+                && self.admits(&session.identity)
+        })
+    }
+
+    #[cfg(feature = "reliquary")]
+    pub(super) fn current_verified_login(
+        &self, saved: &mercury::VerifiedLogin,
+    ) -> Option<mercury::VerifiedLogin> {
+        if self.verified_login_is_live(saved) { return Some(saved.clone()); }
+        let sessions = lock(&self.sign_ins);
+        sessions.native.values().chain(sessions.browser.values()).filter_map(|session| {
+            let login = session.identity.verified.as_ref()?;
+            (session.live() && login.identity() == saved.identity() && self.admits(&session.identity)).then(|| login.clone())
+        }).next()
+    }
+
+    pub(super) fn revoke_withdrawn_members(&self) {
+        let mut sign_ins = lock(&self.sign_ins);
+        let live = |identity: &Identity, cancelled: &CancellationToken| {
+            if let Some(actor) = identity.member
+                && matches!(self.teams.current(&actor), Err(reliquary_governance::PolicyError::Denied))
+            {
+                cancelled.cancel();
+                return false;
+            }
+            true
+        };
+        sign_ins.native.retain(|_, session| live(&session.identity, &session.revoked));
+        sign_ins.browser.retain(|_, session| live(&session.identity, &session.revoked));
+        sign_ins.refresh.retain(|_, grant| live(&grant.identity, &grant.revoked));
+    }
+
+    pub(super) fn pending_members(&self) -> Vec<Value> {
+        let mut sign_ins = lock(&self.sign_ins);
+        sign_ins.prune();
+        sign_ins.pending_members.iter().map(|(request, account)| {
+            json!({"request":request,"identity":account.identity})
+        }).collect()
+    }
+
+    pub(super) fn pending_member(&self, request: &str) -> Option<mercury::VerifiedIdentity> {
+        let mut sign_ins = lock(&self.sign_ins);
+        sign_ins.prune();
+        sign_ins.pending_members.get(request).map(|account| account.identity.clone())
     }
 
     fn publication<'a>(
@@ -497,6 +650,11 @@ impl Auth {
 fn local_host(host: &Authority, address: SocketAddr) -> bool {
     matches!(host.host(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
         && host.port_u16() == Some(address.port())
+}
+
+fn private_owner(shared: &Shared, headers: &HeaderMap) -> bool {
+    credential_count(headers) == 1
+        && header_token(headers).is_some_and(|token| same_secret(token, &shared.token))
 }
 fn local_origin(origin: &str, address: SocketAddr) -> bool {
     matches!(origin, "file://" | "app://hermes")
@@ -578,21 +736,31 @@ pub(super) async fn status(
         providers.push("session-token");
     }
     let gated = audience == Audience::Remote;
-    let flows = if gated && auth.password.is_some() {
+    let mut flows = if gated && auth.password.is_some() {
         vec!["cookie", "native_pkce"]
     } else if gated {
         vec!["cookie"]
     } else {
         Vec::new()
     };
+    if auth.oauth.configured() {
+        flows.push("mercury_oauth");
+        if gated {
+            flows.push("desktop_handoff");
+        }
+        providers.push("google");
+    }
     let mut status = json!({"version":env!("CARGO_PKG_VERSION"),"implementation":"hermes-rust",
         "gateway_running":true,"gateway_state":"running","auth_required":gated,
         "auth_flows":flows,"auth_providers":providers,"peer_access":0});
-    if auth.authorize(&shared, &headers, peer).is_ok() {
+    if auth.authorize(&shared, &headers, peer).is_ok_and(|access| access.member().is_none()) {
         let root = shared.library.root().to_owned();
         if let Ok(Ok(id)) = tokio::task::spawn_blocking(move || upload::install_id(&root)).await {
             status["install_id"] = json!(id);
         }
+    }
+    if audience == Audience::Local && private_owner(&shared, &headers) {
+        status["oauth_owner_enrolled"] = json!(auth.oauth.enrolled());
     }
     protected(status)
 }
@@ -613,7 +781,7 @@ pub(super) async fn landing(
             Html("<!doctype html><title>Hermes</title><h1>Signed in to Hermes</h1>"),
         )
             .into_response(),
-        Err(_) if auth.password.is_some() => {
+        Err(_) if auth.password.is_some() || auth.oauth.configured() => {
             Redirect::to(&format!("{}/login", published.prefix)).into_response()
         }
         Err(response) => response,
@@ -628,16 +796,22 @@ pub(super) async fn providers(
     if let Err(status) = shared.auth.audience(&shared, &headers, peer) {
         return status.into_response();
     }
-    let providers = shared.auth.password.as_ref().map(
-        |_| json!({"name":"basic","display_name":"Username / Password","supports_password":true}),
-    );
-    if providers.is_none() && shared.auth.deployment_token.is_none() {
+    let mut providers = Vec::new();
+    if shared.auth.password.is_some() {
+        providers.push(
+            json!({"name":"basic","display_name":"Username / Password","supports_password":true}),
+        );
+    }
+    if shared.auth.oauth.configured() {
+        providers.push(json!({"name":"google","display_name":"Google via Mercury Desktop","supports_password":false}));
+    }
+    if providers.is_empty() && shared.auth.deployment_token.is_none() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "no auth providers registered",
         );
     }
-    protected(json!({"providers":providers.into_iter().collect::<Vec<_>>()}))
+    protected(json!({"providers":providers}))
 }
 
 fn cookie(response: &mut Response, published: &Published, key: &str, value: &str, age: u64) {
@@ -654,17 +828,31 @@ fn cookie(response: &mut Response, published: &Published, key: &str, value: &str
     );
 }
 
-fn login_form() -> Response {
+fn login_form(password: bool, desktop: bool) -> Response {
     let nonce = secret();
+    let password_form = if password {
+        r#"<form id="login"><label>Username <input name="username" autocomplete="username" required></label>
+<label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+<button>Sign in</button><p role="alert" id="error"></p></form>"#
+    } else {
+        ""
+    };
+    let desktop_form = if desktop {
+        r#"<section id="desktop">
+<a id="open-desktop" hidden>Open Mercury Desktop</a>
+<p id="desktop-status" role="status">Preparing Desktop sign-in…</p>
+<button id="retry-desktop" type="button" hidden>Start a new Desktop sign-in</button>
+</section>"#
+    } else {
+        ""
+    };
     let html = format!(
         r#"<!doctype html><html lang="en"><meta charset="utf-8">
-<title>Sign in to Hermes</title><h1>Sign in to Hermes</h1>
-<form id="login"><label>Username <input name="username" autocomplete="username" required></label>
-<label>Password <input name="password" type="password" autocomplete="current-password" required></label>
-<button>Sign in</button><p role="alert" id="error"></p></form>
+<title>Sign in to Mercury</title><h1>Sign in to Mercury</h1>
+{desktop_form}{password_form}
 <script nonce="{nonce}">
 const form = document.getElementById('login');
-form.addEventListener('submit', async event => {{
+form?.addEventListener('submit', async event => {{
   event.preventDefault();
   const data = Object.fromEntries(new FormData(form));
   data.provider = 'basic';
@@ -678,9 +866,51 @@ form.addEventListener('submit', async event => {{
     location.assign(result.next);
   }} catch (error) {{ output.textContent = error.message; }}
 }});
+const desktop = document.getElementById('desktop');
+if (desktop) {{
+  const link = document.getElementById('open-desktop');
+  const status = document.getElementById('desktop-status');
+  const retry = document.getElementById('retry-desktop');
+  const requestJson = (path, data) => fetch('auth/mercury/handoff/' + path, {{
+    method: 'POST', headers: {{'Content-Type':'application/json'}}, body: JSON.stringify(data)
+  }});
+  async function start() {{
+    retry.hidden = true;
+    link.hidden = true;
+    status.textContent = 'Preparing Desktop sign-in…';
+    try {{
+      const response = await requestJson('start', {{}});
+      if (!response.ok) throw new Error('Could not start Desktop sign-in.');
+      const {{request, gateway}} = await response.json();
+      const launch = new URL('mercury://gateway-sign-in');
+      launch.searchParams.set('gateway', gateway);
+      launch.searchParams.set('request', request);
+      link.href = launch.href;
+      link.hidden = false;
+      status.textContent = 'Compare this code with the one shown in Desktop before approving: ' + request.slice(0, 8);
+      const deadline = Date.now() + 300000;
+      while (Date.now() < deadline) {{
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        const redemption = await requestJson('redeem', {{request}});
+        if (redemption.status === 202) continue;
+        if (!redemption.ok) throw new Error('Desktop sign-in expired or was denied.');
+        location.assign((await redemption.json()).next);
+        return;
+      }}
+      throw new Error('Desktop sign-in expired.');
+    }} catch (error) {{
+      status.textContent = error.message;
+      link.hidden = true;
+      retry.hidden = false;
+    }}
+  }}
+  retry.addEventListener('click', start);
+  start();
+}}
 </script></html>"#
     );
     ([(header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
         (header::CONTENT_SECURITY_POLICY, &format!("default-src 'none'; connect-src 'self'; script-src 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))],
         Html(html)).into_response()
 }
@@ -693,10 +923,12 @@ pub(super) async fn login(
     if let Err(response) = shared.auth.publication(&shared, &headers, peer) {
         return response;
     }
-    if shared.auth.password.is_none() {
+    let password = shared.auth.password.is_some();
+    let desktop = shared.auth.oauth.configured();
+    if !password && !desktop {
         return error(StatusCode::NOT_FOUND, "No interactive sign-in provider");
     }
-    login_form()
+    login_form(password, desktop)
 }
 
 #[derive(Deserialize)]
@@ -903,15 +1135,13 @@ pub(super) async fn password_login(
     if sign_ins.browser.len() >= 256 {
         return error(StatusCode::TOO_MANY_REQUESTS, "Too many sign-ins");
     }
-    let token = secret();
-    if let Some(previous) = auth.read_cookie(&headers, &auth.cookie)
-        && let Some(session) = sign_ins.browser.remove(previous)
-    {
-        session.revoked.cancel();
-    }
-    sign_ins
-        .browser
-        .insert(token.clone(), new_session(&password));
+    let token = new_browser_session(
+        auth,
+        &mut sign_ins,
+        &headers,
+        password_identity(&password),
+        password.ttl,
+    );
     let mut response =
         protected(json!({"ok":true,"next":login_target(&published.prefix, &body.next)}));
     cookie(
@@ -924,17 +1154,50 @@ pub(super) async fn password_login(
     response
 }
 
-fn new_session(password: &Password) -> LoginSession {
-    LoginSession {
-        identity: Identity {
-            provider: "basic",
-            user: password.username.clone(),
-            label: password.username.clone(),
-            expires_at: unix_seconds() + password.ttl.as_secs(),
-        },
-        expires: Instant::now() + password.ttl,
-        revoked: CancellationToken::new(),
+fn password_identity(password: &Password) -> Identity {
+    Identity {
+        provider: "basic",
+        user: password.username.clone(),
+        label: password.username.clone(),
+        expires_at: 0,
+        verified: None,
+        member: None,
     }
+}
+
+fn new_session(
+    mut identity: Identity,
+    audience: Audience,
+    ttl: Duration,
+    revoked: CancellationToken,
+) -> LoginSession {
+    identity.expires_at = unix_seconds() + ttl.as_secs();
+    LoginSession {
+        identity,
+        expires: Instant::now() + ttl,
+        revoked,
+        audience,
+    }
+}
+
+fn new_browser_session(
+    auth: &Auth,
+    sign_ins: &mut SignIns,
+    headers: &HeaderMap,
+    identity: Identity,
+    ttl: Duration,
+) -> String {
+    if let Some(previous) = auth.read_cookie(headers, &auth.cookie)
+        && let Some(session) = sign_ins.browser.remove(previous)
+    {
+        session.revoked.cancel();
+    }
+    let token = secret();
+    sign_ins.browser.insert(
+        token.clone(),
+        new_session(identity, Audience::Remote, ttl, CancellationToken::new()),
+    );
+    token
 }
 
 #[derive(Deserialize)]
@@ -943,26 +1206,43 @@ pub(super) struct NativeToken {
     code_verifier: String,
 }
 
-fn native_tokens(sign_ins: &mut SignIns, password: &Password) -> Response {
+fn native_tokens(
+    sign_ins: &mut SignIns,
+    identity: Identity,
+    audience: Audience,
+    ttl: Duration,
+    revoked: CancellationToken,
+) -> Response {
     if sign_ins.native.len() >= 512 || sign_ins.refresh.len() >= 256 {
         return error(StatusCode::TOO_MANY_REQUESTS, "Too many sign-ins");
     }
     let access = secret();
     let refresh = secret();
-    let session = new_session(password);
-    let response = protected(
-        json!({"access_token":access,"refresh_token":refresh,"token_type":"Bearer",
-        "expires_at":session.identity.expires_at,"provider":"basic","user_id":session.identity.user}),
-    );
+    let session = new_session(identity, audience, ttl, revoked.clone());
+    let identity = session.identity.clone();
+    let mut tokens = json!({"access_token":access,"refresh_token":refresh,"token_type":"Bearer",
+        "expires_at":identity.expires_at,"provider":identity.provider,"user_id":identity.user});
+    if let Some(verified) = &identity.verified {
+        tokens["issuer"] = json!(verified.identity().issuer);
+        tokens["subject"] = json!(verified.identity().subject);
+    }
+    if let Some(member) = identity.member {
+        tokens["member_id"] = json!(member.member());
+        tokens["policy_profile_id"] = json!(member.profile());
+    }
     sign_ins.native.insert(access.clone(), session);
     sign_ins.refresh.insert(
         refresh,
         RefreshGrant {
             expires: Instant::now() + Duration::from_secs(30 * 86_400),
             access,
+            identity,
+            audience,
+            revoked,
+            session_ttl: ttl,
         },
     );
-    response
+    protected(tokens)
 }
 
 pub(super) async fn native_token(
@@ -992,7 +1272,13 @@ pub(super) async fn native_token(
     {
         return error(StatusCode::BAD_REQUEST, "Invalid native login code");
     }
-    native_tokens(&mut sign_ins, password)
+    native_tokens(
+        &mut sign_ins,
+        password_identity(password),
+        Audience::Remote,
+        password.ttl,
+        CancellationToken::new(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1007,12 +1293,18 @@ pub(super) async fn native_refresh(
     Json(body): Json<Refresh>,
 ) -> Response {
     let auth = &shared.auth;
-    if let Err(response) = auth.publication(&shared, &headers, peer) {
-        return response;
-    }
-    let Some(password) = auth.password.as_ref() else {
-        return error(StatusCode::NOT_FOUND, "Unknown provider");
+    let audience = match auth.audience(&shared, &headers, peer) {
+        Ok(audience) => audience,
+        Err(status) => return status.into_response(),
     };
+    if !auth.oauth.configured() {
+        if let Err(response) = auth.publication(&shared, &headers, peer) {
+            return response;
+        }
+        if auth.password.is_none() {
+            return error(StatusCode::NOT_FOUND, "Unknown provider");
+        }
+    }
     let mut sign_ins = lock(&auth.sign_ins);
     sign_ins.prune();
     if body.refresh_token.is_empty() {
@@ -1020,7 +1312,11 @@ pub(super) async fn native_refresh(
     }
     // Removing the grant and the access token it issued frees the room its
     // replacement needs, so a full table cannot consume a valid refresh token.
-    let Some(grant) = sign_ins.refresh.remove(&body.refresh_token) else {
+    let Some(grant) = sign_ins
+        .refresh
+        .get(&body.refresh_token)
+        .filter(|grant| grant.audience == audience && !grant.revoked.is_cancelled())
+    else {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CACHE_CONTROL, "no-store")],
@@ -1031,9 +1327,19 @@ pub(super) async fn native_refresh(
         )
             .into_response();
     };
-    // Connections already open on the old token keep their own revocation.
+    if let Err(response) = auth.require_session(&grant.identity) {
+        return response;
+    }
+    let grant = sign_ins.refresh.remove(&body.refresh_token).unwrap();
+    // Connections already open remain live and share the family's revocation.
     sign_ins.native.remove(&grant.access);
-    native_tokens(&mut sign_ins, password)
+    native_tokens(
+        &mut sign_ins,
+        grant.identity,
+        audience,
+        grant.session_ttl,
+        grant.revoked,
+    )
 }
 
 pub(super) async fn logout(
@@ -1070,13 +1376,16 @@ pub(super) struct Ticket {
     audience: Audience,
     local_native: bool,
     revoked: Option<CancellationToken>,
+    expires: Option<Instant>,
+    verified: Option<mercury::VerifiedLogin>,
+    member: Option<PolicyActor>,
 }
 
 #[derive(Default)]
 pub(super) struct Tickets(StdMutex<HashMap<String, Ticket>>);
 impl Tickets {
     pub(super) fn issue_native(&self) -> Option<String> {
-        self.issue(Audience::Local, true, None)
+        self.issue(Audience::Local, true, None, None, None, None)
     }
 
     fn issue(
@@ -1084,6 +1393,9 @@ impl Tickets {
         audience: Audience,
         local_native: bool,
         revoked: Option<CancellationToken>,
+        expires: Option<Instant>,
+        verified: Option<mercury::VerifiedLogin>,
+        member: Option<PolicyActor>,
     ) -> Option<String> {
         let mut tickets = lock(&self.0);
         tickets.retain(|_, ticket| ticket.valid());
@@ -1098,6 +1410,9 @@ impl Tickets {
                 audience,
                 local_native,
                 revoked,
+                expires,
+                verified,
+                member,
             },
         );
         Some(id)
@@ -1112,7 +1427,16 @@ impl Tickets {
     }
 
     pub(super) fn mint(&self, access: Access) -> Response {
-        match self.issue(access.audience, false, access.revoked) {
+        let verified = access.verified_identity().cloned();
+        let member = access.member();
+        match self.issue(
+            access.audience,
+            false,
+            access.revoked,
+            access.expires,
+            verified,
+            member,
+        ) {
             Some(ticket) => protected(json!({"ticket":ticket,"ttl_seconds":TICKET_TTL.as_secs()})),
             None => StatusCode::TOO_MANY_REQUESTS.into_response(),
         }
@@ -1122,6 +1446,7 @@ impl Tickets {
 impl Ticket {
     fn valid(&self) -> bool {
         self.issued.elapsed() < TICKET_TTL
+            && self.expires.is_none_or(|until| until > Instant::now())
             && self
                 .revoked
                 .as_ref()
@@ -1132,7 +1457,30 @@ impl Ticket {
         self.local_native
     }
 
-    pub(super) fn revocation(&self) -> CancellationToken {
-        self.revoked.clone().unwrap_or_default()
+    pub(super) fn verified_identity(&self) -> Option<&mercury::VerifiedLogin> {
+        self.verified.as_ref()
+    }
+
+    pub(super) fn member(&self) -> Option<PolicyActor> {
+        self.member
+    }
+
+    pub(super) fn watch_session(&self) -> (CancellationToken, tokio_util::sync::DropGuard) {
+        let cancelled = self
+            .revoked
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        if let Some(expires) = self.expires {
+            let connection = cancelled.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = connection.cancelled() => {}
+                    _ = tokio::time::sleep_until(expires.into()) => connection.cancel(),
+                }
+            });
+        }
+        let finished = cancelled.clone().drop_guard();
+        (cancelled, finished)
     }
 }
