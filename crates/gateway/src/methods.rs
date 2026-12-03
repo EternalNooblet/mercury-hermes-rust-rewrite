@@ -43,17 +43,23 @@ pub(super) const METHODS: &[&str] = &[
     "session.usage",
     "setup.runtime_check",
     "setup.status",
+    "skill.protect",
+    "skill.review.approve",
+    "skill.review.get",
+    "skill.review.list",
+    "skill.review.reject",
     "skills.reload",
     "system.battery",
     "tools.list",
     "toolsets.list",
 ];
 
-/// Methods that change the profile or the computer's files.
+/// Methods reserved for the private profile client.
 const PRIVATE: &[&str] = &[
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "session.search.rebuild", "llm.oneshot", "complete.path", "rollback.diff",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
+    "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
 
 /// Languages with a translation in the desktop app.
@@ -567,6 +573,9 @@ impl Shared {
             }
             "command.complete" => self.command_complete(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
+            "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject" => {
+                self.skill_review(method, params).await
+            }
             "skills.reload" => {
                 let status = blocking(move || skill_catalog::status(library.root())).await?;
                 // Skills are read for every turn, so there is nothing cached to drop.
@@ -710,7 +719,7 @@ fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
     let groups: [(&str, &str, &[&str]); 4] = [
         ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "search_files"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
-        ("skills", "Use installed skills", &["skills_list", "skill_view"]),
+        ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
     ];
     groups.iter().map(|(name, description, names)| json!({"name":name,"description":description,"tool_count":names.len(),
@@ -954,6 +963,8 @@ mod tests {
 
     #[tokio::test]
     async fn every_advertised_method_answers_in_its_published_shape() {
+        use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("Design");
         fs::create_dir(&folder).unwrap();
@@ -996,9 +1007,46 @@ mod tests {
 
         // Its url and outcome are required, as upstream's FreeTierChallengeResultParams.
         assert!(call("free_tier.challenge_result", json!({"url":"https://challenge.example/a","outcome":"closed"})).await.unwrap()["accepted"].is_boolean());
+        let store = Store::new(shared.library.root());
+        let propose = |name: &str| {
+            store
+                .propose(vec![Operation {
+                    name: name.into(),
+                    action: SkillAction::Create,
+                    expected_revision: None,
+                    files: vec![FileEdit::Put {
+                        path: "SKILL.md".into(),
+                        content: format!(
+                            "---\nname: {name}\ndescription: Method fixture\n---\nReview this procedure.\n"
+                        ),
+                    }],
+                }])
+                .unwrap()
+        };
+        let review = propose("method-fixture");
+        assert_eq!(
+            call("skill.review.list", json!({})).await.unwrap()["reviews"][0]["id"],
+            review.id
+        );
+        assert_eq!(
+            call("skill.review.get", json!({"proposal_id":review.id})).await.unwrap()["revision"],
+            review.revision
+        );
+        let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
+        assert_eq!(call("skill.review.approve", decision).await.unwrap()["status"], "approved");
+        let protection = json!({"name":"method-fixture","expected_revision":1,"protected":true});
+        assert_eq!(call("skill.protect", protection).await.unwrap()["protected"], true);
+        let review = propose("rejection-fixture");
+        let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
+        assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
+
         let unanswered = ["llm.oneshot", "command.resolve", "free_tier.challenge_result"];
+        let exercised_with_arguments = [
+            "profiles.create", "projects.create", "projects.update", "projects.get",
+            "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
+        ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
-            && !["profiles.create", "projects.create", "projects.update", "projects.get"].contains(name))
+            && !exercised_with_arguments.contains(name))
         {
             call(method, json!({})).await.unwrap_or_else(|error| panic!("{method}: {}", error.message));
         }
