@@ -1761,7 +1761,7 @@ impl Hermes {
                         if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
                     }
                 }
-                if let connections::Action::GatewaySignedIn(url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) = &action {
+                if let connections::Action::GatewaySignedIn(_, url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) = &action {
                     let stale: Vec<_> = self.gateway_pool.keys().filter(|route| matches!(route, remote::Route::Remote { origin, .. } if origin == url.trim().trim_end_matches('/'))).cloned().collect();
                     for route in stale {
                         if matches!(action, connections::Action::GatewaySignedOut(..)) {
@@ -1774,9 +1774,11 @@ impl Hermes {
                     }
                 }
                 let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_)
+                    | connections::Action::Mode(connections::Mode::Local)
+                    | connections::Action::GatewaySignedIn(_, _, Ok(()))
                     | connections::Action::ResetUnreadableGatewaySignIns
                     | connections::Action::SshConnected(_, Ok(_)) | connections::Action::DisconnectSsh)
-                    || matches!(&action, connections::Action::GatewaySignedIn(url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) if url.trim().trim_end_matches('/') == self.connections.config.url.trim().trim_end_matches('/'));
+                    || matches!(&action, connections::Action::GatewaySignedOut(url, Ok(())) if url.trim().trim_end_matches('/') == self.connections.config.url.trim().trim_end_matches('/'));
                 let connection = connections::update(self, action);
                 if switch { self.refresh_gateway_route(); teams::clear(self); }
                 else if disconnecting { teams::clear(self); }
