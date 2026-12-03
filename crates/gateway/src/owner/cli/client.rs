@@ -2,7 +2,7 @@
 //! token and issue one JSON-RPC call. This is the same transport the desktop
 //! uses in Settings › Gateways › Remote.
 
-use crate::client::{ClientOptions, GatewayClient};
+use crate::client::{ClientOptions, GatewayClient, TlsCertificate};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{env, fs, io::{IsTerminal, Write}, path::PathBuf, time::Duration};
@@ -96,13 +96,10 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     ensure!(!token.is_empty(), "The gateway token must not be empty");
 
     let tls_pin = if url.starts_with("https://") && tls_ca.is_none() {
-        let certificate = crate::client::probe_tls(&url)
+        let TlsCertificate { fingerprint, der, .. } = crate::client::probe_tls(&url)
             .await
-            .with_context(|| format!("Could not read the certificate from {url}"))?;
-        println!(
-            "{} presented certificate SHA-256 {}",
-            certificate.origin, certificate.fingerprint
-        );
+            .context("Could not read the gateway certificate")?;
+        println!("Gateway presented certificate SHA-256 {fingerprint}");
         if !accept_cert {
             ensure!(
                 std::io::stdin().is_terminal(),
@@ -117,7 +114,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
                 "Gateway certificate was not accepted"
             );
         }
-        Some(certificate.der)
+        Some(der)
     } else {
         None
     };
@@ -130,7 +127,7 @@ pub(super) async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     client
         .connect_remote(&url, token)
         .await
-        .with_context(|| format!("Could not connect to {url}"))?;
+        .context("Could not connect to the gateway")?;
     let response: Value = client
         .request(&method, params)
         .await
