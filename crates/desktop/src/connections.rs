@@ -163,7 +163,7 @@ async fn test_remote(url: String, token: String, allow_insecure_http: bool) -> R
 
 /// The gateway the provider card talks to, and the bearer it uses. An empty
 /// token means a browser sign-in; the request helper resolves it.
-fn provider_target(state: &State, root: &Path) -> Result<(String, String), String> {
+pub(super) fn provider_target(state: &State, root: &Path) -> Result<(String, String), String> {
     match state.config.mode {
         Mode::Remote => {
             let url = state.config.url.trim().trim_end_matches('/').to_owned();
@@ -217,7 +217,7 @@ async fn provider_get(root: std::path::PathBuf, url: String, token: String, allo
     provider_http(&root, &url, &token, allow_insecure_http, None).await
 }
 
-async fn provider_save(root: std::path::PathBuf, url: String, token: String, allow_insecure_http: bool, body: serde_json::Value) -> Result<serde_json::Value, String> {
+pub(super) async fn provider_save(root: std::path::PathBuf, url: String, token: String, allow_insecure_http: bool, body: serde_json::Value) -> Result<serde_json::Value, String> {
     provider_http(&root, &url, &token, allow_insecure_http, Some(body)).await
 }
 
