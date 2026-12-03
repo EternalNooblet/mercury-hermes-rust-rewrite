@@ -968,3 +968,59 @@ async fn prompt_decision_is_durable_and_reuse_checks_the_current_route_policy() 
     driver.sent().await.finish(confirmed("third-reply"));
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_muted_chat_drops_messages_until_mute_is_sent_again_or_it_expires() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let driver = Driver::new(Transport::Push, "mutes", false);
+    let gateway = model
+        .gateway(root.path(), vec![driver.config(policy())])
+        .await;
+    let ingress = driver.ready().await;
+    let mute = |id: &str, change| InboundEvent {
+        body: InboundBody::Command(Command::Mute { change }),
+        ..dm(id, "chat", "")
+    };
+    let outcome = |event: InboundEvent| {
+        let ingress = ingress.clone();
+        async move {
+            ingress.invocation_outcome(event.id, event.room, event.sender).await.unwrap()
+        }
+    };
+    let disposition = |event: InboundEvent| {
+        let ingress = ingress.clone();
+        async move { ingress.submit(vec![event], None).await.unwrap().receipts[0].disposition }
+    };
+
+    let on = mute("mute-on", MuteChange::Toggle);
+    driver.push(on.clone()).await;
+    applied(&gateway, "mute-on", "command_complete").await;
+    assert_eq!(outcome(on).await, Some(InvocationOutcome::Muted { until_ms: None }));
+    assert_eq!(disposition(dm("quiet", "chat", "hello")).await, Disposition::Muted);
+    assert_eq!(disposition(dm("elsewhere", "other", "elsewhere")).await, Disposition::Accepted);
+    assert_eq!(reply(&driver.sent().await.attempt), "answer elsewhere");
+
+    let typo = mute("mute-typo", MuteChange::parse("soon"));
+    driver.push(typo.clone()).await;
+    applied(&gateway, "mute-typo", "command_complete").await;
+    assert_eq!(outcome(typo).await, Some(InvocationOutcome::MuteUsage));
+    assert_eq!(disposition(dm("still-quiet", "chat", "hello")).await, Disposition::Muted);
+
+    let off = mute("mute-off", MuteChange::Toggle);
+    driver.push(off.clone()).await;
+    applied(&gateway, "mute-off", "command_complete").await;
+    assert_eq!(outcome(off).await, Some(InvocationOutcome::Unmuted));
+    assert_eq!(disposition(dm("heard", "chat", "back")).await, Disposition::Accepted);
+    assert_eq!(reply(&driver.sent().await.attempt), "answer back");
+
+    let timed = mute("mute-timed", MuteChange::For { seconds: 1 });
+    driver.push(timed.clone()).await;
+    applied(&gateway, "mute-timed", "command_complete").await;
+    assert!(matches!(outcome(timed).await, Some(InvocationOutcome::Muted { until_ms: Some(_) })));
+    assert_eq!(disposition(dm("timed-quiet", "chat", "hello")).await, Disposition::Muted);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    assert_eq!(disposition(dm("expired", "chat", "later")).await, Disposition::Accepted);
+    assert_eq!(reply(&driver.sent().await.attempt), "answer later");
+    gateway.shutdown().await.unwrap();
+}

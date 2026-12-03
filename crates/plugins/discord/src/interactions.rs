@@ -390,6 +390,9 @@ impl DiscordAdapter {
             "history" => command(Command::History),
             "cpa" => command(Command::Cpa { args: option("args").unwrap_or_default(), private: true }),
             "reset" => command(Command::Reset),
+            "mute" => command(Command::Mute {
+                change: hermes_gateway_core::messaging::MuteChange::parse(option("duration").as_deref().unwrap_or_default()),
+            }),
             "model" => command(match option("model") {
                 Some(model) => Command::SelectProfileModel { model },
                 None => Command::ModelPicker,
@@ -860,6 +863,15 @@ fn outcome_text(outcome: InvocationOutcome) -> String {
             SpokenReplyMode::VoiceNotes => "Voice replies follow incoming voice notes.",
             SpokenReplyMode::Always => "Mercury will speak channel replies.",
         }.into(),
+        InvocationOutcome::Muted { until_ms: None } => {
+            "Muted. Mercury ignores messages here until you send /mute again; commands still work.".into()
+        }
+        InvocationOutcome::Muted { until_ms: Some(until) } => format!(
+            "Muted until <t:{}:t>. Commands still work, and /mute again lifts it early.",
+            until.div_euclid(1_000)
+        ),
+        InvocationOutcome::Unmuted => "Unmuted. Mercury is listening to this chat again.".into(),
+        InvocationOutcome::MuteUsage => "Usage: /mute [duration], such as /mute, /mute 30m or /mute 2h.".into(),
         InvocationOutcome::Applied => "Applied.".into(),
         InvocationOutcome::PendingResult => "The result is still pending.".into(),
         InvocationOutcome::Busy => {
@@ -906,8 +918,12 @@ pub(super) async fn synchronize(
                 .iter()
                 .map(|argument| {
                     let mut field = option(argument.name);
-                    if matches!(name, "model" | "cpa") {
+                    if matches!(name, "model" | "cpa" | "mute") {
                         field["required"] = json!(false);
+                    }
+                    if name == "mute" {
+                        field["description"] = json!("How long, such as 30m, 2h or 1d; empty toggles");
+                        field["max_length"] = json!(20);
                     }
                     if name == "cpa" {
                         field["description"] = json!("Optional quota, endpoint, and provider");
@@ -947,7 +963,7 @@ pub(super) async fn synchronize(
         if !names.insert(name) {
             continue;
         }
-        let description = if name == "cpa" { "Show CLIProxyAPI account health or live quota".into() } else { format!("Mercury {name}") };
+        let description = if name == "cpa" { "Show CLIProxyAPI account health or live quota".into() } else if name == "mute" { "Silence this chat until you send /mute again".into() } else { format!("Mercury {name}") };
         let mut desired = json!({"name":name,"type":1,"description":description,
             "options":options,"default_member_permissions":if operator { Some("0") } else { None }});
         if guild.is_none() {
