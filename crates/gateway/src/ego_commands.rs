@@ -157,7 +157,7 @@ mod tests {
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let peer = Peer { id: "desktop".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true };
+        let peer = Peer { id: "desktop".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         let created = gateway.shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = gateway.shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));
@@ -191,7 +191,7 @@ mod tests {
             action: ApprovalAction::Tool(answer),
         });
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
-        let legacy = Peer { id: "legacy".into(), tx, stop: CancellationToken::new(), canonical: false, local_native: false, provider_admin: false };
+        let legacy = Peer { id: "legacy".into(), tx, stop: CancellationToken::new(), canonical: false, local_native: false, provider_admin: false, verified_identity: None, member: None };
         lock(&session.peers).insert(legacy.id.clone(), legacy.clone());
         assert_eq!(gateway.shared.snapshot(&session, &legacy, false)["pending_approval"]["prompt_id"], "1-tool");
         let reply = gateway.shared.respond(&json!({"session_id":sid,"choice":"once"}), &legacy)

@@ -12,9 +12,9 @@ use tempfile::NamedTempFile;
 #[derive(Clone)]
 pub(super) enum Action {
     Choose,
-    Selected(String, Result<Option<PathBuf>, String>),
+    Selected(String, u64, Result<Option<PathBuf>, String>),
     Drop(PathBuf),
-    Captured(String, Result<Attachment, String>),
+    Captured(String, u64, Result<Attachment, String>),
     Remove(usize),
 }
 impl std::fmt::Debug for Action {
@@ -90,8 +90,10 @@ impl super::Hermes {
         };
         let id = chat.id.clone();
         let directory = chat.directory.clone();
+        let epoch = self.run_id;
         match action {
             Action::Choose => {
+                if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 self.attach_menu = false;
                 return Task::perform(
                     async {
@@ -100,11 +102,11 @@ impl super::Hermes {
                             .map_err(|e| e.to_string())
                             .and_then(|r| r)
                     },
-                    move |result| Message::Attachment(Action::Selected(id.clone(), result)),
+                    move |result| Message::Attachment(Action::Selected(id.clone(), epoch, result)),
                 );
             }
-            Action::Selected(owner, result) => {
-                if owner != id {
+            Action::Selected(owner, original_epoch, result) => {
+                if owner != id || original_epoch != epoch {
                     return Task::none();
                 }
                 match result {
@@ -114,6 +116,7 @@ impl super::Hermes {
                 }
             }
             Action::Drop(path) => {
+                if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 if self.screen != super::Screen::Chat {
                     return Task::none();
                 }
@@ -131,11 +134,11 @@ impl super::Hermes {
                         .map_err(|e| e.to_string())
                         .and_then(|r| r)
                     },
-                    move |result| Message::Attachment(Action::Captured(id.clone(), result)),
+                    move |result| Message::Attachment(Action::Captured(id.clone(), epoch, result)),
                 );
             }
-            Action::Captured(owner, result) => {
-                if owner != id {
+            Action::Captured(owner, original_epoch, result) => {
+                if owner != id || original_epoch != epoch {
                     return Task::none();
                 }
                 self.draft_files.pending = self.draft_files.pending.saturating_sub(1);

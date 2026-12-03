@@ -21,6 +21,8 @@ pub enum Action {
     Discover,
     CopyAddress,
     CopyToken,
+    EnrollOwner,
+    Enrolled(Result<(), String>),
     Started(u64, Result<Info, String>),
     Stopped(u64, bool, Result<(), String>),
     Discovered(u64, Result<Value, String>),
@@ -35,6 +37,8 @@ impl fmt::Debug for Action {
             Self::Discover => "Discover",
             Self::CopyAddress => "CopyAddress",
             Self::CopyToken => "CopyToken",
+            Self::EnrollOwner => "EnrollOwner",
+            Self::Enrolled(_) => "Enrolled",
             Self::Started(..) => "Started",
             Self::Stopped(..) => "Stopped",
             Self::Discovered(..) => "Discovered",
@@ -54,6 +58,7 @@ pub struct State {
     info: Option<Info>,
     details: Option<Value>,
     error: Option<String>,
+    notice: Option<String>,
     busy: bool,
     stopping: bool,
 }
@@ -70,6 +75,7 @@ impl Default for State {
             info: None,
             details: None,
             error: None,
+            notice: None,
             busy: false,
             stopping: false,
         }
@@ -161,6 +167,7 @@ impl State {
                 let owner = self.info.as_ref().map(|i| i.owner.clone());
                 self.busy = true;
                 self.error = None;
+                self.notice = None;
                 return Task::perform(
                     async move {
                         let owner = owner.ok_or_else(|| "No gateway connection.".to_owned())?;
@@ -202,6 +209,24 @@ impl State {
                 if let Some(info) = &self.info {
                     return iced::clipboard::write(info.websocket_url.clone());
                 }
+            }
+            Action::EnrollOwner if self.info.is_some() && !self.busy => {
+                let info = self.info.as_ref().unwrap().clone();
+                self.busy = true;
+                self.error = None;
+                self.notice = None;
+                return Task::perform(async move {
+                    let token = info.owner.local_token().await.map_err(|e| format!("{e:#}"))?;
+                    let response = reqwest::Client::new().get(format!("{}/api/status", info.http_url)).bearer_auth(&token).send().await.map_err(|e| e.to_string())?;
+                    if !response.status().is_success() { return Err(format!("Could not check owner enrollment ({}).", response.status())); }
+                    let status: Value = response.json().await.map_err(|e| e.to_string())?;
+                    if status["oauth_owner_enrolled"] == true { return Err("An OAuth owner is already enrolled.".into()); }
+                    super::gateway_oauth::mercury_sign_in(info.profile_root, info.http_url, Some(token), true).await
+                }, Action::Enrolled);
+            }
+            Action::Enrolled(result) => {
+                self.busy = false;
+                match result { Ok(()) => self.notice = Some("Google owner enrolled.".into()), Err(error) => self.error = Some(error) }
             }
             Action::CopyToken if self.info.is_some() => {
                 let owner = self.info.as_ref().map(|i| i.owner.clone());
@@ -291,6 +316,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let mut controls = row![].spacing(7);
     let managed = gateway.info.as_ref().is_some_and(|i| i.owner.is_native());
     if gateway.info.is_some() {
+        controls = controls.push(button(text("Enroll Google owner").size(12)).on_press_maybe((!gateway.busy).then_some(Message::LocalGateway(Action::EnrollOwner))).padding([6, 12]));
         controls = controls.push(
             button(text("Stop").size(12))
                 .on_press_maybe(
@@ -328,6 +354,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         );
     }
     content = content.push(controls);
+    if let Some(notice) = &gateway.notice { content = content.push(text(notice).size(12).color(p.accent)); }
     if let Some(error) = &gateway.error {
         content = content.push(
             text(error)

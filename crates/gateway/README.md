@@ -47,14 +47,61 @@ The listener binds to loopback over HTTP by default. Local routes require the li
 
 Set `webapp.public_url` in the selected profile's `config.yaml` (or set `HERMES_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. A supplied Origin must match the configured HTTPS origin. Forwarding headers do not establish an authority.
 
-Configure at least one remote credential:
+Configure at least one remote credential.
 
+- Mercury OAuth uses the project's Google Desktop registration. Release builds take the shared public ID from the `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` build variable. A deployment can supply that ID at gateway startup. Supply `MERCURY_GOOGLE_DESKTOP_CLIENT_SECRET` through the gateway process environment if the registration requires it for code exchange. Enrol the owner from the local Desktop gateway settings before using published sign-in.
 - `HERMES_DASHBOARD_SESSION_TOKEN` provisions the stock deployment credential, either a literal token or `file:PATH`. Authenticate HTTP requests with a bearer or the `X-Hermes-Session-Token` header. The deployment credential is independent of the private local owner token. `dashboard.session_token_auth.enabled: false` disables it.
 - `dashboard.basic_auth.username` plus `password_hash` accepts the stock `scrypt$n$r$p$salt$hash` format. The corresponding `HERMES_DASHBOARD_BASIC_AUTH_*` environment variables and the stock plaintext `password` setting are also supported. Sign in through `/login` for a secure browser session or through the native PKCE flow for bearer credentials. Sessions issued by the password provider expire when the gateway restarts.
 
 After authenticating, read `/api/profiles` or `/api/profiles/active` to select the profile served by the gateway. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging.
 
 Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and Desktop clients can dial with `?ticket=...`. Android-style clients can offer both WebSocket subprotocols without an Origin. Terminal tickets use `POST /api/webapp/socket-ticket?socket=host-terminal` and are redeemed only on the terminal route. Remote upgrades require a remote ticket, including when the underlying peer is a local proxy.
+
+### Mercury OAuth clients
+
+The selected gateway advertises `mercury_oauth` in `GET /api/status`. Desktop opens a loopback callback and sends `POST /auth/mercury/start` with `redirect_uri`, a random `state`, and the base64url S256 `code_challenge`. Open its `authorization_url` in the system browser and confirm the returned state. Send the returned provider code, matching `state`, `request` from the start response, and `code_verifier` to `POST /auth/mercury/token`. Add `enroll_owner: true` only for local enrollment and authenticate both requests with the existing private local owner credential. Private authenticated status also returns `oauth_owner_enrolled`.
+
+The gateway saves one verified owner issuer and subject in `oauth-owner.json` inside the profile directory. Include it in an offline copy of the gateway profile. Native token responses contain the gateway access and refresh tokens, and identify the verified actor with `issuer` and `subject`. The same identity appears in `/api/auth/me` and `gateway.ready` after authenticated ticket redemption. Renew at `POST /auth/native/refresh` and revoke the current native session family at `POST /auth/mercury/revoke` using the refresh token. A restart invalidates outstanding sessions and challenges while preserving the owner enrollment.
+
+At the published `/login`, choose **Open Mercury Desktop** and compare the code displayed in the browser with the code in the Desktop approval prompt. The browser creates a short-lived request at `/auth/mercury/handoff/start`, and Desktop submits its approval at `/auth/mercury/handoff/approve` using the verified access token for the published address. The original browser polls `/auth/mercury/handoff/redeem` from its initiating origin. Redemption consumes the approval and sets the normal browser session cookie. The Desktop launch URL carries the gateway address and approval identifier.
+
+
+## Teams member profiles
+
+Teams uses one policy catalog named `governance.sqlite3` in the gateway profile's trusted data directory. The stock Teams plugin loads it at startup in both embedded and headless gateways. A core-only gateway requires the Teams plugin to open an existing Teams profile. Member admission and scoped Mercury grants work with memory off or with a different provider.
+
+After the owner enrolls their OAuth identity, the private local gateway client calls `teams.initialize`. It creates the catalog with Teams disabled and registers General. The owner enables member admission with `teams.apply`. Existing local control credentials and the enrolled OAuth owner's ordinary sign-in still work. A member uses a verified OAuth identity and receives a scoped gateway session.
+
+When OAuth verifies an account that still needs enrollment, the exchange returns HTTP 403 with a short-lived `team_request` and no session token. The owner can list pending requests with `teams.pending`. A delegated enrollment administrator supplies the request code and their authorized `scope` to look up one account. After approval, the member signs in again. Browser handoff, native refresh, and WebSocket tickets retain the same profile and member binding.
+
+- `teams.status` exposes the policy profile, current revision, General scope, member, the action catalog, the caller's administration scopes, and the permitted administration actions in each scope.
+- `teams.policy` gives the owner the complete policy. Supply `scope` for the permitted role and assignment projection. `teams.audit` accepts `scope` for delegated audit reads.
+- `teams.apply` takes a UUID `request_id`, the `expected_revision`, and an ordered `changes` array. Changes include `enroll_member` with `member`, `request`, and `scope`, plus `revoke_member`, `create_role`, `edit_role`, `retire_role`, `assign_role`, `revoke_assignment`, `set_delegation`, and `set_teams_enabled`. `register_scope` takes `scope_kind` and an existing host `registration`. Role grants include `"access"` for ordinary chat and typed grants such as `{"host":"mercury.rename_session"}` for individual gateway actions. A save commits in one policy revision with an audit receipt.
+
+Session and project IDs are locators. The gateway resolves their scope from its own catalog before applying a role. Canonical session listing sets `project_scope_available`. Its rows include nullable `project_id` and a server-resolved `scope_id` for members. Authenticated HTTP session and sidebar reads filter before pagination. A member upload includes `session_id` on `/api/chat/file-upload` and needs Attach Files in that session's scope. Its staging receipt belongs to the same member and session. Older detached or archived transcripts with no recoverable audience remain accessible to the owner.
+
+A committed policy change notifies an admitted member with `teams.policy.changed` and a new `revision`. Refresh cached permissions and lists on receipt. A closed scope detaches its live subscription. Full membership withdrawal or Teams disable closes the socket with code `4403` and reason `teams_membership_withdrawn`. The native gateway client emits `teams.membership.withdrawn` before its closed state. Protected replies and scoped turn results recheck policy before publication. Started work that loses authority cannot commit its response. Unstarted work remains in the durable queue for review.
+
+Member inference uses restricted conversation execution. Scoped uploads can be used as input when granted. Host shell, plugin and model tool effects, external delivery, and governed native memory require resource-bound execution routes. The stock classifier covers every advertised gateway method, including nested action payloads, and denies scoped access when the underlying handler lacks that boundary.
+
+
+### Desktop access
+
+Use **Gateways** to add simultaneous connections and sign in to each gateway. Open **Settings → Teams** on the selected gateway to review enrollment, scopes, roles and assignments. Desktop only offers administration actions returned for the selected scope. Reload a conflicting policy revision before trying the change again.
+
+When sign-in requires approval, choose **Copy enrollment code** in Gateways and share it with a Teams administrator. Sign in again after they approve the request. When Reliquary is enabled, Teams also shows REL bindings and the member's registered PHY. The same role retains both sets of permissions when another memory provider is selected.
+
+Desktop clears displayed views on a policy revision and reloads drafts once the gateway reauthorizes the chat. Sign-out and full membership withdrawal clear that gateway's cached views.
+
+### Scoped Bot Chat and Group Chats
+
+The native gateway uses the profile's existing bot and group registries. `bots.list` returns `bots` with stable `id`, profile `name`, `display_name`, `emoji`, `description`, and `scope_id`. `bots.open` accepts `bot_id` and returns the canonical `session_id`, `scope_id`, and `bot` row. The display name can change while both the registration and transcript stay stable.
+
+`groups.list` and `groups.get` return `groups` or one `group`. A group includes `id`, `name`, `scope_id`, and `members` with bot IDs and display names. `groups.get` and `groups.open` accept `group_id`. `groups.open` returns the same group row and its canonical `session_id`. Attach via `session.resume`, read via `session.history`, and post via `prompt.submit`. The gateway preserves the group's configured bot response order. Viewing and posting follow the same scope checks as other session operations.
+
+`groups.create` takes `name` and a `members` array of stable bot IDs. It requires Create Group in General and view grants for the selected bots. The server creates the group ID. An administrator registers the new scope and assigns access through Teams. `groups.update` takes `group_id`, `name`, and the complete `members` array. It requires Edit Group in that group and view grants for its selected bots. `groups.delete` takes `group_id` and requires Delete Group in that group. Resolve pending group work before changing membership or deleting the group. The gateway archives a deleted group's transcript and retains its original audience for source maintenance.
+
+A member roster lists only the scopes that grant Session View. Opening the first chat for a roster entry also requires Create Session. For the private owner, roster access works before Teams enrollment. A `scope_id` is available when the gateway has a governance catalog. Native bot and group memory bindings use the existing persistent source identities. [Library source ownership](../library/README.md#roster-transcripts)
 
 ## Supported operations
 
@@ -199,10 +246,25 @@ The native mixed-recall test uses disposable Core fixture files `mixed.rel`, `cu
 
 `archive_search` accepts a natural-language time reference such as “last Tuesday.” It uses the profile's configured calendar timezone, with UTC as the fallback, and defaults to the date of the original message. Pass `basis: "mentioned"` to filter on dates discussed in the messages. A query without a resolvable time reference returns `temporal_query_required` and suggests `memory_query`. `archive_read` and `echo_read` accept only an exact reference returned to the model during the current turn. Successful retrieval content goes to the requesting model round. The stored tool entry records its result count.
 
-In Desktop, `/archive <query>` searches the current General or project Archive. `/archive-tree <query>` includes the related General or project RELs accessible from that scope. The commands accept hybrid search without a time reference and display results in Desktop.
+In Desktop, `/archive <query>` searches the current General or project Archive. `/archive-tree <query>` includes the related General or project RELs accessible from that scope. The commands accept hybrid search without a time reference and display results in Desktop. On a governed Mercury gateway they run from an authorized chat with the registered PHY's Archive permissions. A roster chat searches its own protected REL. Archived native sources remain searchable, and pending rewinds or deletions withhold affected excerpts.
 
 Archiving or restoring a chat keeps its accepted knowledge available. The private profile client's `session.mutate` rewind and `catalog.session.delete` report committed removals to Reliquary. A rewind retires the copied suffix and leaves the surviving prefix available for further capture. Delete retires the whole copy. The response's `memory_synced` indicates acknowledgment by Core. Pending work survives restart in the native chat authority or the catalog deletion journal. While a source is syncing, saved copy references for that source are fenced. A chat can be deleted at any time, including while memory is off or a copy was interrupted. Removing a chat or turns never sends their text to a model: an import that was not extracted yet is stopped, and the removal stays pending until Core can close that import. Core cannot cancel an import at the pinned revision, and until it can, that General or project REL takes no new copies. A rewind still waits for a copy that is being staged. During upgrade, the adapter clears a legacy archive fence after it verifies that the chat still exists and that Core's accepted copy remains live, or that no copy was ever accepted. Current delete notices have their own durable fence.
 
+
+
+### Governed Reliquary service
+
+Mercury and the Reliquary service share the Teams `governance.sqlite3` catalog and its policy profile UUID. For a governed native profile, place `reliquary-governed.json` under the Mercury profile's `plugin-data` directory. Set its `directory` to the service's local profile directory and `handoff_key_file` to the private file containing the service's 64 hexadecimal key characters. Use absolute paths. The signing file belongs to the service account. The gateway never returns the signing key, private path, OAuth login identifier, or service credential to clients.
+
+Teams returns the shared REL permission catalog and eligible owner IDs when Reliquary is the active provider. The same role record keeps both host and Reliquary grants. The Teams view uses the current registered PHY, scope binding and role revision when saving changes.
+
+The gateway resolves the destination from the saved conversation. General and project chats use their registered primary owners. A roster Bot Chat uses the same REL as its enrolled bot profile and starts binding future turns without moving its transcript. A Group uses its own uniquely registered REL. Enable the corresponding scope bindings and register the member's PHY in Teams before use. Declared governed profiles require the protected service for native operations. An unavailable service or missing destination leaves memory inaccessible while the chat still works. Other memory providers keep their existing entry points.
+
+To enroll a new Group owner, create the Group Chat and register its scope in Teams. Enter its existing REL owner ID or generate an ID for a new file, then use Register and Bind REL. Stop the local Reliquary service before running `reliquary governance <CONFIG> create <OWNER_ID>` for a new file or `convert <SOURCE>` for an existing REL staged in custody. Start the service again to make the protected owner available to Mercury.
+
+A member or OAuth owner must have an admitted, verified login and the operation's current policy grants. The gateway hands the verified identity to the local service, which resolves the registered PHY and authorizes each operation. Scoped recall, ranked hints, and first-party Context use the service. The native host keeps sealed Context receipts and confirms consumption only after the receiving model responds. Authenticated `plugins.memory.source_read` accepts `session_id` and `admission_id`; it derives the exact copied range and current source head from the committed transcript, and requires Archive and Echo read access in the destination. Governed `plugins.memory.archive_search` accepts `session_id`, `query`, and optional `include_related`. It checks the REL's Archive search grant before searching and checks current source bindings and authorization before returning excerpts.
+
+Mercury enqueues protected source capture after committing the verified transcript. Migrated captures keep the saved native profile and principal namespace. When a turn can attribute its user row, Mercury supplies that copy principal and Reliquary binds the admitted login's registered PHY. Rewind and deletion retain their scoped source records until the service acknowledges the change. A revoked or unavailable publisher leaves its durable work waiting until an authorized login can resume it. Archive preserves accepted knowledge.
 
 ## Verification
 

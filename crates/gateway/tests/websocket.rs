@@ -260,8 +260,7 @@ async fn model(
         let updated_decision = schema["name"] == "decision_answers"
             && request["model"] == "fixture-updated-decision";
         let route = match schema["name"].as_str().unwrap() {
-            "insomnia_authority_disposition_ledger"
-            | "insomnia_memory_wording"
+            "insomnia_authority_disposition_ledger" | "insomnia_memory_wording"
             | "insomnia_memory_entity_mentions" => "insomnia",
             "insomnia_memory_ownership" => "metadata",
             "decision_response" => "recall",
@@ -502,7 +501,7 @@ fn assert_hermes_inference(headers: &HeaderMap) {
 }
 
 fn assert_memory_route(headers: &HeaderMap, request: &Value, route: &str) {
-    assert_eq!(request["model"], format!("fixture-{route}"));
+    assert_eq!(request["model"], format!("fixture-{route}"), "schema {}", request["response_format"]["json_schema"]["name"]);
     let auth = headers.get(header::AUTHORIZATION).unwrap().to_str().unwrap();
     assert_eq!(auth, format!("Bearer fixture-{route}-key"));
 }
@@ -633,9 +632,10 @@ fn structured_memory_fixture(request: &Value, schema: &Value) -> Value {
             json!({"candidates":candidates})
         }
         "insomnia_memory_entity_mentions" => {
-            let memories: serde_json::Map<String, Value> = shape["memories"]["required"]
-                .as_array().unwrap().iter()
-                .map(|key| (key.as_str().unwrap().into(), json!({"entity_mentions":[]})))
+            let input: Value = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let memories: serde_json::Map<String, Value> = input["memories"].as_array().unwrap()
+                .iter()
+                .map(|memory| (memory["memory_key"].as_str().unwrap().to_owned(), json!({"entity_mentions":[]})))
                 .collect();
             json!({"memories": memories})
         }

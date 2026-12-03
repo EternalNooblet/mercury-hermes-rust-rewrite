@@ -33,3 +33,8 @@ Name: "{autoprograms}\Hermes (Rust)"; Filename: "{app}\Hermes.exe"; IconFilename
 Name: "{autodesktop}\Hermes (Rust)"; Filename: "{app}\Hermes.exe"; IconFilename: "{app}\Hermes.ico"; Tasks: desktopicon
 [Run]
 Filename: "{app}\Hermes.exe"; Description: "Start Hermes"; Flags: nowait postinstall skipifsilent
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\mercury"; ValueType: string; ValueName: ""; ValueData: "URL:Mercury sign-in"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\mercury"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\mercury\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\Hermes.exe"" ""%1"""

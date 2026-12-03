@@ -6,6 +6,7 @@ publish = false
 
 [features]
 native = ["dep:reliquary-memory"]
+test-support = ["reliquary-memory?/test-support"]
 
 [dependencies]
 anyhow.workspace = true

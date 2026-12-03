@@ -3436,6 +3436,7 @@ dependencies = [
  "hermes-library",
  "hermes-reliquary-plugin",
  "hermes-slack-plugin",
+ "hermes-teams-plugin",
  "hermes-telegram-plugin",
  "hermes-whatsapp-plugin",
  "rcgen",
@@ -3458,15 +3459,18 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "blake3",
  "chrono",
  "futures-util",
  "hermes-engine",
  "hermes-library",
  "hermes-reliquary-plugin",
+ "hermes-teams-plugin",
  "hermes-telegram",
  "libc",
  "ogg",
  "opus2",
+ "reliquary-governance 0.2.3 (git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127)",
  "reqwest",
  "ring",
  "rusqlite",
@@ -3483,6 +3487,7 @@ dependencies = [
  "uuid",
  "webpki-roots 0.26.11",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3552,6 +3557,15 @@ dependencies = [
  "tokio-util",
  "unicode-segmentation",
  "url",
+]
+
+[[package]]
+name = "hermes-teams-plugin"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "reliquary-governance 0.2.3 (git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127)",
+ "tempfile",
 ]
 
 [[package]]
@@ -7248,6 +7262,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "reliquary-governance"
+version = "0.2.3"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=9c07d3d4bb26ecec54b644add0e97d3f371c9127#9c07d3d4bb26ecec54b644add0e97d3f371c9127"
+dependencies = [
+ "blake3",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "reliquary-graph"
 version = "0.1.0"
 source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
@@ -7300,7 +7327,7 @@ dependencies = [
  "reliquary-entity-resolution",
  "reliquary-freshness",
  "reliquary-freshness-store",
- "reliquary-governance",
+ "reliquary-governance 0.2.3 (git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb)",
  "reliquary-graph",
  "reliquary-insomnia",
  "reliquary-insomnia-store",

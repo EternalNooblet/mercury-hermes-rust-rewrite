@@ -134,6 +134,7 @@ pub struct TerminalPane {
 impl crate::Hermes {
     pub(super) fn sync_terminal_context(&mut self) {
         use crate::connections::Mode;
+        if self.chat.remote_not_ready() { self.terminal.clear_context(); return; }
         let workspace = self.workspace();
         let target = self.library.as_ref().and_then(|library| {
             let root = library.root().to_owned();
@@ -147,14 +148,13 @@ impl crate::Hermes {
                     },
                 ),
                 Mode::Remote | Mode::Ssh | Mode::Cloud => {
-                    let (url, token, tls_ca, tls_pin) = match crate::remote::Route::selected(&root, state).ok()? {
+                    let selected = crate::remote::Route::selected(&root, state).ok()?;
+                    let scope = if let Some(audience) = &self.chat.roster_audience { serde_json::to_string(audience).ok()? }
+                        else { self.chat.scope.as_deref().map(|id| format!("project:{id}")).unwrap_or_else(|| "general".into()) };
+                    let route = format!("{}:scope:{scope}", selected.view_key()?);
+                    let (url, token, tls_ca, tls_pin) = match selected {
                         crate::remote::Route::Local => return None,
-                        crate::remote::Route::Remote { origin, token, tls_ca, tls_pin } => (origin, token, tls_ca, tls_pin),
-                    };
-                    let route = if state.config.mode == Mode::Ssh {
-                        serde_json::to_string(&state.config.ssh).ok()?
-                    } else {
-                        url.clone()
+                        crate::remote::Route::Remote { origin, token, tls_ca, tls_pin, .. } => (origin, token, tls_ca, tls_pin),
                     };
                     (
                         route,
@@ -179,6 +179,7 @@ impl crate::Hermes {
 }
 
 impl TerminalPane {
+    pub(super) fn clear_context(&mut self) { self.bind(None); }
     pub fn new() -> Self {
         Self {
             target: None,

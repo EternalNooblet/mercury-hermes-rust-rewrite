@@ -14,6 +14,8 @@ fn session(id: &str, root: &Path) -> SessionSummary {
         source: SessionSource::Native,
         archived: false,
         pinned: false,
+        member_readable: None,
+        roster_audience: None,
     }
 }
 fn message(role: &str, content: Value, tool: &str, time: Option<f64>) -> Message {
