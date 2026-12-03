@@ -1,21 +1,35 @@
-param([string]$Destination = "")
+param(
+    [string]$Destination = "",
+    [string]$StagingDirectory = ""
+)
 $ErrorActionPreference = "Stop"
+$stage = $null
+$temporaryRoot = $null
 Push-Location (Join-Path $PSScriptRoot "..")
 try {
     if (!$Destination) { $Destination = Join-Path $PWD "dist" }
-    $stage = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    # An explicit staging directory is retained for package inspection.
+    $temporaryRoot = if (!$StagingDirectory) {
+        Get-Item -LiteralPath ([System.IO.Path]::GetTempPath())
+    }
+    $stagePath = if ($temporaryRoot) {
+        Join-Path $temporaryRoot.FullName ([guid]::NewGuid().ToString())
+    } else {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StagingDirectory)
+    }
+    $stage = (New-Item -ItemType Directory -Path $stagePath).FullName
     $root = Join-Path $stage "Hermes"
     $null = New-Item -ItemType Directory -Path "$root/Notices" -Force
     $null = New-Item -ItemType Directory -Path $Destination -Force
     # hermes-python-host embeds this exact CPython; it ships in python\ with its DLLs beside the host.
     if (!$env:PYO3_PYTHON) { $env:PYO3_PYTHON = & (Join-Path $PSScriptRoot "python-runtime.ps1") }
-    cargo build --locked --release --features embedded-herdr -p hermes-desktop
+    cargo build --locked --release -p hermes-cliproxyapi-plugin --features embedded-herdr --bin hermes-cliproxyapi-desktop
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
     cargo build --locked --release -p hermes-python-host
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
     $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "Cargo metadata failed" }
-    Copy-Item "$($meta.target_directory)/release/hermes-desktop.exe" "$root/Hermes.exe"
+    Copy-Item "$($meta.target_directory)/release/hermes-cliproxyapi-desktop.exe" "$root/Hermes.exe"
     $fixture = & (Join-Path $PSScriptRoot "prepare-herdr.ps1")
     $fixtureDir = Split-Path -Parent $fixture
     Copy-Item (Join-Path $fixtureDir "conpty") $root -Recurse
@@ -47,7 +61,14 @@ try {
         }
         Sign "$root/Hermes.exe"; Sign "$root/hermes-python-host.exe"
     }
-    $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $iscc = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (!$iscc) {
+        $iscc = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty Path
+    }
     if ($iscc) {
         $version = ($meta.packages | Where-Object { $_.name -eq "hermes-desktop" }).version
         & $iscc /Qp "/DSourceDir=$root" "/DOutputDir=$((Resolve-Path $Destination).Path)" "/DAppVersion=$version" packaging/windows/hermes.iss
@@ -60,6 +81,18 @@ try {
         $root, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $true)
     Copy-Item -LiteralPath $archive -Destination (Join-Path $Destination "Hermes-windows-$env:PROCESSOR_ARCHITECTURE.zip") -Force
 } finally {
-    if ($stage -and (Test-Path $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force }
-    Pop-Location
+    try {
+        if ($temporaryRoot -and $stage -and (Test-Path -LiteralPath $stage)) {
+            $ownedStage = Get-Item -LiteralPath $stage -Force
+            if ($ownedStage.PSIsContainer -and
+                $ownedStage.Parent.FullName.TrimEnd([char]'\') -eq $temporaryRoot.FullName.TrimEnd([char]'\') -and
+                !$ownedStage.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint)) {
+                Remove-Item -LiteralPath $ownedStage.FullName -Recurse -Force
+            } else {
+                Write-Warning "Skipping cleanup of unexpected staging path: $stage"
+            }
+        }
+    } finally {
+        Pop-Location
+    }
 }

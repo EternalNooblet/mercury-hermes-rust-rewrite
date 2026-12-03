@@ -152,6 +152,8 @@ mod tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let peer = Peer { id: "desktop".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };

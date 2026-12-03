@@ -13,8 +13,10 @@ mod profile_memory;
 mod python_history;
 mod python_memory;
 mod slash_commands;
+mod cpa_status;
 mod ego_commands;
 mod methods;
+mod provider_catalog;
 
 mod auth;
 mod rest;
@@ -162,7 +164,7 @@ pub struct GatewayConfig {
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn hermes_telegram::Transport>>,
 }
 
@@ -176,7 +178,7 @@ impl GatewayConfig {
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             messaging_audio: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
         }
     }
@@ -331,9 +333,9 @@ impl Gateway {
         let auth = auth::Auth::load(library.root(), &config.token, address)?;
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let telegram = telegram_host::Host::new(library.root(), shutdown.clone());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let telegram = match config.telegram_transport.take() {
             Some(transport) => telegram_host::Host::with_transport(library.root(), shutdown.clone(), transport),
             None => telegram_host::Host::new(library.root(), shutdown.clone()),
@@ -557,6 +559,8 @@ struct Settings {
     channel_route: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_endpoint: Option<provider_catalog::ModelEndpoint>,
     #[serde(default)]
     cwd: Option<PathBuf>,
     #[serde(default)]
@@ -606,6 +610,7 @@ impl Settings {
 struct LiveSession {
     summary: StdMutex<SessionSummary>,
     dir: PathBuf,
+    profile_root: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
     engine: Mutex<Session>,
@@ -615,6 +620,25 @@ struct LiveSession {
     writer: Arc<ConversationWriter>,
     view: StdMutex<View>,
     peers: StdMutex<HashMap<String, Peer>>,
+}
+
+impl LiveSession {
+    // Read the saved fallback before taking session locks.
+    fn configured_approval_mode(&self) -> String {
+        hermes_engine::settings::ProfileSettings::load(&self.profile_root)
+            .map(|settings| settings.approval_mode)
+            .unwrap_or_else(|_| "unknown".into())
+    }
+}
+
+fn with_approval_mode(mut info: Value, view: &View, configured: &str) -> Value {
+    let mode = if view.running {
+        view.turn_approval_mode.as_deref().unwrap_or("unknown")
+    } else {
+        configured
+    };
+    info["approval_mode"] = json!(mode);
+    info
 }
 
 struct View {
@@ -628,6 +652,7 @@ struct View {
     started: Option<f64>,
     cancel: Option<CancellationToken>,
     current_admission: Option<String>,
+    turn_approval_mode: Option<String>,
     corrections: Option<(async_channel::Sender<hermes_engine::TurnCorrection>, async_channel::Receiver<hermes_engine::TurnCorrection>)>,
     correction_receipts: VecDeque<(String, ring::digest::Digest)>,
     clarifications: BTreeMap<String, Clarification>,
@@ -898,6 +923,18 @@ impl Shared {
             RpcError::internal(error)
         })?;
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
+        let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
+        let mut config = match &settings.model_endpoint {
+            Some(selection) => selection.load(self.library.root(), &self.provider)
+                .unwrap_or_else(|_| changed()),
+            // Older grouped choices have no proof of their original billing scope.
+            None if settings.generation_options.provider_group.is_some() => changed(),
+            None => {
+                let route = self.profile_model();
+                settings.generation_options.provider_group = route.group;
+                route.config
+            }
+        };
         // A scheduled job names its own working directory; a project the chat belongs to must not
         // move its tools somewhere else.
         let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled") {
@@ -941,13 +978,13 @@ impl Shared {
         let writer = engine.writer();
         let authority = Authority::recover(&writer, &dir, &settings, history.turns.len()).map_err(RpcError::internal)?;
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
-        let mut config = self.provider.clone();
         if let Some(model) = &settings.model {
             config.model.clone_from(model);
         }
         let session = Arc::new(LiveSession {
             summary: StdMutex::new(summary),
             dir,
+            profile_root: profile,
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
             writer,
@@ -964,6 +1001,7 @@ impl Shared {
                 started: None,
                 cancel: None,
                 current_admission: None,
+                turn_approval_mode: None,
                 corrections: None,
                 correction_receipts: VecDeque::new(),
                 clarifications: BTreeMap::new(),
@@ -1030,46 +1068,69 @@ impl Shared {
     }
 
     fn info(&self, session: &LiveSession) -> Value {
+        let configured_approval_mode = session.configured_approval_mode();
         let summary = lock(&session.summary);
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        self.session_info(&summary, &settings, &config, &view)
+        let info = self.session_info(&summary, &settings, &config, &view);
+        with_approval_mode(info, &view, &configured_approval_mode)
     }
 
     fn session_info(&self, summary: &SessionSummary, settings: &Settings, config: &Config, view: &View) -> Value {
+        let endpoint = settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref());
+        let group = settings.generation_options.provider_group.as_deref();
+        let provider = match (endpoint, group) {
+            (Some(id), Some(group)) => format!("{id}-{group}"),
+            (Some(id), None) => id.to_owned(),
+            (None, Some(group)) if config.kind == hermes_engine::ProviderKind::CliProxyApi => {
+                format!("cpa-current-{group}")
+            }
+            _ => provider_label(config).to_owned(),
+        };
+        let provider_changed = config.cliproxyapi.as_ref()
+            .and_then(|options| options.imported.as_ref())
+            .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
-            "model":config.model,"provider":provider_label(config),"profile_id":self.profile_id,"profile_name":self.profile_name,
+            "model":config.model,"provider":provider,"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
-            "approval_mode":"manual","yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
+            "yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
             "terminal_backend":"rust","replay_epoch":view.replay_epoch,"last_sequence":view.sequence,
-            "credential_warning": if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") { Some("Set HERMES_RUST_API_KEY or OPENROUTER_API_KEY before starting the gateway") } else { None }
+            "credential_warning": if provider_changed {
+                Some(provider_catalog::PROVIDER_CHANGED)
+            } else if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") {
+                Some("Set HERMES_RUST_API_KEY or OPENROUTER_API_KEY before starting the gateway")
+            } else { None }
         })
     }
 
     fn snapshot(&self, session: &LiveSession, peer: &Peer, omit: bool) -> Value {
+        let configured_approval_mode = session.configured_approval_mode();
         let summary = lock(&session.summary);
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        self.snapshot_locked(peer, omit, &summary, &settings, &config, &view)
+        self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view)
     }
 
     /// The resume path already owns the locks through `view`; do not reacquire
-    /// them between choosing a replay cut and registering the subscription.
+    /// them between choosing a replay cut and registering the subscription. The saved
+    /// approval mode is read before those locks are taken.
     fn snapshot_locked(
         &self,
         peer: &Peer,
         omit: bool,
+        configured_approval_mode: &str,
         summary: &SessionSummary,
         settings: &Settings,
         config: &Config,
         view: &View,
     ) -> Value {
         let info = self.session_info(summary, settings, config, view);
+        let info = with_approval_mode(info, view, configured_approval_mode);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
         let prompts: Vec<_> = view.approvals.values().map(|p| p.payload.clone()).collect();
@@ -1152,7 +1213,8 @@ impl Shared {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }).await.map_err(|_| RpcError::internal("Scheduler has not bound this run yet; retry with the same request_id"))?.map_err(RpcError::internal)?;
-                Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error}))
+                Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error,
+                    "delivery":run.delivery}))
             }
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
@@ -1474,6 +1536,7 @@ impl Shared {
         let (session, staged_slot) = self
             .open_session_locked(&mut sessions, id, detach_others.then_some(peer))
             .await?;
+        let configured_approval_mode = session.configured_approval_mode();
         let snapshot = {
             let summary = lock(&session.summary);
             let settings = lock(&session.settings);
@@ -1491,7 +1554,7 @@ impl Shared {
             };
             let mut snapshot_required = gap
                 || cursor.is_some_and(|cursor| view.replay_requires_snapshot(cursor, epoch));
-            let mut snapshot = self.snapshot_locked(peer, omit, &summary, &settings, &config, &view);
+            let mut snapshot = self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view);
             if !already_live {
                 let frames = match cursor {
                     Some(cursor) if !snapshot_required => view.replay_after(cursor).map(|event| {
@@ -1589,14 +1652,8 @@ impl Shared {
                 "Service tier selection is not implemented by this provider runtime",
             ));
         }
-        if let Some(provider) = optional_string(params, "provider")?
-            && !provider.is_empty()
-            && provider != provider_label(&self.provider)
-        {
-            return Err(RpcError::unsupported(
-                "Only the gateway's configured provider is available; select its model instead",
-            ));
-        }
+        let provider_name = optional_string(params, "provider")?.unwrap_or_default();
+        let mut provider = self.select_model_provider(provider_name, peer.local_native)?;
         let title = optional_string(params, "title")?
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("New conversation");
@@ -1649,10 +1706,29 @@ impl Shared {
             None => GenerationOptions::default(),
         };
         if let Some(effort) = optional_string(params, "reasoning_effort")? { options.reasoning_effort = Some(effort.into()); }
+        if let Some(group) = &provider.group { options.provider_group = Some(group.clone()); }
         options.validate().map_err(|e| RpcError::invalid(e.to_string()))?;
+        if provider.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+            let mut config = provider.config.clone();
+            if let Some(model) = &model {
+                config.model.clone_from(model);
+            } else if config.model.is_empty() {
+                config.model = "catalog-selection".into();
+            }
+            config.validate_model_route(options.provider_group.as_deref())
+                .map_err(|error| RpcError::invalid(error.to_string()))?;
+            if provider.endpoint.is_none() && (!provider_name.is_empty() || options.provider_group.is_some()) {
+                provider.endpoint = Some(provider_catalog::ModelEndpoint::new(None, &config).map_err(RpcError::internal)?);
+            }
+        } else if options.provider_group.is_some() {
+            return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
+        }
         let mut creation = json!({"title":title,"model":model,"cwd":cwd,"source":source});
+        if let Some(endpoint) = &provider.endpoint { creation["provider"] = json!(endpoint); }
         if let Some(project) = project { creation["project_id"] = json!(project); }
-        if params.get("generation_options").is_some() || params.get("reasoning_effort").is_some() { creation["generation_options"] = json!(options); }
+        if params.get("generation_options").is_some() || params.get("reasoning_effort").is_some() || provider.group.is_some() {
+            creation["generation_options"] = json!(options);
+        }
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
@@ -1698,8 +1774,9 @@ impl Shared {
                     "Close an idle session before creating another",
                 ));
             }
+            let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, cwd, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, shell_policy: None,
             };
@@ -2184,27 +2261,55 @@ impl Shared {
                     &view,
                 ));
             }
-            if let Some(provider) = optional_string(payload, "provider")?
-                && provider != provider_label(&self.provider)
-            {
-                return Err(RpcError::unsupported(
-                    "Only the gateway's configured provider is available",
-                ));
-            }
+            let provider_name = optional_string(payload, "provider")?;
+            let selected = provider_name.map(|provider| {
+                self.select_model_provider(provider, peer.local_native)
+            }).transpose()?;
             reject_options(payload, &["reasoning", "confirm"])?;
             let model = required_string(payload, "model")?;
             if model.trim().is_empty() || model.len() > 256 {
                 return Err(RpcError::invalid("model must contain 1-256 bytes"));
             }
             let mut saved = settings.clone();
+            if config.model != model {
+                saved.generation_options.provider_group = None;
+            }
+            if let Some(route) = &selected {
+                saved.model_endpoint.clone_from(&route.endpoint);
+                saved.generation_options.provider_group.clone_from(&route.group);
+            }
             saved.model = Some(model.into());
             if let Some(value) = payload.get("generation_options") {
                 saved.generation_options = serde_json::from_value(value.clone()).map_err(|e| RpcError::invalid(e.to_string()))?;
                 saved.generation_options.validate().map_err(|e| RpcError::invalid(e.to_string()))?;
             }
+            if let Some(group) = selected.as_ref().and_then(|route| route.group.as_ref()) {
+                saved.generation_options.provider_group = Some(group.clone());
+            }
+            let target = selected.as_ref().map_or(&*config, |route| &route.config);
+            let group = saved.generation_options.provider_group.as_deref();
+            if target.kind == hermes_engine::ProviderKind::CliProxyApi {
+                let mut target = target.clone();
+                target.model = model.into();
+                target.validate_model_route(group)
+                    .map_err(|error| RpcError::invalid(error.to_string()))?;
+                if saved.model_endpoint.is_none()
+                    && (provider_name.is_some_and(|name| !name.is_empty()) || group.is_some())
+                {
+                    saved.model_endpoint = Some(provider_catalog::ModelEndpoint::new(None, &target).map_err(RpcError::internal)?);
+                }
+            } else if group.is_some() {
+                return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
+            }
+            if saved.model_endpoint != settings.model_endpoint
+                && view.authority.receipts.iter().any(|receipt| receipt.status != "terminal")
+            {
+                return Err(RpcError::fenced("session_busy", "Settle queued turns before changing providers", &view));
+            }
             saved.metadata_revision += 1;
             saved.save(&session.dir).map_err(RpcError::internal)?;
             *settings = saved;
+            if let Some(route) = selected { *config = route.config; }
             config.model = model.into();
         } else {
             let title = required_string(payload, "title")?;
@@ -2213,8 +2318,13 @@ impl Shared {
             }
             let mut saved = settings.clone();
             saved.metadata_revision += 1;
+            if saved.model_endpoint.is_none() && saved.generation_options.provider_group.is_some() {
+                // An unbound chat can inherit a group on reopen. Keep its stored choice on rename.
+                saved.generation_options.provider_group =
+                    Settings::read(&session.dir).map_err(RpcError::internal)?.generation_options.provider_group;
+            }
             saved.save(&session.dir).map_err(RpcError::internal)?;
-            *settings = saved;
+            settings.metadata_revision = saved.metadata_revision;
             *summary = self
                 .library
                 .rename_session(&id, title)
@@ -2251,7 +2361,26 @@ impl Shared {
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
+            model_route_pinned: admission.model_route_pinned.unwrap_or_else(|| {
+                // Scheduled receipts from before fallback support keep their original route policy.
+                admission.input_id.as_deref().is_some_and(|id| id.starts_with("cron:"))
+                    && lock(&session.settings).source == "scheduled"
+            }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
+            on_approval_mode: Some(Box::new({
+                let shared = self.clone();
+                let session = session.clone();
+                let admission_id = admission.id.clone();
+                move |mode: &str| {
+                    let mut view = lock(&session.view);
+                    if !view.running || view.current_admission.as_deref() != Some(admission_id.as_str()) {
+                        return;
+                    }
+                    view.turn_approval_mode = Some(mode.to_owned());
+                    drop(view);
+                    shared.emit(&session, "session.info", shared.info(&session));
+                }
+            })),
         };
         let feedback_stop = cancel.child_token();
         let _feedback_lifetime = feedback_stop.clone().drop_guard();
@@ -2627,6 +2756,9 @@ fn reject_options(params: &Value, names: &[&str]) -> std::result::Result<(), Rpc
 }
 
 fn provider_label(config: &Config) -> &'static str {
+    if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+        return config.kind.as_str();
+    }
     let base = config.base_url.trim_end_matches('/');
     if hermes_engine::portal::is_portal(base) {
         "nous"

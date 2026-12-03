@@ -62,6 +62,7 @@ pub struct Call {
     pub team: String,
     pub method: String,
     pub body: Value,
+    pub at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -81,6 +82,8 @@ pub struct Service {
     pub downloaded: Vec<(String, String)>,
     pub transfers: BTreeMap<String, Vec<u8>>,
     pub history: Vec<Value>,
+    /// Fails the next `conversations.replies` request that carries a cursor.
+    pub cursor_failure: Option<StatusCode>,
     pub streamed: Vec<String>,
     serial: usize,
 }
@@ -335,13 +338,19 @@ async fn api(
             team: team.into(),
             method: method.clone(),
             body: body.clone(),
+            at: std::time::Instant::now(),
         });
         let key = (team.into(), method.clone());
         let failure = if state.rate_limited.contains(&key) {
             Some(StatusCode::TOO_MANY_REQUESTS)
         } else {
             state.failures.get_mut(&key).and_then(VecDeque::pop_front)
-        };
+        }
+        .or_else(|| {
+            (method == "conversations.replies" && body["cursor"].is_string())
+                .then(|| state.cursor_failure.take())
+                .flatten()
+        });
         if let Some(code) = failure {
             return (
                 code,
@@ -391,7 +400,26 @@ async fn api(
                 json!({"ok":true,"members":[ACTOR,"UPEER"],"response_metadata":{"next_cursor":""}})
             }
         }
-        "conversations.replies" => json!({"ok":true,"messages":state.history}),
+        "conversations.replies" => {
+            // As Slack documents: messages strictly between `oldest` and `latest`, earliest
+            // first, `limit` per page, and the rest behind `next_cursor`.
+            let bound = |key: &str| body[key].as_str().map(str::to_owned);
+            let (oldest, latest) = (bound("oldest"), bound("latest"));
+            let order = |left: &str, right: &str| (left.len(), left).cmp(&(right.len(), right));
+            let range: Vec<Value> = state.history.iter().filter(|message| {
+                let time = message["ts"].as_str().unwrap_or_default();
+                oldest.as_deref().is_none_or(|oldest| order(time, oldest).is_gt())
+                    && latest.as_deref().is_none_or(|latest| order(time, latest).is_lt())
+            }).cloned().collect();
+            let start = body["cursor"].as_str().and_then(|cursor| cursor.parse::<usize>().ok()).unwrap_or(0);
+            // The client sends a form, so numbers arrive as strings.
+            let limit = body["limit"].as_u64().or_else(|| body["limit"].as_str()?.parse().ok())
+                .map_or(range.len(), |limit| limit as usize);
+            let end = (start + limit).min(range.len());
+            let next = if end < range.len() { end.to_string() } else { String::new() };
+            json!({"ok":true,"messages":range[start.min(end)..end],"has_more":end < range.len(),
+                "response_metadata":{"next_cursor":next}})
+        }
         "reactions.get" => json!({
             "ok":true,"type":"message","channel":body["channel"],
             "message":{"ts":body["timestamp"],"text":"private Slack source"}
@@ -498,6 +526,7 @@ async fn private_response(
         team: handle.clone(),
         method: "response_url".into(),
         body,
+        at: std::time::Instant::now(),
     });
     if handle == "expired-fixture" {
         StatusCode::GONE

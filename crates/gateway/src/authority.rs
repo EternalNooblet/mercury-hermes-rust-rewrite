@@ -17,6 +17,12 @@ pub(super) struct ChannelExecution {
     #[serde(skip)]
     pub model: Option<String>,
     #[serde(skip)]
+    pub provider: Option<Config>,
+    #[serde(skip)]
+    pub provider_group: Option<String>,
+    #[serde(skip)]
+    pub model_route_pinned: bool,
+    #[serde(skip)]
     pub policy: hermes_engine::ChannelTurnPolicy,
     #[serde(skip)]
     pub first_tool_feedback: Option<messaging::FirstToolFeedback>,
@@ -29,6 +35,8 @@ pub(super) struct Receipt {
     pub(super) id: String,
     pub(super) input_id: Option<String>,
     pub(super) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_text_digest: Option<[u8; 32]>,
     pub(super) attachments: Vec<Attachment>,
     pub(super) model: String,
     pub(super) options: GenerationOptions,
@@ -52,6 +60,8 @@ pub(super) struct Receipt {
     #[serde(default)]
     pub(super) unattended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_route_pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) channel: Option<ChannelExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) capture: Option<PendingMemoryCapture>,
@@ -64,6 +74,22 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    fn matches_submission(&self, candidate: &Receipt) -> bool {
+        let text_matches = match self.original_text_digest {
+            Some(original) => ring::digest::digest(&ring::digest::SHA256, candidate.text.as_bytes()).as_ref() == original,
+            None => self.text == candidate.text,
+        };
+        text_matches && self.attachments == candidate.attachments && self.unattended == candidate.unattended
+    }
+
+    pub(super) fn replace_queued_text(&mut self, text: &str) {
+        if self.input_id.is_some() && self.original_text_digest.is_none() {
+            let digest = ring::digest::digest(&ring::digest::SHA256, self.text.as_bytes());
+            self.original_text_digest = Some(digest.as_ref().try_into().expect("SHA-256 digest has 32 bytes"));
+        }
+        self.text = text.to_owned();
+    }
+
     pub(super) fn value(&self, profile: &str, sid: &str, authority_epoch: u64, include_result: bool) -> Value {
         // The claim remains attributable to its original owner after recovery.
         // Earlier Rust records used epoch 1 and did not serialize it.
@@ -177,6 +203,7 @@ impl Authority {
                 input_id: Some(format!("legacy-queue-v1-{}", entry.id)),
                 sequence: self.receipts.len() as u64 + 1,
                 text: entry.text,
+                original_text_digest: None,
                 attachments: entry.attachments,
                 options: settings.generation_options.clone(),
                 model: settings.model.clone().unwrap_or_default(),
@@ -201,6 +228,7 @@ impl Authority {
                 python_selection: None,
                 python_delivery: None,
                 unattended: false,
+                model_route_pinned: None,
                 channel: None,
                 ordinary_chat: false,
                 capture: None,
@@ -286,7 +314,7 @@ struct LegacyEntry {
 
 enum AdmissionOrigin {
     Chat,
-    Background { unattended: bool },
+    Background { unattended: bool, model_route_pinned: bool },
     Channel,
     Telegram,
 }
@@ -400,11 +428,11 @@ impl Shared {
         if peer.canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
     }
 
-    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool) -> RpcResult {
+    pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, model_route_pinned: bool) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended }, None).await
+        self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, model_route_pinned }, None).await
     }
 
     pub(super) async fn submit_channel(
@@ -424,7 +452,7 @@ impl Shared {
 
     /// Settle a withdrawn channel input without claiming a turn. A running
     /// receipt must settle through its own worker.
-    pub(super) fn retire_channel_submission(&self, session: &LiveSession, id: &str) -> Result<bool> {
+    pub(super) fn retire_channel_submission(&self, session: &LiveSession, id: &str, reason: &str) -> Result<bool> {
         ensure!(lock(&session.settings).channel_route.is_some(), "Expected a channel session");
         let mut view = lock(&session.view);
         let mut next = view.authority.clone();
@@ -435,7 +463,7 @@ impl Shared {
             "queued" => {
                 receipt.status = "terminal".into();
                 receipt.outcome = Some("cancelled".into());
-                receipt.result = Some(json!({"status":"cancelled","reason":"Channel source authorization changed"}));
+                receipt.result = Some(json!({"status":"cancelled","reason":reason}));
             }
             "terminal" => return Ok(true),
             _ => return Ok(false),
@@ -490,10 +518,10 @@ impl Shared {
         let mut authority = view.authority.clone();
         authority.generation += 1;
         authority.receipts.push_back(Receipt {
-            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), attachments: turn.attachments.clone(),
+            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), original_text_digest: None, attachments: turn.attachments.clone(),
             model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
-            result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, channel: None,
+            result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None,
         });
@@ -545,7 +573,7 @@ impl Shared {
             && attachments.is_empty()
             && hermes_engine::references::parse(&text).is_empty()
             && !hermes_engine::memory_capture::contains_inline_data(&text)
-            && (config.api_key.is_empty() || !text.contains(&config.api_key))
+            && !config.contains_credential(&text)
             && self.python_source_is_active(&summary, &lock(&session.settings))
         {
             self.python_selection_at_admission()
@@ -556,6 +584,7 @@ impl Shared {
             id: new_id(),
             input_id: input,
             text,
+            original_text_digest: None,
             attachments,
             options,
             model: config.model.clone(),
@@ -571,7 +600,11 @@ impl Shared {
             committed_ns: None,
             python_selection,
             python_delivery: None,
-            unattended: telegram || matches!(origin, AdmissionOrigin::Background { unattended: true }),
+            unattended: telegram || matches!(origin, AdmissionOrigin::Background { unattended: true, .. }),
+            model_route_pinned: match origin {
+                AdmissionOrigin::Background { model_route_pinned, .. } => Some(model_route_pinned),
+                _ => None,
+            },
             channel: None,
             // Freeze native memory admission at submission. REL access also checks the binding.
             ordinary_chat,
@@ -591,7 +624,7 @@ impl Shared {
                     .iter()
                     .find(|r| r.input_id.as_ref() == Some(input))
             {
-                if existing.text != candidate.text || existing.attachments != candidate.attachments || existing.unattended != candidate.unattended
+                if !existing.matches_submission(&candidate)
                 {
                     return Err(RpcError::new(
                         4001,
@@ -662,6 +695,7 @@ impl Shared {
                 child.id = new_id();
                 child.input_id = Some(format!("group-child:{}:{}", candidate.id, next.receipts.len()));
                 child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
+                child.original_text_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
                 child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
@@ -698,6 +732,7 @@ impl Shared {
         view.started = Some(now());
         view.cancel = Some(cancel);
         view.current_admission = Some(receipt.id.clone());
+        view.turn_approval_mode = None;
         view.corrections = Some(async_channel::bounded(16));
         view.correction_receipts.clear();
     }
@@ -728,6 +763,7 @@ impl Shared {
             }
             if let Some(model) = &permissions.model {
                 head.model.clone_from(model);
+                head.options.provider_group.clone_from(&permissions.provider_group);
             }
             head.channel = Some(permissions);
         }
@@ -748,7 +784,8 @@ impl Shared {
         tasks.push(tokio::spawn(async move {
             let mut admission = first;
             loop {
-                let config = lock(&session.config).clone();
+                let config = admission.channel.as_ref().and_then(|channel| channel.provider.clone())
+                    .unwrap_or_else(|| lock(&session.config).clone());
                 let cancel = lock(&session.view)
                     .cancel
                     .clone()
@@ -868,6 +905,7 @@ impl Shared {
                     child.id = new_id();
                     child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
                     child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
+                    child.original_text_digest = None;
                     child.attachments.clear();
                     child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
                     children.push(child);
@@ -975,6 +1013,39 @@ impl Shared {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+
+    #[test]
+    fn legacy_receipt_retry_identity_survives_edits() {
+        let legacy = json!({"id":"a", "input_id":"once", "text":"original", "attachments":[],
+            "model":"model", "options":GenerationOptions::default(), "sequence":1, "generation":0,
+            "status":"queued", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1});
+        let mut receipt: Receipt = serde_json::from_value(legacy).unwrap();
+        let original = receipt.clone();
+        assert!(receipt.matches_submission(&original));
+        let mut changed = original.clone();
+        changed.text = "other".into();
+        assert!(!receipt.matches_submission(&changed));
+        changed = original.clone();
+        changed.unattended = true;
+        assert!(!receipt.matches_submission(&changed));
+        changed = original.clone();
+        changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
+        assert!(!receipt.matches_submission(&changed));
+        receipt.replace_queued_text("first edit");
+        receipt.replace_queued_text("second edit");
+        let persisted = serde_json::to_value(&receipt).unwrap();
+        let recovered: Receipt = serde_json::from_value(persisted).unwrap();
+        assert!(recovered.matches_submission(&original));
+        changed = original.clone();
+        changed.text = "second edit".into();
+        assert!(!recovered.matches_submission(&changed));
+        changed = original.clone();
+        changed.unattended = true;
+        assert!(!recovered.matches_submission(&changed));
+        changed = original.clone();
+        changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
+        assert!(!recovered.matches_submission(&changed));
+    }
     #[tokio::test]
     async fn selected_model_admission_is_fenced_and_retryable() {
         let requests = Arc::new(StdMutex::new(Vec::<Value>::new()));
@@ -993,6 +1064,8 @@ mod publication_tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
         })).await.unwrap();
         let peer = Peer { id: "settings-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true };
@@ -1036,7 +1109,7 @@ mod publication_tests {
     #[tokio::test]
     async fn legacy_parked_group_expands_atomically_at_resume() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let library = Library::open(dir.path()).unwrap();
         let ada = library.create_bot("Ada", "", "", "").unwrap();
         let grace = library.create_bot("Grace", "", "", "").unwrap();
@@ -1076,7 +1149,7 @@ mod publication_tests {
     #[tokio::test]
     async fn producer_result_is_committed_once_across_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let config = || Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = || Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
         let chat = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&chat.id).await.unwrap();
