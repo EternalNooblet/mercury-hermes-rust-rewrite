@@ -179,7 +179,7 @@ async fn linked_whatsapp_quotes_the_authorized_health_and_quota_request() {
     let script = bridge.path().join("fixture.mjs");
     std::fs::write(
         &script,
-        include_str!("../../../whatsapp/tests/bridge_fixture.mjs"),
+        include_str!("../../../../plugins/whatsapp/tests/bridge_fixture.mjs"),
     )
     .unwrap();
     let write = |sequence, kind, data| {
