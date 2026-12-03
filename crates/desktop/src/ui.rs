@@ -4,7 +4,7 @@ use super::*;
 use crate::appearance::text;
 use hermes_engine::Status;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
-    widget::{button, column, container, mouse_area, row, rule, scrollable, stack, text_input, tooltip, Space}};
+    widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -466,7 +466,7 @@ impl Hermes {
 
     fn header(&self, overlay: bool) -> Element<'_, Message> {
         let p = palette(self.dark);
-        let mut tab_menu: Option<Element<'_, Message>> = None;
+        let mut tab_menu_target: Option<(String, usize)> = None;
         let title:Element<'_,Message>=if self.screen==Screen::Tools {Space::new().width(Fill).into()}
         else if let Some(rename)=&self.rename {
             row![text_input("Session title",rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180),button("Save").on_press(Message::RenameSave)].into()
@@ -487,16 +487,12 @@ impl Hermes {
                     .on_exit(Message::Tab(tabs::Action::Hover(None))));
             }
             let visible=self.tabs.entries.iter().map(tabs::tab_width).sum::<f32>().clamp(112.,640.);
-            let tabs_row=row![scrollable(strip).id("hermes-session-tabs").direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1))).width(visible),
+            let tabs_row=row![scrollable(strip).id("hermes-session-tabs")
+                .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1)))
+                .on_scroll(|viewport| Message::Tab(tabs::Action::Scroll(viewport.absolute_offset().x)))
+                .width(visible),
                 icon_button("add","New session",Message::NewChat,p)].align_y(Alignment::Center);
-            if let Some((id,index)) = self.tabs.menu.as_ref().and_then(|id|self.tabs.entries.iter().position(|tab|&tab.id==id).map(|index|(id,index))) {
-                let mut menu=column![menu_action("close","Close",Message::Tab(tabs::Action::Close(id.clone())),p)].spacing(1);
-                if self.tabs.entries.len()>1 { menu=menu.push(menu_action("close","Close others",Message::Tab(tabs::Action::CloseOthers(id.clone())),p)); }
-                if index+1<self.tabs.entries.len() { menu=menu.push(menu_action("chevron-right","Close to the right",Message::Tab(tabs::Action::CloseToRight(id.clone())),p)); }
-                menu=menu.push(menu_action("close","Close all",Message::Tab(tabs::Action::CloseAll),p))
-                    .push(menu_action("close","Dismiss",Message::Tab(tabs::Action::Dismiss),p));
-                tab_menu = Some(container(menu).width(180).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border))).into());
-            }
+            tab_menu_target = self.tabs.menu.as_ref().and_then(|id|self.tabs.entries.iter().position(|tab|&tab.id==id).map(|index|(id.clone(),index)));
             tabs_row.into()
         };
         let mut controls = row![].spacing(0).align_y(Alignment::Center);
@@ -515,8 +511,22 @@ impl Hermes {
         }
         let top = mouse_area(container(row![title, Space::new().width(Fill), controls].align_y(Alignment::Center)).padding([0, 12]).height(34).width(Fill))
             .on_press(Message::DragWindow);
-        if let Some(menu) = tab_menu {
-            column![top, container(menu).padding(Padding { top: 2.0, right: 12.0, bottom: 4.0, left: 12.0 }).width(Fill)].into()
+        if let Some((menu_id, menu_index)) = tab_menu_target {
+            let has_others = self.tabs.entries.len() > 1;
+            let has_right = menu_index + 1 < self.tabs.entries.len();
+            let tab_offset = tabs::tab_offset(&self.tabs.entries, menu_index);
+            let scroll_x = self.tabs.scroll_x;
+            let menu_row = responsive(move |size| {
+                let (left, width) = tabs::menu_layout(tab_offset, scroll_x, size.width);
+                let mut menu = column![menu_action("close", "Close", Message::Tab(tabs::Action::Close(menu_id.clone())), p)].spacing(1);
+                if has_others { menu = menu.push(menu_action("close", "Close others", Message::Tab(tabs::Action::CloseOthers(menu_id.clone())), p)); }
+                if has_right { menu = menu.push(menu_action("chevron-right", "Close to the right", Message::Tab(tabs::Action::CloseToRight(menu_id.clone())), p)); }
+                menu = menu.push(menu_action("close", "Close all", Message::Tab(tabs::Action::CloseAll), p))
+                    .push(menu_action("close", "Dismiss", Message::Tab(tabs::Action::Dismiss), p));
+                let card = container(menu).width(width).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border)));
+                container(card).padding(Padding { top: 2.0, right: 12.0, bottom: 4.0, left }).width(Fill).into()
+            }).height(Length::Shrink);
+            column![top, menu_row].into()
         } else {
             top.into()
         }
