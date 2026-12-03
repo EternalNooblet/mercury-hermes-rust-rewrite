@@ -1,0 +1,160 @@
+{
+  "version": 1,
+  "areas": [
+    {
+      "id": "desktop",
+      "paths": [
+        "crates/desktop"
+      ]
+    },
+    {
+      "id": "engine",
+      "paths": [
+        "crates/engine"
+      ]
+    },
+    {
+      "id": "storage",
+      "paths": [
+        "crates/library"
+      ]
+    },
+    {
+      "id": "gateway-core",
+      "paths": [
+        "crates/gateway/src",
+        "crates/gateway/core"
+      ],
+      "exclude_paths": [
+        "crates/gateway/src/bundled.rs",
+        "crates/gateway/src/main.rs"
+      ]
+    },
+    {
+      "id": "gateway-assembly",
+      "paths": [
+        "crates/gateway/src/bundled.rs",
+        "crates/gateway/src/main.rs",
+        "crates/gateway/tests"
+      ]
+    },
+    {
+      "id": "stock-adapters",
+      "paths": [
+        "crates/plugins"
+      ],
+      "exclude_paths": [
+        "crates/plugins/reliquary"
+      ]
+    },
+    {
+      "id": "memory-adapter",
+      "paths": [
+        "crates/plugins/reliquary"
+      ]
+    },
+    {
+      "id": "telegram-transport",
+      "paths": [
+        "crates/telegram"
+      ]
+    },
+    {
+      "id": "python-host",
+      "paths": [
+        "crates/python-host"
+      ]
+    },
+    {
+      "id": "support",
+      "paths": [
+        "crates"
+      ],
+      "exclude_paths": [
+        "crates/desktop",
+        "crates/engine",
+        "crates/library",
+        "crates/gateway",
+        "crates/plugins",
+        "crates/telegram",
+        "crates/python-host"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "mercury-rust-has-one-owner",
+      "type": "require_ownership",
+      "scope_paths": [
+        "crates"
+      ],
+      "source_kinds": [
+        "file"
+      ],
+      "message": "Each Rust source file belongs to one Mercury responsibility area"
+    },
+    {
+      "id": "foundation-stays-below-integrations",
+      "type": "forbid_dependency",
+      "from_areas": [
+        "engine",
+        "storage"
+      ],
+      "to_areas": [
+        "desktop",
+        "gateway-core",
+        "gateway-assembly",
+        "stock-adapters",
+        "memory-adapter",
+        "telegram-transport",
+        "python-host"
+      ],
+      "from_exclude_paths": [
+        "crates/engine/tests",
+        "crates/library/tests"
+      ],
+      "relations": [
+        "imports"
+      ],
+      "message": "Engine and storage source may use shared support and foundational code"
+    },
+    {
+      "id": "stock-adapters-use-the-gateway-contract",
+      "type": "forbid_dependency",
+      "from_areas": [
+        "stock-adapters"
+      ],
+      "to_paths": [
+        "crates/gateway/src/authority.rs",
+        "crates/gateway/src/owner",
+        "crates/gateway/src/bundled.rs",
+        "crates/gateway/src/main.rs"
+      ],
+      "relations": [
+        "imports",
+        "calls"
+      ],
+      "message": "Stock adapters use the gateway messaging contract. Gateway ownership and assembly stay in the gateway"
+    },
+    {
+      "id": "shipping-area-imports-remain-acyclic",
+      "type": "forbid_area_cycles",
+      "areas": [
+        "desktop",
+        "engine",
+        "storage",
+        "gateway-core",
+        "gateway-assembly",
+        "stock-adapters",
+        "memory-adapter",
+        "telegram-transport",
+        "python-host",
+        "support"
+      ],
+      "relations": [
+        "imports"
+      ],
+      "message": "Rust imports keep cross-area dependency direction acyclic"
+    }
+  ]
+}

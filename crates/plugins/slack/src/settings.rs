@@ -226,6 +226,7 @@ impl Settings {
             "slash_commands":[
                 {"command":"/mercury-status","description":"Check the Mercury connection"},
                 {"command":"/mercury-help","description":"Show the Mercury commands available to you"},
+                {"command":"/cpa","description":"Show CLIProxyAPI health or live quota","usage_hint":"[quota] [endpoint] [provider]"},
             ],
         });
         if self.agent {

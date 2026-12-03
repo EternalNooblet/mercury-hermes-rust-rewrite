@@ -17,12 +17,12 @@ if [ -z "${PYO3_CONFIG_FILE:-}" ]; then
 $python_settings
 EOF
 fi
-cargo build --locked --release --features embedded-herdr -p hermes-desktop
+cargo build --locked --release -p hermes-cliproxyapi-plugin --features embedded-herdr --bin hermes-cliproxyapi-desktop
 cargo build --locked --release -p hermes-python-host
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 stage="$build/Hermes"
 install -d "$stage/bin" "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" "$stage/share/licenses/hermes"
-install -m755 "$target/release/hermes-desktop" "$stage/bin/hermes"
+install -m755 "$target/release/hermes-cliproxyapi-desktop" "$stage/bin/hermes"
 install -m755 "$target/release/hermes-python-host" "$stage/bin/"
 scripts/bundle-python.sh "$PYO3_PYTHON" "$stage/lib/hermes/python"
 "$PYO3_PYTHON" scripts/stage-whatsapp-bridge.py "$stage/share/hermes/whatsapp-bridge"

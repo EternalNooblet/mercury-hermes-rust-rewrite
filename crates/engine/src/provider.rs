@@ -1,9 +1,9 @@
-use crate::{Entry, History, Status, ToolCall};
+use crate::{Entry, History, Status, ToolCall, cliproxyapi};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use eventsource_stream::Eventsource;
+use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -13,6 +13,7 @@ use std::{
 pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
+pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const DEFAULT_MODEL: &str = "openrouter/free";
 
 const MAX_REPLY_BYTES: usize = 1_048_576;
@@ -21,63 +22,117 @@ const MAX_ARGUMENT_BYTES: usize = 65_536;
 const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 
 mod inference;
+pub(crate) use responses_reasoning::clear_replay;
+mod responses_reasoning;
 
-#[derive(Clone)]
+pub(crate) use responses_reasoning::Part as ResponsePart;
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Config {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
+    pub kind: ProviderKind,
+    pub cliproxyapi: Option<std::sync::Arc<cliproxyapi::CliproxyApiOptions>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    Auto,
+    #[serde(rename = "cliproxyapi")]
+    CliProxyApi,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CliProxyApi => "cliproxyapi",
+        }
+    }
+
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Protocol {
     OpenAi,
     Anthropic,
-    /// OpenAI Responses API (ChatGPT / Codex subscription at chatgpt.com/backend-api/codex).
     Responses,
+}
+
+impl Protocol {
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::OpenAi => "/chat/completions",
+            Self::Anthropic => "/messages",
+            Self::Responses => "/responses",
+        }
+    }
 }
 
 impl Config {
     pub fn from_env() -> Self {
-        let base_url = std::env::var("HERMES_RUST_BASE_URL")
-            .unwrap_or_else(|_| crate::portal::INFERENCE.into());
+        Self::from_profile_env(crate::Session::default_dir().ok().as_deref())
+    }
+
+    pub fn from_profile_env(profile: Option<&std::path::Path>) -> Self {
+        if std::env::var_os("HERMES_RUST_PROVIDER_KIND").is_none()
+            && std::env::var_os("HERMES_RUST_BASE_URL").is_none()
+            && let Some(entry) = profile.into_iter().flat_map(crate::models::configured_cliproxyapi)
+                .find(|entry| entry.preferred)
+        {
+            let mut config = entry.config;
+            if let Ok(model) = std::env::var("HERMES_RUST_MODEL") {
+                config.model = model;
+            }
+            return config;
+        }
+        let kind = match std::env::var("HERMES_RUST_PROVIDER_KIND").as_deref() {
+            Ok("cliproxyapi") => ProviderKind::CliProxyApi,
+            _ => ProviderKind::Auto,
+        };
+        let base_url = std::env::var("HERMES_RUST_BASE_URL").unwrap_or_else(|_| match kind {
+            ProviderKind::Auto => crate::portal::INFERENCE.into(),
+            ProviderKind::CliProxyApi => CLIPROXYAPI.into(),
+        });
         // A custom endpoint must explicitly opt into its own credential. In
         // particular, never forward an official service's key to a local proxy.
-        let key = std::env::var("HERMES_RUST_API_KEY")
-            .ok()
-            .or_else(|| official_key_env(&base_url).and_then(|name| std::env::var(name).ok()));
-        let default_model = if base_url.trim_end_matches('/') == OPENROUTER {
-            DEFAULT_MODEL
-        } else {
-            crate::portal::AUTO_MODEL
+        let mut key = std::env::var("HERMES_RUST_API_KEY").ok();
+        if key.is_none() && kind.is_auto() {
+            key = official_key_env(&base_url).and_then(|name| std::env::var(name).ok());
+        }
+        let default_model = match kind {
+            ProviderKind::CliProxyApi => "",
+            ProviderKind::Auto if base_url.trim_end_matches('/') == OPENROUTER => DEFAULT_MODEL,
+            ProviderKind::Auto => crate::portal::AUTO_MODEL,
         };
         Self {
             base_url,
             model: std::env::var("HERMES_RUST_MODEL").unwrap_or_else(|_| default_model.into()),
             api_key: key.unwrap_or_default(),
+            kind,
+            cliproxyapi: (kind == ProviderKind::CliProxyApi).then(cliproxyapi::CliproxyApiOptions::from_env)
+                .flatten().map(std::sync::Arc::new),
         }
     }
 
     pub fn validate(&self) -> Result<()> {
-        let url = Url::parse(self.base_url.trim()).map_err(|_| anyhow!("Invalid provider URL"))?;
-        ensure!(
-            url.scheme() == "https" || (is_loopback(&url) && url.scheme() == "http"),
-            "Use HTTPS or an HTTP loopback address"
-        );
-        ensure!(url.host_str().is_some(), "Enter a provider URL with a host");
-        ensure!(
-            url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "Use a provider base URL without credentials, query, or fragment"
-        );
+        if self.kind == ProviderKind::CliProxyApi && let Some(settings) = &self.cliproxyapi {
+            settings.validate(&self.api_key)?;
+        }
+        let url = self.validated_base_url()?;
         ensure!(!self.model.trim().is_empty(), "Enter a model ID");
         ensure!(
             HeaderValue::from_str(self.api_key.trim()).is_ok(),
             "The provider API key contains invalid characters"
         );
-        if matches!(
+        if self.kind.is_auto() && matches!(
             url.host_str(),
             Some("openrouter.ai" | "api.openai.com" | "api.anthropic.com")
         ) {
@@ -89,6 +144,44 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn validated_base_url(&self) -> Result<Url> {
+        match self.kind {
+            ProviderKind::Auto => validate_url(&self.base_url),
+            ProviderKind::CliProxyApi => cliproxyapi::validate_url(&self.base_url),
+        }
+    }
+
+    /// Check the selected route without discovering models or contacting the provider.
+    pub fn validate_model_route(&self, group: Option<&str>) -> Result<()> {
+        self.validate()?;
+        self.inference_billing_key(group)?;
+        Ok(())
+    }
+
+    fn inference_billing_key(&self, group: Option<&str>) -> Result<Option<&str>> {
+        if self.kind != ProviderKind::CliProxyApi {
+            return Ok(None);
+        }
+        let Some(settings) = self.cliproxyapi.as_deref() else {
+            return Ok(None);
+        };
+        settings.require_group(group)?;
+        if settings.billing.is_some() {
+            return settings.inference_billing_key(group).map(Some);
+        }
+        settings.source_client_key(&self.api_key)?;
+        Ok(None)
+    }
+
+    pub fn credential_values(&self) -> impl Iterator<Item = &str> {
+        let extra = self.cliproxyapi.iter().flat_map(|settings| settings.secrets());
+        std::iter::once(self.api_key.as_str()).chain(extra).map(str::trim).filter(|key| !key.is_empty())
+    }
+
+    pub fn contains_credential(&self, text: &str) -> bool {
+        self.credential_values().any(|key| text.contains(key))
+    }
+
     /// Validate and resolve an OpenAI-compatible provider route.
     pub fn openai_chat_url(&self) -> Result<Url> {
         self.validate()?;
@@ -98,10 +191,28 @@ impl Config {
     }
 
     fn endpoint(&self) -> Result<(Protocol, Url)> {
+        self.endpoint_for_group(None, true)
+    }
+
+    fn endpoint_for_group(&self, group: Option<&str>, inference: bool) -> Result<(Protocol, Url)> {
         let mut url =
             Url::parse(self.base_url.trim()).map_err(|_| anyhow!("Invalid provider URL"))?;
         let path = url.path().trim_end_matches('/').to_owned();
-        if url.host_str() == Some("chatgpt.com") && path.starts_with("/backend-api/codex") {
+        if self.kind == ProviderKind::CliProxyApi {
+            let settings = self.cliproxyapi.as_deref();
+            if inference
+                && let Some(explicit) = settings
+                    .and_then(|settings| settings.selected_route(&self.model, group))
+                    .and_then(|route| route.base_url.as_deref())
+            {
+                let base = cliproxyapi::validate_url(explicit)?;
+                return Ok((Protocol::OpenAi, cliproxyapi::url(&base, Protocol::OpenAi.path())));
+            }
+            let base = settings.and_then(|settings| settings.billing.as_ref())
+                .map_or(self.base_url.as_str(), |billing| billing.base_url.as_str());
+            return Ok((Protocol::OpenAi, cliproxyapi::url(&cliproxyapi::root(base)?, "/v1/chat/completions")));
+        }
+        if is_codex_subscription_url(&url) {
             let path = if path.ends_with("/responses") { path } else { format!("{path}/responses") };
             url.set_path(&path);
             return Ok((Protocol::Responses, url));
@@ -118,10 +229,7 @@ impl Config {
         } else {
             Protocol::OpenAi
         };
-        let suffix = match protocol {
-            Protocol::OpenAi | Protocol::Responses => "/chat/completions",
-            Protocol::Anthropic => "/messages",
-        };
+        let suffix = protocol.path();
         let path = if path.ends_with(suffix) {
             path.to_owned()
         } else {
@@ -131,6 +239,32 @@ impl Config {
         url.set_path(&path);
         Ok((protocol, url))
     }
+}
+
+pub(crate) fn validate_url(raw: &str) -> Result<Url> {
+    let url = parse_url(raw)?;
+    ensure!(
+        url.scheme() == "https" || (is_loopback(&url) && url.scheme() == "http"),
+        "Use HTTPS or an HTTP loopback address"
+    );
+    Ok(url)
+}
+
+pub(crate) fn parse_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw.trim()).map_err(|_| anyhow!("Invalid provider URL"))?;
+    ensure!(url.host_str().is_some(), "Enter a provider URL with a host");
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Use a provider base URL without credentials, query, or fragment"
+    );
+    Ok(url)
+}
+
+fn is_codex_subscription_url(url: &Url) -> bool {
+    url.host_str() == Some("chatgpt.com") && url.path().starts_with("/backend-api/codex")
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -207,7 +341,10 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                     }
                     let mut value = json!({"role":"assistant","content":text});
                     if let Some(saved) = continuation && route == Some(saved.route.as_str()) {
-                        value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
+                        if !saved.reasoning_content.is_empty() {
+                            value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
+                        }
+                        responses_reasoning::attach(&mut value, &saved.parts);
                     }
                     if !calls.is_empty() {
                         value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
@@ -412,7 +549,7 @@ impl OpenAiStream {
         let chunk: Chunk =
             serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
         if let Some(error) = chunk.error {
-            bail!("{}", provider_error(&error));
+            return Err(provider_error(&error));
         }
         for choice in chunk.choices.into_iter().filter(|choice| choice.index == 0) {
             if let Some(finish) = self.finish.as_ref() {
@@ -479,7 +616,7 @@ impl OpenAiStream {
                 "Provider ended with {} before returning a usable answer",
                 safe_label(reason)
             ),
-            None => bail!("Provider disconnected before completing its response"),
+            None => Err(request_failure("Provider disconnected before completing its response".into(), true)),
         }
     }
 }
@@ -512,7 +649,7 @@ impl AnthropicStream {
             .as_str()
             .ok_or_else(|| anyhow!("Missing Anthropic event type"))?;
         match kind {
-            "error" => bail!("{}", provider_error(&value["error"])),
+            "error" => return Err(provider_error(&value["error"])),
             "ping" => {}
             "message_start" => {
                 ensure!(!self.started, "Anthropic started the same message twice");
@@ -647,10 +784,9 @@ impl AnthropicStream {
     }
 
     fn finish(self) -> Result<Vec<ToolCall>> {
-        ensure!(
-            self.stopped,
-            "Anthropic disconnected before completing its response"
-        );
+        if !self.stopped {
+            return Err(request_failure("Anthropic disconnected before completing its response".into(), true));
+        }
         ensure!(
             self.blocks.values().all(|(_, closed)| *closed),
             "Anthropic disconnected before closing its content blocks"
@@ -755,13 +891,47 @@ fn emit_text(
     Ok(())
 }
 
-fn provider_error(value: &Value) -> String {
+#[derive(Debug)]
+struct ProviderUnavailable {
+    message: String,
+    retry_until: Option<std::time::Instant>,
+}
+
+impl std::fmt::Display for ProviderUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ProviderUnavailable {}
+
+pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ProviderUnavailable>().is_some()
+}
+
+pub(crate) fn retry_until(error: &anyhow::Error) -> Option<std::time::Instant> {
+    error.downcast_ref::<ProviderUnavailable>()?.retry_until
+}
+
+fn provider_error(value: &Value) -> anyhow::Error {
     let message = value
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| value.as_str())
         .unwrap_or("Unknown provider error");
-    format!("Provider stream error — {message}")
+    let error = format!("Provider stream error — {message}");
+    let unavailable = ["code", "type"].into_iter().filter_map(|field| value[field].as_str()).any(|code| {
+        matches!(code, "authentication_error" | "rate_limit_error" | "rate_limit_exceeded" |
+            "insufficient_quota" | "usage_limit_reached" | "overloaded_error" | "server_error" | "internal_server_error")
+    });
+    request_failure(error, unavailable)
+}
+
+fn request_failure(message: String, unavailable: bool) -> anyhow::Error {
+    if unavailable {
+        ProviderUnavailable { message, retry_until: None }.into()
+    } else {
+        anyhow!("{message}")
+    }
 }
 
 fn safe_label(value: &str) -> String {
@@ -788,6 +958,8 @@ pub(crate) struct Provider {
     /// The chat's settings before a managed sign-in filled in its token, for work started from
     /// this turn (a delegated child) to renew the sign-in itself.
     unresolved: Option<Config>,
+    cliproxyapi_route: crate::models::ModelRoute,
+    fallback_credentials: Option<Vec<String>>,
 }
 
 impl Provider {
@@ -797,25 +969,52 @@ impl Provider {
     }
 
     pub(crate) async fn resolve_config(config: Config) -> Result<Config> {
+        if config.kind == ProviderKind::CliProxyApi {
+            return Ok(config);
+        }
         let config = crate::portal::resolve(config).await?;
         crate::accounts::resolve(config).await
     }
 
-    pub fn new_with_options(config:Config,mut options:crate::models::GenerationOptions)->Result<Self> {
-        options.validate()?;
+    pub fn new_with_options(config: Config, options: crate::models::GenerationOptions) -> Result<Self> {
+        Self::build(config, options, true)
+    }
+
+    pub(crate) fn for_catalog(config: Config) -> Result<Self> {
+        Self::build(config, crate::models::GenerationOptions::default(), false)
+    }
+
+    fn build(config: Config, mut options: crate::models::GenerationOptions, inference: bool) -> Result<Self> {
         config.validate()?;
-        let (protocol, endpoint) = config.endpoint()?;
+        let group = options.provider_group.as_deref();
+        let route_key = if inference {
+            if config.kind == ProviderKind::CliProxyApi && options.reasoning_effort.is_none() {
+                options.reasoning_effort = config.cliproxyapi.as_deref()
+                    .and_then(|settings| settings.imported.as_ref())
+                    .and_then(|profile| profile.reasoning_effort.clone());
+            }
+            config.inference_billing_key(group)?.map(str::to_owned)
+        } else {
+            None
+        };
+        options.validate()?;
+        let (protocol, endpoint) = config.endpoint_for_group(group, inference)?;
         let model = config.model.strip_prefix("openai/").unwrap_or(&config.model);
         if protocol == Protocol::OpenAi && matches!(model.split('-').next(), Some("o1" | "o3" | "o4")) {
             options.max_completion_tokens = true;
         }
-        let client = Client::builder()
+        let builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             // Silence, not length: a long reply may stream for many minutes.
             .read_timeout(Duration::from_secs(180))
             .user_agent(concat!("HermesRust/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if config.kind == ProviderKind::CliProxyApi {
+            cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
+        } else {
+            builder
+        };
+        let client = builder.build()
             .map_err(|_| anyhow!("Could not initialize the model provider connection"))?;
         Ok(Self {
             client,
@@ -824,15 +1023,88 @@ impl Provider {
             endpoint,
             options,
             renew: None,
-            key: std::sync::Mutex::new(None),
+            key: std::sync::Mutex::new(route_key),
             unresolved: None,
+            cliproxyapi_route: Default::default(),
+            fallback_credentials: None,
         })
+    }
+
+    /// Resolve the transport once for a selected model, before sending inference.
+    pub(crate) async fn with_model_route(mut self) -> Result<Self> {
+        if self.config.kind != ProviderKind::CliProxyApi {
+            return Ok(self);
+        }
+        let mut route = crate::models::resolve_cliproxyapi_route(&self).await?;
+        if let Some(wire) = self.config.cliproxyapi.as_deref()
+            .and_then(|settings| settings.selected_route(&self.config.model, self.options.provider_group.as_deref()))
+            .and_then(|selection| selection.wire)
+        {
+            route.wire = wire;
+        }
+        self.set_protocol(route.wire.into())?;
+        if let Some(max) = &mut self.options.max_output_tokens
+            && let Some(limit) = route.max_output_tokens.and_then(|limit| u32::try_from(limit).ok())
+            && limit > 0
+        {
+            *max = (*max).min(limit);
+        }
+        self.cliproxyapi_route = route;
+        Ok(self)
+    }
+
+    pub(crate) fn override_wire(mut self, wire: Option<cliproxyapi::Wire>) -> Result<Self> {
+        if let Some(wire) = wire {
+            self.set_protocol(wire.into())?;
+        }
+        Ok(self)
+    }
+
+    fn set_protocol(&mut self, protocol: Protocol) -> Result<()> {
+        let base = self.endpoint.path().strip_suffix(self.protocol.path())
+            .ok_or_else(|| anyhow!("Invalid CLIProxyAPI inference endpoint"))?;
+        self.endpoint.set_path(&format!("{base}{}", protocol.path()));
+        self.protocol = protocol;
+        Ok(())
+    }
+
+    pub(crate) fn route_identity(&self) -> [u8; 32] {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        for field in [self.endpoint.as_str(), self.config.model.trim(), self.key().trim()] {
+            digest.update(field.as_bytes());
+            digest.update(&[0]);
+        }
+        digest.finish().as_ref().try_into().expect("SHA-256 digest")
+    }
+
+    pub(crate) fn protect_fallback(mut self, credentials: Vec<String>) -> Self {
+        self.fallback_credentials = Some(credentials);
+        self
+    }
+
+    pub(crate) fn failed_credentials(&self) -> Vec<String> {
+        let mut credentials = self.fallback_credentials.clone().unwrap_or_default();
+        credentials.extend(self.config.credential_values().map(str::to_owned));
+        let current = self.key();
+        if !current.trim().is_empty() {
+            credentials.push(current.trim().to_owned());
+        }
+        credentials
+    }
+
+    pub(crate) fn model_context_length(&self) -> Option<usize> {
+        self.cliproxyapi_route.context_length.and_then(|length| usize::try_from(length).ok())
+            .filter(|length| *length >= 1_024)
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
     }
 
     /// Renew the token for `original`'s managed sign-in (an account or Nous Portal chosen with no
     /// key of its own) before each model request.
     pub(crate) fn renewing(self, original: &Config) -> Self {
-        if !original.api_key.trim().is_empty() {
+        if original.kind == ProviderKind::CliProxyApi || !original.api_key.trim().is_empty() {
             return self;
         }
         let renew: Option<Renew> = if crate::portal::is_portal(&original.base_url) {
@@ -863,6 +1135,15 @@ impl Provider {
     }
 
     pub(crate) fn continuation_route(&self) -> Option<String> {
+        if self.keeps_response_reasoning() {
+            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+            digest.update(self.endpoint.as_str().as_bytes());
+            digest.update(&[0]);
+            digest.update(self.config.model.trim().as_bytes());
+            digest.update(&[0]);
+            digest.update(self.key().trim().as_bytes());
+            return Some(digest.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect());
+        }
         if self.protocol != Protocol::OpenAi { return None; }
         // Endpoint URLs may contain private routing parameters. Store only their fingerprint.
         let scope = format!("{}\0{}",self.endpoint,self.config.model.trim());
@@ -870,12 +1151,17 @@ impl Provider {
     }
 
     pub(crate) fn config(&self) -> &Config { &self.config }
+
+    fn keeps_response_reasoning(&self) -> bool {
+        self.config.kind == ProviderKind::CliProxyApi && self.protocol == Protocol::Responses
+    }
+
     pub(crate) fn options(&self) -> &crate::models::GenerationOptions { &self.options }
 
     fn error_message(&self, raw: &str) -> String {
         let mut text = raw.to_owned();
-        for key in [self.config.api_key.clone(), self.key()] {
-            let key = key.trim();
+        let active = self.key();
+        for key in self.config.credential_values().chain(std::iter::once(active.trim())) {
             if !key.is_empty() {
                 text = text.replace(key, "[redacted]");
             }
@@ -915,15 +1201,30 @@ impl Provider {
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
         let result = self.stream_inner(messages, tools, &mut emit).await;
-        result.map_err(|error| anyhow!("{}", self.error_message(&format!("{error:#}"))))
+        result.map_err(|error| {
+            let message = self.error_message(&format!("{error:#}"));
+            if let Some(failure) = error.downcast_ref::<ProviderUnavailable>() {
+                ProviderUnavailable { message, retry_until: failure.retry_until }.into()
+            } else {
+                anyhow!("{message}")
+            }
+        })
     }
 
     async fn stream_inner(
         &self,
-        messages: Vec<Value>,
+        mut messages: Vec<Value>,
         tools: &[Value],
         emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
+        if let Some(prior) = &self.fallback_credentials {
+            let current = self.key();
+            let keys = prior.iter().map(String::as_str)
+                .chain(self.config.credential_values())
+                .chain(std::iter::once(current.trim()).filter(|key| !key.is_empty()))
+                .collect::<Vec<_>>();
+            crate::privacy::redact_known_credentials(&mut messages, &keys);
+        }
         let mut body = match self.protocol {
             Protocol::OpenAi => {
                 let mut body =
@@ -941,18 +1242,74 @@ impl Provider {
             Protocol::OpenAi => cache_openrouter_prefix(&self.endpoint, &mut body),
             Protocol::Responses => {}
         }
-        if self.protocol == Protocol::Responses {
-            self.options.apply_responses_reasoning(&mut body)?;
-        } else {
-            self.options.apply(&mut body, self.protocol == Protocol::Anthropic)?;
+        self.apply_generation_options(&mut body)?;
+        let keep_items = self.keeps_response_reasoning();
+        if keep_items {
+            body["include"] = json!(["reasoning.encrypted_content"]);
         }
         if let Some(renew) = &self.renew {
-            let key = renew().await?;
+            let key = renew().await.map_err(|error| request_failure(format!("{error:#}"), true))?;
             *self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
         }
         let request = self.post(&self.endpoint, &body, "text/event-stream");
-        let response = Self::send_request(request).await?;
-        self.read_stream(response, emit).await
+        let mut rejected_reasoning = false;
+        let response = match Self::send_request(request).await {
+            Err(error) if keep_items && responses_reasoning::discard_rejected_items(&error, &mut body) => {
+                rejected_reasoning = true;
+                Self::send_request(self.post(&self.endpoint, &body, "text/event-stream")).await?
+            }
+            result => result?,
+        };
+        let mut output = self.read_stream_with_items(response, emit, keep_items).await?;
+        if keep_items && let Some(scope) = self.continuation_route() {
+            output.continuation = responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
+        }
+        output.rejected_reasoning = rejected_reasoning;
+        Ok(output)
+    }
+
+    fn apply_generation_options(&self, body: &mut Value) -> Result<()> {
+        if self.config.kind != ProviderKind::CliProxyApi {
+            return match self.protocol {
+                Protocol::Responses => self.options.apply_responses(body),
+                _ => self.options.apply(body, self.protocol == Protocol::Anthropic),
+            };
+        }
+        let mut options = self.options.clone();
+        let selected = options.reasoning_effort.take();
+        match self.protocol {
+            Protocol::Responses => options.apply_responses(body)?,
+            Protocol::Anthropic | Protocol::OpenAi => options.apply(body, self.protocol == Protocol::Anthropic)?,
+        }
+        if self.protocol == Protocol::Anthropic && options.max_output_tokens.is_none()
+            && let Some(max) = self.cliproxyapi_route.max_output_tokens {
+            body["max_tokens"] = json!(max);
+        }
+        let Some(effort) = selected.as_deref() else { return Ok(()) };
+        let effort = self.cliproxyapi_route.clamp_effort(effort);
+        match self.protocol {
+            Protocol::OpenAi => body["reasoning_effort"] = json!(effort),
+            Protocol::Responses => body["reasoning"] = json!({"effort": effort}),
+            Protocol::Anthropic if effort == "none" => body["thinking"] = json!({"type": "disabled"}),
+            Protocol::Anthropic if !self.cliproxyapi_route.reasoning_efforts.is_empty() => {
+                body["thinking"] = json!({"type": "adaptive"});
+                body["output_config"]["effort"] = json!(effort);
+            }
+            Protocol::Anthropic => {
+                let budget = match effort {
+                    "minimal" | "low" => 1_024,
+                    "medium" => 4_096,
+                    "high" => 10_240,
+                    _ => 24_576,
+                };
+                let budget = budget.min(body["max_tokens"].as_u64().unwrap_or(0).saturating_sub(1));
+                if budget >= 1_024 {
+                    body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    body.as_object_mut().expect("request body").remove("temperature");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn post(&self, endpoint: &Url, body: &Value, accept: &str) -> RequestBuilder {
@@ -964,19 +1321,22 @@ impl Provider {
         self.authenticate(request, endpoint)
     }
 
-    pub(crate) fn catalog_requests(&self) -> Result<Vec<RequestBuilder>> {
-        let suffix = match self.protocol {
-            Protocol::OpenAi => "/chat/completions",
-            Protocol::Anthropic => "/messages",
-            Protocol::Responses => "/responses",
-        };
-        let base = self.endpoint.path().strip_suffix(suffix)
+    pub(crate) fn catalog_url(&self) -> Result<Url> {
+        if self.config.kind == ProviderKind::CliProxyApi {
+            return Ok(cliproxyapi::url(&cliproxyapi::root(&self.config.base_url)?, "/v1/models"));
+        }
+        let base = self.endpoint.path().strip_suffix(self.protocol.path())
             .ok_or_else(|| anyhow!("Invalid model catalog endpoint"))?;
         let mut endpoint = self.endpoint.clone();
         endpoint.set_path(&format!("{base}/models"));
+        Ok(endpoint)
+    }
+
+    pub(crate) fn catalog_requests(&self) -> Result<Vec<RequestBuilder>> {
+        let endpoint = self.catalog_url()?;
         // The subscription catalog gates models on CLI compatibility, independently of
         // this desktop's release. An empty catalog can try the legacy sentinel.
-        let versions: &[Option<&str>] = if self.protocol == Protocol::Responses {
+        let versions: &[Option<&str>] = if self.config.kind.is_auto() && self.protocol == Protocol::Responses {
             &[Some("99.0.0"), Some("0.0.0")]
         } else {
             &[None]
@@ -989,7 +1349,12 @@ impl Provider {
             let request = self.client.get(endpoint.clone())
                 .header("accept", "application/json")
                 .timeout(Duration::from_secs(35));
-            self.authenticate(request, &endpoint)
+            if self.config.kind == ProviderKind::CliProxyApi {
+                let key = self.config.api_key.trim();
+                if key.is_empty() { request } else { request.bearer_auth(key) }
+            } else {
+                self.authenticate(request, &endpoint)
+            }
         }).collect())
     }
 
@@ -1002,15 +1367,17 @@ impl Provider {
                 if !key.is_empty() {
                     request = request.header("x-api-key", key);
                     // OAuth gateways (MiniMax) authenticate the bearer token.
-                    if endpoint.path().contains("/anthropic/") { request = request.bearer_auth(key); }
+                    if self.config.kind == ProviderKind::CliProxyApi || endpoint.path().contains("/anthropic/") {
+                        request = request.bearer_auth(key);
+                    }
                 }
             }
-            Protocol::Responses => {
+            Protocol::Responses if self.config.kind.is_auto() => {
                 request = request.bearer_auth(key).header("originator", "hermes-agent")
                     .header("User-Agent", concat!("HermesAgent/", env!("CARGO_PKG_VERSION")));
                 for (name, value) in codex_account_headers(key) { request = request.header(name, value); }
             }
-            Protocol::OpenAi => {
+            Protocol::OpenAi | Protocol::Responses => {
                 if !key.is_empty() {
                     request = request.bearer_auth(key);
                 }
@@ -1021,11 +1388,12 @@ impl Provider {
 
     async fn send_request(request: RequestBuilder) -> Result<Response> {
         let response = request.send().await.map_err(|error| {
-            if error.is_timeout() {
-                anyhow!("Model provider connection timed out")
+            let message = if error.is_timeout() {
+                "Model provider connection timed out"
             } else {
-                anyhow!("Could not reach model provider")
-            }
+                "Could not reach model provider"
+            };
+            request_failure(message.into(), error.is_connect() || error.is_timeout())
         })?;
         if !response.status().is_success() {
             return Err(http_error(response).await);
@@ -1061,7 +1429,7 @@ impl Provider {
         );
         let mut streamed_bytes = 0;
         let bytes = response.bytes_stream().map(move |chunk| -> Result<_> {
-            let chunk = chunk.map_err(|_| anyhow!("Provider stream interrupted"))?;
+            let chunk = chunk.map_err(|_| request_failure("Provider stream interrupted".into(), true))?;
             streamed_bytes += chunk.len();
             ensure!(
                 streamed_bytes <= MAX_STREAM_BYTES,
@@ -1075,15 +1443,16 @@ impl Provider {
         let mut responses = ResponsesStream { keep_items, ..ResponsesStream::default() };
         while let Some(event) = events.next().await {
             // Do not expose parser/transport error bodies reflected by a proxy.
-            let event = event.map_err(|_| {
-                anyhow!("Provider stream interrupted or contained invalid event framing")
+            let event = event.map_err(|error| match error {
+                EventStreamError::Transport(error) => error,
+                _ => anyhow!("Provider stream interrupted or contained invalid event framing"),
             })?;
             if event.data.trim().is_empty() {
                 continue;
             }
             if event.event == "error" && self.protocol == Protocol::OpenAi {
                 let error: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
-                bail!("{}", provider_error(error.get("error").unwrap_or(&error)));
+                return Err(provider_error(error.get("error").unwrap_or(&error)));
             }
             let done = match self.protocol {
                 Protocol::OpenAi => openai.accept(&event.data, emit)?,
@@ -1097,13 +1466,13 @@ impl Provider {
         let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
         let response_items = std::mem::take(&mut responses.items);
         let continuation = openai.reasoning_content.take().zip(self.continuation_route())
-            .map(|(reasoning_content,route)| crate::history::ProviderContinuation { route, reasoning_content });
+            .map(|(reasoning_content,route)| crate::history::ProviderContinuation { route, reasoning_content, parts: Vec::new() });
         let calls = match self.protocol {
             Protocol::OpenAi => openai.finish(),
             Protocol::Anthropic => anthropic.finish(),
             Protocol::Responses => responses.finish(),
         }?;
-        Ok(ProviderOutput { calls, reasoning_summary, response_items, continuation })
+        Ok(ProviderOutput { calls, reasoning_summary, response_items, continuation, rejected_reasoning: false })
     }
 }
 
@@ -1141,14 +1510,7 @@ fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
                 };
                 input.push(json!({"type":"message","role":"user","content":content}));
             }
-            "assistant" => {
-                if let Some(text) = message["content"].as_str().filter(|t| !t.is_empty()) {
-                    input.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}));
-                }
-                for call in message["tool_calls"].as_array().into_iter().flatten() {
-                    input.push(json!({"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"]}));
-                }
-            }
+            "assistant" => responses_reasoning::append_assistant(&mut input, &message),
             "tool" => {
                 let output = if message["tool_media"].is_object() {
                     json!(crate::tool_media::provider_parts(&message["tool_media"], Protocol::Responses))
@@ -1181,12 +1543,22 @@ fn completed_output(event: &Value) -> Option<&Vec<Value>> {
     event.pointer("/response/output").and_then(Value::as_array).filter(|items| !items.is_empty())
 }
 
+fn response_text(block: &Value) -> Option<&str> {
+    match block["type"].as_str() {
+        Some("output_text") => block["text"].as_str(),
+        Some("refusal") => block["refusal"].as_str(),
+        _ => None,
+    }
+}
+
 pub(crate) struct ProviderOutput {
     pub continuation: Option<crate::history::ProviderContinuation>,
     pub calls: Vec<ToolCall>,
     pub reasoning_summary: String,
     response_items: Vec<Value>,
+    pub rejected_reasoning: bool,
 }
+
 impl ResponsesStream {
     fn record_call(&mut self, item: &Value) -> Result<()> {
         ensure!(self.calls.len() < MAX_TOOL_CALLS, "Too many tool calls in one response");
@@ -1197,11 +1569,7 @@ impl ResponsesStream {
 
     fn complete_message(&mut self, index: u64, item: &Value, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
         for (part, block) in item["content"].as_array().into_iter().flatten().enumerate() {
-            let text = match block["type"].as_str() {
-                Some("output_text") => block["text"].as_str(),
-                Some("refusal") => block["refusal"].as_str(),
-                _ => None,
-            }.unwrap_or_default();
+            let text = response_text(block).unwrap_or_default();
             if text.is_empty() { continue; }
             let shown = self.shown.entry((index, part)).or_default();
             if *shown < text.len() {
@@ -1269,7 +1637,7 @@ impl ResponsesStream {
             }
             "response.failed" | "error" | "response.error" => {
                 let error = event.pointer("/response/error").or(event.get("error")).unwrap_or(&event);
-                bail!("{}", provider_error(error));
+                return Err(provider_error(error));
             }
             "response.incomplete" => bail!("The provider stopped this response early ({})", event.pointer("/response/incomplete_details/reason").and_then(Value::as_str).unwrap_or("incomplete")),
             _ => {}
@@ -1277,7 +1645,9 @@ impl ResponsesStream {
         Ok(false)
     }
     fn finish(self) -> Result<Vec<ToolCall>> {
-        ensure!(self.done, "Provider stream ended before the response completed");
+        if !self.done {
+            return Err(request_failure("Provider stream ended before the response completed".into(), true));
+        }
         // The same contract as the other protocols: a usable answer, and well-formed calls.
         ensure!(
             !self.calls.is_empty() || self.content_bytes > 0,
@@ -1289,6 +1659,15 @@ impl ResponsesStream {
 
 async fn http_error(mut response: Response) -> anyhow::Error {
     let status = response.status();
+    let retry_until = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        .then(|| response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header|
+            parse_retry_after(header.to_str().ok()?)
+        )).flatten();
+    let unavailable = matches!(status.as_u16(), 401 | 402 | 429 | 500..=599);
+    let failure = |message| {
+        if unavailable { ProviderUnavailable { message, retry_until }.into() }
+        else { anyhow!("{message}") }
+    };
     let content_type = response
         .headers()
         .get("content-type")
@@ -1314,7 +1693,7 @@ async fn http_error(mut response: Response) -> anyhow::Error {
             .or_else(|| value.get("detail").and_then(Value::as_str))
     });
     if let Some(reason) = reason {
-        return anyhow!("Provider HTTP {status} — {reason}");
+        return failure(format!("Provider HTTP {status} — {reason}"));
     }
     let hint = match status.as_u16() {
         401 => "Authentication rejected; sign in again or check this endpoint's API key",
@@ -1331,7 +1710,18 @@ async fn http_error(mut response: Response) -> anyhow::Error {
     } else {
         "non-JSON error"
     };
-    anyhow!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})")
+    failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
+}
+
+fn parse_retry_after(value: &str) -> Option<std::time::Instant> {
+    let value = value.trim();
+    let wait = if let Ok(seconds) = value.parse() {
+        Duration::from_secs(seconds)
+    } else {
+        let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+        (time.to_utc() - chrono::Utc::now()).to_std().ok()?
+    };
+    std::time::Instant::now().checked_add(wait.min(Duration::from_secs(30 * 24 * 60 * 60)))
 }
 
 #[cfg(test)]
