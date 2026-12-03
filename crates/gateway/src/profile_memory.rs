@@ -13,6 +13,10 @@ pub(super) struct NativeSlot {
 }
 
 impl NativeSlot {
+    fn profile_route(&self) -> hermes_engine::inference::ProviderRoute {
+        let selection = super::provider_catalog::profile_model(self.library.root(), &self.provider);
+        hermes_engine::inference::ProviderRoute::new(selection.config, selection.group)
+    }
     pub(super) fn new(library: Library, profile: &str, provider: Config) -> Arc<Self> {
         Arc::new(Self {
             library,
@@ -62,7 +66,7 @@ impl NativeSlot {
         }
         if (opening || refresh_runtime)
             && let Some(store) = mounted.as_ref()
-            && let Err(error) = store.configure_profile_runtime(&self.provider)
+            && let Err(error) = store.configure_profile_route(&self.profile_route())
         {
             if refresh_runtime {
                 return Err(error);
@@ -100,7 +104,7 @@ impl NativeSlot {
         }
         if !sync_inactive
             && let Some(store) = mounted.as_ref()
-            && let Err(error) = store.refresh_profile_runtime(&self.provider)
+            && let Err(error) = store.refresh_profile_route(&self.profile_route())
         {
             eprintln!("Could not refresh the profile's managed memory runtime: {error:#}");
         }
@@ -159,7 +163,7 @@ impl Shared {
             return Err(RpcError::invalid("Enter a bounded Archive search query"));
         }
         let requested_project = optional_string(params, "project_id")?;
-        let (project_id, config) = if optional_string(params, "session_id")?.is_some() {
+        let (project_id, route) = if optional_string(params, "session_id")?.is_some() {
             if requested_project.is_some() {
                 return Err(RpcError::invalid(
                     "A session supplies its own Archive scope",
@@ -168,16 +172,17 @@ impl Shared {
             let session = self.resolve(params).await?;
             let project_id = lock(&session.summary).project_id.clone();
             let config = lock(&session.config).clone();
-            (project_id, config)
+            let group = lock(&session.settings).generation_options.provider_group.clone();
+            (project_id, hermes_engine::inference::ProviderRoute::new(config, group))
         } else if params.get("project_id").is_some() {
-            (requested_project.map(str::to_owned), self.provider.clone())
+            (requested_project.map(str::to_owned), self.memory.profile_route())
         } else {
             (
                 self.library
                     .selected_project()
                     .map_err(RpcError::internal)?
                     .map(|project| project.id),
-                self.provider.clone(),
+                self.memory.profile_route(),
             )
         };
         let include_related = params["include_related"].as_bool().unwrap_or(false);
@@ -188,13 +193,13 @@ impl Shared {
             let projects = slot.library.projects()?;
             let results = slot
                 .with_selected(|store| {
-                    store.search_user_archive(
+                    store.search_user_archive_on_route(
                         &sources,
                         &projects,
                         project_id.as_deref(),
                         include_related,
                         &query,
-                        &config,
+                        &route,
                     )
                 })
                 .context("The Reliquary stock plugin is unavailable for this profile")??;

@@ -7,7 +7,7 @@ mod tests;
 use super::memory::{EmbeddedMemory, hex};
 use anyhow::{Context, Result, ensure};
 use hermes_engine::{
-    Config,
+    Config, inference::ProviderRoute,
     memory_capture::{CaptureBinding, contains_inline_data},
     native_memory::{
         ContextHandoff, ContextProjection, MemoryQuery, MemoryRequest, MemorySelection, MemoryTool,
@@ -116,8 +116,12 @@ impl MemoryQuery for GatewayMemoryQuery {
     }
 
     fn context_notice(&self, prompt: &str, config: &Config) -> Result<Option<String>> {
+        self.context_notice_on_route(prompt, &ProviderRoute::new(config.clone(), None))
+    }
+
+    fn context_notice_on_route(&self, prompt: &str, route: &ProviderRoute) -> Result<Option<String>> {
         if self.context_mode {
-            self.availability_notice(prompt, config)
+            self.availability_notice(prompt, route)
         } else {
             Ok(None)
         }
@@ -142,8 +146,12 @@ impl MemoryQuery for GatewayMemoryQuery {
     }
 
     fn invoke(&self, request: MemoryRequest, config: &Config) -> Result<MemorySelection> {
+        self.invoke_on_route(request, &ProviderRoute::new(config.clone(), None))
+    }
+
+    fn invoke_on_route(&self, request: MemoryRequest, route: &ProviderRoute) -> Result<MemorySelection> {
         if !self.context_mode && let MemoryRequest::Query { query } = &request {
-            let first = self.invoke_once(MemoryRequest::Query { query: query.clone() }, config);
+            let first = self.invoke_once(MemoryRequest::Query { query: query.clone() }, route);
             let stale = first.as_ref().err().is_some_and(|error| {
                 error.downcast_ref::<reliquary_memory::ProductError>()
                     .is_some_and(|error| error.kind() == ProductErrorKind::Stale)
@@ -151,18 +159,18 @@ impl MemoryQuery for GatewayMemoryQuery {
             if stale {
                 // Query captures a fresh cut and replaces its undisclosed selection. Recheck all
                 // session, owner and provenance gates, and stop after this single fresh attempt.
-                return self.invoke_once(request, config);
+                return self.invoke_once(request, route);
             }
             return first;
         }
-        self.invoke_once(request, config)
+        self.invoke_once(request, route)
     }
 }
 
 impl GatewayMemoryQuery {
-    fn invoke_once(&self, request: MemoryRequest, config: &Config) -> Result<MemorySelection> {
+    fn invoke_once(&self, request: MemoryRequest, route: &ProviderRoute) -> Result<MemorySelection> {
         if self.context_mode {
-            return self.invoke_context(request, config);
+            return self.invoke_context(request, route);
         }
         if matches!(
             request,
@@ -209,7 +217,7 @@ impl GatewayMemoryQuery {
             } else {
                 json!({"reference":reference, "messages":archive_messages(&rows)})
             };
-            check_payload(&content, config)?;
+            check_payload(&content, &route.config)?;
             let backend = self.clone();
             let reference = reference.clone();
             return Ok(MemorySelection::Result {
@@ -244,7 +252,7 @@ impl GatewayMemoryQuery {
             }
             let runtime = self
                 .memory
-                .runtime(owner, instance, config)?
+                .runtime_on_route(owner, instance, route)?
                 .context("Missing memory model route")?;
             let result = match retrieval.search_chat_archive(
                 query,
@@ -281,7 +289,7 @@ impl GatewayMemoryQuery {
                 }
             }
             let content = json!({"temporal_filter":result.temporal_filter,"hits":hits});
-            check_payload(&content, config)?;
+            check_payload(&content, &route.config)?;
             let backend = self.clone();
             return Ok(MemorySelection::Result {
                 count: references.len(),
@@ -304,7 +312,7 @@ impl GatewayMemoryQuery {
         }
         let runtime = self
             .memory
-            .runtime(owner, instance, config)?
+            .runtime_on_route(owner, instance, route)?
             .context("Missing memory model route")?;
         let result = match request {
             MemoryRequest::Query { query } => {
@@ -384,7 +392,7 @@ impl GatewayMemoryQuery {
                     .context("invalid ranked Memory result")?,
             );
         }
-        check_payload(&content, config)?;
+        check_payload(&content, &route.config)?;
         let backend = self.clone();
         Ok(MemorySelection::Result {
             count: memories.len() + citations.len(),

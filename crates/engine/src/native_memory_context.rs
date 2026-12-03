@@ -1,7 +1,7 @@
 //! Attach checked native memory packages to the actual provider request.
 
 use super::{MemoryQuery, MemoryTool, safe_query};
-use crate::{Config, context, memory_capture, privacy, provider::Provider, settings::ProfileSettings};
+use crate::{context, inference::ProviderRoute, memory_capture, privacy, provider::Provider, settings::ProfileSettings};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -20,12 +20,12 @@ pub struct ContextHandoff {
 pub(crate) async fn memory_notice(
     backend: &Arc<dyn MemoryQuery>,
     prompt: &str,
-    config: &Config,
+    route: &ProviderRoute,
 ) -> Option<String> {
-    let prompt = safe_query(prompt, config).ok()?;
+    let prompt = safe_query(prompt, &route.config).ok()?;
     let backend = Arc::clone(backend);
-    let config = config.clone();
-    let task = tokio::task::spawn_blocking(move || backend.context_notice(&prompt, &config));
+    let route = route.clone();
+    let task = tokio::task::spawn_blocking(move || backend.context_notice_on_route(&prompt, &route));
     tokio::time::timeout(Duration::from_secs(7), task)
         .await
         .ok()?

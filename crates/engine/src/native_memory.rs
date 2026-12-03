@@ -1,5 +1,5 @@
 //! Explicit, read-only memory requests supplied by a profile gateway.
-use crate::{Config, Event, ToolCall, privacy, settings::ProfileSettings};
+use crate::{Config, Event, ToolCall, inference::ProviderRoute, privacy, settings::ProfileSettings};
 use anyhow::{Context, Result, ensure};
 use async_channel::Sender;
 use serde::Deserialize;
@@ -17,8 +17,16 @@ pub trait MemoryQuery: Send + Sync {
     fn tools(&self) -> Vec<MemoryTool>;
     fn invoke(&self, request: MemoryRequest, config: &Config) -> Result<MemorySelection>;
 
+    fn invoke_on_route(&self, request: MemoryRequest, route: &ProviderRoute) -> Result<MemorySelection> {
+        self.invoke(request, &route.config)
+    }
+
     fn context_notice(&self, _prompt: &str, _config: &Config) -> Result<Option<String>> {
         Ok(None)
+    }
+
+    fn context_notice_on_route(&self, prompt: &str, route: &ProviderRoute) -> Result<Option<String>> {
+        self.context_notice(prompt, &route.config)
     }
 
     fn context_projections(&self, _ids: &[String]) -> Result<Vec<ContextProjection>> {
@@ -311,12 +319,12 @@ impl Reply {
 pub(crate) async fn invoke(
     backend: Arc<dyn MemoryQuery>,
     call: &ToolCall,
-    config: &Config,
+    route: &ProviderRoute,
     events: &Sender<Event>,
     settings: &ProfileSettings,
     authorized: impl FnOnce() -> bool,
 ) -> Result<Reply> {
-    let Ok((request, reviewed_arguments)) = parse(call, config) else {
+    let Ok((request, reviewed_arguments)) = parse(call, &route.config) else {
         return Ok(Reply::error("Invalid memory tool arguments"));
     };
     let reviewed = ToolCall {
@@ -331,8 +339,8 @@ pub(crate) async fn invoke(
     if !authorized() {
         return Ok(Reply::error("Native memory query unavailable in this turn"));
     }
-    let config = config.clone();
-    let task = tokio::task::spawn_blocking(move || backend.invoke(request, &config));
+    let route = route.clone();
+    let task = tokio::task::spawn_blocking(move || backend.invoke_on_route(request, &route));
     let Ok(Ok(Ok(selection))) = tokio::time::timeout(Duration::from_secs(60), task).await else {
         return Ok(Reply::error("Memory query unavailable"));
     };

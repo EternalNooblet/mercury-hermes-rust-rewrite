@@ -4,7 +4,7 @@ use super::{GatewayMemoryQuery, QUERY_SLOTS};
 use crate::memory::{ensure_directory, read_state, regular_file, save_state};
 use anyhow::{Context, Result, ensure};
 use hermes_engine::{
-    Config,
+    inference::ProviderRoute,
     native_memory::{
         ContextHandoff, ContextProjection, MemoryRequest, MemorySelection, MemoryTool,
     },
@@ -234,7 +234,7 @@ impl GatewayMemoryQuery {
     pub(super) fn invoke_context(
         &self,
         request: MemoryRequest,
-        config: &Config,
+        route: &ProviderRoute,
     ) -> Result<MemorySelection> {
         let deadline = Instant::now() + Duration::from_secs(58);
         let id = self.with_context(|state| match request {
@@ -248,7 +248,7 @@ impl GatewayMemoryQuery {
                 let (owner, instance) = self.memory.route(&self.binding)?;
                 let runtime = self
                     .memory
-                    .runtime(owner, instance, config)?
+                    .runtime_on_route(owner, instance, route)?
                     .context("Missing memory model route")?;
                 let earlier = earlier_packages
                     .into_iter()
@@ -287,7 +287,7 @@ impl GatewayMemoryQuery {
     pub(super) fn availability_notice(
         &self,
         prompt: &str,
-        config: &Config,
+        route: &ProviderRoute,
     ) -> Result<Option<String>> {
         let _permit = QUERY_SLOTS
             .try_acquire()
@@ -296,7 +296,7 @@ impl GatewayMemoryQuery {
         let (owner, instance) = self.memory.route(&self.binding)?;
         let runtime = self
             .memory
-            .runtime(owner, instance, config)?
+            .runtime_on_route(owner, instance, route)?
             .context("Missing memory model route")?;
         let notice = self
             .memory

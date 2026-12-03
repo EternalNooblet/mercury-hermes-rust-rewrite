@@ -3,7 +3,7 @@
 use super::memory::regular_file;
 use anyhow::{Context, Result, ensure};
 use hermes_engine::{
-    credentials::EndpointStore, inference::InferenceTarget, settings::ProfileSettings,
+    inference::InferenceTarget, settings::ProfileSettings,
 };
 use std::{fs::OpenOptions, path::Path};
 
@@ -77,10 +77,10 @@ pub fn save_switchboard_config(
                 *slot != ModelSlot::Embedding || matches!(&target, InferenceTarget::Endpoint(_)),
                 "Select a saved Hermes endpoint for embeddings"
             );
-            if let InferenceTarget::Endpoint(id) = target {
-                let saved = EndpointStore::open(&home.join("providers"))?.config(&id)?;
+            if let InferenceTarget::Endpoint(_) = target {
+                let saved = target.resolve(home, None, route.model.as_deref())?;
                 if *slot == ModelSlot::Embedding {
-                    saved.openai_chat_url()?;
+                    saved.config.openai_chat_url()?;
                 }
             }
         }
@@ -93,8 +93,31 @@ pub fn save_switchboard_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hermes_engine::Config;
+    use hermes_engine::{Config, credentials::EndpointStore};
     use serde_json::json;
+
+    #[test]
+    fn switchboard_accepts_a_saved_group_and_rejects_invalid_routes_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        EndpointStore::open(&home.join("providers")).unwrap().save(
+            Some("proxy"), "Proxy", &Config {
+                kind: hermes_engine::ProviderKind::CliProxyApi,
+                base_url: "http://127.0.0.1:8317/v1".into(),
+                model: "model".into(),
+                api_key: "fixture-key".into(),
+                cliproxyapi: None,
+            },
+        ).unwrap();
+        let route = HostedModelRoute { endpoint: "endpoint:proxy:team".into(), model: None,
+            reasoning_effort: None, embedding: None };
+        save_switchboard_config(home, &[(ModelSlot::Dream, Some(route.clone()))]).unwrap();
+        assert_eq!(switchboard_config(home).unwrap().model(ModelSlot::Dream), Some(&route));
+
+        let invalid = HostedModelRoute { endpoint: "endpoint:missing:team".into(), ..route.clone() };
+        assert!(save_switchboard_config(home, &[(ModelSlot::Dream, Some(invalid))]).is_err());
+        assert_eq!(switchboard_config(home).unwrap().model(ModelSlot::Dream), Some(&route));
+    }
 
     #[test]
     fn first_switchboard_edit_keeps_legacy_routes_and_saved_config_takes_precedence() {

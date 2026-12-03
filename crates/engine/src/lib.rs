@@ -24,7 +24,7 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
-pub use context::{compress_history, compress_history_in, compress_history_with_group, endpoint_window, oneshot, window_for as context_window};
+pub use context::{compress_history, compress_history_in, compress_history_with_group, endpoint_window, oneshot, oneshot_on_route, window_for as context_window};
 pub mod settings;
 mod privacy;
 mod processes;
@@ -167,6 +167,14 @@ fn append_turn_context(messages: &mut [Value], entries: usize, text: &str) -> Re
     Ok(())
 }
 
+fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
+    inference::ProviderRoute::new(
+        provider.turn_config(),
+        provider.options().provider_group.clone(),
+    )
+    .with_wire(provider.wire())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionInput {
     Native,
@@ -181,6 +189,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     plugin_runtime: Option<Arc<plugins::PluginRuntime>>,
     python_memory: Option<plugins::PythonMemory>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
+    effective_route: Option<inference::ModelIdentity>,
 }
 
 impl Session {
@@ -274,7 +283,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new() })
+        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -287,7 +296,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new() };
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -296,6 +305,11 @@ impl Session {
         Ok(session)
     }
     pub fn history(&self) -> &History { &self.history }
+
+    /// The actual conversational route attempted most recently in this turn.
+    pub fn effective_route(&self) -> Option<&inference::ModelIdentity> {
+        self.effective_route.as_ref()
+    }
 
     /// Install a snapshot already written through this session's exclusive writer.
     pub fn accept_committed_history(&mut self, history: History) { self.history = history; }
@@ -352,6 +366,7 @@ impl Session {
     }
 
     async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
+        self.effective_route = None;
         let python_memory = self.python_memory.take();
         options.validate()?;
         Attachment::validate_set(&attachments)?;
@@ -411,8 +426,8 @@ impl Session {
                 let provider = match Provider::resolve_config(config).await {
                     Ok(config) => {
                         let primary = Provider::new_with_options(config, options)?.with_model_route().await?.renewing(&original);
-                        let identity = primary.route_identity();
-                        tried.insert(identity);
+                        let identity = primary.cooldown_identity();
+                        tried.insert(primary.route_identity());
                         if fallbacks.has_next() && fallback::cooling(&identity)
                             && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await {
                             let _ = events.try_send(Event::Warning(format!(
@@ -436,8 +451,8 @@ impl Session {
                 };
                 self.history.turns[index].model = provider.config().model.clone();
                 tried.insert(provider.route_identity());
-                plugin_worker::CHAT_ROUTE.scope(
-                    provider.turn_config(),
+                plugin_worker::scope_route(
+                    active_provider_route(&provider),
                     self.run_model(index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls),
                 ).await
             } => match result {
@@ -447,6 +462,38 @@ impl Session {
         };
         self.history.turns[index].status = status;
         if save_terminal { self.publish(&events)?; }
+        Ok(())
+    }
+
+    async fn fit_model_messages(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        messages: &mut Vec<Value>,
+        tools: &[Value],
+        budget: usize,
+        replay: Option<&str>,
+        events: &Sender<Event>,
+    ) -> Result<()> {
+        let redact = self.settings.redact_secrets;
+        if context::compress(&mut self.history, index, provider, budget, redact, &self.directory).await? {
+            let entries = self.history.turns[index].entries.len();
+            let mut earlier = provider::conversation_messages(&self.history, &self.directory, replay)?;
+            let prefix = earlier.len().checked_sub(entries + 1).context("Missing history prefix")?;
+            let current = messages.len().checked_sub(entries).context("Missing current turn")?;
+            ensure!(prefix > 0 && current > 0, "Missing system instructions");
+            earlier.truncate(prefix);
+            // The current turn carries its original system snapshot and turn-local input.
+            let current = messages.split_off(current);
+            earlier[0] = std::mem::take(&mut messages[0]);
+            if redact {
+                privacy::redact_messages(&mut earlier);
+            }
+            earlier.extend(current);
+            *messages = earlier;
+            self.publish(events)?;
+        }
+        context::shorten_tool_results(messages, tools, budget);
         Ok(())
     }
 
@@ -490,7 +537,7 @@ impl Session {
         let channel_instructions = channel_policy.and_then(|policy| policy.prompt.as_deref())
             .into_iter().chain(selected_skill.as_deref()).collect::<Vec<_>>().join("\n\n");
         let runtime = allow_tools.then(|| self.plugin_runtime.get_or_insert_with(|| {
-            plugins::PluginRuntime::new(self.profile_root.clone(), Some(provider.turn_config()))
+            plugins::PluginRuntime::new_route(self.profile_root.clone(), Some(active_provider_route(&provider)))
         }).clone());
         let turn = &self.history.turns[index];
         let selected = self.settings.memory_provider.clone().resolve(self.native_enrolled);
@@ -507,9 +554,10 @@ impl Session {
                 && selected == settings::MemoryProvider::Reliquary
         });
         let ego_query = ego.as_ref().map(|_| turn.prompt.clone()).unwrap_or_default();
-        let context_notice = match &native {
+        let mut active_route = active_provider_route(&provider);
+        let mut context_notice = match &native {
             Some(query) if self.settings.memory_context_enabled => {
-                native_memory::memory_notice(query, &turn.prompt, provider.config()).await
+                native_memory::memory_notice(query, &turn.prompt, &active_route).await
             }
             _ => None,
         };
@@ -574,12 +622,13 @@ impl Session {
             prompt_snapshot::add_tools(&mut live, "native-memory",
                 native_memory::MemoryTool::catalog(self.settings.memory_context_enabled).into_iter().map(native_memory::MemoryTool::spec));
         }
-        let python = if let Some(binding) = python_memory
+        let python = if let Some(mut binding) = python_memory
             && let Some(runtime) = &runtime
             && runtime.is_current(&binding.plugin).await
             && let Ok(settings) = settings::ProfileSettings::load(&self.profile_root)
             && python_memory::TurnMemory::selection_matches(&binding, &settings)
         {
+            binding.plugin = binding.plugin.follow_active_route();
             Some(
                 python_memory::TurnMemory::prepare(
                     binding, turn, index, provider.config(), &settings, &live.tools, memory_eligible,
@@ -740,7 +789,8 @@ impl Session {
                 };
                 let request_size = context::estimate(&request, advertised);
                 let mut streamed = false;
-                let reply = provider.stream_with_evidence(request, advertised, |delta| {
+                self.effective_route = Some(inference::effective_identity(&provider));
+                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
                         text.push_str(delta);
@@ -780,7 +830,7 @@ impl Session {
                             native_memory::settle_context(query, handoff, true).await;
                             native_tools = query.tools();
                         }
-                        Err(error) if context::is_overflow(error) && !streamed => {
+                        Err(error) if !streamed && (context::is_overflow(error) || provider::can_fallback(error)) => {
                             native_memory::settle_context(query, handoff, false).await;
                         }
                         _ => {}
@@ -790,35 +840,53 @@ impl Session {
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
                         let budget = context::note_overflow(&provider, request_size);
-                        context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await?;
-                        let running = self.history.turns[index].entries.len();
-                        let mut earlier = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
-                        earlier.truncate(earlier.len() - running - 1);
-                        if self.settings.redact_secrets {privacy::redact_messages(&mut earlier);}
-                        // This round's own messages: the prompt and every entry but the reply now starting.
-                        let current = messages.split_off(messages.len() - running);
-                        earlier[0] = messages.swap_remove(0);
-                        messages = earlier.into_iter().chain(current).collect();
-                        context::shorten_tool_results(&mut messages, advertised, budget);
+                        self.fit_model_messages(
+                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events,
+                        ).await?;
                     }
                     Err(error) if !streamed && provider::can_fallback(&error) => {
-                        fallback::note_failure(&provider, &error);
-                        let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
-                            return Err(error);
-                        };
-                        provider = next.protect_fallback(provider.failed_credentials());
-                        let route = provider.continuation_route();
-                        if route != continuation_route {
-                            provider::clear_replay(&mut messages);
+                        tried.insert(provider.route_identity());
+                        let protected = provider.failed_credentials();
+                        let mut exhausted = error;
+                        loop {
+                            let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
+                                return Err(exhausted);
+                            };
+                            let next = next.protect_fallback(protected.clone());
+                            let route = next.continuation_route();
+                            if route != continuation_route {
+                                provider::clear_replay(&mut messages);
+                            }
+                            let budget = context::budget(&next, request_size).await;
+                            if request_size > budget {
+                                self.fit_model_messages(
+                                    index, &next, &mut messages, advertised, budget, route.as_deref(), events,
+                                ).await?;
+                                if context::estimate(&messages, advertised) > budget {
+                                    exhausted = anyhow::anyhow!(
+                                        "The current turn exceeds the context budget for fallback model {}",
+                                        next.config().model
+                                    );
+                                    continue;
+                                }
+                            }
+                            provider = next;
                             continuation_route = route;
+                            break;
                         }
+                        active_route = active_provider_route(&provider);
+                        plugin_worker::update_route(active_route.clone());
+                        context_notice = match &native {
+                            Some(query) if self.settings.memory_context_enabled => {
+                                native_memory::memory_notice(query, &self.history.turns[index].prompt, &active_route).await
+                            }
+                            _ => None,
+                        };
                         let model = &provider.config().model;
                         self.history.turns[index].model.clone_from(model);
                         let _ = events.try_send(Event::Warning(format!("Using fallback model {model} for this turn.")));
                         self.publish(events)?;
                         retried = false;
-                        let budget = context::budget(&provider, request_size).await;
-                        context::shorten_tool_results(&mut messages, advertised, budget);
                     }
                     reply => break reply?,
                 }
@@ -832,6 +900,7 @@ impl Session {
                     }
                 }
             }
+            continuation_route = output.replay_route.clone();
             if let Some(Entry::Assistant { continuation, .. }) = self.history.turns[index].entries.last_mut() {
                 *continuation = output.continuation;
             }
@@ -959,7 +1028,7 @@ impl Session {
                         (false, json!({"error":"Call one memory tool per model round so results can be checked and returned first"}).to_string())
                     } else if let Some(query) = &native && native_tools.contains(&tool) {
                         memory_called = true;
-                        let reply = native_memory::invoke(query.clone(), &call, provider.config(), events, &self.settings, || {
+                        let reply = native_memory::invoke(query.clone(), &call, &active_route, events, &self.settings, || {
                             query.tools().contains(&tool) && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|current| {
                                 current.memory_tool && current.memory_context_enabled == self.settings.memory_context_enabled
                                     && current.memory_provider.resolve(self.native_enrolled) == settings::MemoryProvider::Reliquary

@@ -4,6 +4,7 @@ use crate::{Library, Project, SessionSummary};
 use anyhow::Result;
 use hermes_engine::{
     Config, Turn,
+    inference::ProviderRoute,
     memory_capture::{CaptureBinding, CaptureReceipt, MemoryRetentionBinding, PendingMemoryCapture},
     native_ego::EgoAccess,
     native_memory::MemoryQuery,
@@ -33,10 +34,16 @@ pub trait MemoryStore: Send + Sync {
     fn configure_profile_runtime(&self, _config: &Config) -> Result<()> {
         Ok(())
     }
+    fn configure_profile_route(&self, route: &ProviderRoute) -> Result<()> {
+        self.configure_profile_runtime(&route.config)
+    }
 
     /// Reconcile saved model routes during the profile's normal maintenance pass.
     fn refresh_profile_runtime(&self, _config: &Config) -> Result<()> {
         Ok(())
+    }
+    fn refresh_profile_route(&self, route: &ProviderRoute) -> Result<()> {
+        self.refresh_profile_runtime(&route.config)
     }
 
     /// Does a change in the profile's native admission require new owner mounts?
@@ -86,6 +93,10 @@ pub trait MemoryStore: Send + Sync {
         receipt: &CaptureReceipt,
         config: &Config,
     ) -> Result<bool>;
+    fn ensure_processing_on_route(&self, binding: &CaptureBinding, session_id: &str,
+        receipt: &CaptureReceipt, route: &ProviderRoute) -> Result<bool> {
+        self.ensure_processing(binding, session_id, receipt, &route.config)
+    }
     fn stop_processing(&self);
     /// Release a superseded host archive fence only when the accepted Core copy is still live.
     fn release_legacy_archive_fence(
@@ -116,6 +127,11 @@ pub trait MemoryStore: Send + Sync {
         query: &str,
         config: &Config,
     ) -> Result<Vec<UserArchiveHit>>;
+    fn search_user_archive_on_route(&self, sources: &dyn MemorySources, projects: &[Project],
+        project_id: Option<&str>, include_related: bool, query: &str, route: &ProviderRoute)
+        -> Result<Vec<UserArchiveHit>> {
+        self.search_user_archive(sources, projects, project_id, include_related, query, &route.config)
+    }
     fn query(
         self: Arc<Self>,
         sources: Arc<dyn MemorySources>,

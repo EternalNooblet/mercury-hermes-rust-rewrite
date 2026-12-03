@@ -692,9 +692,66 @@ async fn provider_fallback_uses_the_same_prompt_and_ordered_tools() {
     assert_eq!(session.history().turns[0].status, Status::Complete);
     assert_eq!(session.history().turns[0].model, "secondary");
     let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
-    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["model"], "primary");
+    assert_eq!(requests[1], requests[0]);
+    assert_eq!(requests[2]["model"], "secondary");
+    assert_eq!(requests[0]["messages"], requests[2]["messages"]);
+    assert_eq!(requests[0]["tools"], requests[2]["tools"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn fallback_preflights_the_smaller_reported_context_window() {
+    async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Response {
+        let summary = body["messages"][0]["content"].as_str().unwrap().starts_with("You compress");
+        let current = body["messages"].as_array().unwrap().iter().any(|m| m["content"] == "current turn marker");
+        requests.lock().unwrap().push(body.clone());
+        if body["model"] == "primary" && current {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Unavailable").into_response();
+        }
+        model_reply(json!({"content": if summary { "Earlier turns mention heron." } else { "ok" }}), "stop")
+    }
+    let dir = tempdir().unwrap();
+    hermes_engine::settings::ProfileSettings::update(dir.path(), json!({
+        "fallback_providers":[{"provider":"chat","model":"secondary"}],
+    }).as_object().unwrap()).unwrap();
+    let seen = Requests::default();
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(|| async { Json(json!({"data":[
+            {"id":"primary","context_length":128000}, {"id":"secondary","context_length":12000}
+        ]})) }))
+        .route("/v1/chat/completions", post(model)).with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config { kind: Default::default(), cliproxyapi: None, model:"primary".into(),
+        api_key:String::new(), base_url:format!("http://{}/v1", listener.local_addr().unwrap()) };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let mut session = Session::open(dir.path()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    for n in 0..4 {
+        session.turn(config.clone(), format!("old turn {n} heron {}", "x".repeat(12_000)), tx.clone(), CancellationToken::new()).await.unwrap();
+    }
+    session.turn(config, "current turn marker".into(), tx, CancellationToken::new()).await.unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+    assert_eq!(session.effective_route().unwrap().model, "secondary");
+    let requests = seen.lock().unwrap();
+    let fallback_start = requests.iter().position(|r| r["model"] == "secondary").unwrap();
+    let primary = &requests[fallback_start - 1];
+    assert_eq!(primary["model"], "primary");
+    assert!(primary["messages"].to_string().contains("current turn marker"));
+    assert!(requests[..fallback_start].iter().all(|r| r["model"] == "primary"));
+    let fallback = &requests[fallback_start..];
+    assert!(fallback.len() >= 2, "summary must precede the fallback conversational send");
+    assert!(fallback.iter().all(|r| r["model"] == "secondary"));
+    assert!(fallback[..fallback.len() - 1].iter().all(|r| r["messages"][0]["content"].as_str().unwrap().starts_with("You compress")));
+    let conversation = fallback.last().unwrap();
+    assert!(!conversation["messages"][0]["content"].as_str().unwrap().starts_with("You compress"));
+    let messages = conversation["messages"].to_string();
+    assert!(messages.contains("Earlier turns mention heron."));
+    assert!(!messages.contains("old turn 0"));
+    assert!(messages.contains("current turn marker"));
+    assert_eq!(primary["messages"][0], conversation["messages"][0]);
+    assert_eq!(primary["tools"], conversation["tools"]);
     server.abort();
 }
 

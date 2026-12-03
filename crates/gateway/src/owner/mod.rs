@@ -389,6 +389,7 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
     let mut command = Command::new(exe);
     command
         .args(["gateway","run"])
+        .arg("--bound-provider-env")
         .args(["--port", "0", "--ephemeral-token", "--data-dir"])
         .arg(root)
         .env("HERMES_RUST_DATA_DIR", root)
