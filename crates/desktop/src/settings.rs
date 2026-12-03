@@ -25,7 +25,7 @@ pub(super) enum View {
     Models,
     Accounts,
     ApiKeys,
-    CustomEndpoints, Chat, Workspace, Safety, Memory, Advanced, Sessions, Appearance, Shortcuts, Notifications, Gateways, Backup, Voice, About, Vault, Billing,
+    CustomEndpoints, Chat, Workspace, Safety, Memory, Advanced, Sessions, Appearance, Shortcuts, Notifications, Gateways, Teams, Backup, Voice, About, Vault, Billing,
 }
 
 pub(super) fn provider(app: &Hermes) -> Element<'_, Message> {
@@ -51,6 +51,7 @@ pub(super) fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, El
         View::Voice=>("Voice",super::voice::view(app)),
         View::Notifications=>("Notifications",super::notifications::view(app)),
         View::Gateways=>("Gateways",super::connections::view(app)),
+        View::Teams=>("Teams",super::teams::view(app)),
         View::Backup=>("Backup",super::backup::view(app)),
         View::Appearance=>("Appearance",super::appearance::view(app)),
         View::Shortcuts=>("Keyboard Shortcuts",super::shortcuts::view(app)),
@@ -218,6 +219,7 @@ fn navigation<'a>(app: &'a Hermes, view: View, importing: bool) -> Element<'a, M
         }
     }
     nav = push(nav, "globe", "Gateways", "local gateway connection", !importing && view == View::Gateways, false, Message::SettingsView(View::Gateways));
+    nav = push(nav, "account", "Teams", "members roles permissions audit", !importing && view == View::Teams, false, Message::SettingsView(View::Teams));
     nav = push(nav, "keyboard", "Keyboard Shortcuts", "keybinds hotkeys", !importing && view == View::Shortcuts, false, Message::SettingsView(View::Shortcuts));
     nav = push(nav, "archive", "Sessions", "archived import", !importing && view == View::Sessions, false, Message::SettingsView(View::Sessions));
     if importing || view == View::Sessions || query.contains("import") {

@@ -52,6 +52,8 @@ jobs:
       - name: Audit Git-pinned glib against RustSec
         run: python3 scripts/audit-glib-backport.py
   build:
+    env:
+      MERCURY_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
     strategy:
       fail-fast: false
       matrix:
@@ -216,7 +218,8 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: release-${{ github.ref }}
+      # Each main build publishes its own tag. Sharing one queue would drop older pending releases.
+      group: release-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_number || 'tag' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1

@@ -216,13 +216,17 @@ fn inside(base: &Path, relative: &str) -> Option<PathBuf> {
 
 /// Clone `entry` at its pinned commit and install it. Blocking (git): run off the UI thread.
 pub fn install(root: &Path, entry: &CatalogEntry) -> Result<Installed> {
+    install_checked(root, entry, None)
+}
+
+fn install_checked(root: &Path, entry: &CatalogEntry, expected: Option<&PluginSource>) -> Result<Installed> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
     let pin = PluginSource::from_catalog(entry)?;
     let home = root.canonicalize().context("The plugin profile no longer exists")?;
     let root = home.as_path();
     let _profiles = lock_profile_plugin_install(root)?;
     PluginPolicy::read(root)?.check_source(&entry.name, &pin)?;
-    check_update_source(&installed(root)?, &entry.name, &pin)?;
+    check_update_source(&installed(root)?, &entry.name, &pin, expected)?;
     fs::create_dir_all(dir(root))?;
     let staging = tempfile::tempdir_in(dir(root))?;
     checkout_pinned(staging.path(), &entry.repo, &pin.commit)?;
@@ -237,7 +241,7 @@ pub fn install(root: &Path, entry: &CatalogEntry) -> Result<Installed> {
             ensure!(meta.file_attributes() & 0x400 == 0, "The pinned plugin subdirectory must not be a reparse point");
         }
     }
-    install_checkout(root, entry, &source, install_python_dependencies)
+    install_checkout(root, entry, &source, expected, install_python_dependencies)
 }
 
 fn checkout_pinned(staging: &Path, repo: &str, sha: &str) -> Result<()> {
@@ -257,10 +261,18 @@ fn checkout_pinned(staging: &Path, repo: &str, sha: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_update_source(list: &[Installed], name: &str, pin: &PluginSource) -> Result<()> {
-    if let Some(previous) = list.iter().find(|p| p.name == name).and_then(|p| p.provenance.as_ref()) {
+fn check_update_source(list: &[Installed], name: &str, pin: &PluginSource, expected: Option<&PluginSource>) -> Result<()> {
+    let previous = list.iter().find(|p| p.name == name);
+    if let Some(expected) = expected {
         ensure!(
-            previous.source.repository == pin.repository && previous.source.subdir == pin.subdir,
+            previous.is_some_and(|p| p.sha == expected.commit &&
+                p.provenance.as_ref().is_some_and(|proof| proof.version == 1 && proof.source == *expected)),
+            "The installed plugin changed while the automatic update was pending"
+        );
+    }
+    if let Some(previous) = previous.and_then(|p| p.provenance.as_ref()) {
+        ensure!(
+            previous.source.same_location(pin),
             "The plugin source changed. Review the new source, then uninstall and reinstall to use it"
         );
     }
@@ -291,13 +303,14 @@ fn install_checkout(
     root: &Path,
     entry: &CatalogEntry,
     source: &Path,
+    expected: Option<&PluginSource>,
     install_dependencies: impl FnOnce(&Path, &[String]) -> Result<()>,
 ) -> Result<Installed> {
     ensure!(valid_name(&entry.name), "That plugin name is not valid");
     let pin = PluginSource::from_catalog(entry)?;
     let policy = PluginPolicy::read(root)?;
     policy.check_source(&entry.name, &pin)?;
-    check_update_source(&installed(root)?, &entry.name, &pin)?;
+    check_update_source(&installed(root)?, &entry.name, &pin, expected)?;
     let checkout = stage_tree(source, &dir(root))?;
     let package = read_package(checkout.path())?;
     policy.check_candidate(&entry.name, &pin, &package.python_dependencies)?;
@@ -328,7 +341,7 @@ fn install_checkout(
     let _lock = wait_for_installation(root)?;
     PluginPolicy::read(root)?.check_candidate(&entry.name, &provenance.source, &package.python_dependencies)?;
     let previous = installed(root)?;
-    check_update_source(&previous, &entry.name, &provenance.source)?;
+    check_update_source(&previous, &entry.name, &provenance.source, expected)?;
     let old = previous.iter().find(|plugin| plugin.name == entry.name);
     let revision = old.map_or(0, |plugin| plugin.revision).saturating_add(1);
     let enabled = old.is_none_or(|plugin| plugin.enabled);
@@ -1044,7 +1057,7 @@ mod tests {
             ..Default::default()
         }).unwrap();
         let mut failed_stage = PathBuf::new();
-        let result = install_checkout(&root, &entry, &source, |stage, _| {
+        let result = install_checkout(&root, &entry, &source, None, |stage, _| {
             failed_stage = stage.to_owned();
             fs::write(stage.join("native.pyd"), "partial install")?;
             bail!("synthetic dependency failure")
@@ -1054,7 +1067,7 @@ mod tests {
         assert_eq!(installed(&root).unwrap(), vec![old]);
         assert_eq!(fs::read_to_string(installed_checkout.join("__init__.py")).unwrap(), "old checkout");
 
-        let missing = install_checkout(&root, &entry, &source, |stage, _| {
+        let missing = install_checkout(&root, &entry, &source, None, |stage, _| {
             fs::remove_dir(stage)?;
             Ok(())
         });
@@ -1068,7 +1081,7 @@ mod tests {
             let (finished, published) = std::sync::mpsc::channel();
             let (root, entry, source, legacy) = (&root, &entry, &source, &legacy);
             let installer = threads.spawn(move || {
-                let result = install_checkout(root, entry, source, |stage, requirements| {
+                let result = install_checkout(root, entry, source, None, |stage, requirements| {
                     assert_eq!(requirements, ["local-fixture"]);
                     assert_ne!(stage, legacy);
                     fs::write(stage.join("native.pyd"), "new native image")?;
@@ -1097,7 +1110,7 @@ mod tests {
         let held = options.open(first_path.join("native.pyd")).unwrap();
         fs::write(source.join("plugin.yaml"), "name: fixture\n").unwrap();
         let second_entry = CatalogEntry { sha: "b".repeat(40), ..entry };
-        let second = install_checkout(&root, &second_entry, &source, |_, _| {
+        let second = install_checkout(&root, &second_entry, &source, None, |_, _| {
             panic!("a plugin without dependencies does not run the package installer")
         }).unwrap();
         let second_path = python_packages::selected(&data, second.python_package_generation.as_deref()).unwrap();

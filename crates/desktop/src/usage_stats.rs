@@ -103,11 +103,39 @@ impl State {
     pub(super) fn unanswered(&self) -> bool { self.saved.answer.is_none() }
 }
 
+fn clear_package(saved: &mut Saved) {
+    saved.package_id = None;
+    saved.package_time = None;
+}
+
+fn set_answer(saved: &mut Saved, answer: Answer) {
+    saved.answer = Some(answer);
+    if answer == Answer::Declined {
+        clear_package(saved);
+    }
+}
+
+fn pending_package(saved: &mut Saved, now: DateTime<Utc>) -> Option<(String, Value)> {
+    let today = now.date_naive();
+    if saved.answer != Some(Answer::Shared) || saved.last_sent.as_deref() == Some(today.to_string().as_str()) {
+        return None;
+    }
+    let previous = saved.package_time.and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+        .filter(|time| time.date_naive() == today)
+        .zip(saved.package_id.as_ref());
+    let (time, id) = previous.map(|(time, id)| (time, id.clone()))
+        .unwrap_or_else(|| (now, uuid::Uuid::new_v4().to_string()));
+    saved.package_time = Some(time.timestamp());
+    saved.package_id = Some(id.clone());
+    let install_id = saved.install_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    let body = package(install_id, &id, time);
+    Some((id, body))
+}
+
 fn mark_sent(saved: &mut Saved, id: &str, day: NaiveDate) {
     if saved.package_id.as_deref() == Some(id) {
         saved.last_sent = Some(day.to_string());
-        saved.package_id = None;
-        saved.package_time = None;
+        clear_package(saved);
     }
 }
 
@@ -128,7 +156,11 @@ pub(super) fn package(install_id: &str, package_id: &str, now: DateTime<Utc>) ->
     })
 }
 
-async fn post(body: Value) -> Result<(), String> {
+async fn post(path: &Path, id: &str, body: Value) -> Result<(), String> {
+    let saved = read_saved(path)?;
+    if saved.answer != Some(Answer::Shared) || saved.package_id.as_deref() != Some(id) {
+        return Err("Usage sharing settings changed before sending.".into());
+    }
     let response = reqwest::Client::new().post(ENDPOINT).header("User-Agent", "hermes-agent-shared-metrics/1").json(&body)
         .timeout(std::time::Duration::from_secs(20)).send().await.map_err(|e| e.to_string())?;
     if response.status().is_success() { Ok(()) } else { Err(format!("HTTP {}", response.status())) }
@@ -141,7 +173,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Close => state.dialog = false,
         Action::OpenDocs => if let Err(error) = super::open_url(DOCS) { app.error(error); },
         Action::Answer(answer) => {
-            if let Err(error) = state.change(|saved| saved.answer = Some(answer)) {
+            if let Err(error) = state.change(|saved| set_answer(saved, answer)) {
                 app.error(error);
                 return Task::none();
             }
@@ -153,18 +185,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             if state.sending || cfg!(test) { return Task::none(); }
             let now = Utc::now();
             let today = now.date_naive();
-            let Ok(Some((id, body))) = state.change(|saved| {
-                if saved.answer != Some(Answer::Shared) || saved.last_sent.as_deref() == Some(today.to_string().as_str()) {
-                    return None;
-                }
-                let install_id = saved.install_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
-                let package_id = saved.package_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
-                let time = saved.package_time.and_then(|seconds| DateTime::from_timestamp(seconds, 0)).unwrap_or(now);
-                saved.package_time = Some(time.timestamp());
-                Some((package_id.clone(), package(install_id, package_id, time)))
-            }) else { return Task::none(); };
+            let Some(path) = path() else { return Task::none(); };
+            let Ok(Some((id, body))) = state.change(|saved| pending_package(saved, now)) else { return Task::none(); };
             state.sending = true;
-            return Task::perform(post(body), move |result| Message::UsageStats(Action::Sent(id.clone(), today, result)));
+            return Task::perform(async move {
+                let result = post(&path, &id, body).await;
+                (id, result)
+            }, move |(id, result)| Message::UsageStats(Action::Sent(id, today, result)));
         }
         Action::Sent(id, day, result) => {
             state.sending = false;
@@ -230,11 +257,28 @@ mod tests {
             saved.answer = Some(Answer::Shared);
             saved.package_id = Some("previous-package".into());
         }).unwrap();
-        change_saved(&path, |saved| saved.answer = Some(Answer::Declined)).unwrap();
+        change_saved(&path, |saved| set_answer(saved, Answer::Declined)).unwrap();
         let today = Utc::now().date_naive();
         let (saved, ()) = change_saved(&path, |saved| mark_sent(saved, "previous-package", today)).unwrap();
         assert_eq!(saved.answer, Some(Answer::Declined));
-        assert_eq!(saved.last_sent, Some(today.to_string()));
+        assert!(saved.last_sent.is_none());
         assert!(saved.package_id.is_none());
+    }
+
+    #[test]
+    fn retries_keep_their_package_on_the_same_day_and_rotate_at_midnight() {
+        let before_midnight = "2026-12-02T23:45:00Z".parse::<DateTime<Utc>>().unwrap();
+        let after_midnight = before_midnight + Duration::minutes(30);
+        let mut saved = Saved { answer: Some(Answer::Shared), ..Default::default() };
+        let (first_id, first_body) = pending_package(&mut saved, before_midnight).unwrap();
+        assert_eq!(pending_package(&mut saved, before_midnight + Duration::minutes(5)), Some((first_id.clone(), first_body)));
+
+        let (new_id, new_body) = pending_package(&mut saved, after_midnight).unwrap();
+        assert_ne!(first_id, new_id);
+        assert_eq!(new_body["period_end"], "2026-12-03T00:15:00Z");
+        mark_sent(&mut saved, &first_id, before_midnight.date_naive());
+        assert!(saved.last_sent.is_none());
+        mark_sent(&mut saved, &new_id, after_midnight.date_naive());
+        assert!(pending_package(&mut saved, after_midnight).is_none());
     }
 }

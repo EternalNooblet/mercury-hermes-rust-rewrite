@@ -96,6 +96,10 @@ impl PluginSource {
             subdir: subdir(&entry.subdir)?,
         })
     }
+    pub(super) fn same_location(&self, other: &Self) -> bool {
+        self.repository == other.repository && self.subdir == other.subdir
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             repository(&self.repository)? == self.repository

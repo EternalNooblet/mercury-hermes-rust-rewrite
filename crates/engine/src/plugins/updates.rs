@@ -3,7 +3,7 @@
 //! reaches installed plugins without a new release. An update only ever moves a plugin to a
 //! catalog pin, never to a repository's newest commit. Each update goes through `install`,
 //! which keeps the working copy when anything fails and keeps a switched-off plugin off.
-use super::{CatalogEntry, Installed, dir, installed, valid_name};
+use super::{CatalogEntry, Installed, PluginSource, dir, installed, valid_name};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ pub enum Outcome {
 pub struct Status {
     /// Unix seconds of the last finished run.
     pub checked_at: Option<i64>,
-    /// Set when the newest catalog could not be fetched and the cached or bundled one was used.
+    /// Set when the catalog could not be refreshed, so automatic updates were deferred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_error: Option<String>,
     #[serde(default)]
@@ -54,12 +54,10 @@ pub fn parse(gz: &[u8]) -> Result<Vec<Row>> {
     let rows: Vec<Row> = rows.iter().map(|r| Row {
         name: text(r, 0), description: text(r, 1), category: text(r, 2), url: text(r, 3),
         entry: CatalogEntry { name: text(r, 0), title: text(r, 4), repo: text(r, 5), sha: text(r, 6), subdir: text(r, 7) },
-    }).filter(|row| valid_name(&row.name) && pinned(&row.entry.sha) && row.entry.repo.starts_with("https://")).collect();
+    }).filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok()).collect();
     ensure!(!rows.is_empty(), "The plugin catalog has no plugins");
     Ok(rows)
 }
-
-fn pinned(sha: &str) -> bool { sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) }
 
 fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.json.gz")).unwrap_or_default() }
 
@@ -69,13 +67,13 @@ pub fn catalog(root: &Path) -> Vec<Row> {
 }
 
 /// Keep a fetched catalog for `catalog`. Only a catalog that parses replaces the cached copy.
-pub fn store_catalog(root: &Path, gz: &[u8]) -> Result<()> {
-    parse(gz)?;
+fn store_catalog(root: &Path, gz: &[u8]) -> Result<Vec<Row>> {
+    let rows = parse(gz)?;
     fs::create_dir_all(dir(root))?;
     let staged = tempfile::NamedTempFile::new_in(dir(root))?;
     fs::write(staged.path(), gz)?;
     staged.persist(cache(root)).context("Could not save the plugin catalog")?;
-    Ok(())
+    Ok(rows)
 }
 
 pub fn status(root: &Path) -> Status {
@@ -95,46 +93,62 @@ pub fn due(status: &Status, now: i64) -> bool {
     status.checked_at.is_none_or(|at| now < at || now - at >= INTERVAL_SECS)
 }
 
-/// The installed plugins whose catalog pin moved.
-pub fn pending(list: &[Installed], catalog: &[Row]) -> Vec<CatalogEntry> {
-    list.iter().filter_map(|plugin| catalog.iter().find(|row| row.name == plugin.name && super::update_available(plugin, &row.entry.sha)))
-        .map(|row| row.entry.clone()).collect()
+/// Match the catalog against the recorded source of an existing installation.
+fn pending<'a, 'b>(list: &'a [Installed], catalog: &'b [Row]) -> impl Iterator<Item = (&'a PluginSource, &'b CatalogEntry)> {
+    list.iter().filter_map(move |plugin| {
+        let proof = plugin.provenance.as_ref().filter(|proof| proof.version == 1 && proof.source.commit == plugin.sha)?;
+        catalog.iter().find_map(|row| {
+            if row.name != plugin.name || !super::update_available(plugin, &row.entry.sha) {
+                return None;
+            }
+            let pin = PluginSource::from_catalog(&row.entry).ok()?;
+            proof.source.same_location(&pin).then_some((&proof.source, &row.entry))
+        })
+    })
 }
 
-/// Move every installed plugin whose pin changed to the catalog's pin. One failure does not
-/// stop the others. Blocking (git): run off async threads.
-pub fn update_all(root: &Path, catalog: &[Row], install: impl Fn(&Path, &CatalogEntry) -> Result<Installed>) -> Result<Vec<Outcome>> {
+/// A failed update leaves its existing installation in place and allows the next one to run.
+fn update_all(
+    root: &Path,
+    catalog: &[Row],
+    install: impl Fn(&Path, &CatalogEntry, &PluginSource) -> Result<Installed>,
+) -> Result<Vec<Outcome>> {
     let list = installed(root)?;
-    Ok(pending(&list, catalog).into_iter().map(|entry| {
-        let from = list.iter().find(|p| p.name == entry.name).map(|p| p.sha.clone()).unwrap_or_default();
-        match install(root, &entry) {
-            Ok(record) => Outcome::Updated { name: entry.name, from, to: record.sha },
-            Err(error) => Outcome::Failed { name: entry.name, error: format!("{error:#}") },
-        }
+    Ok(pending(&list, catalog).map(|(previous, entry)| match install(root, entry, previous) {
+        Ok(record) => Outcome::Updated { name: entry.name.clone(), from: previous.commit.clone(), to: record.sha },
+        Err(error) => Outcome::Failed { name: entry.name.clone(), error: format!("{error:#}") },
     }).collect())
 }
 
 async fn fetch() -> Result<Vec<u8>> {
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
-    let response = client.get(CATALOG_URL).send().await?.error_for_status()?;
+    let mut response = client.get(CATALOG_URL).send().await?.error_for_status()?;
     ensure!(response.content_length().is_none_or(|n| n <= MAX_CATALOG_BYTES as u64), "The plugin catalog is too large");
-    let bytes = response.bytes().await?;
-    ensure!(bytes.len() <= MAX_CATALOG_BYTES, "The plugin catalog is too large");
-    Ok(bytes.to_vec())
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(chunk.len() <= MAX_CATALOG_BYTES - bytes.len(), "The plugin catalog is too large");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
-/// One update pass: refresh the catalog (keeping the last good one when that fails), update
-/// every plugin whose pin moved, and record the result.
-pub async fn run(root: &Path) -> Result<Status> {
-    let catalog_error = match fetch().await {
-        Ok(bytes) => store_catalog(root, &bytes).err(),
-        Err(error) => Some(error),
-    }.map(|error| format!("{error:#}"));
-    let owned = root.to_owned();
-    let outcomes = tokio::task::spawn_blocking(move || update_all(&owned, &catalog(&owned), super::install)).await??;
-    let status = Status { checked_at: Some(chrono::Utc::now().timestamp()), catalog_error, outcomes };
+fn apply_catalog(root: &Path, fetched: Result<Vec<u8>>) -> Result<Status> {
+    let mut status = Status { checked_at: Some(chrono::Utc::now().timestamp()), ..Status::default() };
+    match fetched.and_then(|bytes| store_catalog(root, &bytes)) {
+        Ok(rows) => status.outcomes = update_all(root, &rows, |root, entry, previous| {
+            super::install_checked(root, entry, Some(previous))
+        })?,
+        Err(error) => status.catalog_error = Some(format!("{error:#}")),
+    }
     save_status(root, &status)?;
     Ok(status)
+}
+
+/// Apply reviewed pins from a fresh catalog. Cached pins remain available for browsing.
+pub async fn run(root: &Path) -> Result<Status> {
+    let fetched = fetch().await;
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || apply_catalog(&root, fetched)).await?
 }
 
 /// One plain sentence for a notification, or `None` when nothing changed.
@@ -163,7 +177,11 @@ mod tests {
     }
     fn sha(c: char) -> String { std::iter::repeat_n(c, 40).collect() }
     fn record(name: &str, sha: &str, enabled: bool) -> Installed {
-        Installed { name: name.into(), title: name.into(), sha: sha.into(), enabled, ..Default::default() }
+        let source = PluginSource { repository: "https://github.com/a/b".into(), commit: sha.into(), subdir: String::new() };
+        let provenance = super::super::PluginProvenance {
+            version: 1, source, checkout_sha256: String::new(), python_requirements: Vec::new(), python_packages_sha256: None,
+        };
+        Installed { name: name.into(), title: name.into(), sha: sha.into(), enabled, provenance: Some(provenance), ..Default::default() }
     }
     fn write_installed(root: &Path, list: &[Installed]) {
         fs::create_dir_all(dir(root)).unwrap();
@@ -201,14 +219,23 @@ mod tests {
     #[test]
     fn only_installed_plugins_whose_pin_moved_are_updated_and_one_failure_does_not_stop_the_rest() {
         let home = tempfile::tempdir().unwrap();
-        write_installed(home.path(), &[record("same", &sha('1'), true), record("moved", &sha('1'), false), record("broken", &sha('1'), true)]);
+        let legacy = Installed { provenance: None, ..record("legacy", &sha('1'), true) };
+        write_installed(home.path(), &[
+            record("same", &sha('1'), true), record("moved", &sha('1'), false),
+            record("broken", &sha('1'), true), record("different-repo", &sha('1'), true),
+            record("different-folder", &sha('1'), true), legacy,
+        ]);
         let rows = parse(&gz(serde_json::json!([
             ["same", "", "", "", "", "https://github.com/a/b", sha('1'), ""],
             ["moved", "", "", "", "", "https://github.com/a/b", sha('2'), ""],
             ["broken", "", "", "", "", "https://github.com/a/b", sha('3'), ""],
             ["not-installed", "", "", "", "", "https://github.com/a/b", sha('4'), ""],
+            ["different-repo", "", "", "", "", "https://github.com/b/a", sha('4'), ""],
+            ["different-folder", "", "", "", "", "https://github.com/a/b", sha('4'), "other"],
+            ["legacy", "", "", "", "", "https://github.com/a/b", sha('4'), ""],
         ]))).unwrap();
-        let outcomes = update_all(home.path(), &rows, |_, entry| {
+        let outcomes = update_all(home.path(), &rows, |_, entry, previous| {
+            assert_eq!(previous.commit, sha('1'));
             ensure!(entry.name != "broken", "clone failed");
             Ok(record(&entry.name, &entry.sha, false))
         }).unwrap();
@@ -218,6 +245,22 @@ mod tests {
         ]);
         assert_eq!(summary(&outcomes).unwrap(), "Updated moved; could not update broken");
         assert_eq!(summary(&[]), None);
+    }
+
+    #[test]
+    fn a_failed_catalog_refresh_preserves_the_cache_without_applying_its_pins() {
+        let home = tempfile::tempdir().unwrap();
+        let installed = record("notes", &sha('2'), true);
+        write_installed(home.path(), std::slice::from_ref(&installed));
+        let stale = gz(serde_json::json!([["notes", "", "", "", "Notes", "https://github.com/a/b", sha('1'), ""]]));
+        store_catalog(home.path(), &stale).unwrap();
+
+        let status = apply_catalog(home.path(), Ok(b"invalid latest catalog".to_vec())).unwrap();
+
+        assert!(status.catalog_error.is_some());
+        assert!(status.outcomes.is_empty());
+        assert_eq!(super::installed(home.path()).unwrap(), [installed]);
+        assert_eq!(catalog(home.path())[0].entry.sha, sha('1'));
     }
 
     #[test]

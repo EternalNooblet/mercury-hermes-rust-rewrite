@@ -248,6 +248,8 @@ impl Library {
                 // Owners are not part of this detached restore. Keep their
                 // conversations reachable through the ordinary session list.
                 record.bot = None;
+                record.member_readable = Some(false);
+                record.roster_audience = None;
                 let directory = self.create_directory(&record.id)?;
                 created.push(directory.clone());
                 for blob in &saved.files {

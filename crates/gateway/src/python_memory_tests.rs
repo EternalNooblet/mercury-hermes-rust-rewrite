@@ -84,7 +84,7 @@ async fn reply(
     )
 }
 
-fn peer() -> (Peer, mpsc::Receiver<Value>) {
+fn peer() -> (Peer, mpsc::Receiver<OutgoingFrame>) {
     let (tx, rx) = mpsc::channel(256);
     (
         Peer {
@@ -93,6 +93,8 @@ fn peer() -> (Peer, mpsc::Receiver<Value>) {
             stop: CancellationToken::new(),
             canonical: true,
             local_native: true,
+            verified_identity: None, member: None,
+            provider_admin: true,
         },
         rx,
     )
@@ -125,9 +127,10 @@ async fn send_prompt(owner: &Arc<Shared>, peer: &Peer, sid: &str, text: &str) {
     .await;
 }
 
-async fn completed(events: &mut mpsc::Receiver<Value>) {
+async fn completed(events: &mut mpsc::Receiver<OutgoingFrame>) {
     timeout(Duration::from_secs(25), async {
         while let Some(frame) = events.recv().await {
+            let frame = frame.value;
             if frame["params"]["type"] == "message.complete" {
                 assert_eq!(frame["params"]["payload"]["status"], "complete", "{frame}");
                 return;
