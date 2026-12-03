@@ -1086,7 +1086,8 @@ impl Hermes {
             return container(container(scopes).padding(24).width(560).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into();
         }
         let mut list = column![].spacing(6);
-        for project in &self.projects {
+        let last = self.projects.len().saturating_sub(1);
+        for (index, project) in self.projects.iter().enumerate() {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {
                 list = list.push(row![
                     text_input("Project name", name).size(13).padding(9).style(field_input)
@@ -1099,7 +1100,10 @@ impl Hermes {
             let mut item = button(row![icon("folder", 15, p.muted), column![text(&project.name).size(13), text(project.path.to_string_lossy().into_owned()).size(11).color(p.muted)].spacing(3)].spacing(10).align_y(Alignment::Center))
                 .padding(10).width(Fill).style(quiet_button);
             if !self.running { item = item.on_press(Message::SelectWorkspace(Some(project.id.clone()))); }
-            list = list.push(row![item, icon_button("edit", "Rename project", Message::RenameWorkspace(project.id.clone()), p)].align_y(Alignment::Center));
+            let mut actions = row![item].align_y(Alignment::Center);
+            if index > 0 { actions = actions.push(icon_button("arrow-up", "Move up", Message::MoveWorkspace(project.id.clone(), true), p)); }
+            if index < last { actions = actions.push(icon_button("arrow-down", "Move down", Message::MoveWorkspace(project.id.clone(), false), p)); }
+            list = list.push(actions.push(icon_button("edit", "Rename project", Message::RenameWorkspace(project.id.clone()), p)));
         }
         let mut path = text_input("Project folder", &self.workspace_path).padding(9).size(13).style(field_input);
         let mut browse = button(text("Browse…").size(12)).padding([8, 12]).style(outline_button);

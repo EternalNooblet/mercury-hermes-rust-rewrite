@@ -286,7 +286,7 @@ enum Message {
     Voice(voice::Action),
     PortalStart, PortalBegun(u64, Result<portal::DeviceLogin, String>), PortalFinished(u64, Result<(), String>), PortalCancel,
     WorkspacePath(String), AddWorkspace, SelectWorkspace(Option<String>), BrowseWorkspace, ProjectDiscovery(project_discovery::Action),
-    RenameWorkspace(String), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename, WorkspaceMemorySynced(Result<serde_json::Value,String>),
+    RenameWorkspace(String), MoveWorkspace(String, bool), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename, WorkspaceMemorySynced(Result<serde_json::Value,String>),
     ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action),
     FolderChosen(Result<Option<PathBuf>, String>), Dismiss,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
@@ -338,7 +338,7 @@ impl fmt::Debug for Message {
             Self::Voice(_) => "VoiceAction",
             Self::PortalBegun(..) => "PortalBegun", Self::PortalFinished(..) => "PortalFinished", Self::PortalCancel => "PortalCancel",
             Self::WorkspacePath(_) => "WorkspacePath", Self::AddWorkspace => "AddWorkspace", Self::SelectWorkspace(_) => "SelectWorkspace",
-            Self::RenameWorkspace(_) => "RenameWorkspace", Self::WorkspaceName(_) => "WorkspaceName", Self::SaveWorkspaceName => "SaveWorkspaceName",
+            Self::RenameWorkspace(_) => "RenameWorkspace", Self::MoveWorkspace(..) => "MoveWorkspace", Self::WorkspaceName(_) => "WorkspaceName", Self::SaveWorkspaceName => "SaveWorkspaceName",
             Self::CancelWorkspaceRename => "CancelWorkspaceRename", Self::WorkspaceMemorySynced(_) => "WorkspaceMemorySynced",
             Self::Updates(_) => "Updates", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(_) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
@@ -1506,6 +1506,14 @@ impl Hermes {
             Message::RenameWorkspace(id) => {
                 self.workspace_rename = self.projects.iter().find(|project| project.id == id)
                     .map(|project| (id, project.name.clone()));
+            }
+            Message::MoveWorkspace(id, up) => {
+                if let Some(library) = &self.library {
+                    match library.move_project(&id, up) {
+                        Ok(projects) => self.projects = projects,
+                        Err(error) => self.error(format!("Could not move project: {error:#}")),
+                    }
+                }
             }
             Message::WorkspaceName(name) => {
                 if let Some((_, current)) = &mut self.workspace_rename { *current = name; }
