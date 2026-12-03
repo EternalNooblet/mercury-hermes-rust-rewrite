@@ -579,6 +579,27 @@ fn texts(app: &Hermes) -> Vec<String> {
 }
 
 #[test]
+fn portal_tabs_show_the_context_menu_for_the_current_target() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.tabs.entries = ["First", "Second", "Third"].into_iter().map(|name| {
+            tabs::Tab { id: name.into(), title: name.into(), draft: false }
+        }).collect();
+        let _ = app.update(Message::Tab(tabs::Action::Menu("Second".into())));
+        let _ = app.update(Message::Tab(tabs::Action::PortalMenuMeasured("First".into(), Some(0.0))));
+        assert!(app.tabs.portal_menu_offset.is_none());
+        let _ = app.update(Message::Tab(tabs::Action::PortalMenuMeasured("Second".into(), Some(96.0))));
+        let visible = texts(&app);
+        assert!(visible.iter().any(|label| label == "Close others"));
+        assert!(visible.iter().any(|label| label == "Close to the right"));
+        let _ = app.update(Message::Tab(tabs::Action::Dismiss));
+        assert!(!texts(&app).iter().any(|label| label == "Close others"));
+    });
+}
+
+#[test]
 fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_section_in_place() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();

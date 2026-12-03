@@ -509,24 +509,11 @@ impl Hermes {
                     p,
                 ));
         }
-        let top = mouse_area(container(row![title, Space::new().width(Fill), controls].align_y(Alignment::Center)).padding([0, 12]).height(34).width(Fill))
-            .on_press(Message::DragWindow);
+        let top = mouse_area(container(row![title, Space::new().width(Fill), controls].align_y(Alignment::Center))
+            .padding([0.0, tabs::HEADER_PADDING_X]).height(34).width(Fill)).on_press(Message::DragWindow);
         if let Some((menu_id, menu_index)) = tab_menu_target {
-            let has_others = self.tabs.entries.len() > 1;
-            let has_right = menu_index + 1 < self.tabs.entries.len();
-            let tab_offset = tabs::tab_offset(&self.tabs.entries, menu_index);
-            let scroll_x = self.tabs.scroll_x;
-            let menu_row = responsive(move |size| {
-                let (left, width) = tabs::menu_layout(tab_offset, scroll_x, size.width);
-                let mut menu = column![menu_action("close", "Close", Message::Tab(tabs::Action::Close(menu_id.clone())), p)].spacing(1);
-                if has_others { menu = menu.push(menu_action("close", "Close others", Message::Tab(tabs::Action::CloseOthers(menu_id.clone())), p)); }
-                if has_right { menu = menu.push(menu_action("chevron-right", "Close to the right", Message::Tab(tabs::Action::CloseToRight(menu_id.clone())), p)); }
-                menu = menu.push(menu_action("close", "Close all", Message::Tab(tabs::Action::CloseAll), p))
-                    .push(menu_action("close", "Dismiss", Message::Tab(tabs::Action::Dismiss), p));
-                let card = container(menu).width(width).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border)));
-                container(card).padding(Padding { top: 2.0, right: 12.0, bottom: 4.0, left }).width(Fill).into()
-            }).height(Length::Shrink);
-            column![top, menu_row].into()
+            let offset = tabs::tab_offset(&self.tabs.entries, menu_index);
+            column![top, session_tab_menu(&self.tabs, menu_id, menu_index, offset, false, p)].into()
         } else {
             top.into()
         }
@@ -1160,6 +1147,32 @@ fn icon_button<'a>(
 ) -> Element<'a, Message> {
     tooltip(button(icon(name, 14, p.muted)).on_press(message).width(24).height(24).padding(5).style(quiet_button), text(label).size(11), tooltip::Position::Bottom).into()
 }
+pub(super) fn session_tab_menu<'a>(
+    state: &tabs::State, id: String, index: usize, offset: f32, portal: bool, p: Palette,
+) -> Element<'a, Message> {
+    let has_others = state.entries.len() > 1;
+    let has_right = index + 1 < state.entries.len();
+    let (scroll, inset) = if portal {
+        (state.portal_scroll_x, tabs::PORTAL_HEADER_PADDING_X)
+    } else {
+        (state.scroll_x, tabs::HEADER_PADDING_X)
+    };
+    responsive(move |size| {
+        let (left, width) = tabs::menu_layout(offset, scroll, size.width, inset);
+        let mut menu = column![menu_action("close", "Close", Message::Tab(tabs::Action::Close(id.clone())), p)].spacing(1);
+        if has_others {
+            menu = menu.push(menu_action("close", "Close others", Message::Tab(tabs::Action::CloseOthers(id.clone())), p));
+        }
+        if has_right {
+            menu = menu.push(menu_action("chevron-right", "Close to the right", Message::Tab(tabs::Action::CloseToRight(id.clone())), p));
+        }
+        menu = menu.push(menu_action("close", "Close all", Message::Tab(tabs::Action::CloseAll), p))
+            .push(menu_action("close", "Dismiss", Message::Tab(tabs::Action::Dismiss), p));
+        let card = container(menu).width(width).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border)));
+        container(card).padding(Padding { top: 2.0, right: inset, bottom: 4.0, left }).width(Fill).into()
+    }).height(Length::Shrink).into()
+}
+
 pub(super) fn menu_action<'a>(name: &str, label: &'a str, message: Message, p: Palette) -> Element<'a, Message> {
     button(row![icon(name, 14, p.muted), text(label).size(12)].spacing(8).align_y(Alignment::Center)).on_press(message).padding([7, 8]).width(Fill).style(quiet_button).into()
 }

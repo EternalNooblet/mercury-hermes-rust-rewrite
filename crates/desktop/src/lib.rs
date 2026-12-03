@@ -901,13 +901,33 @@ impl Hermes {
                 self.save_tabs();
             }
             Action::Next(forward) => { if let Some(id) = self.tabs.next(forward) { return self.tab_action(Action::Select(id)); } }
-            Action::Menu(id) => self.tabs.menu = if self.tabs.menu.as_ref() == Some(&id) { None } else { Some(id) },
+            Action::Menu(id) => {
+                self.tabs.portal_menu_offset = None;
+                if self.tabs.menu.as_ref() == Some(&id) {
+                    self.tabs.menu = None;
+                } else {
+                    self.tabs.menu = Some(id.clone());
+                    if self.artwork.is_some() {
+                        return tabs::measure_portal_menu(id);
+                    }
+                }
+            }
             Action::Hover(id) => {
                 if let (Some(dragged), Some(target)) = (self.tabs.dragging.clone(), &id)
                     && self.tabs.hover.as_ref() != Some(target) && self.tabs.move_to(&dragged, target) { self.save_tabs(); }
+                let hover_changed = self.tabs.hover != id;
                 self.tabs.hover = id;
+                if hover_changed && self.artwork.is_some() && let Some(menu) = self.tabs.menu.clone() {
+                    return tabs::measure_portal_menu(menu);
+                }
             }
             Action::Scroll(x) => self.tabs.scroll_x = x,
+            Action::PortalScroll(x) => self.tabs.portal_scroll_x = x,
+            Action::PortalMenuMeasured(id, x) => {
+                if self.tabs.menu.as_ref() == Some(&id) {
+                    self.tabs.portal_menu_offset = x;
+                }
+            }
             Action::Release => self.tabs.dragging = None,
             Action::Dismiss => self.tabs.menu = None,
         }
