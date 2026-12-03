@@ -12,15 +12,27 @@ on:
         default: false
 permissions:
   contents: read
+# A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
+# so none is dropped.
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
       - run: rustup update stable && rustup component add clippy
+      # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
+      # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
+      - if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 zizmor: ignore[cache-poisoning]
+        with:
+          shared-key: lint
       - run: >
           sudo apt-get update && sudo apt-get install -y
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
@@ -39,6 +51,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -48,6 +61,12 @@ jobs:
           version: 0.16.0
           use-cache: false # a cache written elsewhere must not reach a release build
       - run: rustup update stable
+      # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
+      # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
+      - if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 zizmor: ignore[cache-poisoning]
+        with:
+          shared-key: build
       # Iced (winit, wgpu), the OS webview (wry → WebKitGTK), global-hotkey (X11) and audio.
       - if: runner.os == 'Linux'
         run: >
@@ -63,7 +82,8 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
-      - run: cargo test --locked --workspace
+      # Every failing test is reported, not only the first crate's.
+      - run: cargo test --locked --workspace --no-fail-fast
         shell: bash
       - name: Record the Windows desktop dependency footprint
         if: runner.os == 'Windows'
@@ -185,9 +205,23 @@ jobs:
             dist/*.deb
             dist/*-setup.exe
           if-no-files-found: error
+  # The one check branch protection needs from this workflow: it passes only when every job above
+  # passed, so a job added here later is required without a settings change. List each new job.
+  build-passed:
+    name: Build passed
+    if: always()
+    needs: [lint, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do [[ "$result" == success ]] || exit 1; done
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, lint]
+    needs: [build-passed]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

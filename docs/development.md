@@ -13,10 +13,14 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 ## What CI runs
 
 - [Build](../.github/workflows/build.yml) runs locked workspace tests on Linux, Windows and macOS, with a Linux Clippy job. It builds packages and runs install or startup smoke checks. The Windows job records the resolved default desktop dependency footprint.
+
+  A pull request's runs reuse its own compiled dependencies and cancel when a newer push arrives. Main and tag builds never restore a cache and are never cancelled. Tests run with `--no-fail-fast`, so one run reports every failing test. The `Build passed` job succeeds only when every Build job did; a new Build job goes in its `needs` list.
 - [Security](../.github/workflows/security.yml) checks dependency sources and licenses, credentials and workflows. See the [security policy](../SECURITY.md) for reporting.
 - [Standards](../.github/workflows/standards.yml) checks documentation policy and PR impact, section links and orphan pages with Demon Docs, Cargo dependency direction, and Rust source boundaries. See [documentation checks](documentation-procedure.md#verify-the-change) and [Pitlord operations](../tools/pitlord/README.md) to run these locally.
 
 Update this page when a workflow change alters what CI runs, when it runs, or how a contributor diagnoses a failure. The PR change-impact check maps workflow files to this development guide. A new analysis tool revision must be available from its upstream repository before hosted CI can check it out.
+
+Branch protection on `main` requires `Build passed`, both Standards jobs (`Documentation and crate direction`, `Rust source boundaries`) and the Security checks, and requires a pull request to be current with `main`. A pull request whose required checks pass on its latest push is ready to merge. A test that fails without a code change is a bug: fix its cause rather than rerunning it.
 
 The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` when compiling packages. Set it to the registered Mercury Desktop OAuth client ID for a build that offers Google gateway sign-in. For a local package, set the same environment variable before compiling. See [Teams gateway setup](../crates/gateway/README.md#teams-member-profiles).
 
