@@ -64,7 +64,9 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
     stock = {name: parts[2] for name, parts in roles.items()
              if len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] != "reliquary"}
     gateway_core = {name for name, parts in roles.items() if parts[:3] == ("crates", "gateway", "core")}
-    assembly = {name for name, parts in roles.items() if parts == ("crates", "gateway") or parts[:2] == ("crates", "desktop")}
+    assembly = {name for name, parts in roles.items() if parts == ("crates", "gateway") or parts[:2] == ("crates", "desktop")
+                or parts[:3] == ("crates", "providers", "cliproxyapi-launcher")}
+    providers = {name for name, parts in roles.items() if parts[:2] == ("crates", "providers")} - assembly
     for source in sorted(foundation):
         for path in paths_from(source, edges):
             if path[-1] in integration:
@@ -75,6 +77,8 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
             other_adapter = destination in stock and stock[destination] != stock.get(source)
             if other_adapter or destination in assembly:
                 findings.add("Gateway core or adapter reaches a stock adapter or assembly: " + " -> ".join(path))
+            elif destination in providers:
+                findings.add("Gateway core or adapter reaches a concrete provider: " + " -> ".join(path))
     return len(packages), sum(map(len, edges.values())), sorted(findings)
 
 
