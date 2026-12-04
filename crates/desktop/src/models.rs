@@ -224,6 +224,13 @@ fn restore_endpoint(vault: &EndpointStore, endpoints: &[EndpointProfile], config
     Ok(profile)
 }
 
+fn saved_native_route(profile: &EndpointProfile) -> hermes_engine::models::NativeRoute {
+    profile.native.clone().unwrap_or_else(|| hermes_engine::models::NativeRoute {
+        protocol: profile.protocol.clone(),
+        ..Default::default()
+    })
+}
+
 impl State {
     /// `endpoint` is the saved endpoint the last session chose.
     pub fn open(config: &mut Config, endpoint: Option<&str>) -> Self {
@@ -262,11 +269,7 @@ impl State {
             && let Some(profile) = state.selected_endpoint.as_ref()
                 .and_then(|id| state.endpoints.iter().find(|profile| &profile.id == id))
         {
-            let route = profile.native.clone().unwrap_or_else(|| hermes_engine::models::NativeRoute {
-                protocol: profile.protocol.clone(),
-                ..Default::default()
-            });
-            state.options.fill_native_route(&route);
+            state.options.fill_native_route(&saved_native_route(profile));
         }
         state
     }
@@ -623,7 +626,7 @@ impl Hermes {
                             let usage = self.refresh_opencode_usage();
                             // A refreshed catalog can change `recommended_api`; push the new
                             // route so the gateway's endpoint record is not left stale.
-                            if route_changed && self.models.selected_endpoint.is_some() {
+                            if should_push_provider_route(route_changed, self.models.selected_endpoint.is_some()) {
                                 let push = self.push_provider_to_remote();
                                 return Task::batch([usage, push]);
                             }
@@ -757,11 +760,7 @@ impl Hermes {
                         if self.config.kind == ProviderKind::OpenCodeGo
                             && let Some(profile) = self.models.endpoints.iter().find(|profile| profile.id == id)
                         {
-                            let route = profile.native.clone().unwrap_or_else(|| hermes_engine::models::NativeRoute {
-                                protocol: profile.protocol.clone(),
-                                ..Default::default()
-                            });
-                            self.models.options.fill_native_route(&route);
+                            self.models.options.fill_native_route(&saved_native_route(profile));
                         }
                         if let Err(error) = Preferences::save(&self.config, Some(&id)) {
                             self.models.error = Some(error);
@@ -771,9 +770,7 @@ impl Hermes {
                         } else {
                             Task::none()
                         };
-                        let usage = if self.config.kind == ProviderKind::OpenCodeGo
-                            && self.models.catalog_scope.is_some()
-                        {
+                        let usage = if should_refresh_go_usage(self.config.kind, self.models.catalog_scope.is_some()) {
                             self.refresh_opencode_usage()
                         } else {
                             Task::none()
@@ -1082,6 +1079,43 @@ pub(super) const MODEL_ID_INPUT: &str = "settings-model-id";
 const TEMPERATURE_INPUT: &str = "settings-model-temperature";
 const MAX_OUTPUT_INPUT: &str = "settings-model-max-output";
 
+fn model_detail_lines(model: &Model) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(limit) = model.context_length {
+        lines.push(format!("Context: {limit} tokens"));
+    }
+    if let Some(limit) = model.max_output_tokens {
+        lines.push(format!("Output limit · {limit} tokens"));
+    }
+    if let Some(go) = &model.go {
+        if let Some(usage) = go.monthly_usage.get("go") {
+            lines.push(format!("OpenCode Go monthly usage weight · {usage}"));
+        }
+        if go.training == Some(true) {
+            lines.push("Data handling: this model may train on requests".into());
+        }
+        if go.zdr == Some(false) {
+            lines.push("Data handling: zero data retention is unavailable".into());
+        }
+        if go.limited_regions == Some(true) {
+            lines.push("Availability: limited regions".into());
+        }
+    }
+    lines
+}
+
+fn shows_opencode_go_usage(kind: ProviderKind) -> bool {
+    kind == ProviderKind::OpenCodeGo
+}
+
+fn should_push_provider_route(route_changed: bool, has_endpoint: bool) -> bool {
+    route_changed && has_endpoint
+}
+
+fn should_refresh_go_usage(kind: ProviderKind, has_scope: bool) -> bool {
+    kind == ProviderKind::OpenCodeGo && has_scope
+}
+
 pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
     let fields = responsive(move |size| {
@@ -1188,31 +1222,10 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
     .height(Length::Shrink);
     let mut content = column![fields].spacing(8);
     if let Some(model) = app.models.current_model(&app.config) {
-        if let Some(limit) = model.context_length {
-            content = content.push(
-                text(format!("Context: {limit} tokens"))
-                    .size(11)
-                    .color(p.muted),
-            );
+        for line in model_detail_lines(&model) {
+            content = content.push(text(line).size(11).color(p.muted));
         }
-        if let Some(limit) = model.max_output_tokens {
-            content = content.push(text(format!("Output limit · {limit} tokens")).size(11).color(p.muted));
-        }
-        if let Some(go) = &model.go {
-            if let Some(usage) = go.monthly_usage.get("go") {
-                content = content.push(text(format!("OpenCode Go monthly usage weight · {usage}")).size(11).color(p.muted));
-            }
-            if go.training == Some(true) {
-                content = content.push(text("Data handling: this model may train on requests").size(11).color(p.muted));
-            }
-            if go.zdr == Some(false) {
-                content = content.push(text("Data handling: zero data retention is unavailable").size(11).color(p.muted));
-            }
-            if go.limited_regions == Some(true) {
-                content = content.push(text("Availability: limited regions").size(11).color(p.muted));
-            }
-        }
-        if app.config.kind == ProviderKind::OpenCodeGo {
+        if shows_opencode_go_usage(app.config.kind) {
             content = content.push(
                 row![
                     text("OpenCode Go usage").size(12),
@@ -1534,6 +1547,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn presets_keep_their_names_and_bases() {
+        assert_eq!((Preset::Nous.name(), Preset::Nous.base()), ("Nous Portal", portal::INFERENCE));
+        assert_eq!((Preset::OpenRouter.name(), Preset::OpenRouter.base()), ("OpenRouter", hermes_engine::OPENROUTER));
+        assert_eq!((Preset::OpenAi.name(), Preset::OpenAi.base()), ("OpenAI", hermes_engine::OPENAI));
+        assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", hermes_engine::ANTHROPIC));
+        assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
+        assert_eq!((Preset::Local.name(), Preset::Local.base()), ("Local / custom endpoint", "http://localhost:11434/v1"));
+        assert_eq!((Preset::CliProxyApi.name(), Preset::CliProxyApi.base()), ("CLIProxyAPI", CLIPROXYAPI));
+    }
+
+    #[test]
+    fn model_details_report_context_limits_and_go_handling() {
+        let model = Model {
+            context_length: Some(1_000),
+            max_output_tokens: Some(200),
+            go: Some(hermes_engine::models::GoModelInfo {
+                monthly_usage: std::collections::BTreeMap::from([("go".into(), 3)]),
+                training: Some(true),
+                zdr: Some(false),
+                limited_regions: Some(true),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(model_detail_lines(&model), [
+            "Context: 1000 tokens",
+            "Output limit · 200 tokens",
+            "OpenCode Go monthly usage weight · 3",
+            "Data handling: this model may train on requests",
+            "Data handling: zero data retention is unavailable",
+            "Availability: limited regions",
+        ]);
+        let quiet = Model {
+            go: Some(hermes_engine::models::GoModelInfo {
+                training: Some(false),
+                zdr: Some(true),
+                limited_regions: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(model_detail_lines(&quiet).is_empty());
+        assert!(shows_opencode_go_usage(ProviderKind::OpenCodeGo));
+        assert!(!shows_opencode_go_usage(ProviderKind::Auto));
+    }
+
+    #[test]
+    fn a_saved_profile_route_falls_back_to_its_stored_protocol() {
+        let profile = EndpointProfile {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            has_key: false,
+            kind: ProviderKind::Auto,
+            protocol: Some("messages".into()),
+            native: None,
+        };
+        assert_eq!(saved_native_route(&profile).protocol.as_deref(), Some("messages"));
+        let profile = EndpointProfile {
+            protocol: Some("messages".into()),
+            native: Some(hermes_engine::models::NativeRoute {
+                protocol: Some("responses".into()),
+                ..Default::default()
+            }),
+            ..profile
+        };
+        assert_eq!(saved_native_route(&profile).protocol.as_deref(), Some("responses"));
+    }
+
+    #[test]
+    fn loading_options_keeps_a_saved_go_protocol_without_a_catalog() {
+        let config = Config {
+            kind: ProviderKind::OpenCodeGo,
+            base_url: OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            cliproxyapi: None,
+        };
+        let mut state = State {
+            saved: SavedOptions {
+                entries: vec![OptionEntry {
+                    scope: scope_for(&config.base_url, config.kind).unwrap(),
+                    model: config.model.clone(),
+                    kind: config.kind,
+                    options: GenerationOptions {
+                        api_protocol: Some("responses".into()),
+                        api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                        reasoning_field: Some("reasoning_content".into()),
+                        ..Default::default()
+                    },
+                    endpoint: None,
+                }],
+            },
+            ..Default::default()
+        };
+        state.load_options(&config);
+        assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
+        assert_eq!(state.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(state.options.reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+
+    #[test]
+    fn opening_a_go_endpoint_restores_its_saved_native_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let directory = crate::Session::default_dir().unwrap().join("providers");
+            std::fs::create_dir_all(&directory).unwrap();
+            let vault = EndpointStore::open(&directory).unwrap();
+            let mut config = Config {
+                kind: ProviderKind::OpenCodeGo,
+                base_url: OPENCODE_GO.into(),
+                model: "kimi-k3".into(),
+                api_key: "go-fixture-key".into(),
+                cliproxyapi: None,
+            };
+            let saved = vault.save(None, "OpenCode Go", &config).unwrap();
+            vault.set_route(&saved.id, Some(&hermes_engine::models::NativeRoute {
+                protocol: Some("responses".into()),
+                base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                reasoning_field: Some("reasoning_content".into()),
+                ..Default::default()
+            })).unwrap();
+            let state = State::open(&mut config, Some(&saved.id));
+            assert_eq!(state.selected_endpoint.as_deref(), Some(saved.id.as_str()));
+            assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
+            assert_eq!(state.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+            assert_eq!(state.options.reasoning_field.as_deref(), Some("reasoning_content"));
+        });
+    }
+
+    #[test]
     fn a_saved_cliproxyapi_endpoint_keeps_its_kind_and_own_key() {
         let dir = tempfile::tempdir().unwrap();
         let vault = EndpointStore::open(dir.path()).unwrap();
@@ -1707,6 +1850,312 @@ mod tests {
         assert!(generic.get("api_base_url").is_none());
         assert!(generic.get("reasoning_field").is_none());
         assert!(generic.get("reasoning_efforts").is_none());
+    }
+
+    fn go_config(model: &str) -> Config {
+        Config {
+            kind: ProviderKind::OpenCodeGo,
+            base_url: OPENCODE_GO.into(),
+            model: model.into(),
+            api_key: "go-fixture-key".into(),
+            cliproxyapi: None,
+        }
+    }
+
+    fn endpoint_profile(id: &str, name: &str, kind: ProviderKind) -> EndpointProfile {
+        EndpointProfile {
+            id: id.into(),
+            name: name.into(),
+            base_url: String::new(),
+            model: String::new(),
+            has_key: false,
+            kind,
+            protocol: None,
+            native: None,
+        }
+    }
+
+    fn route_model(id: &str, protocol: &str, groups: &[&str]) -> Model {
+        Model {
+            id: id.into(),
+            recommended_api: Some(protocol.into()),
+            api: BTreeMap::from([(protocol.into(), hermes_engine::models::ModelApi {
+                base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                ..Default::default()
+            })]),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            provider_groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn provider_label_names_the_selected_endpoint_and_kind() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.models.selected_endpoint = None;
+            app.portal_connected = false;
+            app.config.kind = ProviderKind::OpenCodeGo;
+            app.config.base_url = OPENCODE_GO.into();
+            assert_eq!(provider_label(&app), "OpenCode Go");
+            app.config.kind = ProviderKind::CliProxyApi;
+            assert_eq!(provider_label(&app), "CLIProxyAPI");
+            app.config.kind = ProviderKind::Auto;
+            for (base, label) in [
+                ("https://openrouter.ai/api/v1", "OpenRouter"),
+                ("https://api.openai.com/v1", "OpenAI"),
+                ("https://api.anthropic.com/v1", "Anthropic"),
+                ("https://example.test/v1", "Custom endpoint"),
+            ] {
+                app.config.base_url = base.into();
+                assert_eq!(provider_label(&app), label);
+            }
+            app.models.endpoints = vec![endpoint_profile("saved", "Team gateway", ProviderKind::Auto)];
+            app.models.selected_endpoint = Some("saved".into());
+            assert_eq!(provider_label(&app), "Team gateway");
+        });
+    }
+
+    #[test]
+    fn catalog_groups_keep_chat_models_and_group_only_rows() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config.kind = ProviderKind::OpenCodeGo;
+            app.models.catalog = vec![
+                Model { id: "chat".into(), provider_groups: vec!["team".into()], ..Default::default() },
+                Model { id: "embed".into(), model_type: Some("embedding".into()), provider_groups: vec!["team".into()], ..Default::default() },
+                Model { id: "group-only".into(), provider_groups: vec!["team".into()], group_only: true, ..Default::default() },
+            ];
+            let groups = catalog_groups(&app);
+            let team = groups.iter().find(|(group, _)| *group == Some("team")).unwrap();
+            assert_eq!(team.1.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["chat", "group-only"]);
+            let default = groups.iter().find(|(group, _)| group.is_none()).unwrap();
+            assert_eq!(default.1.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["chat"]);
+
+            app.config.kind = ProviderKind::Auto;
+            let groups = catalog_groups(&app);
+            let team = groups.iter().find(|(group, _)| *group == Some("team")).unwrap();
+            assert!(team.1.iter().any(|model| model.id == "embed"), "a non-Go catalog keeps its non-chat rows");
+            let default = groups.iter().find(|(group, _)| group.is_none()).unwrap();
+            assert!(default.1.iter().any(|model| model.id == "embed"));
+        });
+    }
+
+    #[test]
+    fn a_loaded_catalog_takes_the_go_route_and_records_it() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = go_config("kimi-k3");
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let saved = vault.save(None, "Go", &app.config).unwrap();
+            app.models.selected_endpoint = Some(saved.id.clone());
+            app.models.vault = Some(vault.clone());
+            let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let generation = app.models.generation;
+            let _ = app.update(Message::Models(Action::Loaded(
+                generation,
+                source,
+                Ok(vec![route_model("other", "messages", &[]), route_model("kimi-k3", "responses", &[])]),
+            )));
+            assert_eq!(app.models.catalog.len(), 2);
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
+            assert_eq!(app.models.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+            assert_eq!(app.models.options.reasoning_efforts, ["low", "high"]);
+            let route = vault.native_route(&saved.id).unwrap().unwrap();
+            assert_eq!(route.protocol.as_deref(), Some("responses"));
+            assert_eq!(route.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        });
+    }
+
+    #[test]
+    fn a_loaded_non_go_catalog_does_not_take_a_native_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "kimi-k3".into(), api_key: "fixture-key".into(), cliproxyapi: None };
+            let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let generation = app.models.generation;
+            let _ = app.update(Message::Models(Action::Loaded(
+                generation,
+                source,
+                Ok(vec![route_model("kimi-k3", "responses", &[])]),
+            )));
+            assert_eq!(app.models.options.api_protocol, None);
+        });
+    }
+
+    #[test]
+    fn selecting_a_grouped_go_model_takes_its_native_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = go_config("other");
+            app.models.catalog = vec![
+                route_model("kimi-k3", "responses", &["team"]),
+                route_model("other", "messages", &["team"]),
+            ];
+            let _ = app.update(Message::Models(Action::Select("kimi-k3".into(), Some("team".into()))));
+            assert_eq!(app.config.model, "kimi-k3");
+            assert_eq!(app.models.options.provider_group.as_deref(), Some("team"));
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
+        });
+    }
+
+    #[test]
+    fn selecting_a_model_outside_go_keeps_the_saved_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), cliproxyapi: None };
+            app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
+            let _ = app.update(Message::Models(Action::Select("kimi-k3".into(), None)));
+            assert_eq!(app.models.options.api_protocol, None);
+        });
+    }
+
+    #[test]
+    fn presets_choose_their_provider_kind() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            for (preset, kind) in [
+                (Preset::CliProxyApi, ProviderKind::CliProxyApi),
+                (Preset::OpenCodeGo, ProviderKind::OpenCodeGo),
+                (Preset::Local, ProviderKind::Auto),
+            ] {
+                let (mut app, _) = crate::Hermes::new();
+                let _ = app.update(Message::Models(Action::Preset(preset)));
+                assert_eq!(app.config.kind, kind, "{preset:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn opening_a_saved_go_endpoint_restores_its_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let config = go_config("kimi-k3");
+            let saved = vault.save(None, "Go", &config).unwrap();
+            vault.set_route(&saved.id, Some(&hermes_engine::models::NativeRoute {
+                protocol: Some("messages".into()),
+                ..Default::default()
+            })).unwrap();
+            app.models.vault = Some(vault.clone());
+            app.models.endpoints = vault.list().unwrap();
+            app.models.catalog_scope = Some(scope_for(&config.base_url, config.kind).unwrap());
+            app.models.options = GenerationOptions::default();
+            app.models.usage = Some(Default::default());
+            let _ = app.update(Message::Models(Action::UseEndpoint(saved.id.clone())));
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("messages"));
+        });
+    }
+
+    #[test]
+    fn opening_a_non_go_endpoint_keeps_the_usage_meters() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "fixture-model".into(), api_key: "fixture-key".into(), cliproxyapi: None };
+            let saved = vault.save(None, "Custom", &config).unwrap();
+            app.models.vault = Some(vault.clone());
+            app.models.endpoints = vault.list().unwrap();
+            app.models.catalog_scope = Some(scope_for(&config.base_url, config.kind).unwrap());
+            app.models.usage = Some(Default::default());
+            app.models.usage_loading = false;
+            let _ = app.update(Message::Models(Action::UseEndpoint(saved.id)));
+            assert!(app.models.usage.is_some());
+            assert!(!app.models.usage_loading);
+        });
+    }
+
+    #[test]
+    fn resetting_model_defaults_keeps_the_native_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = go_config("kimi-k3");
+            app.models.options = GenerationOptions {
+                provider_group: Some("team".into()),
+                api_protocol: Some("responses".into()),
+                api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                reasoning_field: Some("reasoning_content".into()),
+                reasoning_efforts: vec!["low".into()],
+                ..Default::default()
+            };
+            let _ = app.update(Message::Models(Action::ResetOptions));
+            assert_eq!(app.models.options.provider_group.as_deref(), Some("team"));
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
+            assert_eq!(app.models.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+            assert_eq!(app.models.options.reasoning_field.as_deref(), Some("reasoning_content"));
+            assert_eq!(app.models.options.reasoning_efforts, ["low"]);
+        });
+    }
+
+    #[test]
+    fn refreshing_usage_honors_go_and_the_running_guard() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = go_config("kimi-k3");
+            app.running = false;
+            app.models.usage_loading = false;
+            let _ = app.update(Message::Models(Action::RefreshUsage));
+            assert!(app.models.usage_loading);
+
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "m".into(), api_key: "k".into(), cliproxyapi: None };
+            app.models.usage = Some(Default::default());
+            app.models.usage_loading = false;
+            let _ = app.update(Message::Models(Action::RefreshUsage));
+            assert!(!app.models.usage_loading);
+            assert!(app.models.usage.is_none());
+
+            app.config = go_config("kimi-k3");
+            app.running = true;
+            app.models.usage_loading = false;
+            let _ = app.update(Message::Models(Action::RefreshUsage));
+            assert!(!app.models.usage_loading);
+
+            app.models.usage_loading = true;
+            let _ = app.update(Message::Models(Action::UsageLoaded(Ok(Default::default()))));
+            assert!(!app.models.usage_loading);
+            assert!(app.models.usage.is_some());
+        });
+    }
+
+    #[test]
+    fn saving_a_go_provider_records_its_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = go_config("kimi-k3");
+            app.models.options = GenerationOptions {
+                api_protocol: Some("responses".into()),
+                api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                ..Default::default()
+            };
+            app.models.endpoint_name = "OpenCode Go".into();
+            app.models.selected_endpoint = None;
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            app.models.vault = Some(vault);
+            app.persist_provider(false).unwrap();
+            let id = app.models.selected_endpoint.clone().unwrap();
+            let route = app.models.vault.as_ref().unwrap().native_route(&id).unwrap().unwrap();
+            assert_eq!(route.protocol.as_deref(), Some("responses"));
+            assert_eq!(route.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        });
+    }
+
+    #[test]
+    fn provider_push_requires_a_changed_route_and_an_endpoint() {
+        assert!(should_push_provider_route(true, true));
+        assert!(!should_push_provider_route(false, true));
+        assert!(!should_push_provider_route(true, false));
+        assert!(!should_push_provider_route(false, false));
+    }
+
+    #[test]
+    fn go_usage_refresh_requires_a_go_kind_and_a_catalog_scope() {
+        assert!(should_refresh_go_usage(ProviderKind::OpenCodeGo, true));
+        assert!(!should_refresh_go_usage(ProviderKind::OpenCodeGo, false));
+        assert!(!should_refresh_go_usage(ProviderKind::Auto, true));
+        assert!(!should_refresh_go_usage(ProviderKind::Auto, false));
     }
 
 }
