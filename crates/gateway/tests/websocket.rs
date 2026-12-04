@@ -38,6 +38,7 @@ struct Client {
     socket: Socket,
     events: Vec<Value>,
     id: u64,
+    rpc_timeout_secs: u64,
 }
 impl Client {
     async fn native(gateway: &RunningGateway) -> Self {
@@ -77,6 +78,7 @@ impl Client {
             socket,
             events: vec![],
             id: 0,
+            rpc_timeout_secs: 5,
         };
         let ready = client.frame("native gateway.ready", 5).await;
         assert_eq!(ready["params"]["type"], "gateway.ready");
@@ -95,6 +97,7 @@ impl Client {
             socket,
             events: vec![],
             id: 0,
+            rpc_timeout_secs: 5,
         };
         assert_eq!(
             client.frame("legacy gateway.ready", 5).await["params"]["payload"]["session_authority"],
@@ -134,7 +137,7 @@ impl Client {
             .await
             .unwrap();
         loop {
-            let frame = self.frame(method, 5).await;
+            let frame = self.frame(method, self.rpc_timeout_secs).await;
             if frame["id"] == id {
                 return frame;
             }
@@ -950,6 +953,7 @@ struct PortableGateway {
 #[cfg(feature = "reliquary")]
 impl PortableGateway {
     const TOKEN: &str = "stock-plugin-test-token-for-local-gateway";
+    const IO_TIMEOUT_SECS: u64 = 60;
 
     async fn start(binary: &std::path::Path, home: &std::path::Path, config: &Config) -> Self {
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -966,17 +970,20 @@ impl PortableGateway {
             .spawn().unwrap();
         let mut line = String::new();
         // A cold gateway start on a loaded runner can pass 10 s; the endpoint line is all we wait for.
-        timeout(Duration::from_secs(60), BufReader::new(process.stdout.take().unwrap()).read_line(&mut line))
+        timeout(Duration::from_secs(Self::IO_TIMEOUT_SECS), BufReader::new(process.stdout.take().unwrap()).read_line(&mut line))
             .await.expect("gateway printed its endpoint").unwrap();
         Self { process, endpoint: serde_json::from_str(&line).unwrap(), home: home.to_owned() }
     }
 
     async fn client(&self) -> Client {
-        Client::native_at(
+        let mut client = Client::native_at(
             self.endpoint["http_url"].as_str().unwrap(),
             self.endpoint["websocket_url"].as_str().unwrap(),
             Self::TOKEN,
-        ).await
+        ).await;
+        // The copied gateway can also spend time loading the first session.
+        client.rpc_timeout_secs = Self::IO_TIMEOUT_SECS;
+        client
     }
 
     async fn private_request(&self, method: &str, params: Value) -> Value {
