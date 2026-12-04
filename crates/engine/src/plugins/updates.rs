@@ -1,8 +1,10 @@
-//! Daily plugin updates. The catalog of reviewed pins ships inside the app; once a day the
-//! gateway fetches the same file from the repository's main branch, so a pin reviewed there
-//! reaches installed plugins without a new release. An update only ever moves a plugin to a
-//! catalog pin, never to a repository's newest commit. Each update goes through `install`,
-//! which keeps the working copy when anything fails and keeps a switched-off plugin off.
+//! Plugin catalog refresh and updates. A copy of Hermes Agent's plugin catalog ships inside the
+//! app; each launch of the app, and once a day while the gateway runs, the catalog Hermes Agent
+//! publishes is fetched again. New plugins appear on the plugin page and installed plugins move
+//! to their new pins without a new release. An update only ever moves a plugin to a catalog pin,
+//! never to a repository's newest commit. Each update goes through `install`, which keeps the
+//! working copy when anything fails and keeps a switched-off plugin off. A plugin the catalog
+//! withdraws is no longer offered or updated; an installed copy is reported, not removed.
 use super::{CatalogEntry, Installed, PluginSource, dir, installed, valid_name};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
@@ -10,10 +12,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::{Path, PathBuf}};
 
-/// The bundled catalog's published copy on the main branch.
-pub const CATALOG_URL: &str = "https://raw.githubusercontent.com/itsflownium/mercury-hermes-rust-rewrite/main/crates/engine/assets/catalog/plugins.json.gz";
-/// The longest a fetched catalog may be; the bundled one is a few kilobytes.
-const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+/// The plugin catalog Hermes Agent publishes, regenerated whenever an entry changes.
+pub const CATALOG_URL: &str = "https://hermes-agent.nousresearch.com/docs/api/plugin-catalog.json";
+/// Hosts the catalog may be served from: the published address and the Pages site it redirects to.
+const CATALOG_HOSTS: &[&str] = &["hermes-agent.nousresearch.com", "nousresearch.github.io"];
+/// The longest a fetched catalog may be. The published one is about 6 MB.
+const MAX_LIVE_BYTES: usize = 32 * 1024 * 1024;
+/// The longest the cached rows may be once unpacked.
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 /// How long after a run the next one is due.
 pub const INTERVAL_SECS: i64 = 24 * 60 * 60;
 
@@ -26,6 +32,16 @@ pub struct Row { pub name: String, pub description: String, pub category: String
 pub enum Outcome {
     Updated { name: String, from: String, to: String },
     Failed { name: String, error: String },
+    /// Installed, but the catalog withdrew it; `reason` is the catalog's own note.
+    Withdrawn { name: String, reason: String },
+}
+
+/// A plugin the catalog no longer offers, with the catalog's reason.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Withdrawn {
+    pub name: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// What the last daily run did, kept in the profile for the plugin page.
@@ -38,6 +54,12 @@ pub struct Status {
     pub catalog_error: Option<String>,
     #[serde(default)]
     pub outcomes: Vec<Outcome>,
+    /// The published catalog's validator, so an unchanged catalog is not downloaded again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    /// Plugins the catalog withdrew, kept so the cached catalog stays filtered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<Withdrawn>,
 }
 
 fn cache(root: &Path) -> PathBuf { dir(root).join("catalog.json.gz") }
@@ -59,11 +81,60 @@ pub fn parse(gz: &[u8]) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+/// The operating system names the catalog's `platforms` lists use.
+fn host_platform() -> &'static str {
+    match std::env::consts::OS { "macos" => "macos", "windows" => "windows", _ => "linux" }
+}
+
+/// Rows from the catalog Hermes Agent publishes, leaving out hidden and withdrawn plugins and
+/// plugins that do not run on this system. One malformed entry drops that entry only.
+pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
+    ensure!(json.len() <= MAX_LIVE_BYTES, "The plugin catalog is too large");
+    let live: Value = serde_json::from_slice(json).context("The plugin catalog is not JSON")?;
+    let withdrawn: Vec<Withdrawn> = live["removed"].as_array().into_iter().flatten()
+        .filter_map(|row| serde_json::from_value(row.clone()).ok()).collect();
+    let field = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+    let runs_here = |entry: &Value| entry["platforms"].as_array()
+        .is_none_or(|list| list.is_empty() || list.iter().any(|p| p.as_str() == Some(host_platform())));
+    let rows: Vec<Row> = live["entries"].as_array().context("The plugin catalog has no entries")?.iter()
+        .filter(|entry| entry["hidden"].as_bool() != Some(true) && runs_here(entry))
+        .map(|entry| {
+            let name = field(entry, "name");
+            let repo = field(entry, "repo");
+            let url = entry["docs_url"].as_str().filter(|url| url.starts_with("https://")).map_or_else(|| repo.clone(), str::to_owned);
+            let title = entry["title"].as_str().filter(|title| !title.is_empty()).map_or_else(|| name.clone(), str::to_owned);
+            Row {
+                description: field(entry, "description"), category: field(entry, "category"), url,
+                entry: CatalogEntry { name: name.clone(), title, repo, sha: field(entry, "sha"), subdir: field(entry, "subdir") },
+                name,
+            }
+        })
+        .filter(|row| !withdrawn.iter().any(|gone| gone.name == row.name))
+        .filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok())
+        .collect();
+    ensure!(!rows.is_empty(), "The plugin catalog has no plugins");
+    Ok((rows, withdrawn))
+}
+
+/// The cached form of a catalog: gzipped `[name, description, category, url, title, repo, sha, subdir]` rows.
+fn encode(rows: &[Row]) -> Result<Vec<u8>> {
+    let table: Vec<[&str; 8]> = rows.iter().map(|row| [
+        row.name.as_str(), row.description.as_str(), row.category.as_str(), row.url.as_str(),
+        row.entry.title.as_str(), row.entry.repo.as_str(), row.entry.sha.as_str(), row.entry.subdir.as_str(),
+    ]).collect();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &serde_json::to_vec(&table)?)?;
+    Ok(encoder.finish()?)
+}
+
 fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.json.gz")).unwrap_or_default() }
 
-/// The newest catalog this profile has: the last fetched copy, else the bundled one.
+/// The newest catalog this profile has: the last fetched copy, else the bundled one, without
+/// the plugins the catalog has since withdrawn.
 pub fn catalog(root: &Path) -> Vec<Row> {
-    fs::read(cache(root)).ok().and_then(|bytes| parse(&bytes).ok()).unwrap_or_else(bundled)
+    let withdrawn = status(root).withdrawn;
+    let rows = fs::read(cache(root)).ok().and_then(|bytes| parse(&bytes).ok()).unwrap_or_else(bundled);
+    rows.into_iter().filter(|row| !withdrawn.iter().any(|gone| gone.name == row.name)).collect()
 }
 
 /// Keep a fetched catalog for `catalog`. Only a catalog that parses replaces the cached copy.
@@ -120,35 +191,120 @@ fn update_all(
     }).collect())
 }
 
-async fn fetch() -> Result<Vec<u8>> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
-    let mut response = client.get(CATALOG_URL).send().await?.error_for_status()?;
-    ensure!(response.content_length().is_none_or(|n| n <= MAX_CATALOG_BYTES as u64), "The plugin catalog is too large");
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(chunk.len() <= MAX_CATALOG_BYTES - bytes.len(), "The plugin catalog is too large");
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+/// What the catalog address returned.
+enum Fetched {
+    Changed { body: Vec<u8>, etag: Option<String> },
+    /// The validator matched: the cached catalog is current.
+    Unchanged,
 }
 
-fn apply_catalog(root: &Path, fetched: Result<Vec<u8>>) -> Result<Status> {
-    let mut status = Status { checked_at: Some(chrono::Utc::now().timestamp()), ..Status::default() };
-    match fetched.and_then(|bytes| store_catalog(root, &bytes)) {
-        Ok(rows) => status.outcomes = update_all(root, &rows, |root, entry, previous| {
-            super::install_checked(root, entry, Some(previous))
-        })?,
+fn catalog_host(url: &reqwest::Url) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(|host| CATALOG_HOSTS.contains(&host))
+}
+
+async fn fetch(etag: Option<&str>) -> Result<Fetched> {
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() < 5 && catalog_host(attempt.url()) { attempt.follow() } else { attempt.stop() }
+    });
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).redirect(redirects).build()?;
+    let mut request = client.get(CATALOG_URL);
+    if let Some(etag) = etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let mut response = request.send().await?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(Fetched::Unchanged);
+    }
+    ensure!(response.status().is_success() && catalog_host(response.url()),
+        "The plugin catalog answered {} from {}", response.status(), response.url());
+    ensure!(response.content_length().is_none_or(|n| n <= MAX_LIVE_BYTES as u64), "The plugin catalog is too large");
+    let etag = response.headers().get(reqwest::header::ETAG).and_then(|value| value.to_str().ok()).map(str::to_owned);
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(chunk.len() <= MAX_LIVE_BYTES - body.len(), "The plugin catalog is too large");
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Fetched::Changed { body, etag })
+}
+
+/// Keep a changed catalog, or read the cached one when it is current.
+fn refreshed(root: &Path, fetched: Result<Fetched>, status: &mut Status) -> Result<Vec<Row>> {
+    match fetched? {
+        Fetched::Unchanged => Ok(catalog(root)),
+        Fetched::Changed { body, etag } => {
+            let (rows, withdrawn) = parse_live(&body)?;
+            store_catalog(root, &encode(&rows)?)?;
+            (status.etag, status.withdrawn) = (etag, withdrawn);
+            Ok(rows)
+        }
+    }
+}
+
+fn apply_catalog(root: &Path, fetched: Result<Fetched>) -> Result<Status> {
+    let previous = status(root);
+    let mut status = Status {
+        checked_at: Some(chrono::Utc::now().timestamp()), etag: previous.etag, withdrawn: previous.withdrawn,
+        ..Status::default()
+    };
+    match refreshed(root, fetched, &mut status) {
+        Ok(rows) => {
+            status.outcomes = update_all(root, &rows, |root, entry, previous| {
+                super::install_checked(root, entry, Some(previous))
+            })?;
+            let list = installed(root)?;
+            status.outcomes.extend(status.withdrawn.iter()
+                .filter(|gone| list.iter().any(|plugin| plugin.name == gone.name))
+                .map(|gone| Outcome::Withdrawn { name: gone.name.clone(), reason: gone.reason.clone() }));
+        }
         Err(error) => status.catalog_error = Some(format!("{error:#}")),
     }
     save_status(root, &status)?;
     Ok(status)
 }
 
-/// Apply reviewed pins from a fresh catalog. Cached pins remain available for browsing.
+/// Refresh the catalog and move installed plugins to its pins. Without a cached copy the whole
+/// catalog is fetched; otherwise an unchanged catalog costs one conditional request.
 pub async fn run(root: &Path) -> Result<Status> {
-    let fetched = fetch().await;
+    run_with_fetch(root, async |etag| fetch(etag.as_deref()).await).await
+}
+
+async fn run_with_fetch(
+    root: &Path,
+    fetch_catalog: impl std::ops::AsyncFnOnce(Option<String>) -> Result<Fetched>,
+) -> Result<Status> {
+    // The desktop and gateway can refresh one profile concurrently. Hold the
+    // lease from reading the validator through applying the corresponding pins.
+    let directory = dir(root);
+    let lock = tokio::task::spawn_blocking(move || {
+        fs::create_dir_all(&directory)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join("catalog-refresh.lock"))
+    })
+    .await?
+    .context("Could not open the plugin catalog refresh lock")?;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => break,
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error).context("Could not lock the plugin catalog refresh"),
+        }
+    }
+
+    let etag = if cache(root).exists() { status(root).etag } else { None };
+    let fetched = fetch_catalog(etag).await;
     let root = root.to_owned();
-    tokio::task::spawn_blocking(move || apply_catalog(&root, fetched)).await?
+    tokio::task::spawn_blocking(move || {
+        // The lease stays with the writer if its caller cancels during installation.
+        let _lock = lock;
+        apply_catalog(&root, fetched)
+    })
+    .await?
 }
 
 /// One plain sentence for a notification, or `None` when nothing changed.
@@ -156,12 +312,19 @@ pub fn summary(outcomes: &[Outcome]) -> Option<String> {
     let updated: Vec<&str> = outcomes.iter().filter_map(|o| match o { Outcome::Updated { name, .. } => Some(name.as_str()), _ => None }).collect();
     let failed: Vec<&str> = outcomes.iter().filter_map(|o| match o { Outcome::Failed { name, .. } => Some(name.as_str()), _ => None }).collect();
     let plural = |n: usize| if n == 1 { "" } else { "s" };
-    match (updated.is_empty(), failed.is_empty()) {
+    let changes = match (updated.is_empty(), failed.is_empty()) {
         (true, true) => None,
         (false, true) => Some(format!("Updated {} plugin{}: {}", updated.len(), plural(updated.len()), updated.join(", "))),
         (true, false) => Some(format!("Could not update {}", failed.join(", "))),
         (false, false) => Some(format!("Updated {}; could not update {}", updated.join(", "), failed.join(", "))),
-    }
+    };
+    let withdrawn = outcomes.iter().filter_map(|o| match o {
+        Outcome::Withdrawn { name, reason } if reason.is_empty() => Some(format!("{name} was withdrawn from the plugin catalog")),
+        Outcome::Withdrawn { name, reason } => Some(format!("{name} was withdrawn from the plugin catalog: {reason}")),
+        _ => None,
+    });
+    let lines: Vec<String> = changes.into_iter().chain(withdrawn).collect();
+    (!lines.is_empty()).then(|| lines.join(". "))
 }
 
 #[cfg(test)]
@@ -255,12 +418,112 @@ mod tests {
         let stale = gz(serde_json::json!([["notes", "", "", "", "Notes", "https://github.com/a/b", sha('1'), ""]]));
         store_catalog(home.path(), &stale).unwrap();
 
-        let status = apply_catalog(home.path(), Ok(b"invalid latest catalog".to_vec())).unwrap();
+        let status = apply_catalog(home.path(), Ok(Fetched::Changed { body: b"invalid latest catalog".to_vec(), etag: None })).unwrap();
 
         assert!(status.catalog_error.is_some());
         assert!(status.outcomes.is_empty());
         assert_eq!(super::installed(home.path()).unwrap(), [installed]);
         assert_eq!(catalog(home.path())[0].entry.sha, sha('1'));
+    }
+
+    fn live(entries: Value, removed: Value) -> Vec<u8> {
+        serde_json::json!({"generated_at": "2026-12-03T00:00:00Z", "entries": entries, "removed": removed}).to_string().into_bytes()
+    }
+
+    #[test]
+    fn the_published_catalog_offers_only_plugins_that_run_here_and_were_not_withdrawn() {
+        let elsewhere = if host_platform() == "windows" { "linux" } else { "windows" };
+        let (rows, withdrawn) = parse_live(&live(serde_json::json!([
+            {"name": "notes", "repo": "https://github.com/a/b", "sha": sha('a'), "description": "Notes", "category": "tools",
+             "docs_url": "https://github.com/a/b/tree/main/notes", "subdir": "notes", "platforms": [host_platform()]},
+            {"name": "untitled", "repo": "https://github.com/a/c", "sha": sha('b')},
+            {"name": "hidden", "repo": "https://github.com/a/d", "sha": sha('c'), "hidden": true},
+            {"name": "elsewhere", "repo": "https://github.com/a/e", "sha": sha('d'), "platforms": [elsewhere]},
+            {"name": "renamed", "repo": "https://github.com/a/f", "sha": sha('e')},
+            {"name": "unpinned", "repo": "https://github.com/a/g", "sha": "main"},
+            {"repo": "https://github.com/a/h"},
+        ]), serde_json::json!([{"name": "renamed", "reason": "Install notes instead.", "date": "2026-11-19"}]))).unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["notes", "untitled"]);
+        assert_eq!((rows[0].url.as_str(), rows[0].entry.subdir.as_str()), ("https://github.com/a/b/tree/main/notes", "notes"));
+        assert_eq!((rows[1].entry.title.as_str(), rows[1].url.as_str()), ("untitled", "https://github.com/a/c"));
+        assert_eq!(withdrawn, [Withdrawn { name: "renamed".into(), reason: "Install notes instead.".into() }]);
+        assert!(parse_live(b"<html>").is_err());
+        assert!(parse_live(&live(serde_json::json!([]), serde_json::json!([]))).is_err(), "an empty catalog never replaces the cached one");
+    }
+
+    #[test]
+    fn a_published_catalog_adds_new_plugins_and_an_unchanged_one_keeps_the_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let body = live(serde_json::json!([{"name": "brand-new", "repo": "https://github.com/a/b", "sha": sha('a'), "title": "Brand new"}]), serde_json::json!([]));
+        let status = apply_catalog(home.path(), Ok(Fetched::Changed { body, etag: Some("\"v1\"".into()) })).unwrap();
+        assert_eq!((status.catalog_error, status.etag.as_deref()), (None, Some("\"v1\"")));
+        assert_eq!(catalog(home.path()).iter().map(|r| r.entry.title.as_str()).collect::<Vec<_>>(), ["Brand new"]);
+
+        let status = apply_catalog(home.path(), Ok(Fetched::Unchanged)).unwrap();
+        assert_eq!((status.catalog_error, status.etag.as_deref()), (None, Some("\"v1\"")));
+        assert_eq!(catalog(home.path())[0].name, "brand-new");
+    }
+
+    #[tokio::test]
+    async fn overlapping_catalog_refreshes_use_the_latest_validator() {
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().to_owned();
+        let (started, first_is_fetching) = oneshot::channel();
+        let (release, wait_for_release) = oneshot::channel();
+        let first = tokio::spawn(async move {
+            run_with_fetch(&root, async move |etag| {
+                assert_eq!(etag, None);
+                started.send(()).unwrap();
+                wait_for_release.await.unwrap();
+                let body = live(
+                    serde_json::json!([{"name":"notes","repo":"https://github.com/a/b","sha":sha('a')}]),
+                    serde_json::json!([]),
+                );
+                Ok(Fetched::Changed { body, etag: Some("\"v1\"".into()) })
+            })
+            .await
+            .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(10), first_is_fetching)
+            .await.unwrap().unwrap();
+
+        let mut second = Box::pin(run_with_fetch(home.path(), async |etag| {
+            assert_eq!(etag.as_deref(), Some("\"v1\""));
+            let body = live(
+                serde_json::json!([{"name":"notes","repo":"https://github.com/a/b","sha":sha('b')}]),
+                serde_json::json!([]),
+            );
+            Ok(Fetched::Changed { body, etag: Some("\"v2\"".into()) })
+        }));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut second).await.is_err());
+        release.send(()).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), first)
+            .await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(10), second)
+            .await.unwrap().unwrap();
+        assert_eq!(first.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(second.etag.as_deref(), Some("\"v2\""));
+        assert_eq!(catalog(home.path())[0].entry.sha, sha('b'));
+        assert_eq!(status(home.path()).etag.as_deref(), Some("\"v2\""));
+    }
+
+    #[test]
+    fn an_installed_plugin_the_catalog_withdrew_is_reported_and_no_longer_offered() {
+        let home = tempfile::tempdir().unwrap();
+        let bundled_name = bundled()[0].name.clone();
+        write_installed(home.path(), &[record(&bundled_name, &sha('1'), true)]);
+        let body = live(serde_json::json!([{"name": "kept", "repo": "https://github.com/a/b", "sha": sha('a')}]),
+            serde_json::json!([{"name": bundled_name, "reason": "Folded into kept."}]));
+        let status = apply_catalog(home.path(), Ok(Fetched::Changed { body, etag: None })).unwrap();
+        assert_eq!(status.outcomes, [Outcome::Withdrawn { name: bundled_name.clone(), reason: "Folded into kept.".into() }]);
+        assert_eq!(summary(&status.outcomes).unwrap(), format!("{bundled_name} was withdrawn from the plugin catalog: Folded into kept."));
+        assert_eq!(super::installed(home.path()).unwrap().len(), 1, "a withdrawn plugin is reported, not removed");
+
+        fs::remove_file(cache(home.path())).unwrap();
+        assert!(catalog(home.path()).iter().all(|row| row.name != bundled_name), "the bundled copy is filtered too");
     }
 
     #[test]

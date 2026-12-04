@@ -367,12 +367,15 @@ impl Hermes {
                 ).padding([0, 4]));
             }
         }
-        // Date dividers apply to the flat recents list, not to pins or search results.
-        let recents: Vec<_> = visible.iter().filter(|s| !s.pinned).copied().collect();
-        let labels = if query.is_empty() {
-            let now = chrono::Utc::now().timestamp_millis();
-            date_groups::dividers(&recents.iter().map(|s| date_groups::millis(s.recency())).collect::<Vec<_>>(), now)
-        } else { vec![None; recents.len()] };
+        // Date dividers apply to the flat recents list in a time ordering, not to pins or search results.
+        let order = self.session_order;
+        let mut recents: Vec<_> = visible.iter().filter(|s| !s.pinned).copied().collect();
+        order.sort(&mut recents);
+        let times: Option<Vec<_>> = recents.iter().map(|s| order.time(s).map(date_groups::millis)).collect();
+        let labels = match times {
+            Some(times) if query.is_empty() => date_groups::dividers(&times, chrono::Utc::now().timestamp_millis()),
+            _ => vec![None; recents.len()],
+        };
         for summary in visible.iter().filter(|s| s.pinned) { pinned = pinned.push(self.session_row(summary)); }
         for (summary, label) in recents.into_iter().zip(labels) {
             if let Some(label) = label {
@@ -423,11 +426,22 @@ impl Hermes {
             body = body.push(container(search).padding([6, 18])).push(container(pinned).padding([4, 10])).push(Space::new().height(8))
                 .push(container(sessions_header).padding([0, 10]));
             if self.session_filter_menu {
-                body = body.push(container(column![
-                    menu_action("circle-filled", "Active sessions", Message::ArchiveFilter(ArchiveFilter::Active), p),
-                    menu_action("archive", "Archived sessions", Message::ArchiveFilter(ArchiveFilter::Archived), p),
-                    menu_action("list-unordered", "All sessions", Message::ArchiveFilter(ArchiveFilter::All), p),
-                ].spacing(1)).padding([3, 10]));
+                let current = self.archive_filter;
+                let show = |name: &'static str, label: &'static str, filter: ArchiveFilter| {
+                    menu_action(if current == filter { "check" } else { name }, label, Message::ArchiveFilter(filter), p)
+                };
+                let mut menu = column![
+                    container(text("Show").size(11).color(p.muted)).padding([4, 8]),
+                    show("circle-filled", "Active sessions", ArchiveFilter::Active),
+                    show("archive", "Archived sessions", ArchiveFilter::Archived),
+                    show("list-unordered", "All sessions", ArchiveFilter::All),
+                    container(text("Order by").size(11).color(p.muted)).padding([4, 8]),
+                ].spacing(1);
+                for order in session_order::SessionOrder::ALL {
+                    let icon = if order == self.session_order { "check" } else { order.icon() };
+                    menu = menu.push(menu_action(icon, order.label(), Message::SessionOrder(order), p));
+                }
+                body = body.push(container(menu).padding([3, 10]));
             }
             // Cron jobs sit at the bottom of the list, as in the redesign; hidden while searching.
             let chats = if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats.push(self.cron_section()) } else { chats };
@@ -1074,7 +1088,8 @@ impl Hermes {
             return container(container(scopes).padding(24).width(560).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into();
         }
         let mut list = column![].spacing(6);
-        for project in &self.projects {
+        let last = self.projects.len().saturating_sub(1);
+        for (index, project) in self.projects.iter().enumerate() {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {
                 list = list.push(row![
                     text_input("Project name", name).size(13).padding(9).style(field_input)
@@ -1087,7 +1102,10 @@ impl Hermes {
             let mut item = button(row![icon("folder", 15, p.muted), column![text(&project.name).size(13), text(project.path.to_string_lossy().into_owned()).size(11).color(p.muted)].spacing(3)].spacing(10).align_y(Alignment::Center))
                 .padding(10).width(Fill).style(quiet_button);
             if !self.running { item = item.on_press(Message::SelectWorkspace(Some(project.id.clone()))); }
-            list = list.push(row![item, icon_button("edit", "Rename project", Message::RenameWorkspace(project.id.clone()), p)].align_y(Alignment::Center));
+            let mut actions = row![item].align_y(Alignment::Center);
+            if index > 0 { actions = actions.push(icon_button("arrow-up", "Move up", Message::MoveWorkspace(project.id.clone(), true), p)); }
+            if index < last { actions = actions.push(icon_button("arrow-down", "Move down", Message::MoveWorkspace(project.id.clone(), false), p)); }
+            list = list.push(actions.push(icon_button("edit", "Rename project", Message::RenameWorkspace(project.id.clone()), p)));
         }
         let mut path = text_input("Project folder", &self.workspace_path).padding(9).size(13).style(field_input);
         let mut browse = button(text("Browse…").size(12)).padding([8, 12]).style(outline_button);

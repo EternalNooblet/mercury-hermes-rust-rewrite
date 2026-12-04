@@ -8,6 +8,7 @@ mod input_aliases;
 mod intake;
 pub mod media;
 mod observations;
+mod mutes;
 mod policy;
 pub mod prepared_threads;
 mod producer_results;
@@ -45,6 +46,7 @@ pub use acknowledgements::{AcknowledgementLease, AcknowledgementOperation, Lease
 pub(crate) use approvals::{ToolApprovalContext, tool_key};
 pub use commands::*;
 pub use input_aliases::InputAlias;
+pub use mutes::MuteChange;
 pub use intake::*;
 pub use observations::ConnectionObservation;
 pub use policy::*;
