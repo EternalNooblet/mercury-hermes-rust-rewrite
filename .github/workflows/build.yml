@@ -269,6 +269,11 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - run: rustup update stable
+      # The linked WhatsApp tests run the bridge under Bun, which is not preinstalled.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true # a cache written by a pull request must not reach a release build
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutants
