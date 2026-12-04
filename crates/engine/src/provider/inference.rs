@@ -1,9 +1,11 @@
-use super::{Protocol, Provider, Url, Value, anthropic_body, json, responses_body};
+use super::{ModelResponse, Protocol, Provider, ProviderFailure, RequestFormat, Url, Value,
+    anthropic_body, json, provider_error, responses_body, retry_after, transient};
 use anyhow::{Context, Result, ensure};
+use reqwest::Response;
 use std::time::Duration;
 
 const RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Provider {
     pub(crate) async fn resolve_for_inference(&self) -> Result<Option<Self>> {
@@ -14,7 +16,7 @@ impl Provider {
             return Ok(None);
         }
         let config = Self::resolve_config(self.config.clone()).await?;
-        Ok(Some(Self::new_with_options(config, self.options.clone())?))
+        Ok(Some(Self::new_with_options(config, self.options.clone())?.renewing(&self.config)))
     }
 
     pub(crate) fn validate_structured_options(&self) -> Result<()> {
@@ -42,9 +44,7 @@ impl Provider {
                     }}
                 });
                 self.apply_generation_options(&mut body)?;
-                let reply = self
-                    .request_json(&self.endpoint, &body, RESPONSE_BYTES)
-                    .await?;
+                let (reply, _) = self.request_json(&self.endpoint, &mut body, None, RESPONSE_BYTES).await?;
                 let choice = &reply["choices"][0];
                 ensure!(
                     choice["finish_reason"]
@@ -62,9 +62,7 @@ impl Provider {
                 body["stream"] = json!(false);
                 body["output_config"] = json!({"format":{"type":"json_schema","schema":schema}});
                 self.apply_generation_options(&mut body)?;
-                let reply = self
-                    .request_json(&self.endpoint, &body, RESPONSE_BYTES)
-                    .await?;
+                let (reply, _) = self.request_json(&self.endpoint, &mut body, None, RESPONSE_BYTES).await?;
                 ensure!(
                     reply["stop_reason"] == "end_turn",
                     "Provider did not complete the structured response"
@@ -82,16 +80,11 @@ impl Provider {
                 self.apply_generation_options(&mut body)?;
                 body["text"] = json!({"format":{"type":"json_schema", "name":name,
                     "strict":true, "schema":schema}});
-                let request = self
-                    .post(&self.endpoint, &body, "text/event-stream")
-                    .timeout(INFERENCE_TIMEOUT);
                 let mut content = String::new();
-                let output = self
-                    .read_stream(Self::send_request(request).await?, &mut |delta| {
-                        content.push_str(delta);
-                        Ok(())
-                    })
-                    .await?;
+                let (output, _) = self.request_stream(&mut body, None, false, Some(INFERENCE_TIMEOUT), |delta| {
+                    content.push_str(delta);
+                    Ok(())
+                }).await?;
                 ensure!(
                     output.calls.is_empty(),
                     "Unexpected structured completion tool call"
@@ -149,6 +142,7 @@ impl Provider {
             }
         };
         let mut ids = std::collections::BTreeSet::new();
+        let mut replay = None::<String>;
         for iteration in 0..=tool.max_results {
             ensure!(
                 body.to_string().len() <= tool.max_input_bytes,
@@ -156,9 +150,8 @@ impl Provider {
             );
             let step = match self.protocol {
                 Protocol::OpenAi => {
-                    let reply = self
-                        .request_json(&self.endpoint, &body, RESPONSE_BYTES)
-                        .await?;
+                    let (reply, scope) = self.request_json(&self.endpoint, &mut body, replay.as_deref(), RESPONSE_BYTES).await?;
+                    replay = Some(scope);
                     let choice = &reply["choices"][0];
                     let message = &choice["message"];
                     let calls = message["tool_calls"]
@@ -196,9 +189,8 @@ impl Provider {
                     )
                 }
                 Protocol::Anthropic => {
-                    let reply = self
-                        .request_json(&self.endpoint, &body, RESPONSE_BYTES)
-                        .await?;
+                    let (reply, scope) = self.request_json(&self.endpoint, &mut body, replay.as_deref(), RESPONSE_BYTES).await?;
+                    replay = Some(scope);
                     let blocks = reply["content"]
                         .as_array()
                         .context("Missing structured tool response")?;
@@ -228,20 +220,12 @@ impl Provider {
                     )
                 }
                 Protocol::Responses => {
-                    let req = self
-                        .post(&self.endpoint, &body, "text/event-stream")
-                        .timeout(INFERENCE_TIMEOUT);
                     let mut text = String::new();
-                    let output = self
-                        .read_stream_with_items(
-                            Self::send_request(req).await?,
-                            &mut |delta| {
-                                text.push_str(delta);
-                                Ok(())
-                            },
-                            true,
-                        )
-                        .await?;
+                    let (output, scope) = self.request_stream(&mut body, replay.as_deref(), true, Some(INFERENCE_TIMEOUT), |delta| {
+                        text.push_str(delta);
+                        Ok(())
+                    }).await?;
+                    replay = Some(scope);
                     let mut calls = output
                         .response_items
                         .iter()
@@ -326,13 +310,15 @@ impl Provider {
             inputs.len() <= 128 && inputs.iter().map(String::len).sum::<usize>() <= 1024 * 1024,
             "Embedding batch exceeds bounds"
         );
+        ensure!(
+            endpoint == &self.embedding_url()?,
+            "The embedding request differs from its bound provider endpoint"
+        );
         let model = self.config.model.trim();
-        let body = json!({
+        let mut body = json!({
             "model":model, "input":inputs, "dimensions":dimensions, "encoding_format":"float"
         });
-        let reply = self
-            .request_json(endpoint, &body, max_response_bytes)
-            .await?;
+        let (reply, _) = self.request_json(endpoint, &mut body, None, max_response_bytes).await?;
         ensure!(
             reply["model"].as_str().is_none_or(|value| value == model),
             "Embedding model differs from the selected route"
@@ -349,7 +335,7 @@ impl Provider {
                 .get_mut(index)
                 .context("Embedding row index out of bounds")?;
             let vector: Vec<f32> = serde_json::from_value(item["embedding"].clone())
-                .context("Invalid embedding vector")?;
+                .map_err(|_| anyhow::anyhow!("Invalid embedding vector"))?;
             ensure!(
                 slot.is_none()
                     && vector.len() == dimensions as usize
@@ -363,21 +349,39 @@ impl Provider {
             .collect()
     }
 
-    async fn request_json(&self, endpoint: &Url, body: &Value, max: usize) -> Result<Value> {
+    async fn request_json(&self, endpoint: &Url, body: &mut Value, replay: Option<&str>, max: usize) -> Result<(Value, String)> {
         let limit = max.min(RESPONSE_BYTES);
         ensure!(limit > 0, "No provider response budget");
-        let request = self
-            .post(endpoint, body, "application/json")
-            .timeout(INFERENCE_TIMEOUT);
-        let mut response = Self::send_request(request).await?;
+        let (response, scope) = self.model_request(endpoint, body, replay, RequestFormat::Json { limit }, |_| Ok(())).await?;
+        let ModelResponse::Json(reply) = response else { unreachable!("expected model JSON response") };
+        Ok((reply, scope))
+    }
+
+    pub(super) async fn read_json(mut response: Response, limit: usize) -> Result<Value> {
+        let retry_after = retry_after(&response);
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            let mut error = transient("Provider response interrupted");
+            if let Some(failure) = error.downcast_mut::<ProviderFailure>() {
+                failure.committed = bytes.iter().any(|byte: &u8| !byte.is_ascii_whitespace());
+                failure.set_retry_after(retry_after);
+            }
+            error
+        })? {
             ensure!(
                 chunk.len() <= limit - bytes.len(),
                 "Provider response exceeded its budget"
             );
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).context("Invalid provider response JSON")
+        let reply: Value = serde_json::from_slice(&bytes).context("Invalid provider response JSON")?;
+        if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
+            let mut error = provider_error(error);
+            if let Some(failure) = error.downcast_mut::<ProviderFailure>() {
+                failure.set_retry_after(retry_after);
+            }
+            return Err(error);
+        }
+        Ok(reply)
     }
 }

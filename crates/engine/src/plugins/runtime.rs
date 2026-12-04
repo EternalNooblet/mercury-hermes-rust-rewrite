@@ -5,7 +5,7 @@ use super::{
     provenance::{PluginAdmission, ProvenanceState, provenance_status},
 };
 use crate::{
-    Config,
+    Config, inference::ProviderRoute,
     mcp::{Mcp, Stdio},
     plugin_worker::{Worker, WorkerAdmission},
     settings::{MemoryProvider, ProfileSettings},
@@ -55,7 +55,7 @@ struct Registration {
 }
 
 #[derive(Clone)]
-pub struct PythonPlugin(Arc<Activation>, Option<Config>);
+pub struct PythonPlugin(Arc<Activation>, Option<ProviderRoute>);
 
 impl PythonPlugin {
     pub fn id(&self) -> &str {
@@ -73,7 +73,11 @@ impl PythonPlugin {
         ])
     }
 
-    pub fn for_chat(&self, chat: Config) -> Self { Self(self.0.clone(), Some(chat)) }
+    pub fn for_chat(&self, chat: Config) -> Self { self.for_route(ProviderRoute::new(chat, None)) }
+
+    pub fn for_route(&self, chat: ProviderRoute) -> Self { Self(self.0.clone(), Some(chat)) }
+
+    pub(crate) fn follow_active_route(&self) -> Self { Self(self.0.clone(), None) }
 
     /// Associate nested inference with the session that issued a callback.
     pub async fn request_for_chat(&self, chat: Config, method: &str, params: Value) -> Result<Value> {
@@ -86,7 +90,7 @@ impl PythonPlugin {
         let running = result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         let request = running.worker.request(method, params);
         match &self.1 {
-            Some(chat) => crate::plugin_worker::CHAT_ROUTE.scope(chat.clone(), request).await,
+            Some(chat) => crate::plugin_worker::scope_route(chat.clone(), request).await,
             None => request.await,
         }
     }
@@ -102,7 +106,7 @@ pub struct PythonMemory {
 pub struct PluginRuntime {
     root: PathBuf,
     name: String,
-    chat: Option<Config>,
+    chat: Option<ProviderRoute>,
     activations: Mutex<ActivationRegistry>,
     closed: AtomicBool,
 }
@@ -189,7 +193,19 @@ impl PluginRuntime {
         Self::for_profile(root, name, chat)
     }
 
+    pub fn new_route(root: PathBuf, chat: Option<ProviderRoute>) -> Arc<Self> {
+        let name = root.parent().and_then(Path::file_name)
+            .filter(|part| *part == "profiles")
+            .and_then(|_| root.file_name()).and_then(|name| name.to_str())
+            .unwrap_or("default").to_owned();
+        Self::for_profile_route(root, name, chat)
+    }
+
     pub fn for_profile(root: PathBuf, name: String, chat: Option<Config>) -> Arc<Self> {
+        Self::for_profile_route(root, name, chat.map(|config| ProviderRoute::new(config, None)))
+    }
+
+    fn for_profile_route(root: PathBuf, name: String, chat: Option<ProviderRoute>) -> Arc<Self> {
         Arc::new(Self {
             root,
             name,

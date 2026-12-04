@@ -624,8 +624,14 @@ impl Shared {
                 if input.is_empty() || input.len() + instructions.len() > 256 * 1024 {
                     return Err(RpcError::invalid("Enter up to 256 KiB of input"));
                 }
-                let text = hermes_engine::oneshot(self.provider(), &instructions, &input).await.map_err(RpcError::internal)?;
-                Ok(json!({"text":text}))
+                let selection = self.profile_model();
+                let route = hermes_engine::inference::ProviderRoute::new(selection.config, selection.group);
+                let (text, route) = hermes_engine::oneshot_on_route(route, &instructions, &input).await.map_err(RpcError::internal)?;
+                if peer.member.is_some() {
+                    Ok(json!({"text":text}))
+                } else {
+                    Ok(json!({"text":text,"route":route}))
+                }
             }
             "cron.manage" => self.manage_cron(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {

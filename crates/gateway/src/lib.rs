@@ -2715,8 +2715,8 @@ impl Shared {
             target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
         let prior = engine.history().clone();
-        let (result, mut history, reasoning_summaries) = if let Err(error) = preparation {
-            (Err(error), prior.clone(), Vec::new())
+        let (result, mut history, reasoning_summaries, effective_route) = if let Err(error) = preparation {
+            (Err(error), prior.clone(), Vec::new(), None)
         } else {
             let target = if let Some(member) = &admission.group {
                 let target = members.get_mut(&member.name).expect("prepared member");
@@ -2775,7 +2775,12 @@ impl Shared {
             if !restricted && abandoned && !self.shutdown.is_cancelled() && let Err(error) = target.release_abandoned_turn(initial_count).await {
                 self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
             }
-            (result, target.history().clone(), target.take_reasoning_summaries())
+            (
+                result,
+                target.history().clone(),
+                target.take_reasoning_summaries(),
+                target.effective_route().cloned(),
+            )
         };
         feedback_stop.cancel();
         while let Ok(event) = rx.try_recv() {
@@ -2821,6 +2826,9 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
+        if !restricted && let Some(route) = effective_route {
+            payload["route"] = json!(route);
+        }
         let mut capture = if admission.ordinary_chat && (selected_memory.native() || admission.governed_memory.is_some()) {
             self.pending_memory_capture(&session, &admission, initial_count, &history, reasoning_summaries)
         } else { None };

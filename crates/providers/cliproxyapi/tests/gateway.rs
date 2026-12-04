@@ -63,6 +63,53 @@ fn message(id: i64, chat: i64, text: &str) -> Value {
         "from":{"id":chat,"is_bot":false},"chat":{"id":chat,"type":"private"},"text":text}})
 }
 
+#[cfg(feature = "gateway")]
+#[tokio::test]
+async fn gateway_environment_overrides_a_preferred_profile_endpoint() {
+    use hermes_gateway::{client::{ClientOptions, GatewayClient}, owner};
+    use std::time::Duration;
+
+    hermes_cliproxyapi_plugin::register();
+    let profile = TempDir::new().unwrap();
+    let root = profile.path();
+    std::fs::write(root.join("config.yaml"), r#"
+cliproxyapi:
+  instances:
+    work: {base_url: 'http://127.0.0.1:2', key_env: MERCURY_CPA_FIXTURE_KEY}
+model: {provider: cpa-work, default: saved-model}
+"#).unwrap();
+    std::fs::write(root.join(".env"), "MERCURY_CPA_FIXTURE_KEY=fixture-client\n").unwrap();
+    assert!(hermes_engine::models::configured_cliproxyapi(root).iter().any(|entry| {
+        entry.preferred && entry.config.model == "saved-model"
+    }));
+
+    let _process = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-cliproxyapi-gateway"))
+        .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"])
+        .arg(root)
+        .env("HERMES_RUST_PROVIDER_KIND", "auto")
+        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("HERMES_RUST_MODEL", "operator-model")
+        .env_remove("HERMES_RUST_API_KEY")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let owner = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(owner) = owner::discover(root).await.unwrap() {
+                break owner;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    let session = client.request("session.create", json!({})).await.unwrap();
+    let info = client.request("session.info", json!({"session_id": session["session_id"]})).await.unwrap();
+    assert_eq!(info["model"], "operator-model");
+    client.close();
+    owner.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn model_options_lists_cliproxyapi_groups() {
     hermes_cliproxyapi_plugin::register();
@@ -248,8 +295,8 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
     };
     let prompt = async |gateway: &RunningGateway, id: &Value| {
         let turn = transcript(gateway, id.as_str().unwrap()).await["turns"].as_array().unwrap().len();
-        submit(gateway, id).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        let admitted = submit(gateway, id).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let history = transcript(gateway, id.as_str().unwrap()).await;
                 let status = &history["turns"][turn]["status"];
@@ -258,7 +305,21 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("turn did not finish")
+        }).await.expect("turn did not finish");
+        let receipt = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                resume(gateway, id).await;
+                let receipt = dispatch(gateway, "prompt.receipt", &json!({
+                    "session_id":id, "admission_id":admitted["admission_id"], "include_result":true,
+                }), true).await.unwrap();
+                if receipt["status"] == "terminal" { break receipt; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("receipt did not finish");
+        assert_eq!(receipt["result"]["route"]["model"], "devin/fixture");
+        assert_eq!(receipt["result"]["route"]["group"], "devin");
+        assert!(!receipt.to_string().contains("fixture-group-"));
+        status
     };
 
     let original = start("fixture-group-before").await;

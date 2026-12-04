@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    time::Duration,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
@@ -20,6 +23,8 @@ const MAX_REPLY_BYTES: usize = 1_048_576;
 const MAX_TOOL_CALLS: usize = 8;
 const MAX_ARGUMENT_BYTES: usize = 65_536;
 const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
 mod inference;
 pub(crate) use responses_reasoning::clear_replay;
@@ -618,7 +623,7 @@ impl OpenAiStream {
                 "Provider ended with {} before returning a usable answer",
                 safe_label(reason)
             ),
-            None => Err(request_failure("Provider disconnected before completing its response".into(), true)),
+            None => Err(transient("Provider disconnected before completing its response")),
         }
     }
 }
@@ -787,7 +792,7 @@ impl AnthropicStream {
 
     fn finish(self) -> Result<Vec<ToolCall>> {
         if !self.stopped {
-            return Err(request_failure("Anthropic disconnected before completing its response".into(), true));
+            return Err(transient("Anthropic disconnected before completing its response"));
         }
         ensure!(
             self.blocks.values().all(|(_, closed)| *closed),
@@ -821,7 +826,7 @@ impl AnthropicStream {
             }
             Some("refusal") => bail!("Anthropic declined this request"),
             Some("model_context_window_exceeded") => {
-                bail!("Anthropic reached the model context window limit")
+                Err(ProviderFailure::new(FailureKind::Overflow, "Anthropic reached the model context window limit").into())
             }
             Some(reason) => bail!(
                 "Anthropic ended with {} before returning a usable answer",
@@ -893,47 +898,159 @@ fn emit_text(
     Ok(())
 }
 
-#[derive(Debug)]
-struct ProviderUnavailable {
-    message: String,
-    retry_until: Option<std::time::Instant>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureKind {
+    Authentication,
+    RateLimit,
+    Quota,
+    Transient,
+    Rejection,
+    Overflow,
+    Permanent,
 }
 
-impl std::fmt::Display for ProviderUnavailable {
+#[derive(Debug)]
+struct ProviderFailure {
+    message: String,
+    kind: FailureKind,
+    status: Option<reqwest::StatusCode>,
+    retry_until: Option<Instant>,
+    cooldown_route: Option<[u8; 32]>,
+    committed: bool,
+}
+
+impl ProviderFailure {
+    fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind,
+            status: None,
+            retry_until: None,
+            cooldown_route: None,
+            committed: false,
+        }
+    }
+
+    fn set_retry_after(&mut self, retry_after: Option<Instant>) {
+        if matches!(self.kind, FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient) {
+            self.retry_until = retry_after;
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
-impl std::error::Error for ProviderUnavailable {}
+impl std::error::Error for ProviderFailure {}
 
 pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ProviderUnavailable>().is_some()
+    error.downcast_ref::<ProviderFailure>().is_some_and(|failure| !failure.committed &&
+        matches!(failure.kind, FailureKind::Authentication | FailureKind::RateLimit | FailureKind::Quota | FailureKind::Transient))
 }
 
-pub(crate) fn retry_until(error: &anyhow::Error) -> Option<std::time::Instant> {
-    error.downcast_ref::<ProviderUnavailable>()?.retry_until
+pub(crate) fn retry_until(error: &anyhow::Error) -> Option<Instant> {
+    error.downcast_ref::<ProviderFailure>()?.retry_until
+}
+
+pub(crate) fn failed_cooldown_identity(error: &anyhow::Error) -> Option<[u8; 32]> {
+    error.downcast_ref::<ProviderFailure>()?.cooldown_route
+}
+
+pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
+    error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
 }
 
 fn provider_error(value: &Value) -> anyhow::Error {
     let message = value
         .get("message")
         .and_then(Value::as_str)
+        .or_else(|| value["detail"].as_str())
         .or_else(|| value.as_str())
         .unwrap_or("Unknown provider error");
-    let error = format!("Provider stream error — {message}");
-    let unavailable = ["code", "type"].into_iter().filter_map(|field| value[field].as_str()).any(|code| {
-        matches!(code, "authentication_error" | "rate_limit_error" | "rate_limit_exceeded" |
-            "insufficient_quota" | "usage_limit_reached" | "overloaded_error" | "server_error" | "internal_server_error")
-    });
-    request_failure(error, unavailable)
+    let status = ["status", "status_code", "code"].into_iter()
+        .find_map(|field| value[field].as_u64().or_else(|| value[field].as_str()?.parse().ok()))
+        .and_then(|code| reqwest::StatusCode::from_u16(u16::try_from(code).ok()?).ok());
+    let kind = classify_failure(status, value, message, true);
+    let mut failure = ProviderFailure::new(kind, format!("Provider stream error — {message}"));
+    failure.status = status;
+    failure.into()
 }
 
-fn request_failure(message: String, unavailable: bool) -> anyhow::Error {
-    if unavailable {
-        ProviderUnavailable { message, retry_until: None }.into()
-    } else {
-        anyhow!("{message}")
+fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message: &str, authenticated: bool) -> FailureKind {
+    use FailureKind::*;
+    let status = status.map(|status| status.as_u16());
+    let has_code = |codes: &[&str]| {
+        [value, &value["error"]].into_iter()
+            .flat_map(|part| [part.as_str(), part["code"].as_str(), part["type"].as_str(), part["status"].as_str()])
+            .flatten()
+            .any(|code| codes.iter().any(|known| code.eq_ignore_ascii_case(known)))
+    };
+    if status == Some(401) { return Authentication; }
+    if status == Some(402) || has_code(&[
+        "insufficient_quota", "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached",
+        "payment_required", "insufficient_credits",
+    ]) {
+        return Quota;
     }
+    if status == Some(429) || has_code(&[
+        "rate_limit_error", "rate_limit_exceeded", "too_many_requests", "resource_exhausted", "throttled",
+    ]) {
+        return RateLimit;
+    }
+    let normalized = message.to_ascii_lowercase();
+    if authenticated && matches!(status, None | Some(400 | 403))
+        && (has_code(&["authentication_error", "invalid_token", "invalid_api_key", "expired_token", "token_expired",
+            "invalid_access_token", "expired_access_token", "token_revoked"])
+            || ["invalid_token", "invalid token", "expired token", "token has expired", "invalid api key",
+                "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
+        return Authentication;
+    }
+    if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
+        || crate::context::is_overflow(&anyhow!("{message}"))
+    {
+        return Overflow;
+    }
+    if has_code(&["invalid_request_error", "unsupported_parameter", "unknown_parameter", "permission_error", "not_found_error"]) {
+        return Rejection;
+    }
+    if matches!(status, Some(408 | 500..=599))
+        || has_code(&["overloaded_error", "server_error", "internal_server_error", "service_unavailable"]) {
+        return Transient;
+    }
+    if matches!(status, Some(400..=499)) {
+        return Rejection;
+    }
+    Permanent
+}
+
+fn transient(message: &'static str) -> anyhow::Error {
+    ProviderFailure::new(FailureKind::Transient, message).into()
+}
+
+fn digest(fields: &[&str]) -> [u8; 32] {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    for field in fields {
+        digest.update(&(field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.finish().as_ref().try_into().expect("SHA-256 digest")
+}
+
+pub(crate) fn new_grant_identity() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce = [0; 16];
+    SystemRandom::new().fill(&mut nonce).expect("system RNG");
+    hex(&nonce)
+}
+
+pub(crate) fn grant_identity(saved: Option<&str>, access: &str, refresh: Option<&str>) -> String {
+    saved.map(str::to_owned).unwrap_or_else(|| hex(&digest(&[access, refresh.unwrap_or_default()])))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn safe_label(value: &str) -> String {
@@ -944,8 +1061,62 @@ fn safe_label(value: &str) -> String {
         .collect()
 }
 
-/// Fetches a current token for a managed sign-in, refreshing it when near expiry.
-pub(crate) type Renew = std::sync::Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> + Send + Sync>;
+type Renewal<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
+type Recovery = Box<dyn FnOnce(String) -> Renewal<Option<String>> + Send>;
+type Renew = Arc<dyn Fn() -> Renewal<RequestCredential> + Send + Sync>;
+
+/// A request's exact credential and, for a locally owned grant, its single recovery action.
+pub(crate) struct RequestCredential {
+    key: String,
+    grant: Option<String>,
+    recover: Option<Recovery>,
+}
+
+impl RequestCredential {
+    pub(crate) fn borrowed(key: String) -> Self {
+        Self { key, grant: None, recover: None }
+    }
+
+    pub(crate) fn managed(
+        key: String,
+        grant: String,
+        recover: impl FnOnce(String) -> Renewal<Option<String>> + Send + 'static,
+    ) -> Self {
+        Self { key, grant: Some(grant), recover: Some(Box::new(recover)) }
+    }
+
+    async fn recover_rejected(&mut self, failure: &ProviderFailure) -> Result<bool> {
+        if failure.kind != FailureKind::Authentication || failure.committed {
+            return Ok(false);
+        }
+        let Some(recover) = self.recover.take() else { return Ok(false) };
+        let Some(key) = recover(self.key.clone()).await? else { return Ok(false) };
+        if key.is_empty() || key == self.key {
+            return Ok(false);
+        }
+        self.key = key;
+        Ok(true)
+    }
+}
+
+/// Retain the keys used by this provider so later error and fallback redaction covers rotations.
+#[derive(Default)]
+struct ActiveKeys {
+    current: Option<String>,
+    grant: Option<String>,
+    previous: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum RequestFormat {
+    Json { limit: usize },
+    Stream { keep_items: bool, timeout: Option<Duration> },
+}
+
+enum ModelResponse {
+    Json(Value),
+    Stream(ProviderOutput),
+}
 
 pub(crate) struct Provider {
     client: Client,
@@ -956,7 +1127,7 @@ pub(crate) struct Provider {
     /// A managed sign-in is renewed before every model request: a turn can outlast its token
     /// while tools run or an approval waits.
     renew: Option<Renew>,
-    key: std::sync::Mutex<Option<String>>,
+    keys: Mutex<ActiveKeys>,
     /// The chat's settings before a managed sign-in filled in its token, for work started from
     /// this turn (a delegated child) to renew the sign-in itself.
     unresolved: Option<Config>,
@@ -1025,7 +1196,7 @@ impl Provider {
             endpoint,
             options,
             renew: None,
-            key: std::sync::Mutex::new(route_key),
+            keys: Mutex::new(ActiveKeys { current: route_key, ..ActiveKeys::default() }),
             unresolved: None,
             cliproxyapi_route: Default::default(),
             fallback_credentials: None,
@@ -1071,12 +1242,30 @@ impl Provider {
     }
 
     pub(crate) fn route_identity(&self) -> [u8; 32] {
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-        for field in [self.endpoint.as_str(), self.config.model.trim(), self.key().trim()] {
-            digest.update(field.as_bytes());
-            digest.update(&[0]);
+        self.identity_for(&self.endpoint, &self.key())
+    }
+
+    pub(crate) fn cooldown_identity(&self) -> [u8; 32] {
+        let keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = keys.current.as_deref().unwrap_or(&self.config.api_key);
+        self.cooldown_identity_for(&self.endpoint, key, keys.grant.as_deref())
+    }
+
+    fn cooldown_identity_for(&self, endpoint: &Url, key: &str, grant: Option<&str>) -> [u8; 32] {
+        match grant {
+            Some(grant) => digest(&[
+                endpoint.as_str(), self.protocol.path(), self.config.model.trim(),
+                self.options.provider_group.as_deref().unwrap_or_default(), "managed-grant", grant,
+            ]),
+            None => self.identity_for(endpoint, key),
         }
-        digest.finish().as_ref().try_into().expect("SHA-256 digest")
+    }
+
+    fn identity_for(&self, endpoint: &Url, key: &str) -> [u8; 32] {
+        digest(&[
+            endpoint.as_str(), self.protocol.path(), self.config.model.trim(),
+            self.options.provider_group.as_deref().unwrap_or_default(), key.trim(),
+        ])
     }
 
     pub(crate) fn protect_fallback(mut self, credentials: Vec<String>) -> Self {
@@ -1087,10 +1276,11 @@ impl Provider {
     pub(crate) fn failed_credentials(&self) -> Vec<String> {
         let mut credentials = self.fallback_credentials.clone().unwrap_or_default();
         credentials.extend(self.config.credential_values().map(str::to_owned));
-        let current = self.key();
-        if !current.trim().is_empty() {
-            credentials.push(current.trim().to_owned());
-        }
+        let keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        credentials.extend(keys.previous.iter().chain(keys.current.iter()).map(|key| key.trim().to_owned()));
+        credentials.retain(|key| !key.is_empty());
+        credentials.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        credentials.dedup();
         credentials
     }
 
@@ -1103,21 +1293,37 @@ impl Provider {
         &self.client
     }
 
+    pub(crate) fn endpoint(&self) -> &Url { &self.endpoint }
+
+    pub(crate) fn wire(&self) -> Option<cliproxyapi::Wire> {
+        (self.config.kind == ProviderKind::CliProxyApi).then(|| match self.protocol {
+            Protocol::OpenAi => cliproxyapi::Wire::ChatCompletions,
+            Protocol::Anthropic => cliproxyapi::Wire::AnthropicMessages,
+            Protocol::Responses => cliproxyapi::Wire::CodexResponses,
+        })
+    }
+
     /// Renew the token for `original`'s managed sign-in (an account or Nous Portal chosen with no
     /// key of its own) before each model request.
     pub(crate) fn renewing(self, original: &Config) -> Self {
         if original.kind == ProviderKind::CliProxyApi || !original.api_key.trim().is_empty() {
             return self;
         }
-        let renew: Option<Renew> = if crate::portal::is_portal(&original.base_url) {
-            Some(std::sync::Arc::new(|| Box::pin(crate::portal::access_token())))
+        let (renew, grant): (Option<Renew>, Option<String>) = if crate::portal::is_portal(&original.base_url) {
+            let base = self.config.base_url.trim_end_matches('/').to_owned();
+            let grant = crate::portal::grant_for_token(&base, &self.config.api_key);
+            (Some(Arc::new(move || Box::pin(crate::portal::request_credential(base.clone())))), grant)
+        } else if let Some(account) = crate::accounts::for_base_url(&original.base_url)
+            .filter(|account| self.config.base_url.trim().trim_end_matches('/') == account.base_url) {
+            let grant = crate::accounts::grant_for_token(account.id, &self.config.api_key);
+            (Some(Arc::new(move || Box::pin(crate::accounts::request_credential(account.id)))), grant)
         } else {
-            crate::accounts::for_base_url(&original.base_url)
-                .map(|account| -> Renew { std::sync::Arc::new(move || Box::pin(crate::accounts::access_token(account.id))) })
+            (None, None)
         };
         let managed = renew.is_some();
         let mut provider = self.with_renewal(renew);
         if managed { provider.unresolved = Some(original.clone()); }
+        provider.keys.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).grant = grant;
         provider
     }
 
@@ -1127,29 +1333,30 @@ impl Provider {
         self.unresolved.clone().unwrap_or_else(|| self.config.clone())
     }
 
-    pub(crate) fn with_renewal(mut self, renew: Option<Renew>) -> Self {
+    fn with_renewal(mut self, renew: Option<Renew>) -> Self {
         self.renew = renew;
         self
     }
 
     fn key(&self) -> String {
-        self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| self.config.api_key.clone())
+        self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current.clone()
+            .unwrap_or_else(|| self.config.api_key.clone())
+    }
+
+    fn record_credential(&self, credential: &RequestCredential) {
+        let mut keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        keys.grant.clone_from(&credential.grant);
+        let key = &credential.key;
+        if keys.current.as_deref() == Some(key) { return; }
+        if let Some(prior) = keys.current.replace(key.to_owned())
+            && !keys.previous.contains(&prior) {
+            keys.previous.push(prior);
+        }
     }
 
     pub(crate) fn continuation_route(&self) -> Option<String> {
-        if self.keeps_response_reasoning() {
-            let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-            digest.update(self.endpoint.as_str().as_bytes());
-            digest.update(&[0]);
-            digest.update(self.config.model.trim().as_bytes());
-            digest.update(&[0]);
-            digest.update(self.key().trim().as_bytes());
-            return Some(digest.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect());
-        }
-        if self.protocol != Protocol::OpenAi { return None; }
-        // Endpoint URLs may contain private routing parameters. Store only their fingerprint.
-        let scope = format!("{}\0{}",self.endpoint,self.config.model.trim());
-        Some(ring::digest::digest(&ring::digest::SHA256,scope.as_bytes()).as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
+        (self.protocol == Protocol::OpenAi || self.keeps_response_reasoning())
+            .then(|| hex(&self.route_identity()))
     }
 
     pub(crate) fn config(&self) -> &Config { &self.config }
@@ -1162,11 +1369,8 @@ impl Provider {
 
     fn error_message(&self, raw: &str) -> String {
         let mut text = raw.to_owned();
-        let active = self.key();
-        for key in self.config.credential_values().chain(std::iter::once(active.trim())) {
-            if !key.is_empty() {
-                text = text.replace(key, "[redacted]");
-            }
+        for key in self.failed_credentials() {
+            text = text.replace(&key, "[redacted]");
         }
         text.chars()
             .filter(|character| !character.is_control() || *character == '\n')
@@ -1200,31 +1404,21 @@ impl Provider {
         &self,
         messages: Vec<Value>,
         tools: &[Value],
-        mut emit: impl FnMut(&str) -> Result<()>,
+        emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
-        let result = self.stream_inner(messages, tools, &mut emit).await;
-        result.map_err(|error| {
-            let message = self.error_message(&format!("{error:#}"));
-            if let Some(failure) = error.downcast_ref::<ProviderUnavailable>() {
-                ProviderUnavailable { message, retry_until: failure.retry_until }.into()
-            } else {
-                anyhow!("{message}")
-            }
-        })
+        self.stream_with_replay(messages, tools, None, emit).await
     }
 
-    async fn stream_inner(
+    pub(crate) async fn stream_with_replay(
         &self,
         mut messages: Vec<Value>,
         tools: &[Value],
-        emit: &mut impl FnMut(&str) -> Result<()>,
+        replay: Option<&str>,
+        emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
-        if let Some(prior) = &self.fallback_credentials {
-            let current = self.key();
-            let keys = prior.iter().map(String::as_str)
-                .chain(self.config.credential_values())
-                .chain(std::iter::once(current.trim()).filter(|key| !key.is_empty()))
-                .collect::<Vec<_>>();
+        if self.fallback_credentials.is_some() {
+            let protected = self.failed_credentials();
+            let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
             crate::privacy::redact_known_credentials(&mut messages, &keys);
         }
         let mut body = match self.protocol {
@@ -1249,24 +1443,13 @@ impl Provider {
         if keep_items {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
-        if let Some(renew) = &self.renew {
-            let key = renew().await.map_err(|error| request_failure(format!("{error:#}"), true))?;
-            *self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
-        }
-        let request = self.post(&self.endpoint, &body, "text/event-stream");
-        let mut rejected_reasoning = false;
-        let response = match Self::send_request(request).await {
-            Err(error) if keep_items && responses_reasoning::discard_rejected_items(&error, &mut body) => {
-                rejected_reasoning = true;
-                Self::send_request(self.post(&self.endpoint, &body, "text/event-stream")).await?
-            }
-            result => result?,
-        };
-        let mut output = self.read_stream_with_items(response, emit, keep_items).await?;
-        if keep_items && let Some(scope) = self.continuation_route() {
+        let (mut output, scope) = self.request_stream(&mut body, replay, keep_items, None, emit).await?;
+        if keep_items {
             output.continuation = responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
         }
-        output.rejected_reasoning = rejected_reasoning;
+        if self.protocol == Protocol::OpenAi || keep_items {
+            output.replay_route = Some(scope);
+        }
         Ok(output)
     }
 
@@ -1314,13 +1497,13 @@ impl Provider {
         Ok(())
     }
 
-    fn post(&self, endpoint: &Url, body: &Value, accept: &str) -> RequestBuilder {
+    fn post(&self, endpoint: &Url, body: &Value, accept: &str, key: &str) -> RequestBuilder {
         let request = self
             .client
             .post(endpoint.clone())
             .header("accept", accept)
             .json(body);
-        self.authenticate(request, endpoint)
+        self.authenticate(request, endpoint, key)
     }
 
     pub(crate) fn catalog_url(&self) -> Result<Url> {
@@ -1355,13 +1538,35 @@ impl Provider {
                 let key = self.config.api_key.trim();
                 if key.is_empty() { request } else { request.bearer_auth(key) }
             } else {
-                self.authenticate(request, &endpoint)
+                self.authenticate(request, &endpoint, &self.key())
             }
         }).collect())
     }
 
-    fn authenticate(&self, mut request: RequestBuilder, endpoint: &Url) -> RequestBuilder {
-        let key = self.key();
+    /// Nous automatic model selection makes an authenticated catalog request before inference.
+    pub(crate) async fn portal_catalog_request(
+        mut credential: RequestCredential,
+        request: impl Fn(&str) -> RequestBuilder,
+    ) -> Result<(Response, String)> {
+        loop {
+            match Self::send_request(request(&credential.key), !credential.key.trim().is_empty()).await {
+                Ok(response) => return Ok((response, credential.key)),
+                Err(error) => {
+                    if let Some(failure) = error.downcast_ref::<ProviderFailure>() {
+                        if credential.recover_rejected(failure).await.unwrap_or(false) {
+                            continue;
+                        }
+                        if let Some(status) = failure.status {
+                            bail!("Nous model discovery returned HTTP {status}");
+                        }
+                    }
+                    bail!("Could not reach the Nous model catalog");
+                }
+            }
+        }
+    }
+
+    fn authenticate(&self, mut request: RequestBuilder, endpoint: &Url, key: &str) -> RequestBuilder {
         let key = key.trim();
         match self.protocol {
             Protocol::Anthropic => {
@@ -1388,27 +1593,155 @@ impl Provider {
         request
     }
 
-    async fn send_request(request: RequestBuilder) -> Result<Response> {
+    async fn send_request(request: RequestBuilder, authenticated: bool) -> Result<Response> {
         let response = request.send().await.map_err(|error| {
             let message = if error.is_timeout() {
                 "Model provider connection timed out"
             } else {
                 "Could not reach model provider"
             };
-            request_failure(message.into(), error.is_connect() || error.is_timeout())
+            let kind = if !error.is_builder() && (error.is_connect() || error.is_timeout() || error.is_request()) {
+                FailureKind::Transient
+            } else {
+                FailureKind::Permanent
+            };
+            ProviderFailure::new(kind, message)
         })?;
         if !response.status().is_success() {
-            return Err(http_error(response).await);
+            return Err(http_error(response, authenticated).await);
         }
         Ok(response)
     }
 
-    async fn read_stream(
+    async fn request_stream(
         &self,
-        response: Response,
-        emit: &mut impl FnMut(&str) -> Result<()>,
-    ) -> Result<ProviderOutput> {
-        self.read_stream_with_items(response, emit, false).await
+        body: &mut Value,
+        replay: Option<&str>,
+        keep_items: bool,
+        timeout: Option<Duration>,
+        emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<(ProviderOutput, String)> {
+        let (response, scope) = self.model_request(
+            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout }, emit,
+        ).await?;
+        let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
+        Ok((output, scope))
+    }
+
+    async fn model_request(
+        &self,
+        endpoint: &Url,
+        body: &mut Value,
+        replay: Option<&str>,
+        format: RequestFormat,
+        mut emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<(ModelResponse, String)> {
+        ensure!(
+            (endpoint == &self.endpoint || self.embedding_url().is_ok_and(|embed| endpoint == &embed))
+                && body["model"].as_str() == Some(self.config.model.trim()),
+            "The model request differs from its bound provider route"
+        );
+        let mut credential = match &self.renew {
+            Some(renew) => renew().await.map_err(|error| ProviderFailure::new(
+                FailureKind::Authentication, self.error_message(&format!("{error:#}")),
+            ))?,
+            None => RequestCredential::borrowed(self.key()),
+        };
+        let mut transient_retry = false;
+        let mut rejected_reasoning = false;
+        let (accept, timeout) = match format {
+            RequestFormat::Json { .. } => ("application/json", Some(inference::INFERENCE_TIMEOUT)),
+            RequestFormat::Stream { timeout, .. } => ("text/event-stream", timeout),
+        };
+        loop {
+            self.record_credential(&credential);
+            let route = self.identity_for(endpoint, &credential.key);
+            let cooldown_route = self.cooldown_identity_for(endpoint, &credential.key, credential.grant.as_deref());
+            if let Some(until) = crate::fallback::cooldown_until(&cooldown_route) {
+                let remaining = until.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
+                let mut failure = ProviderFailure::new(
+                    FailureKind::RateLimit, format!("Provider requested a wait of {remaining} seconds before retrying"),
+                );
+                failure.retry_until = Some(until);
+                failure.cooldown_route = Some(cooldown_route);
+                return Err(failure.into());
+            }
+            let scope = hex(&route);
+            // Routine renewal can change the credential after the caller assembled its transcript.
+            if replay != Some(scope.as_str()) {
+                self.discard_wire_continuation(body);
+            }
+            let mut request = self.post(endpoint, body, accept, &credential.key);
+            if let Some(timeout) = timeout { request = request.timeout(timeout); }
+            let attempt: Result<ModelResponse> = async {
+                let response = Self::send_request(request, !credential.key.trim().is_empty()).await?;
+                match format {
+                    RequestFormat::Json { limit } => Ok(ModelResponse::Json(Self::read_json(response, limit).await?)),
+                    RequestFormat::Stream { keep_items, .. } => {
+                        let mut output = self.read_stream_with_items(response, &mut emit, keep_items, &scope).await?;
+                        output.rejected_reasoning = rejected_reasoning;
+                        Ok(ModelResponse::Stream(output))
+                    }
+                }
+            }.await;
+            let error = match attempt {
+                Ok(output) => return Ok((output, scope)),
+                Err(error) => error,
+            };
+            let mut failure = match error.downcast::<ProviderFailure>() {
+                Ok(failure) => failure,
+                Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
+            };
+            failure.cooldown_route = Some(cooldown_route);
+            if !failure.committed {
+                match credential.recover_rejected(&failure).await {
+                    Ok(true) => continue,
+                    Err(error) => failure.message.push_str(&format!(" (Could not renew the sign-in: {error:#})")),
+                    Ok(false) => {}
+                }
+                if failure.kind == FailureKind::Transient && !transient_retry {
+                    let delay = failure.retry_until.map_or(TRANSIENT_RETRY_DELAY, |until| until.saturating_duration_since(Instant::now()));
+                    if delay <= MAX_RETRY_WAIT {
+                        transient_retry = true;
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                }
+                if self.protocol == Protocol::Responses && !rejected_reasoning
+                    && failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
+                    && responses_reasoning::discard_rejected_items(&anyhow!("{}", failure.message), body)
+                {
+                    self.discard_wire_continuation(body);
+                    rejected_reasoning = true;
+                    continue;
+                }
+            }
+            failure.message = self.error_message(&failure.message);
+            let error = failure.into();
+            crate::fallback::note_failure(self, &error);
+            return Err(error);
+        }
+    }
+
+    fn discard_wire_continuation(&self, body: &mut Value) {
+        if self.protocol == Protocol::Responses {
+            if let Some(fields) = body.as_object_mut() { fields.remove("previous_response_id"); }
+            if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+                input.retain(|item| item["type"] != "reasoning");
+                for item in input {
+                    if let Some(fields) = item.as_object_mut() { fields.remove("id"); }
+                }
+            }
+        } else if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            clear_replay(messages);
+            if self.protocol == Protocol::Anthropic {
+                for message in messages.iter_mut().filter(|message| message["role"] == "assistant") {
+                    if let Some(content) = message["content"].as_array_mut() {
+                        content.retain(|part| !matches!(part["type"].as_str(), Some("thinking" | "redacted_thinking")));
+                    }
+                }
+            }
+        }
     }
 
     async fn read_stream_with_items(
@@ -1416,6 +1749,7 @@ impl Provider {
         response: Response,
         emit: &mut impl FnMut(&str) -> Result<()>,
         keep_items: bool,
+        scope: &str,
     ) -> Result<ProviderOutput> {
         let content_type = response
             .headers()
@@ -1429,9 +1763,10 @@ impl Provider {
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream")),
             "Provider did not return a server-sent event stream; check its endpoint and streaming support"
         );
+        let retry_after = retry_after(&response);
         let mut streamed_bytes = 0;
         let bytes = response.bytes_stream().map(move |chunk| -> Result<_> {
-            let chunk = chunk.map_err(|_| request_failure("Provider stream interrupted".into(), true))?;
+            let chunk = chunk.map_err(|_| transient("Provider stream interrupted"))?;
             streamed_bytes += chunk.len();
             ensure!(
                 streamed_bytes <= MAX_STREAM_BYTES,
@@ -1443,38 +1778,62 @@ impl Provider {
         let mut openai = OpenAiStream::default();
         let mut anthropic = AnthropicStream::default();
         let mut responses = ResponsesStream { keep_items, ..ResponsesStream::default() };
-        while let Some(event) = events.next().await {
-            // Do not expose parser/transport error bodies reflected by a proxy.
-            let event = event.map_err(|error| match error {
-                EventStreamError::Transport(error) => error,
-                _ => anyhow!("Provider stream interrupted or contained invalid event framing"),
-            })?;
-            if event.data.trim().is_empty() {
-                continue;
+        let mut committed = false;
+        let result = async {
+            while let Some(event) = events.next().await {
+                // Keep reflected parser and transport diagnostics out of the conversation.
+                let event = event.map_err(|error| match error {
+                    EventStreamError::Transport(error) => error,
+                    _ => anyhow!("Provider stream interrupted or contained invalid event framing"),
+                })?;
+                if event.data.trim().is_empty() {
+                    continue;
+                }
+                if event.event == "error" && self.protocol == Protocol::OpenAi {
+                    let error: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
+                    return Err(provider_error(error.get("error").unwrap_or(&error)));
+                }
+                let done = match self.protocol {
+                    Protocol::OpenAi => openai.accept(&event.data, emit),
+                    Protocol::Anthropic => anthropic.accept(&event.data, emit),
+                    Protocol::Responses => responses.accept(&event.data, emit),
+                };
+                committed |= match self.protocol {
+                    Protocol::OpenAi => openai.content_bytes > 0 || !openai.calls.is_empty()
+                        || openai.reasoning_content.as_ref().is_some_and(|text| !text.is_empty()),
+                    Protocol::Anthropic => !anthropic.blocks.is_empty(),
+                    Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
+                };
+                if done? {
+                    break;
+                }
             }
-            if event.event == "error" && self.protocol == Protocol::OpenAi {
-                let error: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
-                return Err(provider_error(error.get("error").unwrap_or(&error)));
-            }
-            let done = match self.protocol {
-                Protocol::OpenAi => openai.accept(&event.data, emit)?,
-                Protocol::Anthropic => anthropic.accept(&event.data, emit)?,
-                Protocol::Responses => responses.accept(&event.data, emit)?,
+            let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
+            let response_items = std::mem::take(&mut responses.items);
+            let continuation = openai.reasoning_content.take().map(|reasoning_content| {
+                crate::history::ProviderContinuation {
+                    route: scope.to_owned(), reasoning_content, parts: Vec::new(),
+                }
+            });
+            let calls = match self.protocol {
+                Protocol::OpenAi => openai.finish(),
+                Protocol::Anthropic => anthropic.finish(),
+                Protocol::Responses => responses.finish(),
+            }?;
+            Ok(ProviderOutput {
+                calls, reasoning_summary, response_items, continuation,
+                rejected_reasoning: false, replay_route: None,
+            })
+        }.await;
+        result.map_err(|error: anyhow::Error| {
+            let mut failure = match error.downcast::<ProviderFailure>() {
+                Ok(failure) => failure,
+                Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
-            if done {
-                break;
-            }
-        }
-        let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
-        let response_items = std::mem::take(&mut responses.items);
-        let continuation = openai.reasoning_content.take().zip(self.continuation_route())
-            .map(|(reasoning_content,route)| crate::history::ProviderContinuation { route, reasoning_content, parts: Vec::new() });
-        let calls = match self.protocol {
-            Protocol::OpenAi => openai.finish(),
-            Protocol::Anthropic => anthropic.finish(),
-            Protocol::Responses => responses.finish(),
-        }?;
-        Ok(ProviderOutput { calls, reasoning_summary, response_items, continuation, rejected_reasoning: false })
+            failure.committed |= committed;
+            failure.set_retry_after(retry_after);
+            failure.into()
+        })
     }
 }
 
@@ -1530,6 +1889,7 @@ fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
 
 #[derive(Default)]
 struct ResponsesStream {
+    has_output: bool,
     calls: Vec<ToolCall>,
     content_bytes: usize,
     done: bool,
@@ -1559,6 +1919,7 @@ pub(crate) struct ProviderOutput {
     pub reasoning_summary: String,
     response_items: Vec<Value>,
     pub rejected_reasoning: bool,
+    pub replay_route: Option<String>,
 }
 
 impl ResponsesStream {
@@ -1585,6 +1946,12 @@ impl ResponsesStream {
 
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
+        let kind = event["type"].as_str().unwrap_or_default();
+        self.has_output |= kind.starts_with("response.output_")
+            || kind.starts_with("response.reasoning")
+            || kind.starts_with("response.function_call_arguments")
+            || kind.starts_with("response.refusal")
+            || kind.starts_with("response.content_part");
         if self.keep_items {
             match event["type"].as_str() {
                 Some("response.output_item.done") => {
@@ -1648,7 +2015,7 @@ impl ResponsesStream {
     }
     fn finish(self) -> Result<Vec<ToolCall>> {
         if !self.done {
-            return Err(request_failure("Provider stream ended before the response completed".into(), true));
+            return Err(transient("Provider stream ended before the response completed"));
         }
         // The same contract as the other protocols: a usable answer, and well-formed calls.
         ensure!(
@@ -1659,17 +2026,12 @@ impl ResponsesStream {
     }
 }
 
-async fn http_error(mut response: Response) -> anyhow::Error {
+async fn http_error(mut response: Response, authenticated: bool) -> anyhow::Error {
     let status = response.status();
-    let retry_until = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
-        .then(|| response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header|
-            parse_retry_after(header.to_str().ok()?)
-        )).flatten();
-    let unavailable = matches!(status.as_u16(), 401 | 402 | 429 | 500..=599);
-    let failure = |message| {
-        if unavailable { ProviderUnavailable { message, retry_until }.into() }
-        else { anyhow!("{message}") }
-    };
+    let retry_after = retry_after(&response);
+    let invalid_bearer = authenticated && matches!(status.as_u16(), 400 | 403)
+        && response.headers().get_all(reqwest::header::WWW_AUTHENTICATE).iter()
+            .any(|header| header.to_str().is_ok_and(|value| value.to_ascii_lowercase().contains("invalid_token")));
     let content_type = response
         .headers()
         .get("content-type")
@@ -1694,6 +2056,17 @@ async fn http_error(mut response: Response) -> anyhow::Error {
             .or_else(|| value.get("message").and_then(Value::as_str))
             .or_else(|| value.get("detail").and_then(Value::as_str))
     });
+    let kind = if invalid_bearer {
+        FailureKind::Authentication
+    } else {
+        classify_failure(Some(status), value.as_ref().unwrap_or(&Value::Null), reason.unwrap_or_default(), authenticated)
+    };
+    let failure = |message| {
+        let mut failure = ProviderFailure::new(kind, message);
+        failure.status = Some(status);
+        failure.set_retry_after(retry_after);
+        failure.into()
+    };
     if let Some(reason) = reason {
         return failure(format!("Provider HTTP {status} — {reason}"));
     }
@@ -1703,6 +2076,7 @@ async fn http_error(mut response: Response) -> anyhow::Error {
             "Inference access denied; check sign-in, inference scope, and access to the selected model"
         }
         404 => "Endpoint or model not found; check the provider URL and model ID",
+        402 => "Provider quota or billing limit reached",
         429 => "Provider rate or usage limit reached; check the account quota",
         500..=599 => "Provider or gateway is unavailable; try again shortly",
         _ => "Request failed; check provider settings and credentials",
@@ -1715,15 +2089,21 @@ async fn http_error(mut response: Response) -> anyhow::Error {
     failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
 }
 
-fn parse_retry_after(value: &str) -> Option<std::time::Instant> {
+fn retry_after(response: &Response) -> Option<Instant> {
+    parse_retry_after(response.headers().get(reqwest::header::RETRY_AFTER)?.to_str().ok()?)
+}
+
+fn parse_retry_after(value: &str) -> Option<Instant> {
     let value = value.trim();
     let wait = if let Ok(seconds) = value.parse() {
         Duration::from_secs(seconds)
+    } else if let Ok(seconds) = value.parse() {
+        Duration::try_from_secs_f64(seconds).ok()?
     } else {
         let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-        (time.to_utc() - chrono::Utc::now()).to_std().ok()?
+        (time.to_utc() - chrono::Utc::now()).to_std().unwrap_or_default()
     };
-    std::time::Instant::now().checked_add(wait.min(Duration::from_secs(30 * 24 * 60 * 60)))
+    Instant::now().checked_add(wait)
 }
 
 #[cfg(test)]

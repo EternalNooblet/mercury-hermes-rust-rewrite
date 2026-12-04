@@ -34,6 +34,7 @@ pub async fn serve(
     let mut tls_key = None;
     let mut root = None;
     let mut ephemeral = false;
+    let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
     if args.peek().is_some_and(|argument| argument == "skills") {
@@ -52,6 +53,7 @@ pub async fn serve(
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
+            "--bound-provider-env" => bound_provider = true,
             "--port" => {
                 port = args
                     .next()
@@ -121,7 +123,8 @@ pub async fn serve(
     if discover(&root).await?.is_some() {
         return Ok(());
     }
-    let mut config = GatewayConfig::new(&root, Config::from_profile_env(Some(&root)));
+    let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
+    let mut config = GatewayConfig::new(&root, provider);
     configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;
