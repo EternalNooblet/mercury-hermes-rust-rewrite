@@ -1,7 +1,7 @@
 //! `POST /webhooks/<name>`: verify the HMAC signature, filter by event, answer
 //! 202 at once, then run the agent with the subscription's prompt and the
 //! payload in that webhook's own chat. Unattended: tool approvals are refused.
-use super::Shared;
+use super::{Shared, lock};
 use axum::{body::Bytes, extract::{Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}};
 use hermes_library::webhooks::{Delivery, verify};
 use std::sync::Arc;
@@ -39,6 +39,8 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
     let event = event_name(&headers, &payload);
     let at = chrono::Utc::now().to_rfc3339();
     if !hook.events.is_empty() && !hook.events.iter().any(|e| e == &event || e == "*") {
+        let _admissions = lock(&shared.admissions);
+        if !shared.is_accepting_work() { return draining(); }
         let _ = shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event, status: "ignored (event filter)".into(), id: None }, None);
         return (StatusCode::OK, "ignored").into_response();
     }
@@ -62,6 +64,8 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
         None => super::new_id(),
     };
     if hook.deliver_only {
+        let _admissions = lock(&shared.admissions);
+        if !shared.is_accepting_work() { return draining(); }
         if let Some(route) = &destination {
             let Ok(text) = prompt(&hook, &event, &payload, &body) else { return StatusCode::INTERNAL_SERVER_ERROR.into_response(); };
             if shared.messaging.notify_route(route, &("webhook", &hook.name, &delivery_id), text).is_err() {
@@ -100,34 +104,45 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
             .find(|summary| admitted(&summary.directory, &submission_id)),
     };
     let rebind = earlier.is_none();
-    let summary = match (earlier, current) {
-        (Some(summary), _) => summary,
-        // A retry of a delivery the archived chat already admitted stays there, so it never runs twice.
-        (None, Some(summary)) if !summary.archived || admitted(&summary.directory, &submission_id) => summary,
-        // An archived chat is put away: new deliveries start its successor, as routines do. A new
-        // subscription (no chat yet) gets its own chat even if an earlier one had the same name.
-        (None, previous) => {
-            let mut predecessor = previous.map(|summary| summary.id);
-            let title = format!("Webhook · {}", hook.name);
-            let summary = loop {
-                let key = match &predecessor {
-                    Some(id) => format!("webhook-chat:{}:after:{id}", hook.name),
-                    None => format!("webhook-chat:{}:{}", hook.name, hook.created_at),
+    let (summary, _settlement) = {
+        let _admissions = lock(&shared.admissions);
+        let accepting = shared.is_accepting_work();
+        let summary = match (earlier, current) {
+            (Some(summary), _) => summary,
+            // A retry of a delivery the archived chat already admitted stays there, so it never runs twice.
+            (None, Some(summary)) if !summary.archived || admitted(&summary.directory, &submission_id) => summary,
+            // An archived chat is put away: new deliveries start its successor, as routines do. A new
+            // subscription (no chat yet) gets its own chat even if an earlier one had the same name.
+            (None, previous) => {
+                if !accepting { return draining(); }
+                let mut predecessor = previous.map(|summary| summary.id);
+                let title = format!("Webhook · {}", hook.name);
+                let summary = loop {
+                    let key = match &predecessor {
+                        Some(id) => format!("webhook-chat:{}:after:{id}", hook.name),
+                        None => format!("webhook-chat:{}:{}", hook.name, hook.created_at),
+                    };
+                    // A background chat never takes over the user's open "New chat" or selection.
+                    match shared.library.create_background_session(&title, &key, |_| Ok(())) {
+                        Ok(summary) if summary.archived => predecessor = Some(summary.id),
+                        Ok(summary) => break summary,
+                        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
                 };
-                // A background chat never takes over the user's open "New chat" or selection.
-                match shared.library.create_background_session(&title, &key, |_| Ok(())) {
-                    Ok(summary) if summary.archived => predecessor = Some(summary.id),
-                    Ok(summary) => break summary,
-                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                }
-            };
-            summary
+                summary
+            }
+        };
+        if accepting {
+            let chat = rebind.then(|| summary.id.clone());
+            if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, chat).is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        } else if !admitted(&summary.directory, &submission_id) {
+            return draining();
         }
+        let settlement = accepting.then(|| shared.admitted_operations.token());
+        (summary, settlement)
     };
-    let chat = rebind.then(|| summary.id.clone());
-    if shared.library.record_delivery_checked(&hook.name, &hook.secret, Delivery { at, event: event.clone(), status: "received".into(), id: Some(delivery_id.clone()) }, chat).is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
     // The chat and its delivery record exist: admission is keyed by the delivery, so it
     // needs no lock, and a slow admission must not delay other chats being created.
     drop(creation);
@@ -144,9 +159,14 @@ pub(super) async fn receive(State(shared): State<Arc<Shared>>, Path(name): Path<
             watch(&shared, session, hook.name.clone(), hook.secret.clone(), delivery_id.clone(), destination).await;
             (StatusCode::ACCEPTED, axum::Json(serde_json::json!({"delivery_id":delivery_id,"receipt":receipt}))).into_response()
         },
+        Err(error) if error.data["reason"] == "owner_draining" => draining(),
         Err(error) if error.data["reason"] == "admission_conflict" => (StatusCode::CONFLICT, "delivery ID reused with different content").into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+fn draining() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, "owner_draining").into_response()
 }
 
 /// Whether this chat already holds the admission for a delivery.
@@ -179,6 +199,11 @@ pub(super) async fn recover(shared: &Arc<Shared>) -> anyhow::Result<()> {
         for id in hook.session_id.iter().chain(hook.earlier_sessions.iter()) {
             // One chat that cannot be read must not stop the gateway from starting.
             if let Err(error) = recover_chat(shared, &hook, id, hook.session_id.as_deref() == Some(id)).await {
+                shared.readiness.record_degradation(
+                    "storage",
+                    "webhook_recovery_failed",
+                    "Review the saved webhook deliveries that could not be recovered.",
+                );
                 eprintln!("Skipped webhook deliveries of conversation {id}: {error:#}");
             }
         }
@@ -206,6 +231,8 @@ async fn recover_chat(shared: &Arc<Shared>, hook: &hermes_library::webhooks::Web
             if receipt.status != "terminal" {
                 pending.insert(delivery.to_owned());
             } else if receipt.outcome.as_deref() == Some("complete")
+                && !hook.deliveries.iter().any(|entry| entry.id.as_deref() == Some(delivery)
+                    && entry.status == "ran (route changed; delivery held)")
                 && let Some(route) = hook.deliver.strip_prefix("channel:")
                 && receipt.result.as_ref().and_then(|v| v["text"].as_str()).is_some_and(|text| !text.trim().is_empty())
                 && shared.messaging.notification_text(route, &("webhook", &hook.name, delivery))?.is_none()
@@ -228,29 +255,50 @@ async fn recover_chat(shared: &Arc<Shared>, hook: &hermes_library::webhooks::Web
 
 async fn watch(shared: &Arc<Shared>, session: Arc<super::LiveSession>, name: String, secret: String, id: String, destination: Option<String>) {
     let key = (name.clone(), id.clone());
-    if !shared.webhook_watches.lock().await.insert(key.clone()) { return; }
-    let mut tasks = shared.turns.lock().await;
+    let mut watches = shared.webhook_watches.lock().await;
+    let mut tasks = lock(&shared.turns);
+    if shared.shutdown.is_cancelled() || !watches.insert(key.clone()) { return; }
     tasks.retain(|task| !task.is_finished());
     let owner = shared.clone();
     tasks.push(tokio::spawn(async move {
         let submission = format!("webhook:{name}:{id}");
         loop {
             if owner.shutdown.is_cancelled() { break; }
-            if let Some(receipt) = owner.submission_receipt(&session, &submission) {
-                let state = receipt["status"].as_str().unwrap_or("unknown");
-                let status = if state == "terminal" {
-                    if receipt["outcome"] == "complete"
-                        && let Some(route) = &destination
-                        && let Some(text) = receipt["result"]["text"].as_str()
-                        && owner.messaging.notify_route(route, &("webhook", &name, &id), text.to_owned()).is_err()
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                        continue;
-                    }
-                    format!("ran ({})", receipt["outcome"].as_str().unwrap_or("unknown"))
-                } else { state.to_owned() };
-                let _ = owner.library.update_delivery_status(&name, &secret, &id, &status);
-                if state == "terminal" { break; }
+            // Route transfer and notification enqueue are serialized by the same view lock.
+            // An already durable notification keeps its original outbox semantics.
+            let observation = {
+                let view = lock(&session.view);
+                view.authority.receipts.iter().find(|receipt| receipt.input_id.as_deref() == Some(&submission)).map(|receipt| {
+                    let state = receipt.status.clone();
+                    let status = if state == "terminal" {
+                        if receipt.outcome.as_deref() == Some("complete")
+                            && let Some(route) = &destination
+                            && let Some(text) = receipt.result.as_ref().and_then(|result| result["text"].as_str())
+                        {
+                            let producer = ("webhook", &name, &id);
+                            match owner.messaging.notification_text(route, &producer) {
+                                Ok(Some(_)) => {},
+                                Ok(None) if !view.authority.allows_background()
+                                    || !view.authority.route.matches_receipt(receipt) => {
+                                    return (state, Some("ran (route changed; delivery held)".to_owned()));
+                                },
+                                Ok(None) if owner.messaging.notify_route(route, &producer, text.to_owned()).is_ok() => {},
+                                _ => return (state, None),
+                            }
+                        }
+                        format!("ran ({})", receipt.outcome.as_deref().unwrap_or("unknown"))
+                    } else { state.clone() };
+                    (state, Some(status))
+                })
+            };
+            if let Some((state, status)) = observation {
+                if !owner.is_accepting_work() && !matches!(state.as_str(), "started" | "terminal") { break; }
+                if let Some(status) = status {
+                    let _ = owner.library.update_delivery_status(&name, &secret, &id, &status);
+                    if state == "terminal" { break; }
+                }
+            } else if !owner.is_accepting_work() {
+                break;
             }
             tokio::select! { _ = owner.shutdown.cancelled() => break, _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {} }
         }
@@ -300,6 +348,11 @@ mod tests {
         // A restart between a run finishing and its status being written finishes it from the
         // chat that ran it, even after the subscription moved on.
         until(|| library.webhooks().unwrap()[0].deliveries.iter().all(|delivery| delivery.status.starts_with("ran ("))).await;
+        gateway.shared.admission_paused.cancel();
+        assert_eq!(deliver("first").await, StatusCode::ACCEPTED);
+        assert_eq!(deliver("during-drain").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(chat(&library), successor);
+        assert!(library.webhooks().unwrap()[0].deliveries.iter().all(|delivery| delivery.status.starts_with("ran (")));
         gateway.shutdown().await.unwrap();
         library.update_delivery_status("deploys", &hook.secret, "first", "received").unwrap();
         let restarted = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), test_config())).await.unwrap();

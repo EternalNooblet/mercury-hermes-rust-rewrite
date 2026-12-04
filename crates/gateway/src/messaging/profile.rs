@@ -1133,7 +1133,7 @@ impl Ingress {
         }
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let decision = if scope.resource_allowed(
                     &state.policy,
                     &source.operation,
@@ -1183,7 +1183,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 if !state.policy.scope.pair_direct || state.policy.room_policy(&room).is_none() {
                     return Err(GatewayError::Forbidden);
                 }

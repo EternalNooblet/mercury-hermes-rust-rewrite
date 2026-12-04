@@ -34,6 +34,17 @@ Use `owner::discover(home)` and `OwnerConnection::connect` for the native connec
 
 The private owner can mint a one-use native ticket with `OwnerConnection::mint_scoped`. Supply a `SessionGrant` with an actor, existing session IDs and explicit `Discover`, `Read`, `Submit` or `Control` permissions. `rpc.discover` reports the methods granted to that client. `Read` grants a session subscription. A client can submit or control work with those permissions alone, without subscribing to the transcript or events.
 
+### Readiness and orderly restart
+
+```sh
+hermes-gateway gateway status --data-dir /existing/first-home
+hermes-gateway gateway drain --data-dir /existing/first-home --grace-seconds 15
+```
+
+Status reports private readiness and any storage, configuration, disk or messaging conditions that need attention. The profile's `/health` reports `ready`, `draining` or `degraded`. A ready profile returns HTTP 200. Draining and degraded profiles return HTTP 503.
+
+Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
@@ -74,6 +85,21 @@ After authenticating, read `/api/profiles` or `/api/profiles/active` to identify
 Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and Desktop clients can dial with `?ticket=...`. Android-style clients can offer both WebSocket subprotocols without an Origin. Terminal tickets use `POST /api/webapp/socket-ticket?socket=host-terminal` and are redeemed only on the terminal route. Remote upgrades require a remote ticket, including when the underlying peer is a local proxy.
 
 A published native socket can create, attach to, and control sessions according to its grants. Profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
+
+### HTTP runs
+
+Use the profile's authenticated HTTP base and an existing session ID. A run uses the same admission receipt as `prompt.submit` on the WebSocket.
+
+| Request | Body or query | Result |
+| --- | --- | --- |
+| `POST /api/sessions/{session_id}/runs` | `text`, `submission_id`, and optional `queued`, `attachments`, or a complete `expected_instance_id` / `expected_revision` / `expected_generation` fence | Native receipt. A matching submission ID returns the existing admission. |
+| `GET /api/sessions/{session_id}/runs/{admission_id}` | Optional `last_sequence` and `replay_epoch` | `receipt`, `events`, `open_requests`, and the next cursor. Events are limited to the selected run. |
+| `POST /api/sessions/{session_id}/runs/{admission_id}/approvals/{prompt_id}` | `choice` (`once` or `deny`) and `execution_generation` | Settles the pending tool approval for that run. |
+| `POST /api/sessions/{session_id}/runs/{admission_id}/clarifications/{prompt_id}` | `answer` and `execution_generation` | Answers the pending clarification for that run. |
+
+Follow a run by polling with the returned `latest_seq` as the next `last_sequence` and carrying forward `replay_epoch`. Other turns can leave gaps in the session sequence. If `snapshot_required` is true, rebuild the local view from the returned receipt, open requests, and active transcript in `messages`, then resume from the returned cursor. The terminal receipt includes the committed result and survives an owner restart within the native ledger's retention window.
+
+The mounted listener selects the profile. Each request uses the existing full-profile HTTP credentials for that listener. Replaying a submission against the same session preserves its admission ID. A stale approval or clarification returns HTTP 409 and the native error reason. During drain, new work receives HTTP 503 and pending decisions remain available through their original run addresses.
 
 ### Mercury OAuth clients
 
@@ -120,6 +146,24 @@ The native gateway uses the profile's existing bot and group registries. `bots.l
 `groups.create` takes `name` and a `members` array of stable bot IDs. It requires Create Group in General and view grants for the selected bots. The server creates the group ID. An administrator registers the new scope and assigns access through Teams. `groups.update` takes `group_id`, `name`, and the complete `members` array. It requires Edit Group in that group and view grants for its selected bots. `groups.delete` takes `group_id` and requires Delete Group in that group. Resolve pending group work before changing membership or deleting the group. The gateway archives a deleted group's transcript and retains its original audience for source maintenance.
 
 A member roster lists only the scopes that grant Session View. Opening the first chat for a roster entry also requires Create Session. For the private owner, roster access works before Teams enrollment. A `scope_id` is available when the gateway has a governance catalog. Native bot and group memory bindings use the existing persistent source identities. [Library source ownership](../library/README.md#roster-transcripts)
+
+## Peer routes and handoff
+
+A private native owner can look up `session.route` and transfer an existing session with `session.handoff`. Supply `session_id`, `expected_route_generation`, `request_id`, and a `peer` object with `agent`, `tenant`, `actor`, and `context_id`. Send `peer: null` to return the route to native ownership. The response contains the new generation. Repeating the same transfer request returns its original receipt.
+
+Use `OwnerConnection::mint_peer` with the session and generation to issue a one-use ticket. A peer sends `peer.submit` with the bound session, `route_generation`, exact `peer` identity, `request_id`, and text. The target profile queues the turn and returns its durable receipt. `peer.result` takes the session, route generation, and request ID and returns the retained receipt and its committed result. A matching retry is safe after reconnect or owner restart. Peer turns use the unattended execution policy and treat prompt references as literal text.
+
+Handoff requires a settled conversation. Busy or unknown work is reported with its admission ID so the owner can settle it before transferring. Pause or stop any armed session loop before transferring the session. A peer ticket from a retired generation loses both submit and result access. When a session returns to native ownership, include `expected_route_generation` with subsequent owner submissions over native RPC or HTTP and with `file.attach`. Stage pending files again on the current route. The conversation and its history retain the same session ID.
+
+To delegate native Submit or Control after handback, the private owner issues `OwnerConnection::mint_scoped_at_route` for a single session at its current native generation. Ordinary `mint_scoped` binds those operations to the initial generation. Read permissions are independent of route ownership. Background publishers without a generation use the initial native route. A scheduler retry can still settle an already committed result after handoff, and existing outbound deliveries continue through the outbox.
+
+### Hosted rooms
+
+Start `hermes-gateway --hosted-rooms` or `hermes-gateway gateway host --profile PATH --hosted-rooms` to enable room execution. Embedded gateways set `GatewayConfig.hosted_rooms` when starting the profile. Native discovery reports `hosted_room_execution` to a private owner on an enabled profile and to a peer holding its current hosted lease. The profile and session IDs identify the room and its conversation storage.
+
+A private native owner calls `room.handoff` with `session_id`, `expected_route_generation`, `request_id`, `peer`, and `lease_seconds` from 1 to 3600. The durable response includes the new generation and `hosted_room.expires_at_ms` in Unix milliseconds. An exact retry returns the original expiry. Assign a fresh term at a settled boundary with a new handoff request and the current generation.
+
+Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.submit` and `peer.result` with that ticket and generation. Lease expiry stops new work and fences result publication. Handoff waits for already-dispatched work to settle. Terminal jobs stay with the turn that launched them. The profile cancels unstarted requests and records expired claims and unconfirmed external tool outcomes as unknown for private operator settlement. `session.handoff` with `peer: null` returns a settled room to native ownership. A hosted room requires that handoff before a native client can compress or rewind its transcript.
 
 ## Supported operations
 
@@ -203,6 +247,14 @@ Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to des
 
 `/cron list` is available to native callers. Adding a routine with `/cron add <schedule> -- <prompt>` and changing routines require the private profile connection, as do changes to `/approvals`. Checkpoint commands require the profile’s checkpoint setting. Restoring checkpoints and compressing history require an idle chat. `/cpa` and `/identity` require their profile features and a private connection with an active local chat. Existing plugin commands use that same attachment policy.
 
+### Session loops
+
+Use `/loop 5m check the fixture --times 3` on a private owner connection with the conversation attached. The first wakeup is due immediately. Add `--later` to wait one period, or omit the interval for a cadence that backs off when replies stay the same. `--forever` removes the default budget, and an explicit `--times` still limits the number of wakeups. `--until` takes an evidence-based stop condition.
+
+Use `/loop status`, `/loop pause`, `/loop resume`, and `/loop stop` on the originating conversation. Setting a new loop replaces the existing definition. Pausing, stopping, or replacing a loop cancels its queued wakeup. Work already running can settle under its original receipt. A retry with the same `request_id` returns the original control response.
+
+Wakeups use the conversation’s durable queue and unattended approval policy. An interrupted wakeup or a wakeup with an unknown result pauses the loop. Recover unknown work through its admission receipt before resuming. Archived conversations hold their loop, and history compression keeps it attached to the same session.
+
 `/heartbeat` and `/hb` return a migration hint for `/loop … --later --forever`. Check the catalog for commands available in this build.
 
 ## Persistence and limits
@@ -221,7 +273,7 @@ On restart, eligible queued heads resume through their producer's recovery path.
 
 Event replay uses up to 512 events and 512 KiB per loaded session in the current owner process. After a gap, restart or uncertain reconnect, attach and reconcile using history and the durable admission receipt. The baseline has known replay and attachment races. Rename and model mutation receipts and turn correction receipts have separate 256-entry in-memory limits. Rewind persists its retry receipt with the shortened transcript. [Replay issue #75](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/75)
 
-The listener loads at most 64 sessions and accepts up to 32 sockets. WebSocket frames and messages are capped at 6 MiB and prompts at 256 KiB. The owner disconnects slow clients when their outgoing queue fills. Disconnect leaves the turn and pending approvals with the owner. Deadlines and explicit interruption still apply. Graceful shutdown requests cancellation and waits for turn tasks before releasing ownership. A failed commit leaves the on-disk claim uncertain for recovery.
+The listener loads at most 64 sessions and accepts up to 32 sockets. WebSocket frames and messages are capped at 6 MiB and prompts at 256 KiB. The owner disconnects slow clients when their outgoing queue fills. Disconnect leaves the turn and pending approvals with the owner. Deadlines and explicit interruption still apply. Drain gives admitted work time to settle before the owner saves any remaining interruption or recoverable state and releases ownership. A failed commit leaves the on-disk claim uncertain for recovery.
 
 The backend roadmap covers wider shared-host profile routing, history workflows, service readiness and owner-backed HTTP APIs. Optional MCP servers connect through the Rust engine. [Backend parity plan](../../BACKEND_PARITY_PLAN.md)
 
@@ -237,7 +289,15 @@ Run history and native `cron.trigger` results expose `delivery` separately from 
 
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
+In a private native conversation, `/learn <material>` drafts a skill from supplied text and native `@` references on the first line. `/refine [focus]` drafts a lesson from recent completed prompts and replies. Add `--skill <name>` before the material or focus to propose an edit to an active managed skill. The command returns the pending review ID and revision for the existing approval flow.
+
+`gateway skills graph` shows managed revision history, proposal origins, and skill reads. `gateway skills curator status` shows the owner profile’s next pass and last outcome. `curator pause` and `curator resume` control background maintenance. Pin or protect a skill with its current revision to keep it eligible for normal discovery as it ages. `gateway skills restore <name> <revision>` recovers an archived skill with its saved files.
+
+Use `gateway skills curator consolidate <target> <member>...` to request a model-assisted consolidation of selected eligible skills. Review and approve the pending target edit and any recoverable member archives through the managed skill review flow. The regular idle curator uses deterministic rules.
+
 Review changes from the CLI while the profile gateway is running. `show` prints the exact changes and the revision to pass to `approve` or `reject`.
+
+Profiles created by the version 2 history-search preview gain the skill history tables on open. Existing transcripts and search data are preserved.
 
 ```sh
 hermes-gateway gateway skills list --data-dir /path/to/profile

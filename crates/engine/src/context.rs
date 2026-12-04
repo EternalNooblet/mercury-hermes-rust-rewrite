@@ -188,19 +188,50 @@ pub async fn compress_history_with_group(
 
 /// One answer without tools, history or a saved conversation.
 pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<String> {
-    oneshot_on_route(ProviderRoute::new(config, None), instructions, input)
-        .await.map(|(text, _)| text)
+    oneshot_with_group(config, instructions, input, None).await
+}
+
+/// One answer on the chosen provider group, without tools or conversation writes.
+pub async fn oneshot_with_group(config: Config, instructions: &str, input: &str, provider_group: Option<String>) -> Result<String> {
+    oneshot_on_route(ProviderRoute::new(config, provider_group), instructions, input)
+        .await
+        .map(|(text, _)| text)
+}
+
+/// One tool-free answer on an explicit model route, optionally bounded by response bytes.
+pub async fn oneshot_with_options(
+    config: Config,
+    instructions: &str,
+    input: &str,
+    options: models::GenerationOptions,
+    response_byte_limit: Option<usize>,
+) -> Result<String> {
+    let resolved = Provider::resolve_config(config.clone()).await?;
+    let provider = Provider::new_with_options(resolved, options)?
+        .with_model_route().await?
+        .renewing(&config);
+    collect_oneshot(&provider, instructions, input, response_byte_limit).await
 }
 
 pub async fn oneshot_on_route(route: ProviderRoute, instructions: &str, input: &str) -> Result<(String, ModelIdentity)> {
     let provider = open_utility_route(route).await?;
+    let text = collect_oneshot(&provider, instructions, input, None).await?;
+    Ok((text, inference::effective_identity(&provider)))
+}
+
+async fn collect_oneshot(
+    provider: &Provider, instructions: &str, input: &str, response_byte_limit: Option<usize>,
+) -> Result<String> {
     let messages = vec![json!({"role":"system","content":instructions}), json!({"role":"user","content":input})];
     let mut text = String::new();
     provider.stream_with_evidence(messages, &[], |delta| {
+        if let Some(limit) = response_byte_limit {
+            anyhow::ensure!(delta.len() <= limit.saturating_sub(text.len()), "Model response exceeds the byte limit");
+        }
         text.push_str(delta);
         Ok(())
     }).await?;
-    Ok((text, inference::effective_identity(&provider)))
+    Ok(text)
 }
 
 async fn open_utility_route(route: ProviderRoute) -> Result<Provider> {

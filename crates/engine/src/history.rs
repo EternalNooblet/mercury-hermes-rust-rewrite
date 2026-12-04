@@ -460,6 +460,32 @@ impl Store {
         Ok((store, history))
     }
 
+    /// Find session loop timing hints without reading transcript or receipt rows.
+    /// The gateway validates each hint against the session's current authority.
+    pub fn session_loop_deadlines(profile: &Path) -> Result<Vec<(String, Option<i64>)>> {
+        let Some(db) = db::open_existing(profile)? else { return Ok(Vec::new()); };
+        let mut query = db.prepare(
+            "WITH heads AS (
+                 SELECT id, CASE WHEN json_valid(authority) THEN authority END AS head
+                 FROM conversations WHERE id LIKE 'sessions/%'
+             ), loop_fields AS (
+                 SELECT id,
+                     json_extract(head, '$.session_loop.next_due_ms') AS deadline,
+                     json_type(head, '$.session_loop.next_due_ms') AS deadline_type,
+                     json_type(head, '$.session_loop.active') = 'object' AS pending
+                 FROM heads
+             ), schedules AS (
+                 SELECT id, pending,
+                     CASE WHEN deadline_type = 'integer' AND typeof(deadline) = 'integer'
+                         THEN deadline END AS due_ms
+                 FROM loop_fields
+             )
+             SELECT substr(id, 10), due_ms FROM schedules WHERE due_ms IS NOT NULL OR pending",
+        )?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn authority(&self) -> Option<Value> {
         self.saved.lock().expect("conversation writer poisoned").record.as_ref()?.authority.clone()
     }
@@ -498,19 +524,27 @@ impl Store {
     }
 
     pub fn commit(&self, history: Option<&History>, authority: &Value) -> Result<()> {
-        self.replace(history, Some(authority), false)
+        self.replace(history, Some(authority), false, None::<fn() -> Result<()>>)
+    }
+
+    /// Commit only if the caller's fence still holds inside the write transaction.
+    pub fn commit_checked(&self, history: Option<&History>, authority: &Value, before_commit: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.replace(history, Some(authority), false, Some(before_commit))
     }
 
     pub fn save(&self, history: &History) -> Result<()> {
-        self.replace(Some(history), None, false)
+        self.replace(Some(history), None, false, None::<fn() -> Result<()>>)
     }
 
     /// Commit a conversation update and invalidate every pinned prompt in the same transaction.
     pub fn commit_refreshing_prompt(&self, history: Option<&History>, authority: &Value) -> Result<()> {
-        self.replace(history, Some(authority), true)
+        self.replace(history, Some(authority), true, None::<fn() -> Result<()>>)
     }
 
-    fn replace(&self, history: Option<&History>, authority: Option<&Value>, refresh_prompt: bool) -> Result<()> {
+    fn replace(
+        &self, history: Option<&History>, authority: Option<&Value>, refresh_prompt: bool,
+        before_commit: Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<()> {
         let mut saved = self.saved.lock().expect("conversation writer poisoned");
         let Saved { db, record } = &mut *saved;
         let next = NativeRecord {
@@ -518,7 +552,7 @@ impl Store {
             authority: authority.or(record.as_ref().and_then(|record| record.authority.as_ref())).cloned(),
             prompt_snapshots: if refresh_prompt { BTreeMap::new() } else { record.as_ref().map(|record| record.prompt_snapshots.clone()).unwrap_or_default() },
         };
-        if record.as_ref() == Some(&next) {
+        if record.as_ref() == Some(&next) && before_commit.is_none() {
             return Ok(());
         }
         let rewound = record.as_ref().is_some_and(|record| next.history.turns.len() < record.history.turns.len());
@@ -537,6 +571,7 @@ impl Store {
         }
         let change = db::writing(db)?;
         write_changes(&change, &self.id, record.as_ref(), &next)?;
+        if let Some(check) = before_commit { check()?; }
         change.commit().context("Could not save the conversation")?;
         *record = Some(next);
         Ok(())
@@ -640,6 +675,33 @@ mod storage_tests {
     }
 
     #[test]
+    fn loop_discovery_includes_pending_and_armed_sessions_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(Store::session_loop_deadlines(root.path()).unwrap().is_empty());
+
+        for (path, state) in [
+            ("sessions/armed", json!({"next_due_ms": 1000})),
+            ("sessions/pending", json!({"active": {"loop_id": "loop", "ordinal": 1}, "next_due_ms": "bad"})),
+            ("sessions/invalid-deadline", json!({"next_due_ms": u64::MAX})),
+            ("sessions/paused", json!({"active": null, "next_due_ms": null})),
+            ("sessions/legacy", Value::Null),
+            ("subagents/hidden", json!({"next_due_ms": 1000})),
+        ] {
+            let (store, _) = Store::open(&root.path().join(path)).unwrap();
+            store.commit(None, &json!({"session_loop": state, "receipts": []})).unwrap();
+        }
+
+        db::open(root.path()).unwrap().execute(
+            "INSERT INTO conversations (id, format, authority) VALUES ('sessions/damaged', 1, '{')",
+            [],
+        ).unwrap();
+
+        let mut schedules = Store::session_loop_deadlines(root.path()).unwrap();
+        schedules.sort();
+        assert_eq!(schedules, vec![("armed".into(), Some(1000)), ("pending".into(), None)]);
+    }
+
+    #[test]
     fn prompt_snapshots_survive_reopen_backup_and_clear_without_changing_history_or_receipts() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("sessions/chat");
@@ -739,6 +801,55 @@ mod storage_tests {
         drop(store);
         // The owner, not the engine, decides about a turn that was running.
         assert_eq!(Store::open(&dir).unwrap().1.turns[0].status, Status::Running);
+    }
+
+    #[test]
+    fn rejected_checked_commit_rolls_back_history_and_authority() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static BLOCKED: AtomicBool = AtomicBool::new(false);
+        fn busy(_: i32) -> bool {
+            BLOCKED.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            true
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/chat");
+        let (store, mut history) = Store::open(&dir).unwrap();
+        history.turns.push(running("before"));
+        let initial = json!({"version":1,"generation":1});
+        store.commit(Some(&history), &initial).unwrap();
+        let original = history.clone();
+        history.turns[0] = running("rejected");
+        let rejected = json!({"version":1,"generation":2});
+        let mut other = db::open(root.path()).unwrap();
+        let held = db::writing(&mut other).unwrap();
+        BLOCKED.store(false, Ordering::SeqCst);
+        store.saved.lock().unwrap().db.busy_handler(Some(busy)).unwrap();
+        let live = AtomicBool::new(true);
+        let error = std::thread::scope(|scope| {
+            let attempt = scope.spawn(|| store.commit_checked(Some(&history), &rejected, || {
+                anyhow::ensure!(live.load(Ordering::SeqCst), "lease expired");
+                Ok(())
+            }));
+            // SQLite's busy handler confirms the commit has reached the held write lock.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !BLOCKED.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "commit did not reach the held write lock");
+                std::thread::yield_now();
+            }
+            live.store(false, Ordering::SeqCst);
+            held.commit().unwrap();
+            attempt.join().unwrap().unwrap_err()
+        });
+        assert!(error.to_string().contains("lease expired"));
+        assert_eq!(store.authority(), Some(initial.clone()));
+        assert_eq!(read_conversation(&dir).unwrap(), (original.clone(), Some(initial.clone())));
+        // A subsequent authority-only commit must retain the old history in the writer's cache too.
+        let after = json!({"version":1,"generation":3});
+        store.commit(None, &after).unwrap();
+        assert_eq!(read_conversation(&dir).unwrap(), (original, Some(after)));
     }
 
     #[test]

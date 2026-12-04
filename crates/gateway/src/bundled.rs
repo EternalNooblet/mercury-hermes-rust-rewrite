@@ -1,8 +1,8 @@
 //! The gateway executable and native clients bundle the stock plugins.
 
 pub use hermes_gateway_core::{
-    GatewayConfig, METHODS, RunningGateway, SessionGrant, SessionOperation, TlsConfig, client, messaging,
-    replay, stock_plugins,
+    GatewayConfig, HostedRoomLease, METHODS, PeerIdentity, RunningGateway, SessionGrant,
+    SessionOperation, SessionRoute, TlsConfig, client, messaging, replay, stock_plugins,
 };
 use std::{net::SocketAddr, path::Path};
 

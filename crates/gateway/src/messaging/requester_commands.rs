@@ -105,7 +105,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let authority = scope.requester_authority(&state.policy, &request)?;
                 let actor = authority.as_ref().map_or(request.sender.id.as_str(), |verified| verified.actor.as_str());
                 let audience = scope.requester_audience(&request, actor)?;

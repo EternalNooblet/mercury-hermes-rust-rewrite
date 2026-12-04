@@ -7,6 +7,8 @@ pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL
 pub mod herdr;
 mod history;
 pub mod history_search;
+mod hosted_effects;
+pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 mod file_lock;
 mod mcp;
@@ -27,7 +29,10 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
-pub use context::{compress_history, compress_history_in, compress_history_with_group, endpoint_window, oneshot, oneshot_on_route, window_for as context_window};
+pub use context::{
+    compress_history, compress_history_in, compress_history_with_group, endpoint_window,
+    oneshot, oneshot_on_route, oneshot_with_group, oneshot_with_options, window_for as context_window,
+};
 pub mod settings;
 mod privacy;
 mod processes;
@@ -96,12 +101,22 @@ pub struct TurnControls {
     /// The caller cannot present a durable operator review. Managed skill
     /// proposals are deliberately unavailable on these executions.
     pub unattended: bool,
+    /// Keep intermediate snapshots in memory until the caller commits the turn.
+    pub volatile_history: bool,
+    /// Absolute hosted-room deadline, if the gateway owns this turn under a lease.
+    pub hosted_lease_expires_at_ms: Option<i64>,
     /// Receives the mode selected for the turn before the first tool can run.
     pub on_approval_mode: Option<Box<dyn FnOnce(&str) + Send + Sync>>,
     pub channel_policy: ChannelTurnPolicy,
     /// Text-only execution whose durable publication belongs to a host authorization fence.
     pub restricted: bool,
     pub model_route_pinned: bool,
+}
+
+impl TurnControls {
+    fn defer_history(&self) -> bool {
+        self.restricted || self.volatile_history
+    }
 }
 
 /// Owner-supplied controls that apply to just one channel execution.
@@ -428,63 +443,76 @@ impl Session {
         };
         let stopped = context.is_none();
         self.history.turns.push(Turn { context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
-        self.publish(&events, controls.restricted)?;
+        self.publish(&events, controls.defer_history())?;
         if stopped {
             self.history.turns[index].status = Status::Interrupted;
-            if save_terminal { self.publish(&events, controls.restricted)?; }
+            if save_terminal { self.publish(&events, controls.defer_history())?; }
             return Ok(());
         }
-        let status = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Status::Interrupted,
-            result = async {
-                let original = config.clone();
-                let routes = if controls.model_route_pinned {
-                    Vec::new()
-                } else {
-                    fallback::routes(&self.profile_root, &self.settings, self.child)
-                };
-                let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes);
-                let mut tried = std::collections::HashSet::new();
-                let provider = match Provider::resolve_config(config).await {
-                    Ok(config) => {
-                        let primary = Provider::new_with_options(config, options)?.with_model_route().await?.renewing(&original);
-                        let identity = primary.cooldown_identity();
-                        tried.insert(primary.route_identity());
-                        if fallbacks.has_next() && fallback::cooling(&identity)
-                            && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await {
-                            let _ = events.try_send(Event::Warning(format!(
-                                "The primary provider is rate limited. Using fallback model {}.", next.config().model
-                            )));
-                            next.protect_fallback(primary.failed_credentials())
-                        } else {
-                            primary
-                        }
-                    }
-                    Err(error) => {
-                        original.validate()?;
-                        let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
-                            return Err(error);
-                        };
+        let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
+            hosted_effects::check()?;
+            let original = config.clone();
+            let routes = if controls.model_route_pinned {
+                Vec::new()
+            } else {
+                fallback::routes(&self.profile_root, &self.settings, self.child)
+            };
+            let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes);
+            let mut tried = std::collections::HashSet::new();
+            let provider = match Provider::resolve_config(config).await {
+                Ok(config) => {
+                    hosted_effects::check()?;
+                    let primary = Provider::new_with_options(config, options)?.with_model_route().await?.renewing(&original);
+                    hosted_effects::check()?;
+                    let identity = primary.cooldown_identity();
+                    tried.insert(primary.route_identity());
+                    if fallbacks.has_next() && fallback::cooling(&identity)
+                        && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await
+                    {
                         let _ = events.try_send(Event::Warning(format!(
-                            "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
+                            "The primary provider is rate limited. Using fallback model {}.", next.config().model
                         )));
-                        next.protect_fallback(original.credential_values().map(str::to_owned).collect())
+                        next.protect_fallback(primary.failed_credentials())
+                    } else {
+                        primary
                     }
-                };
-                self.history.turns[index].model = provider.config().model.clone();
-                tried.insert(provider.route_identity());
-                plugin_worker::scope_route(
-                    active_provider_route(&provider),
-                    self.run_model(index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls),
-                ).await
-            } => match result {
-                Ok(()) => Status::Complete,
-                Err(err) => Status::Failed(format!("{err:#}")),
-            },
+                }
+                Err(error) => {
+                    hosted_effects::check()?;
+                    original.validate()?;
+                    let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await else {
+                        return Err(error);
+                    };
+                    let _ = events.try_send(Event::Warning(format!(
+                        "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
+                    )));
+                    next.protect_fallback(original.credential_values().map(str::to_owned).collect())
+                }
+            };
+            hosted_effects::check()?;
+            self.history.turns[index].model = provider.config().model.clone();
+            tried.insert(provider.route_identity());
+            let route = active_provider_route(&provider);
+            // Keep the model-turn state out of the nested route and lease futures.
+            let model_turn = Box::pin(self.run_model(
+                index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls,
+            ));
+            plugin_worker::scope_route(route, model_turn).await
+        }).await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.history.turns[index].status = Status::Interrupted;
+                return Err(error.into());
+            }
+        };
+        let status = match result {
+            None => Status::Interrupted,
+            Some(Ok(())) => Status::Complete,
+            Some(Err(err)) => Status::Failed(format!("{err:#}")),
         };
         self.history.turns[index].status = status;
-        if save_terminal { self.publish(&events, controls.restricted)?; }
+        if save_terminal { self.publish(&events, controls.defer_history())?; }
         Ok(())
     }
 
@@ -557,10 +585,12 @@ impl Session {
                     "This skill is unavailable for the channel");
                 let arguments = json!({"name":name, "limit":300});
                 let local = tools::invoke("skill_view", &arguments, &self.tools);
-                let document = merge_skills(&self.profile_root, "skill_view", &arguments, local)?;
+                let mut document = merge_skills(&self.profile_root, "skill_view", &arguments, local)?;
                 let text = document["content"].as_str().context("Skill document has no text")?;
                 ensure!(text.len() <= 64 * 1024, "Skill document exceeds the channel turn limit");
-                Ok::<_, anyhow::Error>(text.to_owned())
+                let text = text.to_owned();
+                record_skill_read(&self.profile_root, &mut document)?;
+                Ok::<_, anyhow::Error>(text)
             }).transpose()?;
         let channel_instructions = channel_policy.and_then(|policy| policy.prompt.as_deref())
             .into_iter().chain(selected_skill.as_deref()).collect::<Vec<_>>().join("\n\n");
@@ -725,8 +755,9 @@ impl Session {
             self.apply_corrections(index, controls, &mut pending, events)?;
             let size = context::conversation_size(&self.history, advertised) + snapshot.system.len().div_ceil(4);
             let budget = context::budget(&provider, size).await;
+            hosted_effects::check()?;
             if size > budget && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
-                self.publish(events, controls.restricted)?;
+                self.publish(events, controls.defer_history())?;
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
             messages[0]["content"] = Value::String(snapshot.system.clone());
@@ -742,7 +773,7 @@ impl Session {
             let python_disclosures = std::mem::take(&mut python_results);
             let disclosures = std::mem::take(&mut attachment_reads);
             self.history.turns[index].entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
-            self.publish(events, controls.restricted)?;
+            self.publish(events, controls.defer_history())?;
             let mut saved = Instant::now();
             if self.settings.redact_secrets {privacy::redact_messages(&mut messages);}
             let mut native_tools = native.as_ref().map(|query| query.tools()).unwrap_or_default();
@@ -850,6 +881,7 @@ impl Session {
                 };
                 let request_size = context::estimate(&request, advertised);
                 let mut streamed = false;
+                hosted_effects::check()?;
                 self.effective_route = Some(inference::effective_identity(&provider));
                 let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), |delta| {
                     streamed = true;
@@ -857,7 +889,7 @@ impl Session {
                         text.push_str(delta);
                     }
                     events.try_send(Event::Text(delta.to_owned())).context("Conversation window closed")?;
-                    if !controls.restricted && saved.elapsed() >= Duration::from_secs(1) {
+                    if !controls.defer_history() && saved.elapsed() >= Duration::from_secs(1) {
                         self.store.save(&self.history)?;
                         saved = Instant::now();
                     }
@@ -900,6 +932,7 @@ impl Session {
                 match reply {
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
+                        hosted_effects::check()?;
                         let budget = context::note_overflow(&provider, request_size);
                         self.fit_model_messages(
                             index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
@@ -946,7 +979,7 @@ impl Session {
                         let model = &provider.config().model;
                         self.history.turns[index].model.clone_from(model);
                         let _ = events.try_send(Event::Warning(format!("Using fallback model {model} for this turn.")));
-                        self.publish(events, controls.restricted)?;
+                        self.publish(events, controls.defer_history())?;
                         retried = false;
                     }
                     reply => break reply?,
@@ -988,10 +1021,11 @@ impl Session {
             if let Some(Entry::Assistant { calls: dest, .. }) = self.history.turns[index].entries.last_mut() {
                 dest.clone_from(&calls);
             }
-            self.publish(events, controls.restricted)?;
+            self.publish(events, controls.defer_history())?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let mut memory_called = false;
             for call in calls {
+                hosted_effects::check()?;
                 let mut media_result = None;
                 let owner = snapshot.owners.get(&call.name);
                 let spec = advertised.iter().find(|spec| spec["function"]["name"] == call.name);
@@ -1075,7 +1109,8 @@ impl Session {
                         (false, json!({"status":"unavailable","code":"invalid_arguments"}).to_string())
                     } else {
                         let retain = retention.as_ref().expect("advertised retention").clone();
-                        match tokio::task::spawn_blocking(move || retain()).await? {
+                        let _effect = hosted_effects::enter()?;
+                        match hosted_effects::blocking(move || retain()).await? {
                             Ok(request) => (true, json!({"status":"pending_source","request_id":request}).to_string()),
                             Err(_) => (false, json!({"status":"unavailable","code":"source_capture_unavailable"}).to_string()),
                         }
@@ -1116,14 +1151,18 @@ impl Session {
                     (approved, summary)
                 } else if call.name == "delegate_task" && self.delegates() {
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    let _effect = hosted_effects::enter()?;
                     let value = subagents::delegate(&args, provider.turn_config(), provider.options().clone(), &self.profile_root, self.tools.workspace_root(), self.native_enrolled, self.processes.as_ref().map(processes::Registry::terminals), runtime.as_ref().expect("tool execution has a plugin runtime").clone(), events, cancel.clone()).await;
                     (true, value.to_string())
                 } else {
+                    let conversation = db::place(&self.directory).1;
+                    let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
                     let contract = ToolContract {
                         spec: spec.context("Missing advertised tool definition")?,
                         external_owner,
                         notes_config: &self.notes_config,
                         native_enrolled: self.native_enrolled,
+                        session_id,
                     };
                     let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
                     if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
@@ -1133,8 +1172,10 @@ impl Session {
                         (approved, output.to_string())
                     }
                 };
+                hosted_effects::check()?;
                 let (result, content) = if let Some(raw) = media_result {
                     let transformed = plugin_hooks::after_tool_value(&mut mcp, &call, raw).await;
+                    hosted_effects::check()?;
                     if tool_media::has_media(&transformed) {
                         match ToolContent::capture(&transformed, &self.directory, &self.settings) {
                             Ok((summary, content)) => (summary, Some(content)),
@@ -1155,7 +1196,7 @@ impl Session {
                 } else { result };
                 let result=if call.name=="read_file" {result}else{self.settings.bound_tool_result(result)};
                 self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
-                self.publish(events, controls.restricted)?;
+                self.publish(events, controls.defer_history())?;
             }
         }
         bail!("Tool round limit reached")
@@ -1175,7 +1216,7 @@ impl Session {
             self.history.turns[index].entries.push(Entry::User { text: text.clone() });
             events.try_send(Event::Correction { text }).context("Conversation window closed")?;
         }
-        self.publish(events, controls.restricted)?;
+        self.publish(events, controls.defer_history())?;
         Ok(true)
     }
 }
@@ -1185,6 +1226,7 @@ struct ToolContract<'a> {
     external_owner: Option<String>,
     notes_config: &'a memory::MemoryConfig,
     native_enrolled: bool,
+    session_id: Option<String>,
 }
 
 fn unavailable_tool() -> Value {
@@ -1225,7 +1267,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         if !tool_enabled_now(profile, &call.name) {
             return Ok((false, unavailable_tool()));
         }
-        let value = managed_skill_tool::invoke(profile, &args)
+        let value = managed_skill_tool::invoke(profile, &args, contract.session_id)
             .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
         return Ok((true, value));
     }
@@ -1251,6 +1293,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             }
         }
         let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
+        let _effect = hosted_effects::enter()?;
         registry.configure_output(&current);
         let result = registry.invoke(request, index, &call.id, checkpoint.map(|plan| (plan, context)))
             .await.unwrap_or_else(|e|json!({"error":format!("{e:#}")}));
@@ -1268,6 +1311,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         }) {
             return Ok((false, unavailable_tool()));
         }
+        let _effect = hosted_effects::enter()?;
         let value = memory.apply_approved(prepared).unwrap_or_else(|error| memory::error_result(&error));
         return Ok((true, value));
     }
@@ -1299,13 +1343,20 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             {
                 return Ok((false, unavailable_tool()));
             }
+            let _effect = hosted_effects::enter()?;
             mcp.call(&call.name, &args).await
         }
         None => {
+            hosted_effects::check()?;
             let mut context = context.with_write_approval(mutates);
             context.configure(&current);
             let local = tools::invoke(&call.name, &args, &context);
-            if matches!(call.name.as_str(),"skills_list"|"skill_view"){merge_skills(profile,&call.name,&args,local)}else{local}
+            if matches!(call.name.as_str(),"skills_list"|"skill_view"){
+                merge_skills(profile,&call.name,&args,local).and_then(|mut value| {
+                    if call.name == "skill_view" { record_skill_read(profile, &mut value)?; }
+                    Ok(value)
+                })
+            }else{local}
         },
     }.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
     if call.name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
@@ -1328,6 +1379,87 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
     }
     let value = skill_catalog::merge(profile, name, args, local)?;
     managed_skill_tool::merge(profile, name, args, value)
+}
+
+// Usage reflects successful content reads, never task outcomes. Do not expose
+// content if its usage record cannot be committed.
+fn record_skill_read(profile: &Path, value: &mut Value) -> Result<()> {
+    use managed_skills::{SkillSource, SkillUse, Store};
+    let qualified_id = value.as_object_mut().and_then(|v| v.remove("_skill_id"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let scope = value.as_object_mut().and_then(|v| v.remove("_skill_scope"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let fingerprint = value.as_object_mut().and_then(|v| v.remove("_skill_revision"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+    if value["lines_returned"].as_u64() == Some(0) && value["total_lines"].as_u64().unwrap_or(0) > 0 { return Ok(()); }
+    let Some(id) = qualified_id.as_deref().or_else(|| value["id"].as_str()) else { return Ok(()); };
+    let name = value["name"].as_str().unwrap_or(id);
+    let (source, revision) = if id.starts_with("managed:") {
+        let Some(revision) = value["revision"].as_u64() else { return Ok(()); };
+        (SkillSource::Managed, revision.to_string())
+    } else if id.starts_with("catalog:") {
+        let Some(revision) = fingerprint else { return Ok(()); };
+        (SkillSource::Installed, revision)
+    } else {
+        let Some(revision) = fingerprint else { return Ok(()); };
+        (SkillSource::External, revision)
+    };
+    let id = if matches!(source, SkillSource::External) { format!("workspace:{}:{id}", scope.unwrap_or_default()) } else if matches!(source, SkillSource::Managed) { id.strip_prefix("managed:").unwrap_or(id).to_owned() } else { id.to_owned() };
+    Store::new(profile).record_use(SkillUse { source, id, name: name.to_owned(), revision })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod skill_usage_tests {
+    use super::*;
+
+    #[test]
+    fn managed_view_records_the_served_revision() {
+        use managed_skills::{FileEdit, Operation, SkillAction, Store};
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        let proposal = store.propose(vec![Operation {
+            name: "demo".into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: "---\nname: demo\ndescription: Example\n---\nInstructions\n".into() }],
+        }]).unwrap();
+        store.resolve(&proposal.id, &proposal.revision, true).unwrap();
+        let args = json!({"name":"managed:demo"});
+        let mut value = merge_skills(profile.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
+        let revision = value["revision"].as_u64().unwrap().to_string();
+        record_skill_read(profile.path(), &mut value).unwrap();
+        let graph = store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap();
+        let usage = graph["skills"][0]["usage"].as_array().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0]["revision"], revision);
+        assert_eq!(usage[0]["read_count"], 1);
+        let missing = json!({"name":"managed:missing"});
+        assert!(merge_skills(profile.path(), "skill_view", &missing, Err(anyhow::anyhow!("no local skill"))).is_err());
+    }
+
+    #[test]
+    fn workspace_reads_are_fingerprinted_and_failed_reads_do_not_count() {
+        let profile = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let skill_dir = workspace.path().join("skills/demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let path = skill_dir.join("SKILL.md");
+        std::fs::write(&path, "---\nname: demo\n---\nfirst\n").unwrap();
+        let context = tools::Context::new(workspace.path()).unwrap();
+        let args = json!({"name":"demo"});
+        let read = || merge_skills(profile.path(), "skill_view", &args, tools::invoke("skill_view", &args, &context));
+        let mut value = read().unwrap();
+        record_skill_read(profile.path(), &mut value).unwrap();
+        assert!(value.get("_skill_revision").is_none());
+        std::fs::write(&path, "---\nname: demo\n---\nsecond\n").unwrap();
+        let mut value = read().unwrap();
+        record_skill_read(profile.path(), &mut value).unwrap();
+        let missing = json!({"name":"missing"});
+        assert!(merge_skills(profile.path(), "skill_view", &missing, tools::invoke("skill_view", &missing, &context)).is_err());
+        let graph = managed_skills::Store::new(profile.path()).learning_graph(&[], None, 0, 100, 0, 8).unwrap();
+        let skills = graph["skills"].as_array().unwrap();
+        let observed = skills.iter().find(|skill| skill["source"] == "external").unwrap();
+        assert_eq!(observed["usage"].as_array().unwrap().len(), 2);
+    }
 }
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {

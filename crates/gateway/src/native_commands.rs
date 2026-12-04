@@ -12,6 +12,8 @@ pub(super) enum Action {
     Model,
     Archive,
     Compress,
+    Learn,
+    Refine,
     Queue,
     Steer,
     Stop,
@@ -30,6 +32,7 @@ pub(super) enum Action {
     CronPause,
     CronResume,
     CronRemove,
+    Loop,
     RollbackList,
     RollbackDiff,
     RollbackRestore,
@@ -221,6 +224,32 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         "Context"
     ),
     def!(
+        "learn",
+        [],
+        Learn,
+        Private,
+        LocalChat,
+        Always,
+        Handler,
+        Required,
+        "[--skill <name>] <material>",
+        "Draft a managed skill from selected material",
+        "Skills"
+    ),
+    def!(
+        "refine",
+        [],
+        Refine,
+        Private,
+        LocalChat,
+        Always,
+        Handler,
+        Optional,
+        "[--skill <name>] [focus]",
+        "Draft a skill lesson from completed work",
+        "Skills"
+    ),
+    def!(
         "queue",
         ["q"],
         Queue,
@@ -387,6 +416,19 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         None,
         "",
         "List scheduled routines",
+        "Background & Automation"
+    ),
+    def!(
+        "loop",
+        [],
+        Loop,
+        Private,
+        Chat,
+        Always,
+        Allow,
+        Optional,
+        "[[every] <duration>] <prompt> | status | pause | resume | stop [--times <count> | --forever] [--until <condition>] [--later]",
+        "Run a recurring prompt in this conversation",
         "Background & Automation"
     ),
     def!(
@@ -659,6 +701,295 @@ const RESERVED: &[&str] = &[
 
 pub(super) const RETIRED_HINT: &str = "Use /loop … --later --forever.";
 
+const LOOP_DEFAULT_LIMIT: u64 = 100;
+const LOOP_MAX_PROMPT_BYTES: usize = 16 * 1024;
+const LOOP_MAX_UNTIL_BYTES: usize = 512;
+
+#[derive(Clone, Copy)]
+struct LoopToken<'a> {
+    value: &'a str,
+    start: usize,
+    end: usize,
+}
+
+fn loop_tokens(input: &str) -> Vec<LoopToken<'_>> {
+    let mut cursor = 0;
+    input
+        .split_whitespace()
+        .map(|value| {
+            let start = cursor
+                + input[cursor..]
+                    .find(value)
+                    .expect("split token is in input");
+            let end = start + value.len();
+            cursor = end;
+            LoopToken { value, start, end }
+        })
+        .collect()
+}
+
+pub(super) fn parse_loop_command(args: &str) -> Result<super::session_loop::LoopCommand, String> {
+    use super::session_loop::{LoopCommand, LoopSpec};
+
+    let args = args.trim();
+    if args.is_empty() || args.eq_ignore_ascii_case("status") {
+        return Ok(LoopCommand::Status);
+    }
+    for (word, command) in [
+        ("pause", LoopCommand::Pause),
+        ("resume", LoopCommand::Resume),
+        ("stop", LoopCommand::Stop),
+        ("off", LoopCommand::Stop),
+    ] {
+        if args.eq_ignore_ascii_case(word) {
+            return Ok(command);
+        }
+    }
+
+    let tokens = loop_tokens(args);
+    let mut prompt_tokens = Vec::new();
+    let mut interval_ms = None;
+    let mut run_limit = None;
+    let mut pause_at_limit = true;
+    let mut until = None;
+    let mut later = false;
+    let mut forever = false;
+    let mut explicit_limit = false;
+    let mut i = 0;
+    if tokens
+        .first()
+        .is_some_and(|token| token.value.eq_ignore_ascii_case("every"))
+    {
+        i = 1;
+        interval_ms = Some(parse_loop_duration(&consume_loop_duration(
+            &tokens, &mut i,
+        )?)?);
+    } else if !tokens.is_empty() {
+        let mut duration_end = 0;
+        if let Ok(duration) = consume_loop_duration(&tokens, &mut duration_end)
+            && let Ok(parsed) = parse_loop_duration(&duration)
+        {
+            interval_ms = Some(parsed);
+            i = duration_end;
+        }
+    }
+    while i < tokens.len() {
+        match tokens[i].value {
+            "--later" => later = true,
+            "--forever" => forever = true,
+            "--every" => {
+                if interval_ms.is_some() {
+                    return Err("Set the loop cadence only once".into());
+                }
+                i += 1;
+                let duration = consume_loop_duration(&tokens, &mut i)?;
+                interval_ms = Some(parse_loop_duration(&duration)?);
+                continue;
+            }
+            "--times" => {
+                if explicit_limit {
+                    return Err("Set the run limit only once".into());
+                }
+                i += 1;
+                let value = tokens.get(i).ok_or("Use --times <positive count>")?.value;
+                let count = value
+                    .parse::<u64>()
+                    .map_err(|_| "--times must be a positive whole number")?;
+                if count == 0 {
+                    return Err("--times must be a positive whole number".into());
+                }
+                run_limit = Some(count);
+                explicit_limit = true;
+            }
+            "--until" => {
+                if until.is_some() {
+                    return Err("Set the stop condition only once".into());
+                }
+                i += 1;
+                let start = i;
+                while i < tokens.len() && !tokens[i].value.starts_with("--") {
+                    i += 1;
+                }
+                if start == i {
+                    return Err("Use --until <condition>".into());
+                }
+                let condition = args[tokens[start].start..tokens[i - 1].end].trim();
+                if condition.len() > LOOP_MAX_UNTIL_BYTES {
+                    return Err("--until is limited to 512 bytes".into());
+                }
+                until = Some(condition.to_owned());
+                i -= 1;
+            }
+            token if token.starts_with("--") => {
+                return Err(format!("Unknown /loop option {token}"));
+            }
+            _ => prompt_tokens.push((tokens[i].start, tokens[i].end)),
+        }
+        i += 1;
+    }
+    let mut prompt = String::new();
+    let mut previous_end = None;
+    for (start, end) in prompt_tokens {
+        if let Some(previous_end) = previous_end {
+            let gap = &args[previous_end..start];
+            if gap.chars().all(char::is_whitespace) {
+                prompt.push_str(gap);
+            } else {
+                prompt.push(if gap.contains('\n') { '\n' } else { ' ' });
+            }
+        }
+        prompt.push_str(&args[start..end]);
+        previous_end = Some(end);
+    }
+    if prompt.is_empty() || prompt.len() > LOOP_MAX_PROMPT_BYTES {
+        return Err(format!(
+            "/loop needs a prompt of 1-{LOOP_MAX_PROMPT_BYTES} bytes"
+        ));
+    }
+    if explicit_limit {
+        pause_at_limit = false;
+    } else if forever {
+        run_limit = None;
+        pause_at_limit = false;
+    } else {
+        run_limit = Some(LOOP_DEFAULT_LIMIT);
+    }
+    Ok(LoopCommand::Start(LoopSpec {
+        prompt,
+        interval_ms,
+        run_limit,
+        pause_at_limit,
+        until,
+        later,
+    }))
+}
+
+fn consume_loop_duration(tokens: &[LoopToken<'_>], index: &mut usize) -> Result<String, String> {
+    if tokens
+        .get(*index)
+        .is_some_and(|value| value.value.eq_ignore_ascii_case("every"))
+    {
+        *index += 1;
+    }
+    let first = tokens
+        .get(*index)
+        .ok_or("Use a duration such as 30s, 2m, 1.5h, or 1h30m")?
+        .value;
+    if first.starts_with("--") {
+        return Err("Use a duration such as 30s, 2m, 1.5h, or 1h30m".into());
+    }
+    let mut duration = first.to_owned();
+    *index += 1;
+    if tokens
+        .get(*index)
+        .is_some_and(|unit| is_loop_duration_unit(unit.value))
+    {
+        duration.push(' ');
+        duration.push_str(tokens[*index].value);
+        *index += 1;
+    }
+    while *index < tokens.len() && !tokens[*index].value.starts_with("--") {
+        let next = tokens[*index].value;
+        if parse_loop_duration(next).is_ok() {
+            duration.push(' ');
+            duration.push_str(next);
+            *index += 1;
+            continue;
+        }
+        if tokens
+            .get(*index + 1)
+            .is_some_and(|unit| is_loop_duration_unit(unit.value))
+            && next.parse::<u64>().is_ok()
+        {
+            duration.push(' ');
+            duration.push(' ');
+            duration.push_str(next);
+            duration.push(' ');
+            duration.push_str(tokens[*index + 1].value);
+            *index += 2;
+        } else {
+            break;
+        }
+    }
+    Ok(duration)
+}
+
+fn is_loop_duration_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "s" | "sec"
+            | "secs"
+            | "second"
+            | "seconds"
+            | "m"
+            | "min"
+            | "mins"
+            | "minute"
+            | "minutes"
+            | "h"
+            | "hr"
+            | "hrs"
+            | "hour"
+            | "hours"
+            | "d"
+            | "day"
+            | "days"
+    )
+}
+
+fn parse_loop_duration(input: &str) -> Result<u64, String> {
+    let input = input.trim().strip_prefix("every ").unwrap_or(input.trim());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut total_ms = 0.0_f64;
+    let mut parts = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        let mut dot = false;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.' && !dot) {
+            dot |= bytes[i] == b'.';
+            i += 1;
+        }
+        if start == i {
+            return Err("Use a duration with units, such as 30s, 2m, 1.5h, or 1h30m".into());
+        }
+        let amount = input[start..i]
+            .parse::<f64>()
+            .map_err(|_| "Invalid duration")?;
+        if !amount.is_finite() || amount <= 0.0 {
+            return Err("Duration must be positive and finite".into());
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = input[unit_start..i].to_ascii_lowercase();
+        let multiplier = match unit.as_str() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+            "d" | "day" | "days" => 86_400_000.0,
+            _ => return Err("Duration units are seconds, minutes, hours, or days".into()),
+        };
+        total_ms += amount * multiplier;
+        if !total_ms.is_finite() || total_ms > u64::MAX as f64 {
+            return Err("Duration is too large".into());
+        }
+        parts += 1;
+    }
+    let rounded = total_ms.round();
+    if parts == 0 || rounded < 1.0 || rounded > u64::MAX as f64 {
+        return Err("Duration must be at least one millisecond".into());
+    }
+    Ok(rounded as u64)
+}
+
 pub(super) fn canonical_word(name: &str) -> String {
     name.trim()
         .trim_start_matches('/')
@@ -787,7 +1118,6 @@ mod tests {
         for name in ["/hb", "/heartbeat"] {
             assert!(matches!(parse(name), Parsed::Retired { .. }));
         }
-        assert!(matches!(parse("/loop"), Parsed::Reserved { .. }));
         assert!(matches!(parse(" /  "), Parsed::Invalid));
     }
     #[test]
@@ -806,5 +1136,191 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn loop_is_a_private_attached_chat_command() {
+        let definition = DEFINITIONS
+            .iter()
+            .find(|definition| definition.path == "loop")
+            .unwrap();
+        assert_eq!(definition.action, Action::Loop);
+        assert_eq!(definition.access, Access::Private);
+        assert_eq!(definition.scope, Scope::Chat);
+        assert_eq!(definition.busy, Busy::Allow);
+        assert_eq!(definition.arguments, Arguments::Optional);
+        assert!(is_reserved("/loop"));
+        assert!(
+            matches!(parse("/loop"), Parsed::Builtin { definition: found, args: "" } if found.action == Action::Loop)
+        );
+    }
+
+    #[test]
+    fn loop_command_parses_controls_options_and_defaults() {
+        use super::super::session_loop::{LoopCommand, LoopSpec};
+        assert_eq!(parse_loop_command("").unwrap(), LoopCommand::Status);
+        assert_eq!(parse_loop_command("pause").unwrap(), LoopCommand::Pause);
+        assert_eq!(parse_loop_command("off").unwrap(), LoopCommand::Stop);
+        assert_eq!(
+            parse_loop_command(
+                "Summarize changes --every 1h30m --times 4 --until 2030-01-01 --later"
+            )
+            .unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Summarize changes".into(),
+                interval_ms: Some(5_400_000),
+                run_limit: Some(4),
+                pause_at_limit: false,
+                until: Some("2030-01-01".into()),
+                later: true,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("Check the build --forever").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Check the build".into(),
+                interval_ms: None,
+                run_limit: None,
+                pause_at_limit: false,
+                until: None,
+                later: false,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("every 5m Check the build").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Check the build".into(),
+                interval_ms: Some(300_000),
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: None,
+                later: false,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("Check this --every 1 hour 30 minutes").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Check this".into(),
+                interval_ms: Some(5_400_000),
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: None,
+                later: false,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("check --times 2 --forever").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "check".into(),
+                interval_ms: None,
+                run_limit: Some(2),
+                pause_at_limit: false,
+                until: None,
+                later: false,
+            })
+        );
+        assert!(parse_loop_command("check --every 10").is_err());
+    }
+
+    #[test]
+    fn loop_duration_requires_explicit_units_and_is_positive_finite() {
+        assert_eq!(parse_loop_duration("every 1.5 hours").unwrap(), 5_400_000);
+        assert_eq!(parse_loop_duration("1h 30m").unwrap(), 5_400_000);
+        assert_eq!(
+            parse_loop_duration("250ms"),
+            Err("Duration units are seconds, minutes, hours, or days".into())
+        );
+        assert!(parse_loop_duration("10").is_err());
+        assert!(parse_loop_duration("0s").is_err());
+        assert!(parse_loop_duration("NaN days").is_err());
+    }
+
+    #[test]
+    fn loop_command_accepts_standard_leading_cadence_and_preserves_prompt() {
+        use super::super::session_loop::{LoopCommand, LoopSpec};
+        for input in ["1s Check status", "every 1 second Check status"] {
+            assert_eq!(
+                parse_loop_command(input).unwrap(),
+                LoopCommand::Start(LoopSpec {
+                    prompt: "Check status".into(),
+                    interval_ms: Some(1_000),
+                    run_limit: Some(LOOP_DEFAULT_LIMIT),
+                    pause_at_limit: true,
+                    until: None,
+                    later: false,
+                })
+            );
+        }
+        assert_eq!(
+            parse_loop_command("1.5h Check status now").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Check status now".into(),
+                interval_ms: Some(5_400_000),
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: None,
+                later: false,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("1h 30m Check status").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Check status".into(),
+                interval_ms: Some(5_400_000),
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: None,
+                later: false,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("3 things to check").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "3 things to check".into(),
+                interval_ms: None,
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: None,
+                later: false,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("1s 3things to check").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "3things to check".into(),
+                interval_ms: Some(1_000),
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: None,
+                later: false,
+            })
+        );
+        assert_eq!(
+            parse_loop_command("Check status\nthen report --later").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Check status\nthen report".into(),
+                interval_ms: None,
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: None,
+                later: true,
+            })
+        );
+    }
+
+    #[test]
+    fn loop_until_collects_a_phrase_without_making_it_part_of_the_prompt() {
+        use super::super::session_loop::{LoopCommand, LoopSpec};
+        assert_eq!(
+            parse_loop_command("Check status --until all blockers are resolved --later").unwrap(),
+            LoopCommand::Start(LoopSpec {
+                prompt: "Check status".into(),
+                interval_ms: None,
+                run_limit: Some(LOOP_DEFAULT_LIMIT),
+                pause_at_limit: true,
+                until: Some("all blockers are resolved".into()),
+                later: true,
+            })
+        );
     }
 }

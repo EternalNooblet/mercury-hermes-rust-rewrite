@@ -34,7 +34,7 @@ impl Ingress {
         token: String,
     ) -> Result<ThreadPreparation, GatewayError> {
         let scope = self.clone();
-        let progress = blocking(move || scope.checked(true, |state| {
+        let progress = blocking(move || scope.checked_admission(|state| {
             let staged = db(scope.store.preparation(&scope.connection, &event_id))?
                 .ok_or(GatewayError::Invalid)?;
             if staged.token != token {

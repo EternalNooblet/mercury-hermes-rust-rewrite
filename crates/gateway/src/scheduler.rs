@@ -1,28 +1,36 @@
 //! Gateway-owned scheduler. Durable claim, authority admission and publication
 //! are separately reconciled by the run identity after an owner restart.
 use super::*;
-use hermes_engine::cron::{self, Claim, DeliveryStatus, Outcome, RunStatus, Store};
+use hermes_engine::cron::{self, Claim, DeliveryStatus, Outcome, RunDelivery, RunStatus, Store};
 use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 
 pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
+    let settlement = shared.admitted_operations.token();
     tokio::spawn(async move {
+        let _settlement = settlement;
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(String, bool)>();
         let mut active = HashSet::new();
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let mut loop_checked_through = i64::MIN;
         let mut checked_at = chrono::Utc::now();
         loop {
-            let soonest = deadline_wait(&store, checked_at, chrono::Utc::now());
+            let now = chrono::Utc::now();
+            let cron_wait = deadline_wait(&store, checked_at, now);
+            let loop_wait = next_loop_deadline(loop_deadlines(&shared).unwrap_or_default(), loop_checked_through)
+                .map(|at| (at - now).to_std().unwrap_or_default())
+                .filter(|wait| *wait < Duration::from_secs(15));
+            let soonest = cron_wait.into_iter().chain(loop_wait).min();
             let due = async { match soonest { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } };
             tokio::select! {
                 biased;
                 _ = shared.shutdown.cancelled() => break,
+                _ = shared.admission_paused.cancelled() => break,
                 // A finished run frees its job and a slot. Recheck deadlines
                 // which were already due while that slot was occupied.
                 Some((id, succeeded)) = done_rx.recv() => {
                     active.remove(&id);
-                    // A later scheduler wake can retry a failed worker.
                     if !succeeded { continue; }
                 },
                 _ = shared.scheduler_notify.notified() => {},
@@ -30,6 +38,12 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
                 _ = due => {},
             };
             checked_at = chrono::Utc::now();
+            // Keep the scan's cutoff. A wakeup that comes due between this scan and the next
+            // timer calculation is still eligible for an immediate wake.
+            loop_checked_through = checked_at.timestamp_millis();
+            if let Err(error) = service_session_loops(&shared, loop_checked_through).await {
+                eprintln!("scheduler session loops: {error:#}");
+            }
             let claims = claim_due(&shared, &store, checked_at);
             for claim in claims {
                 if !active.insert(claim.run.id.clone()) { continue; }
@@ -47,6 +61,61 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
     })
 }
 
+fn next_loop_deadline(deadlines: Vec<(String, Option<i64>)>, checked_through: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    deadlines.into_iter().filter_map(|(_, at)| at).filter(|at| *at > checked_through)
+        .min().and_then(chrono::DateTime::from_timestamp_millis)
+}
+
+fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
+    let mut deadlines = ConversationWriter::session_loop_deadlines(shared.library.root())?;
+    if !deadlines.is_empty() {
+        let sessions = shared.library.authority_sessions()?;
+        let eligible: HashSet<_> = sessions.iter().filter(|summary| {
+            !summary.archived && !summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"))
+        }).map(|summary| summary.id.as_str()).collect();
+        deadlines.retain(|(id, _)| eligible.contains(id.as_str()));
+    }
+    Ok(deadlines)
+}
+
+async fn service_session_loops(shared: &Arc<Shared>, checked_through: i64) -> Result<()> {
+    for (id, deadline) in loop_deadlines(shared)? {
+        if deadline.is_some_and(|at| at > checked_through) {
+            continue;
+        }
+        let _catalog = tokio::select! {
+            biased;
+            _ = shared.shutdown.cancelled() => break,
+            _ = shared.admission_paused.cancelled() => break,
+            guard = shared.catalog_edits.lock() => guard,
+        };
+        if !shared.library.session(&id).is_ok_and(|summary| !summary.archived) {
+            continue;
+        }
+        let Ok(session) = shared.session(&id).await else { continue; };
+        let (occurrence, queued) = {
+            let view = lock(&session.view);
+            if !view.authority.allows_background() {
+                continue;
+            }
+            let Some(state) = &view.authority.session_loop else { continue; };
+            let queued = !view.running && state.active.as_ref().is_some_and(|active| {
+                view.authority.receipts.iter().find(|receipt| receipt.status != "terminal")
+                    .is_some_and(|head| head.status == "queued" && head.loop_occurrence.as_ref() == Some(active))
+            });
+            (state.due(checked_through), queued)
+        };
+        if let Some(occurrence) = occurrence {
+            // Capacity and provider errors leave the occurrence due for the next poll.
+            let _ = shared.submit_loop(session, occurrence).await;
+        } else if queued {
+            drop(_catalog);
+            shared.start_next(session)?;
+        }
+    }
+    Ok(())
+}
+
 fn deadline_wait(
     store: &Store, checked_at: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Duration> {
@@ -60,7 +129,7 @@ fn deadline_wait(
 fn claim_due(shared: &Shared, store: &Store, now: chrono::DateTime<chrono::Utc>) -> Vec<Claim> {
     let mut claims = match store.gateway_claims() { Ok(claims) => claims, Err(error) => { eprintln!("scheduler recovery: {error:#}"); vec![] } };
     let _admissions = lock(&shared.admissions);
-    if !shared.shutdown.is_cancelled() {
+    if shared.is_accepting_work() {
         // Script-only jobs never call a model, so a broken model setting must not stop them.
         let model_ready = shared.provider().validate().is_ok();
         let due = store.claim_due_matching(now, |job| model_ready || job.no_agent());
@@ -72,6 +141,8 @@ fn claim_due(shared: &Shared, store: &Store, now: chrono::DateTime<chrono::Utc>)
 async fn session_for(shared: &Arc<Shared>, store: &Store, claim: &Claim, workspace: &Path, model: &str) -> Result<Arc<LiveSession>> {
     let _guard = shared.creates.lock().await;
     let id = if let Some(id) = &claim.run.gateway_session { id.clone() } else {
+        let _admissions = lock(&shared.admissions);
+        shared.require_admission().map_err(|error| anyhow::anyhow!(error.message))?;
         // A background chat: it never takes over the user's open "New chat" or the profile's
         // default project, and a retry after a crash finds the same chat by its run.
         let settings = Settings { source: "scheduled".into(), cwd: Some(workspace.to_owned()), model: Some(model.to_owned()), ..Default::default() };
@@ -108,6 +179,20 @@ fn saved_admission(shared: &Shared, claim: &Claim, submission: &str) -> Result<O
     }))
 }
 
+impl Shared {
+    pub(super) fn drain_scheduler_pending(&self) -> Result<bool> {
+        for claim in self.scheduler.gateway_claims()? {
+            let submission = format!("cron:{}", claim.run.id);
+            if saved_admission(self, &claim, &submission)?
+                .is_some_and(|saved| matches!(saved.receipt.status.as_str(), "started" | "terminal"))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 fn fail_unadmitted(store: &Store, claim: &Claim, error: impl std::fmt::Display) -> Result<()> {
     let outcome = if store.cancellation_requested(&claim.run.id)? {
         Outcome::Cancelled { reason: "Stopped by the user".into() }
@@ -121,7 +206,7 @@ async fn wait_for_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim, sessi
     loop {
         if shared.shutdown.is_cancelled() { return Ok(None); }
         let cancellation_requested = store.cancellation_requested(&claim.run.id).unwrap_or(true);
-        let (finished, cancelled_queued) = {
+        let (finished, cancelled_queued, deferred) = {
             let mut view = lock(&session.view);
             let index = view.authority.receipts.iter().position(|receipt| receipt.input_id.as_deref() == Some(submission))
                 .context("Scheduled admission is missing")?;
@@ -147,13 +232,14 @@ async fn wait_for_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim, sessi
                 receipt: receipt.clone(),
                 turn: receipt.turn_index.and_then(|index| view.history.turns.get(index).cloned()),
             });
-            (finished, cancelled_queued)
+            let deferred = !shared.is_accepting_work() && receipt.status != "started";
+            (finished, cancelled_queued, deferred)
         };
         if cancelled_queued {
             shared.emit(session, "session.info", shared.info(session));
-            if let Some(next) = shared.claim_next(session)? { shared.spawn_worker(session.clone(), next).await; }
+            shared.start_next(session.clone())?;
         }
-        if finished.is_some() { return Ok(finished); }
+        if finished.is_some() || deferred { return Ok(finished); }
         // Unknown external effects remain fenced until explicitly resolved.
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -193,17 +279,50 @@ pub(super) async fn routine_for(shared: &Arc<Shared>, job_id: &str, title: &str)
     shared.session(&summary.id).await.map_err(|error| anyhow::anyhow!(error.message))
 }
 
-async fn publish_routine_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim, turn: &hermes_engine::Turn) -> Result<bool> {
+enum RoutinePublication {
+    Deferred,
+    Settled(Option<RunDelivery>),
+    DeliveryHeld(&'static str),
+}
+
+fn delivery_checkpoint(route: &str, notification: messaging::RouteNotification) -> Result<RunDelivery> {
+    let (status, intent_id) = match notification {
+        messaging::RouteNotification::Queued { intent_id } => (DeliveryStatus::Queued, Some(intent_id)),
+        messaging::RouteNotification::Held { intent_id } => (DeliveryStatus::Held, Some(intent_id)),
+        messaging::RouteNotification::MissingRoute => (DeliveryStatus::MissingRoute, None),
+        messaging::RouteNotification::NoOutput => anyhow::bail!("Scheduled publication has no saved output"),
+    };
+    Ok(RunDelivery { route: route.to_owned(), status, intent_id })
+}
+
+async fn publish_routine_turn(
+    shared: &Arc<Shared>,
+    store: &Store,
+    claim: &Claim,
+    turn: &hermes_engine::Turn,
+    notification: Option<(&str, &str)>,
+) -> Result<RoutinePublication> {
+    let producer = ("cron", &claim.run.id);
     let source = format!("cron:{}", claim.run.id);
     loop {
-        if shared.shutdown.is_cancelled() { return Ok(false); }
+        if shared.shutdown.is_cancelled() { return Ok(RoutinePublication::Deferred); }
         {
             // Select and publish together with respect to catalog archive and delete operations.
             let _catalog = shared.catalog_edits.lock().await;
             let routine = if let Some(id) = &claim.run.gateway_routine_session {
                 match shared.session(id).await {
                     Ok(session) => session,
-                    Err(error) if error.data["reason"] == "not_found" => return Ok(true),
+                    Err(error) if error.data["reason"] == "not_found" => {
+                        let Some((route, _)) = notification else {
+                            return Ok(RoutinePublication::Settled(None));
+                        };
+                        let Some(saved) = shared.messaging.existing_route_notification(route, &producer)? else {
+                            return Ok(RoutinePublication::DeliveryHeld(
+                                "The result remains in the run conversation. Channel delivery was held because the routine conversation is unavailable.",
+                            ));
+                        };
+                        return Ok(RoutinePublication::Settled(Some(delivery_checkpoint(route, saved)?)));
+                    }
                     Err(error) => anyhow::bail!(error.message),
                 }
             } else {
@@ -217,8 +336,26 @@ async fn publish_routine_turn(shared: &Arc<Shared>, store: &Store, claim: &Claim
                 }
                 Ok(())
             })? {
+                let delivery = if let Some((route, output)) = notification {
+                    // Handoff uses this same lock. Once it wins, any existing
+                    // outbox intent can drain but this run cannot create one.
+                    let view = lock(&routine.view);
+                    let sent = if view.authority.allows_background() {
+                        Some(shared.messaging.notify_route(route, &producer, output.to_owned())?)
+                    } else {
+                        shared.messaging.existing_route_notification(route, &producer)?
+                    };
+                    let Some(sent) = sent else {
+                        return Ok(RoutinePublication::DeliveryHeld(
+                            "The routine result was saved. Channel delivery was held because the routine conversation changed ownership.",
+                        ));
+                    };
+                    Some(delivery_checkpoint(route, sent)?)
+                } else {
+                    None
+                };
                 shared.emit(&routine, "session.info", shared.info(&routine));
-                return Ok(true);
+                return Ok(RoutinePublication::Settled(delivery));
             }
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -241,13 +378,8 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
             &("cron", &claim.run.id),
             claim.run.output.clone(),
         )?;
-        let (status, intent_id) = match notification {
-            messaging::RouteNotification::Queued { intent_id } => (DeliveryStatus::Queued, Some(intent_id)),
-            messaging::RouteNotification::Held { intent_id } => (DeliveryStatus::Held, Some(intent_id)),
-            messaging::RouteNotification::MissingRoute => (DeliveryStatus::MissingRoute, None),
-            messaging::RouteNotification::NoOutput => anyhow::bail!("Scheduled publication has no saved output"),
-        };
-        return store.record_gateway_delivery(&claim.run.id, status, intent_id);
+        let checkpoint = delivery_checkpoint(&delivery.route, notification)?;
+        return store.record_gateway_delivery(&claim.run.id, checkpoint.status, checkpoint.intent_id);
     }
 
     let submission = format!("cron:{}", claim.run.id);
@@ -291,13 +423,19 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                 store.finish(&claim, Outcome::Cancelled { reason: "Stopped by the user".into() }, chrono::Utc::now())?;
                 return Ok(());
             }
+            if !shared.is_accepting_work() { return Ok(()); }
             let mut prompt = claim.job.prompt.clone();
             if outside_agent {
-                if let Err(error) = store.begin(&claim, chrono::Utc::now()) {
+                let started = {
+                    let _admissions = lock(&shared.admissions);
+                    if !shared.is_accepting_work() { return Ok(()); }
+                    store.begin(&claim, chrono::Utc::now())
+                };
+                if let Err(error) = started {
                     fail_unadmitted(&store, &claim, format!("{error:#}"))?;
                     return Ok(());
                 }
-                match cron::preflight_with_cancel(&store, &claim, &shared.shutdown).await {
+                match cron::preflight_with_cancel(&store, &claim, &shared.admission_paused).await {
                     Ok(cron::Preflight::Agent(text)) => prompt = text,
                     // The monitor's source is as it was: the run is recorded, and nothing is sent.
                     Ok(cron::Preflight::Unchanged) => {
@@ -308,28 +446,40 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
                         return store.finish_gateway_output(&claim, output, chrono::Utc::now());
                     }
                     Err(error) => {
-                        if shared.shutdown.is_cancelled() { return Ok(()); }
+                        if !shared.is_accepting_work() { return Ok(()); }
                         fail_unadmitted(&store, &claim, format!("{error:#}"))?;
                         return Ok(());
                     }
                 }
             }
             let mut config = shared.profile_model().config;
-            let workspace = match prepare_workspace(&store, &claim, &mut config) {
+            let workspace = {
+                let _admissions = lock(&shared.admissions);
+                if !shared.is_accepting_work() { return Ok(()); }
+                prepare_workspace(&store, &claim, &mut config)
+            };
+            let workspace = match workspace {
                 Ok(workspace) => workspace,
                 Err(error) => { fail_unadmitted(&store, &claim, format!("{error:#}"))?; return Ok(()); }
             };
             let session = match session_for(&shared, &store, &claim, &workspace, &config.model).await {
                 Ok(session) => session,
+                Err(_) if !shared.is_accepting_work() => return Ok(()),
                 Err(error) => { fail_unadmitted(&store, &claim, format!("{error:#}"))?; return Ok(()); }
             };
-            if claim.run.status == RunStatus::Claimed && !outside_agent
-                && let Err(error) = store.begin(&claim, chrono::Utc::now())
-            {
-                fail_unadmitted(&store, &claim, format!("{error:#}"))?;
-                return Ok(());
+            if claim.run.status == RunStatus::Claimed && !outside_agent {
+                let started = {
+                    let _admissions = lock(&shared.admissions);
+                    if !shared.is_accepting_work() { return Ok(()); }
+                    store.begin(&claim, chrono::Utc::now())
+                };
+                if let Err(error) = started {
+                    fail_unadmitted(&store, &claim, format!("{error:#}"))?;
+                    return Ok(());
+                }
             }
             if let Err(error) = shared.submit_background(session.clone(), prompt, submission.clone(), !claim.run.manual, claim.job.provider_pinned()).await {
+                if error.data["reason"] == "owner_draining" { return Ok(()); }
                 // A failed directory sync can follow a successful atomic write.
                 // Re-read the receipt before declaring that no work was admitted.
                 let record = read_record(&session.dir)?;
@@ -341,35 +491,65 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
             }
             session
         };
-        let finished = wait_for_turn(&shared, &store, &claim, &session, &submission).await?;
-        if shared.shutdown.is_cancelled() { return Ok(()); }
-        finished.context("Scheduled admission did not finish")?
+        let Some(finished) = wait_for_turn(&shared, &store, &claim, &session, &submission).await? else {
+            return Ok(());
+        };
+        finished
     };
     let turn = finished.turn;
-    if let Some(turn) = &turn
-        && !publish_routine_turn(&shared, &store, &claim, turn).await?
-    {
-        return Ok(());
-    }
-    let outcome = match turn {
-        Some(turn) => match turn.status {
+    let mut outcome = match &turn {
+        Some(turn) => match &turn.status {
             hermes_engine::Status::Complete => Outcome::Completed { output: turn.entries.iter().filter_map(|entry| if let hermes_engine::Entry::Assistant { text, .. } = entry { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") },
             hermes_engine::Status::Interrupted => Outcome::Cancelled { reason: "Stopped by the user".into() },
-            hermes_engine::Status::Failed(error) => Outcome::Failed { error },
+            hermes_engine::Status::Failed(error) => Outcome::Failed { error: error.clone() },
             hermes_engine::Status::Running => Outcome::Failed { error: "Run ended without a terminal status".into() },
         },
         None if finished.receipt.outcome.as_deref() == Some("cancelled") => Outcome::Cancelled { reason: "Stopped by the user".into() },
         None => Outcome::Failed { error: "Run ended without a conversation turn".into() },
     };
-    match outcome {
-        Outcome::Completed { output } => store.finish_gateway_output(&claim, output, chrono::Utc::now()),
-        outcome => store.finish(&claim, outcome, chrono::Utc::now()),
+    let notification = match &outcome {
+        Outcome::Completed { output } if !output.trim().is_empty() => claim.job.deliver.strip_prefix("channel:")
+            .filter(|route| !route.is_empty()).map(|route| (route, output.as_str())),
+        _ => None,
+    };
+    let delivery = if let Some(turn) = &turn {
+        match publish_routine_turn(&shared, &store, &claim, turn, notification).await {
+            Ok(RoutinePublication::Settled(delivery)) => delivery,
+            Ok(RoutinePublication::Deferred) => return Ok(()),
+            Ok(RoutinePublication::DeliveryHeld(reason)) => {
+                outcome = Outcome::Failed { error: reason.into() };
+                None
+            }
+            Err(error) if error.is::<crate::peer_routes::BackgroundRouteChanged>() => {
+                outcome = Outcome::Failed {
+                    error: "The routine conversation changed ownership before the result could be published".into(),
+                };
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let now = chrono::Utc::now();
+    match (outcome, delivery) {
+        (Outcome::Completed { output }, Some(delivery)) => {
+            store.finish_gateway_publication(&claim, output, delivery, now)
+        }
+        (outcome, _) => store.finish(&claim, outcome, now),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loop_deadline_crossed_after_a_scan_remains_visible() {
+        let deadlines = vec![("inspected".to_owned(), Some(100)), ("newly due".to_owned(), Some(101))];
+        assert_eq!(next_loop_deadline(deadlines.clone(), 100).unwrap().timestamp_millis(), 101);
+        assert!(next_loop_deadline(deadlines, 101).is_none());
+    }
     use axum::{Json, Router, body::{Body, Bytes}, http::header, response::{IntoResponse, Response}, routing::post};
     use futures_util::{stream, StreamExt};
     use std::convert::Infallible;
@@ -434,6 +614,31 @@ mod tests {
         gateway.shutdown().await.unwrap();
         assert!(admitted.is_ok(), "both occurrences must be admitted before the 15-second recovery poll: {runs:?}");
         assert!(completed && runs.iter().all(|run| run.status == RunStatus::Completed), "both scripts must complete: {runs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_claimed_run_stays_recoverable_when_admission_pauses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, server) = isolated_gateway(dir.path()).await;
+        let store = &gateway.shared.scheduler;
+        let now = chrono::Utc::now();
+        let job = store.create(cron::Draft {
+            prompt: "scheduled".into(),
+            paused: true,
+            ..Default::default()
+        }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, "manual", now).unwrap();
+        gateway.shared.admission_paused.cancel();
+
+        run(gateway.shared.clone(), store.clone(), claim).await.unwrap();
+
+        let runs = store.gateway_claims().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.status, RunStatus::Claimed);
+        assert!(runs[0].run.gateway_session.is_none());
+        assert!(!gateway.shared.drain_scheduler_pending().unwrap());
+        gateway.shutdown().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -547,7 +752,10 @@ mod tests {
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         };
-        assert!(publish_routine_turn(&gateway.shared, store, &claim, &turn).await.unwrap());
+        assert!(matches!(
+            publish_routine_turn(&gateway.shared, store, &claim, &turn, None).await.unwrap(),
+            RoutinePublication::Settled(None)
+        ));
         let saved = store.gateway_claims().unwrap().into_iter()
             .find(|saved| saved.run.id == claim.run.id).unwrap();
         let archived_id = saved.run.gateway_routine_session.as_deref().unwrap();
@@ -555,7 +763,10 @@ mod tests {
         let replacement = routine_for(&gateway.shared, &claim.job.id, claim.job.title()).await.unwrap();
         assert_ne!(lock(&replacement.summary).id, archived_id);
 
-        assert!(publish_routine_turn(&gateway.shared, store, &saved, &turn).await.unwrap());
+        assert!(matches!(
+            publish_routine_turn(&gateway.shared, store, &saved, &turn, None).await.unwrap(),
+            RoutinePublication::Settled(None)
+        ));
         assert_eq!(read_record(&archived.directory).unwrap().history.turns.len(), 1);
         assert!(read_record(&replacement.dir).unwrap().history.turns.is_empty());
         server.abort();
@@ -694,7 +905,8 @@ mod tests {
         let submission = format!("cron:{}", claim.run.id);
         gateway.shared.submit_background(session.clone(), "scheduled".into(), submission.clone(), false, false).await.unwrap();
         wait_for_receipt(&gateway.shared, &session, &submission, "terminal").await;
-        for worker in std::mem::take(&mut *gateway.shared.turns.lock().await) { worker.await.unwrap(); }
+        let workers = std::mem::take(&mut *lock(&gateway.shared.turns));
+        for worker in workers { worker.await.unwrap(); }
         let id = lock(&session.summary).id.clone();
         let workspace = lock(&session.settings).cwd.clone().unwrap();
         let path = session.dir.clone();

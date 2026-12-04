@@ -15,6 +15,27 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 
+#[derive(Debug)]
+struct AcknowledgedError(String);
+
+impl std::fmt::Display for AcknowledgedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AcknowledgedError {}
+
+pub(crate) fn acknowledges_effect(message: &Value) -> bool {
+    message["jsonrpc"] == "2.0"
+        && message.get("method").is_none()
+        && match (message.get("result"), message.get("error")) {
+            (Some(_), None) => true,
+            (None, Some(error)) => error["code"].is_i64() && error["message"].is_string(),
+            _ => false,
+        }
+}
+
 enum Transport {
     Http { client: Client, url: Url, token: Option<String>, headers: Vec<(String, String)>, session: Option<String>, runtime: tokio::runtime::Handle },
     Stdio { child: tokio::process::Child, stdin: tokio::process::ChildStdin, lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>> },
@@ -215,8 +236,18 @@ impl Mcp {
     }
 
     async fn request_within(&mut self, method: &str, params: Value, limit: Duration) -> Result<Value> {
-        tokio::time::timeout(limit, self.exchange(method, params)).await
-            .with_context(|| format!("MCP {method} did not answer within {} seconds", limit.as_secs()))?
+        let result = match tokio::time::timeout(limit, self.exchange(method, params)).await {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::Error::new(error)
+                .context(format!("MCP {method} did not answer within {} seconds", limit.as_secs()))),
+        };
+        if matches!(method, "tools/call" | "hermes/hook")
+            && let Some(lease) = crate::hosted_effects::current_lease()
+            && result.as_ref().is_err_and(|error| !error.is::<AcknowledgedError>())
+        {
+            lease.mark_unconfirmed();
+        }
+        result
     }
 
     async fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -277,7 +308,17 @@ impl Mcp {
         };
         self.check_admission()?;
         ensure!(msg["jsonrpc"] == "2.0" && msg["id"] == id, "Mismatched MCP response");
-        if let Some(error) = msg.get("error") { bail!("MCP {method} failed (code {})", error["code"]); }
+        let hosted_effect = matches!(method, "tools/call" | "hermes/hook")
+            && crate::hosted_effects::current_lease().is_some();
+        if hosted_effect {
+            ensure!(acknowledges_effect(&msg), "Missing or invalid MCP acknowledgement");
+        }
+        if let Some(error) = msg.get("error") {
+            if hosted_effect {
+                return Err(AcknowledgedError(format!("MCP {method} failed (code {})", error["code"])).into());
+            }
+            bail!("MCP {method} failed (code {})", error["code"]);
+        }
         msg.get("result").cloned().context("Missing MCP result")
     }
 
@@ -452,6 +493,48 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
             next_id: 0, tools: BTreeMap::new(), prefix: "test".into(), hooks: vec![], authority: None };
         let reply = server.request_within("tools/call", json!({}), Duration::from_secs(2)).await.unwrap();
         assert_eq!(reply["finished"], true);
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_hosted_tool_is_unconfirmed_even_if_rendered_as_text() {
+        let route = post(|headers: HeaderMap, Json(msg): Json<Value>| async move {
+            if msg["method"] != "tools/call" {
+                return endpoint(headers, Json(msg)).await;
+            }
+            if msg["params"]["arguments"]["reject"] == true {
+                return Json(json!({"jsonrpc":"2.0","id":msg["id"],
+                    "error":{"code":-32602,"message":"rejected"}})).into_response();
+            }
+            // The request was received, but the event stream ended without its reply.
+            ([("content-type", "text/event-stream")], "").into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap();
+        });
+        let mut client = Mcp::connect_http(&url, Some("fixture-token".into()),
+            vec![("x-session-key".into(), "fixture".into())], "mcp").await.unwrap();
+        let tool = client.tools.keys().next().unwrap().clone();
+        let cancel = crate::CancellationToken::new();
+        let deadline = Some(chrono::Utc::now().timestamp_millis() + 30_000);
+
+        let acknowledged = crate::hosted_effects::drive(deadline, &cancel, async {
+            assert!(client.call(&tool, &json!({"reject":true})).await.is_err());
+            assert!(crate::hosted_effects::check().is_ok());
+        }).await;
+        assert_eq!(acknowledged.unwrap(), Some(()));
+
+        let unconfirmed = crate::hosted_effects::drive(deadline, &cancel, async {
+            let rendered = client.call(&tool, &json!({})).await.unwrap_err().to_string();
+            assert!(rendered.contains("stream closed"), "{rendered}");
+            assert!(crate::hosted_effects::enter().err().unwrap().is::<crate::HostedEffectUnconfirmed>());
+            rendered
+        }).await;
+        assert_eq!(unconfirmed.unwrap_err(), crate::HostedEffectUnconfirmed);
+        assert!(client.call(&tool, &json!({})).await.is_err());
+        assert!(crate::hosted_effects::check().is_ok());
+        server.abort();
     }
 
     #[tokio::test]

@@ -201,7 +201,7 @@ impl DiscordAdapter {
         let scope = ingress.clone();
         let durable_manifest = manifest.clone();
         let event_key = id.clone();
-        let reservation = blocking(move || scope.checked(true, |_| {
+        let reservation = blocking(move || scope.checked_admission(|_| {
             db(scope.storage().write(|tx| {
                 let serialized = serde_json::to_string(&durable_manifest)?;
                 let expires = now() + PREPARATION_TTL_MS;
@@ -221,7 +221,7 @@ impl DiscordAdapter {
             let scope = ingress.clone();
             let key = event.id.clone();
             let cursor = advance.clone();
-            blocking(move || scope.checked(true, |_| {
+            blocking(move || scope.checked_admission(|_| {
                 let cursor = scope.scoped_advance(Some(cursor))?;
                 db(scope.storage().write(|tx| {
                     if !store::check_advance(tx, scope.connection_name(), cursor.as_ref())? {
