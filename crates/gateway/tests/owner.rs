@@ -63,6 +63,27 @@ async fn bundled_gateway_registers_discord_for_the_profile_owner() {
 }
 
 #[tokio::test]
+async fn bundled_owner_has_teams_before_oauth_enrollment() {
+    let dir = tempfile::tempdir().unwrap();
+    let _gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+
+    let status = client.request("teams.status", json!({})).await.unwrap();
+    assert_eq!(status["initialized"], false);
+    let error = client
+        .request("teams.initialize", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Set up the Mercury OAuth owner first");
+    assert!(!dir.path().join("governance.sqlite3").exists());
+
+    client.close();
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn private_catalog_controls_coordinate_viewers_and_preserve_user_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let _gateway = launch(dir.path());
@@ -174,4 +195,54 @@ async fn competing_processes_converge_and_secondary_profile_is_isolated() {
     client.close();
     reconnect.close();
     work.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_owner_reports_saved_approval_mode_for_attached_session() {
+    use hermes_engine::settings::ProfileSettings;
+    use hermes_gateway::client::ClientMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+
+    let created = client.request("session.create", json!({"title":"Approval mode"})).await.unwrap();
+    let session_id = created["session_id"].as_str().unwrap();
+    assert_eq!(created["info"]["approval_mode"], "smart");
+
+    for (mode, title) in [("manual", "Manual mode"), ("off", "Off mode")] {
+        let changes = json!({"approval_mode":mode});
+        let saved = ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+        assert_eq!(saved.approval_mode, mode);
+
+        let info = client.request("session.info", json!({"session_id":session_id})).await.unwrap();
+        assert_eq!(info["approval_mode"], mode);
+
+        let snapshot = client.request("session.resume", json!({"session_id":session_id})).await.unwrap();
+        assert_eq!(snapshot["info"]["approval_mode"], mode);
+
+        let mut events = client.subscribe();
+        client.request("session.mutate", json!({
+            "session_id":session_id,
+            "request_id":format!("rename-{mode}"),
+            "operation":"rename",
+            "expected_revision":snapshot["revision"],
+            "payload":{"title":title}
+        })).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let ClientMessage::Event(event) = events.recv().await.unwrap()
+                    && event["type"] == "session.info"
+                {
+                    break event;
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(event["payload"]["approval_mode"], mode);
+    }
+
+    client.close();
+    owner.stop().await.unwrap();
 }

@@ -448,7 +448,9 @@ fn source_label(source: &SessionSource) -> &'static str {
     }
 }
 fn provider_label(app: &Hermes) -> &'static str {
-    if app.is_portal() {
+    if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+        "CLIProxyAPI"
+    } else if app.is_portal() {
         "Nous"
     } else if app.config.base_url.contains("api.anthropic.com") {
         "Anthropic"

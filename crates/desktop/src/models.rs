@@ -1,9 +1,10 @@
 //! Native model/account flows from stock0284ce17 model-picker and model settings.
 use crate::appearance::text;
-use super::{Config, Hermes, Message, Preferences, Screen, Session, settings, ui};
+use super::{Config, Hermes, Message, Preferences, Screen, Session, connections, settings, ui};
 use hermes_engine::{
-    credentials::{EndpointProfile, EndpointStore, scope},
-    models::{GenerationOptions, Model},
+    CLIPROXYAPI, ProviderKind,
+    credentials::{EndpointProfile, EndpointStore, scope_for},
+    models::{GenerationOptions, Model, provider_group_label},
     portal,
 };
 use iced::{
@@ -11,7 +12,10 @@ use iced::{
     widget::{Space, button, column, container, responsive, row, scrollable, text_input},
 };
 use serde::{Deserialize, Serialize};
-use std::{io::Write, path::PathBuf};
+use std::{collections::BTreeMap, io::Write, path::PathBuf};
+
+pub(super) mod cliproxyapi;
+pub(super) mod fallbacks;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -21,7 +25,9 @@ pub(super) enum Action {
     Query(String),
     Refresh,
     Loaded(u64, String, Result<Vec<Model>, String>),
-    Select(String),
+    Select(String, Option<String>),
+    CliproxyApi(cliproxyapi::Action),
+    Fallback(fallbacks::Action),
     Preset(Preset),
     Name(String),
     SaveEndpoint,
@@ -35,6 +41,7 @@ pub(super) enum Action {
     Reasoning(String),
     SaveOptions,
     ResetOptions,
+    ProviderPushed(Result<serde_json::Value, String>),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,6 +56,7 @@ pub(super) enum Preset {
     OpenAi,
     Anthropic,
     Local,
+    CliProxyApi,
 }
 impl Preset {
     pub fn name(self) -> &'static str {
@@ -58,6 +66,7 @@ impl Preset {
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::Local => "Local / custom endpoint",
+            Self::CliProxyApi => "CLIProxyAPI",
         }
     }
     fn base(self) -> &'static str {
@@ -67,6 +76,7 @@ impl Preset {
             Self::OpenAi => hermes_engine::OPENAI,
             Self::Anthropic => hermes_engine::ANTHROPIC,
             Self::Local => "http://localhost:11434/v1",
+            Self::CliProxyApi => CLIPROXYAPI,
         }
     }
 }
@@ -80,7 +90,11 @@ struct SavedOptions {
 struct OptionEntry {
     scope: String,
     model: String,
+    #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
+    kind: ProviderKind,
     options: GenerationOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
 }
 
 pub(super) struct State {
@@ -92,6 +106,8 @@ pub(super) struct State {
     pub error: Option<String>,
     pub endpoints: Vec<EndpointProfile>,
     pub endpoint_name: String,
+    pub cliproxyapi_group: cliproxyapi::GroupDraft,
+    pub fallback: fallbacks::Draft,
     pub selected_endpoint: Option<String>,
     pub temperature: String,
     pub max_output: String,
@@ -116,6 +132,8 @@ impl Default for State {
             error: None,
             endpoints: Vec::new(),
             endpoint_name: String::new(),
+            cliproxyapi_group: Default::default(),
+            fallback: Default::default(),
             selected_endpoint: None,
             temperature: String::new(),
             max_output: String::new(),
@@ -146,17 +164,23 @@ fn restore_endpoint(vault: &EndpointStore, endpoints: &[EndpointProfile], config
     {
         return Ok(None);
     }
-    let same_url = |entry: &&EndpointProfile| scope(&entry.base_url).ok() == scope(&config.base_url).ok();
-    let chosen = endpoint.and_then(|id| endpoints.iter().find(|entry| entry.id == id)).filter(same_url);
-    let profile = chosen.or_else(|| endpoints.iter().find(same_url)).cloned();
-    if !portal::is_portal(&config.base_url) && config.api_key.is_empty() {
-        let key = match chosen {
-            Some(profile) => Some(vault.config(&profile.id)?.api_key),
-            None => vault.credential(&config.base_url)?,
-        };
-        if let Some(key) = key {
-            config.api_key = key;
-        }
+    if config.kind == ProviderKind::CliProxyApi && config.cliproxyapi.is_some() && endpoint.is_none() {
+        return Ok(None);
+    }
+    let wanted = scope_for(&config.base_url, config.kind).ok();
+    let matches = |entry: &&EndpointProfile| {
+        entry.kind == config.kind && wanted.is_some() && scope_for(&entry.base_url, entry.kind).ok() == wanted
+    };
+    let profile = endpoint.and_then(|id| endpoints.iter().find(|entry| entry.id == id))
+        .filter(matches)
+        .or_else(|| endpoints.iter().find(matches))
+        .cloned();
+    if !portal::is_portal(&config.base_url) && config.api_key.is_empty() && config.cliproxyapi.is_none()
+        && let Some(profile) = &profile
+    {
+        let saved = vault.config(&profile.id)?;
+        config.api_key = saved.api_key;
+        config.cliproxyapi = saved.cliproxyapi;
     }
     Ok(profile)
 }
@@ -193,14 +217,21 @@ impl State {
             state.error = Some(format!("Could not load provider settings: {error}"));
             state.options_readable = false;
         }
+        state.restore_catalog(config);
         state.load_options(config);
         state
     }
-    pub fn current_model<'a>(&'a self, config: &Config) -> Option<&'a Model> {
-        self.catalog.iter().find(|model| model.id == config.model)
+    pub fn current_model<'a>(&'a self, config: &Config) -> Option<std::borrow::Cow<'a, Model>> {
+        let model = self.catalog.iter().find(|model| model.id == config.model)?;
+        let group = self.options.provider_group.as_deref();
+        Some(if group.is_some_and(|group| model.group_metadata.contains_key(group)) {
+            std::borrow::Cow::Owned(model.clone().for_provider_group(group))
+        } else {
+            std::borrow::Cow::Borrowed(model)
+        })
     }
     pub fn model_label<'a>(&'a self, config: &'a Config) -> &'a str {
-        self.current_model(config)
+        self.catalog.iter().find(|model| model.id == config.model)
             .map(|model| model.name.as_str())
             .unwrap_or(if config.model == portal::AUTO_MODEL {
                 "Auto"
@@ -208,9 +239,21 @@ impl State {
                 config.model.rsplit('/').next().unwrap_or(&config.model)
             })
     }
-    pub fn reasoning_label(&self) -> &str {
-        super::reasoning::short(self.options.reasoning_effort.as_deref())
+    pub fn reasoning_label(&self, kind: ProviderKind) -> &str {
+        let effort = self.options.reasoning_effort.as_deref();
+        if kind == ProviderKind::CliProxyApi && effort == Some("ultra") {
+            "Ultra"
+        } else {
+            super::reasoning::short(effort.or((kind == ProviderKind::CliProxyApi).then_some("default")))
+        }
     }
+    fn restore_catalog(&mut self, config: &Config) {
+        if let Some(models) = hermes_engine::models::cached_catalog(config) {
+            self.catalog = models;
+            self.catalog_scope = scope_for(&config.base_url, config.kind).ok();
+        }
+    }
+
     pub fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.loading = false;
@@ -219,16 +262,24 @@ impl State {
         self.error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
-        self.options = scope(&config.base_url)
+        let endpoint = self.option_endpoint(config);
+        self.options = scope_for(&config.base_url, config.kind)
             .ok()
             .and_then(|wanted| {
                 self.saved
                     .entries
                     .iter()
-                    .find(|entry| entry.scope == wanted && entry.model == config.model)
+                    .find(|entry| entry.scope == wanted && entry.model == config.model && entry.kind == config.kind && entry.endpoint == endpoint)
                     .map(|entry| entry.options.clone())
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                let provider_group = config.cliproxyapi.as_deref()
+                    .and_then(|settings| settings.imported.as_ref())
+                    .and_then(|profile| profile.selected.as_ref())
+                    .filter(|selected| selected.model.as_deref().is_none_or(|id| id == config.model))
+                    .and_then(|selected| selected.group.clone());
+                GenerationOptions { provider_group, ..Default::default() }
+            });
         self.temperature = self
             .options
             .temperature
@@ -241,6 +292,10 @@ impl State {
             .unwrap_or_default();
         self.reasoning = self.options.reasoning_effort.clone().unwrap_or_default();
     }
+    fn option_endpoint(&self, config: &Config) -> Option<String> {
+        (config.kind == ProviderKind::CliProxyApi).then(|| self.selected_endpoint.clone()).flatten()
+    }
+
     pub(super) fn save_options(&mut self, config: &Config) -> Result<(), String> {
         if !self.options_readable {
             return Err(
@@ -248,13 +303,14 @@ impl State {
                     .into(),
             );
         }
-        let wanted = scope(&config.base_url).map_err(|e| e.to_string())?;
+        let wanted = scope_for(&config.base_url, config.kind).map_err(|e| e.to_string())?;
         self.options.validate().map_err(|e| e.to_string())?;
+        let endpoint = self.option_endpoint(config);
         if let Some(entry) = self
             .saved
             .entries
             .iter_mut()
-            .find(|entry| entry.scope == wanted && entry.model == config.model)
+            .find(|entry| entry.scope == wanted && entry.model == config.model && entry.kind == config.kind && entry.endpoint == endpoint)
         {
             entry.options = self.options.clone();
         } else {
@@ -264,7 +320,9 @@ impl State {
             self.saved.entries.push(OptionEntry {
                 scope: wanted,
                 model: config.model.clone(),
+                kind: config.kind,
                 options: self.options.clone(),
+                endpoint,
             });
         }
         let dir = self
@@ -294,7 +352,11 @@ impl State {
 
 impl Hermes {
     pub(super) fn discover_models(&mut self) -> Task<Message> {
-        let key = match scope(&self.config.base_url) {
+        self.load_model_catalog(true)
+    }
+
+    fn load_model_catalog(&mut self, refresh: bool) -> Task<Message> {
+        let key = match scope_for(&self.config.base_url, self.config.kind) {
             Ok(value) => value,
             Err(error) => {
                 self.models.error = Some(error.to_string());
@@ -308,11 +370,39 @@ impl Hermes {
         let config = self.config.clone();
         Task::perform(
             async move {
-                hermes_engine::models::discover(config)
+                hermes_engine::models::list_catalog(config, refresh)
                     .await
                     .map_err(|e| format!("{e:#}"))
             },
             move |result| Message::Models(Action::Loaded(generation, key.clone(), result)),
+        )
+    }
+    /// Saving or selecting a provider while connected remotely also applies it
+    /// to the gateway that is actually running the chats.
+    fn push_provider_to_remote(&mut self) -> Task<Message> {
+        match self.connections.config.mode {
+            connections::Mode::Local | connections::Mode::Cloud => return Task::none(),
+            connections::Mode::Remote | connections::Mode::Ssh => {}
+        }
+        if self.is_portal() {
+            self.models.error = Some("Nous Portal sign-in stays local; save the remote gateway's own endpoint and key instead.".into());
+            return Task::none();
+        }
+        let conn = match self.chat_connection() {
+            Ok(conn) => conn,
+            Err(error) => {
+                self.models.error = Some(error);
+                return Task::none();
+            }
+        };
+        let body = serde_json::json!({
+            "base_url": self.config.base_url.clone(),
+            "model": self.config.model.clone(),
+            "api_key": self.config.api_key.clone(),
+        });
+        Task::perform(
+            async move { conn.request("provider.set", body).await },
+            |result| Message::Models(Action::ProviderPushed(result)),
         )
     }
     fn refresh_perception_runtime(&self) -> Task<Message> {
@@ -366,8 +456,10 @@ impl Hermes {
                         .map(move |focused| Message::Models(Action::CapturedFocus(id, focused)))
                 }));
                 let capture_then_focus = probe.chain(iced::widget::operation::focus(SEARCH_INPUT));
-                if self.models.catalog.is_empty() {
-                    return Task::batch([self.discover_models(), capture_then_focus]);
+                if !self.models.loading
+                    && (self.models.catalog.is_empty() || self.config.kind == ProviderKind::CliProxyApi)
+                {
+                    return Task::batch([self.load_model_catalog(false), capture_then_focus]);
                 }
                 return capture_then_focus;
             }
@@ -380,7 +472,7 @@ impl Hermes {
             Action::Refresh => return self.discover_models(),
             Action::Loaded(generation, source, result) => {
                 if generation != self.models.generation
-                    || scope(&self.config.base_url).ok().as_ref() != Some(&source)
+                    || scope_for(&self.config.base_url, self.config.kind).ok().as_ref() != Some(&source)
                 {
                     return Task::none();
                 }
@@ -402,29 +494,44 @@ impl Hermes {
                     }
                 }
             }
-            Action::Select(id) if !self.running => {
-                if self.models.catalog.iter().any(|model| model.id == id)
-                    || (self.is_portal() && id == portal::AUTO_MODEL)
-                {
+            Action::Select(id, group) if !self.running => {
+                let listed = self.models.catalog.iter().any(|model| model.id == id
+                    && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
+                if listed || (self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
                     self.config.model = id;
                     self.models.load_options(&self.config);
+                    self.models.options.provider_group = group;
                     let restore = self.close_model_picker();
-                    if let Err(error) = self.persist_provider(false) {
+                    let result = self.persist_provider(false).and_then(|()| {
+                        if self.config.kind == ProviderKind::CliProxyApi {
+                            self.models.save_options(&self.config)?;
+                        }
+                        Ok(())
+                    });
+                    let push = if let Err(error) = result {
                         self.models.error = Some(error);
+                        Task::none()
                     } else {
                         self.note("Model selected");
-                    }
-                    return restore;
+                        self.push_provider_to_remote()
+                    };
+                    return Task::batch([restore, push]);
                 }
             }
+            Action::CliproxyApi(action) if !self.running && self.config.kind == ProviderKind::CliProxyApi => {
+                cliproxyapi::update(self, action);
+            }
+            Action::Fallback(action) if !self.running => fallbacks::update(self, action),
             Action::Preset(preset) if !self.running => {
                 self.settings_view = match preset {
                     Preset::Nous => settings::View::Accounts,
-                    Preset::Local => settings::View::CustomEndpoints,
+                    Preset::Local | Preset::CliProxyApi => settings::View::CustomEndpoints,
                     _ => settings::View::ApiKeys,
                 };
                 self.screen = Screen::Provider;
                 self.config = Config {
+                    kind: if preset == Preset::CliProxyApi { ProviderKind::CliProxyApi } else { ProviderKind::Auto },
+                    cliproxyapi: None,
                     base_url: preset.base().into(),
                     model: if preset == Preset::Nous {
                         portal::AUTO_MODEL.into()
@@ -436,13 +543,16 @@ impl Hermes {
                     api_key: String::new(),
                 };
                 self.models.selected_endpoint = None;
+                self.models.cliproxyapi_group = Default::default();
                 self.models.endpoint_name = preset.name().into();
                 if let Some(profile) = self
                     .models
                     .endpoints
                     .iter()
                     .find(|profile| {
-                        scope(&profile.base_url).ok() == scope(&self.config.base_url).ok()
+                        preset != Preset::CliProxyApi
+                            && profile.kind == self.config.kind
+                            && scope_for(&profile.base_url, profile.kind).ok() == scope_for(&self.config.base_url, self.config.kind).ok()
                     })
                     .cloned()
                 {
@@ -465,6 +575,7 @@ impl Hermes {
                 {
                     Ok(config) => {
                         self.config = config;
+                        self.models.cliproxyapi_group = Default::default();
                         self.models.selected_endpoint = Some(id.clone());
                         self.models.endpoint_name = self
                             .models
@@ -474,11 +585,18 @@ impl Hermes {
                             .map(|entry| entry.name.clone())
                             .unwrap_or_default();
                         self.models.invalidate();
+                        self.models.restore_catalog(&self.config);
                         self.models.load_options(&self.config);
                         if let Err(error) = Preferences::save(&self.config, Some(&id)) {
                             self.models.error = Some(error);
                         }
-                        return self.discover_models();
+                        let discover = if self.models.catalog_scope.is_none() {
+                            self.discover_models()
+                        } else {
+                            Task::none()
+                        };
+                        let push = self.push_provider_to_remote();
+                        return Task::batch([discover, push]);
                     }
                     Err(error) => self.models.error = Some(error),
                 }
@@ -494,6 +612,8 @@ impl Hermes {
                     Ok(()) => {
                         if self.models.selected_endpoint.as_deref() == Some(&id) {
                             self.config.api_key.clear();
+                            self.config.cliproxyapi = None;
+                            self.models.cliproxyapi_group = Default::default();
                             self.models.selected_endpoint = None;
                             self.models.invalidate();
                         }
@@ -510,10 +630,11 @@ impl Hermes {
                     Ok(()) => {
                         self.note("Provider settings saved");
                         let refresh = self.refresh_perception_runtime();
+                        let push = self.push_provider_to_remote();
                         if !close {
-                            return Task::batch([self.discover_models(), refresh]);
+                            return Task::batch([self.discover_models(), refresh, push]);
                         }
-                        return refresh;
+                        return Task::batch([refresh, push]);
                     }
                     Err(error) => self.models.error = Some(error),
                 }
@@ -549,7 +670,10 @@ impl Hermes {
             Action::MaxOutput(value) => self.models.max_output = value,
             Action::Reasoning(value) => self.models.reasoning = value,
             Action::ResetOptions if !self.running => {
-                self.models.options = GenerationOptions::default();
+                self.models.options = GenerationOptions {
+                    provider_group: self.models.options.provider_group.take(),
+                    ..Default::default()
+                };
                 self.models.temperature.clear();
                 self.models.max_output.clear();
                 self.models.reasoning.clear();
@@ -611,6 +735,7 @@ impl Hermes {
                         } else {
                             None
                         },
+                        provider_group: self.models.options.provider_group.clone(),
                         reasoning_object: model.supports("reasoning"),
                         max_completion_tokens: model.supports("max_completion_tokens")
                             && !model.supports("max_tokens"),
@@ -622,6 +747,13 @@ impl Hermes {
                     Err(error) => self.models.error = Some(error),
                 }
             }
+            Action::ProviderPushed(result) => match result {
+                Ok(_) => {
+                    self.note("Provider applied to the remote gateway");
+                    return self.refresh_gateway_chat();
+                }
+                Err(error) => self.models.error = Some(error),
+            },
             _ => {}
         }
         Task::none()
@@ -687,21 +819,24 @@ pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
     .spacing(6);
     let mut list = column![].spacing(2);
     if app.is_portal() {
-        list = list.push(model_button(app, portal::AUTO_MODEL, "Auto", None));
+        list = list.push(model_button(app, portal::AUTO_MODEL, "Auto", None, None));
     }
     let query = normalize(&app.models.query);
     let mut count = 0;
-    for model in app
-        .models
-        .catalog
-        .iter()
-        .filter(|model| {
-            query.is_empty() || normalize(&format!("{} {}", model.id, model.name)).contains(&query)
-        })
-        .take(150)
-    {
-        count += 1;
-        list = list.push(model_button(app, &model.id, &model.name, Some(model)));
+    for (group, models) in catalog_groups(app) {
+        let label = group.map_or("Default route", |name| group_label(&app.config, name));
+        let mut matches = models.into_iter().filter(|model| {
+            query.is_empty() || normalize(&format!("{} {} {label}", model.id, model.name)).contains(&query)
+        }).take(150 - count).peekable();
+        if matches.peek().is_some() && app.config.kind == ProviderKind::CliProxyApi {
+            list = list.push(container(text(label.to_owned()).size(12).font(medium()).color(p.muted))
+                .padding([6, 8]));
+        }
+        for model in matches {
+            count += 1;
+            list = list.push(model_button(app, &model.id, &model.name, Some(model), group));
+        }
+        if count == 150 { break; }
     }
     if let Some(error) = &app.models.error {
         list = list.push(text(error).size(12).color(p.muted));
@@ -779,6 +914,12 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         // Open the searchable model picker so large provider catalogs can be filtered.
         let model_label = if app.models.loading && app.models.catalog.is_empty() {
             "Loading models…".to_owned()
+        } else if app.config.kind == ProviderKind::CliProxyApi {
+            let route = app.models.options.provider_group.as_deref().map_or(
+                "Default route",
+                |group| group_label(&app.config, group),
+            );
+            format!("{route} · {}", app.models.model_label(&app.config))
         } else {
             app.models.model_label(&app.config).to_owned()
         };
@@ -853,6 +994,18 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
                     .color(p.muted),
             );
         }
+        if let Some(limit) = model.max_output_tokens {
+            content = content.push(text(format!("Output limit · {limit} tokens")).size(11).color(p.muted));
+        }
+        if let Some(vision) = model.supports_vision {
+            content = content.push(text(if vision { "Image input supported" } else { "Image input unavailable" }).size(11).color(p.muted));
+        }
+        if model.supports_pdf == Some(true) {
+            content = content.push(text("PDF input supported").size(11).color(p.muted));
+        }
+        if model.supports_structured_output == Some(true) {
+            content = content.push(text("Structured output supported").size(11).color(p.muted));
+        }
         if model.supports("temperature") {
             content = content.push(setting_input(
                 TEMPERATURE_INPUT,
@@ -877,12 +1030,17 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
             let mut choices = row![text("Reasoning effort").size(12), Space::new().width(Fill)]
                 .spacing(4)
                 .align_y(Alignment::Center);
-            for (id, label) in [
-                ("", "Default"),
-                ("low", "Low"),
-                ("medium", "Med"),
-                ("high", "High"),
-            ] {
+            let mut levels = vec![("", "Default")];
+            if model.reasoning_efforts.is_empty() {
+                levels.extend([("low", "Low"), ("medium", "Med"), ("high", "High")]);
+            } else {
+                if model.reasoning_efforts.iter().any(|level| level == "none") {
+                    levels.push(("none", "Off"));
+                }
+                levels.extend(super::reasoning::LEVELS.into_iter().filter(|(id, _)|
+                    model.reasoning_efforts.iter().any(|level| level == id)));
+            }
+            for (id, label) in levels {
                 let active = app.models.reasoning == id;
                 choices = choices.push(
                     button(text(label).size(11))
@@ -981,7 +1139,9 @@ pub(super) fn provider_label(app: &Hermes) -> &str {
         .iter()
         .find(|endpoint| app.models.selected_endpoint.as_deref() == Some(&endpoint.id))
         .map(|endpoint| endpoint.name.as_str())
-        .unwrap_or(if app.is_portal() {
+        .unwrap_or(if app.config.kind == ProviderKind::CliProxyApi {
+            "CLIProxyAPI"
+        } else if app.is_portal() {
             "Nous Portal"
         } else if app.config.base_url.contains("openrouter.ai") {
             "OpenRouter"
@@ -998,9 +1158,10 @@ fn model_button<'a>(
     id: &str,
     name: &str,
     model: Option<&Model>,
+    group: Option<&str>,
 ) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
-    let selected = app.config.model == id;
+    let selected = app.config.model == id && app.models.options.provider_group.as_deref() == group;
     let mut title = row![text(name.to_owned()).size(13), Space::new().width(Fill)].spacing(8);
     if model.is_some_and(|model| model.free) {
         title = title.push(text("Free").size(10).color(p.accent));
@@ -1021,7 +1182,7 @@ fn model_button<'a>(
         })
         .unwrap_or_else(|| id.to_owned());
     button(column![title, text(details).size(10).color(p.muted)].spacing(4))
-        .on_press_maybe((!app.running).then_some(Message::Models(Action::Select(id.to_owned()))))
+        .on_press_maybe((!app.running).then_some(Message::Models(Action::Select(id.to_owned(), group.map(str::to_owned)))))
         .padding([9, 10])
         .width(Fill)
         .style(move |_, status| button::Style {
@@ -1071,6 +1232,31 @@ fn medium() -> Font {
     }
 }
 
+fn group_label<'a>(config: &'a Config, group: &'a str) -> &'a str {
+    config.cliproxyapi.as_ref().map_or_else(
+        || provider_group_label(group),
+        |settings| settings.group_label(group),
+    )
+}
+
+fn catalog_groups(app: &Hermes) -> Vec<(Option<&str>, Vec<&Model>)> {
+    let mut groups = BTreeMap::<&str, Vec<&Model>>::new();
+    let mut default = Vec::new();
+    for model in &app.models.catalog {
+        for group in &model.provider_groups {
+            groups.entry(group).or_default().push(model);
+        }
+        if !model.group_only {
+            default.push(model);
+        }
+    }
+    let mut sections: Vec<_> = groups.into_iter().map(|(group, models)| (Some(group), models)).collect();
+    if !default.is_empty() {
+        sections.push((None, default));
+    }
+    sections
+}
+
 const SEARCH_INPUT: &str = "models-search";
 const FOCUS_TARGETS: [&str; 11] = [
     super::COMPOSER_ID,
@@ -1091,11 +1277,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_saved_cliproxyapi_endpoint_keeps_its_kind_and_own_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = EndpointStore::open(dir.path()).unwrap();
+        let mut config = Config {
+            base_url: CLIPROXYAPI.into(),
+            model: "fixture-model".into(),
+            api_key: "custom-fixture-key".into(),
+            kind: ProviderKind::Auto,
+            cliproxyapi: None,
+        };
+        let custom = vault.save(Some("custom"), "Custom", &config).unwrap();
+        config.kind = ProviderKind::CliProxyApi;
+        config.api_key = "proxy-fixture-key".into();
+        let proxy = vault.save(Some("proxy"), "CLIProxyAPI", &config).unwrap();
+        assert_eq!(vault.config(&proxy.id).unwrap().kind, ProviderKind::CliProxyApi);
+        config.api_key.clear();
+        let endpoints = vault.list().unwrap();
+        let restored = restore_endpoint(&vault, &endpoints, &mut config, Some(&custom.id)).unwrap().unwrap();
+        assert_eq!(restored.id, proxy.id);
+        assert_eq!(config.api_key, "proxy-fixture-key");
+    }
+
+    #[test]
     fn a_restart_keeps_the_chosen_key_when_two_share_a_url() {
         let dir = tempfile::tempdir().unwrap();
         let vault = EndpointStore::open(dir.path()).unwrap();
         let url = "https://api.example.com/v1";
-        let key = |api_key: &str| Config { base_url: url.into(), model: "m".into(), api_key: api_key.into() };
+        let key = |api_key: &str| Config { kind: Default::default(), cliproxyapi: None, base_url: url.into(), model: "m".into(), api_key: api_key.into() };
         vault.save(None, "Personal", &key("personal-fixture-key")).unwrap();
         let work = vault.save(None, "Work", &key("work-fixture-key")).unwrap();
         let endpoints = vault.list().unwrap();
@@ -1112,9 +1321,9 @@ mod tests {
         }
         // A chosen account sign-in is not swapped for a saved key with the same URL.
         let account = hermes_engine::accounts::CATALOG.iter().find(|a| hermes_engine::accounts::for_base_url(a.base_url).is_some()).unwrap();
-        vault.save(None, "Shared", &Config { base_url: account.base_url.into(), model: "m".into(), api_key: "shared-fixture-key".into() }).unwrap();
+        vault.save(None, "Shared", &Config { kind: Default::default(), cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: "shared-fixture-key".into() }).unwrap();
         let endpoints = vault.list().unwrap();
-        let mut config = Config { base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
+        let mut config = Config { kind: Default::default(), cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
         assert!(restore_endpoint(&vault, &endpoints, &mut config, Some(&account_choice(account.id))).unwrap().is_none());
         assert!(config.api_key.is_empty(), "the account authenticates, not the saved key");
         // An explicit key is never replaced.

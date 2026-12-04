@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc},
+    sync::Semaphore,
     task::JoinHandle,
 };
 
@@ -28,6 +28,10 @@ use tokio::{
 struct ModelState {
     requests: Arc<Mutex<Vec<Value>>>,
     steer_release: Arc<Semaphore>,
+}
+
+pub fn set_telegram_transport(config: &mut GatewayConfig, transport: Arc<dyn hermes_telegram::Transport>) {
+    config.telegram_transport = Some(transport);
 }
 
 pub struct Model {
@@ -92,6 +96,7 @@ impl Model {
                 base_url: self.url.clone(),
                 model: "fixture".into(),
                 api_key: String::new(),
+                ..Default::default()
             },
         );
         config.adapters = adapters;
@@ -180,10 +185,12 @@ pub async fn dispatch(
 ) -> Result<Value, i64> {
     let peer = Peer {
         id: "stock-adapter-fixture".into(),
-        tx: mpsc::channel(4).0,
+        events: Arc::default(),
         stop: CancellationToken::new(),
         canonical: true,
         local_native,
+        verified_identity: None, member: None,
+        provider_admin: local_native,
     };
     gateway
         .shared

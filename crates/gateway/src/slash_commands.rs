@@ -29,6 +29,7 @@ const STOCK: &[&str] = &[
     "config",
     "context",
     "ctx",
+    "cpa",
     "debug",
     "diff",
     "egress",
@@ -171,7 +172,11 @@ fn plugin_claims<'a>(
 
 impl Shared {
     /// Profile-level discovery works before a chat has been created.
-    pub(crate) async fn commands_catalog(&self, _params: &Value, _peer: &Peer) -> RpcResult {
+    pub(crate) async fn commands_catalog(&self, _params: &Value, peer: &Peer) -> RpcResult {
+        if peer.member.is_some() {
+            return Ok(json!({"pairs":[],"canon":{},"commands":{},"categories":[],
+                "plugin_commands":{},"plugin_status":[],"skills":[],"subscriptions":[]}));
+        }
         let inventory = self.plugins.inventory().await;
         let (commands, conflicts) = plugin_claims(&inventory);
         let mut pairs = Vec::new();
@@ -184,6 +189,12 @@ impl Shared {
             canon.insert(path.clone(), path.clone());
             metadata.insert(path.clone(), json!({"description":command.description,"argument_mode":command.argument_mode,"args_hint":command.args_hint,"desktop":null}));
             plugin_commands.insert(name.clone(), json!(command.description));
+        }
+        if self.cpa_command_enabled() {
+            pairs.push(json!(["/cpa", super::cpa_status::DESCRIPTION]));
+            canon.insert("/cpa".into(), "/cpa".into());
+            metadata.insert("/cpa".into(), json!({"description":super::cpa_status::DESCRIPTION,"argument_mode":"optional","args_hint":super::cpa_status::USAGE,"desktop":null}));
+            plugin_commands.insert("cpa".into(), json!(super::cpa_status::DESCRIPTION));
         }
         if self.ego_available() {
             let description = "Review and approve the active Reliquary Ego Identity";
@@ -225,7 +236,7 @@ impl Shared {
         if name.is_empty() {
             return Err(RpcError::invalid("command must name a plugin command"));
         }
-        if name != "identity" && STOCK.contains(&name.as_str()) {
+        if !matches!(name.as_str(), "identity" | "cpa") && STOCK.contains(&name.as_str()) {
             return Err(RpcError::new(
                 4004,
                 "unknown_command",
@@ -255,6 +266,17 @@ impl Shared {
         }
         if name == "identity" {
             return self.identity_command(session, peer, arguments).await;
+        }
+        if name == "cpa" {
+            if !self.cpa_command_enabled() {
+                return Err(RpcError::new(4004, "unknown_command", super::cpa_status::UNAVAILABLE));
+            }
+            if lock(&session.view).running {
+                return Err(RpcError::new(4001, "session_busy", super::cpa_status::BUSY));
+            }
+            let output = self.cpa_report(arguments.trim()).await
+                .map_err(|error| RpcError::invalid(error.to_string()))?;
+            return Ok(json!({"type":"exec","output":output}));
         }
         let inventory = self.plugins.inventory().await;
         let (commands, conflicts) = plugin_claims(&inventory);
@@ -355,13 +377,14 @@ mod tests {
     }
 
     fn local_peer() -> Peer {
-        let (tx, _rx) = tokio::sync::mpsc::channel(32);
         Peer {
             id: crate::new_id(),
-            tx,
+            events: std::sync::Arc::default(),
             stop: crate::CancellationToken::new(),
             canonical: true,
             local_native: true,
+            verified_identity: None, member: None,
+            provider_admin: true,
         }
     }
 
@@ -478,6 +501,8 @@ def register(host):
             .with_state(model_requests.clone());
         let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: format!("http://{model_address}/v1"),
             model: "fixture-model".into(),
             api_key: "fixture-secret".into(),

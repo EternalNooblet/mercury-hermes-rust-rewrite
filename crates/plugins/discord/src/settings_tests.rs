@@ -300,6 +300,7 @@ async fn owner_can_create_update_and_restore_a_disabled_discord_factory() {
                 base_url: "http://127.0.0.1:1/v1".into(),
                 model: "fixture".into(),
                 api_key: String::new(),
+                ..Default::default()
             },
         ))
     };

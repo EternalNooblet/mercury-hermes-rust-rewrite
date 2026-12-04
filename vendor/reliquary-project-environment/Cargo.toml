@@ -8,5 +8,5 @@ license = "MPL-2.0"
 publish = false
 
 [dependencies]
-reliquary-archive = { git = "https://github.com/Lokee86/Reliquary.git", rev = "7a9743578f2728340ac3909974bc2ade3a4d1a33" }
+reliquary-archive = { git = "https://github.com/Lokee86/Reliquary.git", rev = "0e554a5879c65ed90529bb162b073882e7e760bb" }
 sha2 = "0.10"

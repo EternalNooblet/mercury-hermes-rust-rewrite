@@ -70,10 +70,11 @@ pub(in crate::messaging) async fn apply_profile_model(
         Ok(model_operator(scope, state, work)?
             && state.policy.turn_policy(&work.event.room).model.is_none())
     })?;
+    let provider = owner.provider();
     let mut catalog = if discover {
         tokio::time::timeout(
             CATALOG_TIMEOUT,
-            crate::methods::model_choices(owner.provider.clone()),
+            crate::methods::model_choices(provider.clone()),
         )
         .await
         .map_or_else(|_| Vec::new(), |(models, _)| models)
@@ -82,8 +83,8 @@ pub(in crate::messaging) async fn apply_profile_model(
     };
     // The owner-configured default is an explicit selection even if this
     // provider cannot list it through its discovery endpoint.
-    if !catalog.contains(&owner.provider.model) {
-        catalog.insert(0, owner.provider.model.clone());
+    if !catalog.contains(&provider.model) {
+        catalog.insert(0, provider.model.clone());
     }
     let mut seen = BTreeSet::new();
     catalog.retain(|model| valid_model(model) && seen.insert(model.clone()));
@@ -298,7 +299,8 @@ fn execute(
     }
 }
 
-fn apply_model(tx: &Connection, route: &Route, model: &str, provider: &str) -> Result<()> {
+pub(in crate::messaging) fn apply_model(tx: &Connection, route: &Route, model: &str, provider: &str) -> Result<()> {
+    tx.execute("DELETE FROM messaging_route_model_choices WHERE route = ?1", [&route.id])?;
     tx.execute(
         "INSERT INTO messaging_route_models(route, model) VALUES (?1, ?2)
          ON CONFLICT(route) DO UPDATE SET model = excluded.model",

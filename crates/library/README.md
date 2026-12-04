@@ -64,7 +64,9 @@ turn. The engine separately rejects two owners opening the same conversation.
 its engine or changing its transcript. Manual archive survives subsequent opens;
 restoration is explicit. `set_pinned(id, bool)` persists append-order pins without
 changing conversation activity time. Archived pins stay out of the active list
-and retain their pin when restored.
+and retain their pin when restored. Use `delete_archived(id)` to delete an archived
+conversation. Files the user created in its default workspace are preserved
+outside the session directory.
 
 `sessions(project_id)` lists active conversations. `list_sessions(&SessionQuery)`
 combines a workspace, `ArchiveFilter::{Active, Archived, All}`, an optional pin
@@ -75,6 +77,13 @@ Version-one catalogs written before these fields existed upgrade additively.
 
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
+
+
+## Roster transcripts
+
+The catalog keeps canonical Bot Chat and Group Chat transcripts under their existing session IDs. `registered_bots` returns stable registrations. Renaming a bot's display name leaves its registration unchanged. `roster_audience(session_id)` reads the original bot registration and profile name or durable group ID from the session record. Existing active roster chats derive the binding from the current registry and persist it on their next open.
+
+A deleted bot or group leaves its transcript archived for the owner. The record keeps the original roster audience for source maintenance. Detached backups imported into another profile keep their history and receive a new local session ID. Their former scope stays outside the receiving profile's member policy until the host can establish ownership.
 
 ## Manual Hermes import
 
@@ -117,9 +126,11 @@ changes do not overwrite native conversation progress.
 - Legacy unmarked compression forks and advanced upstream display/checkpoint
   reconstruction can differ from upstream's full presentation layer. The raw
   archive preserves the selected lineage for inspection.
-- Catalog mutations do not include chat deletion, project
-  removal, or project moves. These can be added without rewriting the engine.
+- Project removal and project moves remain follow-up work.
 
-Run `./work/cargo-local test -p hermes-library --offline` from the enclosing
-task workspace. Tests use synthetic databases only, including a live WAL fixture
-and comparisons proving source bytes and mtimes remain unchanged.
+## Run the tests
+
+Run `cargo test --locked -p hermes-library` from the repository root. The
+[contributor guide](../../CONTRIBUTING.md#run-your-first-test) walks through a
+single test. The import tests use synthetic SQLite databases and check that
+reading them preserves the source file contents and modification times.

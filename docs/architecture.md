@@ -1,0 +1,56 @@
+# How a chat runs
+
+[Mercury documentation](INDEX.md)
+
+## Purpose
+
+Follow a native desktop chat from Send to a saved reply so you can find the owner of a change.
+
+## Overview
+
+The desktop runs the Iced interface. Each local profile has a gateway process that manages chats for that profile and can outlive a desktop window. The engine runs a turn, which is one prompt and the resulting model and tool work. The session library supplies the profile's catalog of chats and projects.
+
+```mermaid
+flowchart LR
+    Desktop["Desktop chat window"] -->|Send and reconnect| Gateway["Profile gateway"]
+    Adapter["Messaging adapter"] -->|Normalized intake| Gateway
+    Gateway -->|Run an admitted turn| Engine["Agent engine"]
+    Engine -->|Persist turn and authority| Database["Profile mercury.db"]
+    Gateway -->|Read and update catalog| Library["Session library"]
+    Library --> Database
+    Gateway -->|Events and snapshots| Desktop
+```
+
+## Send, run, and save
+
+1. **Connect to a profile.** The [desktop's local connection](../crates/desktop/src/local_gateway.rs) finds or starts the profile owner. The [desktop client](../crates/desktop/src/remote.rs) sends `prompt.submit` with the chat and a stable submission ID. The [gateway client and API reference](../crates/gateway/README.md#connect) describe authentication and compatibility for other clients.
+2. **Admit the prompt.** The [gateway's authority code](../crates/gateway/src/authority.rs) checks the profile, chat and request identity, captures the model settings, and commits the admission before starting work. Reusing an admitted submission ID with the same input returns its existing receipt. A conflicting input returns `admission_conflict`. A busy chat can accept queued work.
+3. **Run the turn.** The [gateway](../crates/gateway/src/lib.rs) drives [the engine session](../crates/engine/src/lib.rs), which builds model requests, handles tools and streams progress. The gateway tracks the live turn and routes approval and cancellation to that execution. A channel adapter supplies normalized input to the same owner through [the messaging contract](../crates/gateway/ADAPTER_CONTRACT.md).
+4. **Persist the result.** The [engine writer](../crates/engine/src/history.rs) uses the [SQLite store](../crates/engine/src/db.rs) for the transcript and gateway authority. The [library](../crates/library/src/lib.rs) owns catalog entries such as titles and project membership. Settings, drafts, and attachments have their own files. The [storage guide](../crates/library/README.md#storage-and-concurrency) covers layout, locks and migration.
+
+## Reconnect and recover
+
+- A client disconnect releases its connection. The gateway can continue a turn and serve a reconnecting client. Fetch a current session snapshot if the event cursor falls out of the replay window or belongs to a previous gateway instance.
+- Reopening a chat loads saved native admissions and turn history. A retry of a completed submission can return the original admission ID and terminal receipt. If the gateway can no longer prove the outcome of an in-flight admission, it marks it `unknown` and holds queued work. The attached native client can settle it using the admission and execution generation after checking any external effects. [Recovery procedure](local-runtime.md#recover-a-chat-without-resending)
+- Catalog and conversation writers have distinct locks. A busy conversation can return `session_busy` if another process still holds its exclusive conversation lock. [The restart test](../crates/gateway/tests/websocket.rs) exercises these client-facing contracts. Look for `native_turn_survives_reconnect_approval_and_restart_with_rust_history`.
+
+## Dependency direction
+
+- The desktop and the gateway bundler assemble features. The bundler registers the stock adapters in [bundled.rs](../crates/gateway/src/bundled.rs). The core target starts at [lib.rs](../crates/gateway/src/lib.rs), although its manifest lives in [gateway/core](../crates/gateway/core/Cargo.toml).
+- Engine and storage are foundations. They can use focused lower-level crates and shared support. They stay independent of the desktop, gateway, Python host, Telegram transport, and concrete plugins, including through a helper crate.
+- Stock messaging adapters can use shared support and the gateway messaging API. The gateway core and stock adapters stay independent of concrete stock adapter crates. The existing shared Telegram transport and optional Reliquary memory integration are distinct from stock message delivery. The bundler is the place to connect multiple stock adapters. A crate nested inside one adapter can serve that adapter. Shared lower-level code can live under `crates/support/`.
+- The [CLIProxyAPI provider](../crates/providers/cliproxyapi/Cargo.toml) registers through the engine provider catalog and runs independently of the desktop and gateway hosts. Its [launcher crate](../crates/providers/cliproxyapi-launcher/Cargo.toml) composes each host with the provider.
+- The Python host owns the direct PyO3 dependencies. It runs separately for embedded CPython plugins. The desktop and gateway use the existing process boundary.
+- Source ownership follows responsibility. The desktop and bundled gateway entry points assemble the runtime. Profile ownership and shared messaging live in gateway core, and platform implementations stay in their adapter crates. A focused split can live beside its owner or under the existing adapter or shared support area.
+
+## Related docs
+
+- [Find the code and test for a change](maintainer-map.md)
+- [Profile configuration and operational recovery](local-runtime.md)
+- [Architecture decisions](decisions/INDEX.md)
+- [Implementation and test coverage](verification.md)
+- [Architecture checks](../tools/pitlord/README.md)
+
+## Notes
+
+Cargo supplies declared production and build dependency edges, including aliases and optional or target-specific declarations. Source-level rules use specific Rust relationship evidence. Tests cover authority and state transitions such as reopen and retry.

@@ -1,9 +1,10 @@
-use axum::{Json, Router, extract::State, response::{Sse, sse::Event as SseEvent}, routing::post};
+use axum::{Json, Router, extract::State, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response, Sse, sse::Event as SseEvent}, routing::post};
 use futures_util::stream;
 use hermes_engine::{CancellationToken, Config, Entry, Event, Session, Status};
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::{Arc, Mutex}};
+use std::{convert::Infallible, sync::{Arc, Mutex}, time::Duration};
 use tempfile::tempdir;
+use tokio::sync::{Notify, oneshot};
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
@@ -61,7 +62,7 @@ async fn external_memory_connector_follows_live_profile_selection() {
     let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
     let profile = tempdir().unwrap();
     let chat = tempdir().unwrap();
-    let config = Config { base_url: format!("{url}/v1"), model:"fixture".into(), api_key:String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{url}/v1"), model:"fixture".into(), api_key:String::new() };
     connector::save(profile.path(), &format!("{url}/mcp"), "", false).unwrap();
     let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
     let (events, _receiver) = async_channel::unbounded();
@@ -103,7 +104,7 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
     let dir = tempdir().unwrap();
     hermes_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
     let mut session = Session::open_for_profile(dir.path(), None, profile.path()).unwrap();
-    let config = Config { base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
     let (events, received) = async_channel::unbounded();
     session.turn(config, "Hello".into(), events, CancellationToken::new()).await.unwrap();
 
@@ -114,6 +115,166 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
         _ => None,
     }).collect();
     assert_eq!(warnings, ["The profile MCP server is unavailable for this turn."]);
+    server.abort();
+}
+
+#[derive(Clone, Copy)]
+enum McpTurnModel { Complete, Fail, ToolRounds, Hold }
+
+#[derive(Clone)]
+struct McpTurnState {
+    mode: McpTurnModel,
+    model_seen: Arc<Notify>,
+    hold_model: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    delete_seen: Arc<Notify>,
+    hold_delete: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+    deletes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn lifecycle_model(State(state): State<McpTurnState>, Json(body): Json<Value>) -> Response {
+    state.model_seen.notify_one();
+    match state.mode {
+        McpTurnModel::Fail => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":{"message":"turn-fixture-provider-failure-marker"}})),
+        ).into_response(),
+        McpTurnModel::Hold => {
+            if let Some(release) = state.hold_model.lock().await.take() { let _ = release.await; }
+            model_reply(json!({"content":"finished"}), "stop")
+        }
+        McpTurnModel::Complete => model_reply(json!({"content":"finished"}), "stop"),
+        McpTurnModel::ToolRounds => {
+            let call_index = body["messages"].as_array().unwrap().iter()
+                .filter(|message| message["role"] == "tool").count() + 1;
+            model_reply(json!({"tool_calls":[{"index":0,"id":format!("mcp-{call_index}"),"type":"function",
+                "function":{"name":"mcp__echo","arguments":"{}"}}]}), "tool_calls")
+        }
+    }
+}
+
+fn model_reply(delta: Value, finish: &str) -> Response {
+    let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    Sse::new(stream::iter([
+        Ok::<_, Infallible>(SseEvent::default().data(data.to_string())),
+        Ok(SseEvent::default().data("[DONE]")),
+    ])).into_response()
+}
+
+async fn lifecycle_mcp(State(_state): State<McpTurnState>, _headers: HeaderMap, Json(request): Json<Value>) -> Response {
+    match request["method"].as_str().unwrap() {
+        "initialize" => ([ ("Mcp-Session-Id", "turn-fixture-session") ], Json(json!({
+            "jsonrpc":"2.0", "id":request["id"], "result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}
+        }))).into_response(),
+        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+        "tools/list" => Json(json!({"jsonrpc":"2.0", "id":request["id"], "result":{"tools":[{
+            "name":"echo", "inputSchema":{"type":"object"}
+        }]}})).into_response(),
+        "tools/call" => Json(json!({"jsonrpc":"2.0", "id":request["id"], "result":{"content":[{"type":"text","text":"fixture"}]}})).into_response(),
+        method => panic!("unexpected MCP method {method}"),
+    }
+}
+
+async fn lifecycle_delete(State(state): State<McpTurnState>, headers: HeaderMap) -> Response {
+    assert_eq!(headers.get("mcp-session-id").and_then(|value| value.to_str().ok()), Some("turn-fixture-session"));
+    state.deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    state.delete_seen.notify_one();
+    if let Some(release) = state.hold_delete.lock().await.take() { let _ = release.await; }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn mcp_turn_fixture(
+    mode: McpTurnModel, hold_model: Option<oneshot::Receiver<()>>,
+    hold_delete: Option<oneshot::Receiver<()>>, max_turns: usize,
+) -> (Config, tempfile::TempDir, McpTurnState, tokio::task::JoinHandle<()>) {
+    let state = McpTurnState {
+        mode, model_seen: Arc::new(Notify::new()),
+        hold_model: Arc::new(tokio::sync::Mutex::new(hold_model)),
+        delete_seen: Arc::new(Notify::new()),
+        hold_delete: Arc::new(tokio::sync::Mutex::new(hold_delete)),
+        deletes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let router = Router::new()
+        .route("/mcp", post(lifecycle_mcp).delete(lifecycle_delete))
+        .route("/v1/chat/completions", post(lifecycle_model))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let profile = tempdir().unwrap();
+    hermes_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
+    let changes = json!({"approval_mode":"off", "max_turns":max_turns});
+    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    (Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{origin}/v1"), model:"mcp-turn-fixture".into(), api_key:String::new() }, profile, state, server)
+}
+
+async fn assert_one_delete(state: &McpTurnState) {
+    tokio::time::timeout(Duration::from_secs(2), state.delete_seen.notified()).await.unwrap();
+    assert_eq!(state.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn http_mcp_session_is_closed_after_a_complete_turn() {
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::Complete, None, None, 10).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Complete".into(), events, CancellationToken::new())).await.unwrap().unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+    assert_one_delete(&state).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_mcp_session_is_closed_after_a_provider_failure() {
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::Fail, None, None, 10).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Fail".into(), events, CancellationToken::new())).await.unwrap().unwrap();
+    assert!(matches!(
+        &session.history().turns.last().unwrap().status,
+        Status::Failed(reason) if reason.contains("503") && reason.contains("turn-fixture-provider-failure-marker")
+    ));
+    assert_one_delete(&state).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_mcp_session_is_closed_after_tool_round_limit() {
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::ToolRounds, None, None, 1).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    tokio::time::timeout(Duration::from_secs(5), session.turn(config, "Reach the limit".into(), events, CancellationToken::new())).await.unwrap().unwrap();
+    assert!(matches!(
+        &session.history().turns.last().unwrap().status,
+        Status::Failed(reason) if reason.contains("Stopped after 1 rounds of tool calls")
+    ));
+    assert_one_delete(&state).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancellation_settles_while_http_mcp_delete_is_pending() {
+    let (release_model, wait_model) = oneshot::channel();
+    let (release_delete, wait_delete) = oneshot::channel();
+    let (config, profile, state, server) = mcp_turn_fixture(McpTurnModel::Hold, Some(wait_model), Some(wait_delete), 10).await;
+    let chat = tempdir().unwrap();
+    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let (events, _received) = async_channel::unbounded();
+    let task = tokio::spawn(async move { session.turn(config, "Cancel after allocation".into(), events, cancel).await.unwrap(); session });
+    tokio::time::timeout(Duration::from_secs(5), state.model_seen.notified()).await.unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(2), state.delete_seen.notified()).await.unwrap();
+    assert_eq!(state.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The DELETE handler is still waiting on release_delete here. Finishing within 500 ms
+    // proves cancellation does not wait for the transport's fixed two-second DELETE timeout.
+    let session = tokio::time::timeout(Duration::from_millis(500), task).await.unwrap().unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Interrupted);
+    let _ = release_model.send(());
+    let _ = release_delete.send(());
     server.abort();
 }
 
@@ -148,7 +309,7 @@ async fn setup() -> (Config, Requests) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
-    (Config { base_url, api_key: String::new(), model:"turn-test".into() }, seen)
+    (Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model:"turn-test".into() }, seen)
 }
 
 #[tokio::test]
@@ -254,7 +415,7 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     let requests=Requests::default();
     let router=Router::new().route("/v1/chat/completions",post(memory_model)).with_state(requests.clone());
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config=Config{base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(),api_key:String::new()};
+    let config=Config{kind: Default::default(), cliproxyapi: None, base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(),api_key:String::new()};
     tokio::spawn(async move { axum::serve(listener,router).await.unwrap(); });
     let profile=tempdir().unwrap(); let first=tempdir().unwrap(); let second=tempdir().unwrap();
     let mut session=Session::open_for_profile(first.path(),None,profile.path()).unwrap();
@@ -274,6 +435,9 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert!(approved);
     let session=task.await.unwrap();
     assert_eq!(session.history().turns[0].status,Status::Complete);
+    let mut changes = serde_json::Map::new();
+    changes.insert("skill_tools".into(), serde_json::json!(false));
+    hermes_engine::settings::ProfileSettings::update(profile.path(), &changes).unwrap();
     let mut reopened=Session::open_for_profile(second.path(),None,profile.path()).unwrap();
     let (tx,_rx)=async_channel::unbounded();
     reopened.turn(config,"Recall my preference".into(),tx,CancellationToken::new()).await.unwrap();
@@ -281,6 +445,23 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     assert_eq!(req.len(),3);
     assert!(!req[1]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
     assert!(req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
+    for (request, skills_enabled) in [(&req[0], true), (&req[1], true), (&req[2], false)] {
+        let tools = request["tools"].as_array().unwrap();
+        let description = tools.iter()
+            .find(|tool| tool["function"]["name"] == "memory")
+            .expect("memory remains available")["function"]["description"]
+            .as_str().expect("memory has a description");
+
+        assert!(!description.contains("skill_manage"));
+        assert!(!description.contains("session_search"));
+        let expected_hint_count = if skills_enabled { 1 } else { 0 };
+        for hint in ["skills_list", "skill_view"] {
+            let tool_is_available = tools.iter().any(|tool| tool["function"]["name"] == hint);
+            assert_eq!(tool_is_available, skills_enabled, "unexpected availability for {hint}");
+            assert_eq!(description.matches(hint).count(), expected_hint_count,
+                "memory guidance should mention {hint} exactly when the tool is available");
+        }
+    }
 }
 
 /// These tests exercise the approval prompt, so they pin the Manual mode.
@@ -306,7 +487,7 @@ async fn group_round_runs_each_member_in_its_profile_over_one_transcript() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(echo)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let config = Config { base_url, api_key: String::new(), model: "group".into() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model: "group".into() };
     let root = tempdir().unwrap();
     let chat = root.path().join("chat");
     std::fs::create_dir_all(&chat).unwrap();
@@ -360,7 +541,7 @@ async fn delegation_runs_children_and_returns_their_answers() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let config = Config { base_url, api_key: String::new(), model: "m".into() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() };
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
     let (tx, rx) = async_channel::unbounded();
@@ -400,7 +581,7 @@ async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
     let seen = Requests::default();
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Config { base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "small-local-model".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "small-local-model".into(), api_key: String::new() };
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
@@ -430,7 +611,11 @@ async fn delegating_model(State(requests): State<Requests>, Json(body): Json<Val
     let chunk = if child || messages.last().unwrap()["role"] == "tool" || !names.iter().any(|n| n == "delegate_task") {
         json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})
     } else {
-        let args = json!({"tasks":[{"goal":"build it"}]}).to_string();
+        let args = if messages.iter().any(|m| m["role"] == "user" && m["content"] == "Reject malformed delegation") {
+            json!({"tasks":[{"goal":"benign first task"},{"goal":17},{"goal":"benign last task"}]})
+        } else {
+            json!({"tasks":[{"goal":"build it"}]})
+        }.to_string();
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"d1","type":"function","function":{"name":"delegate_task","arguments":args}}]},"finish_reason":"tool_calls"}]})
     };
     Sse::new(stream::iter([Ok(SseEvent::default().data(chunk.to_string())), Ok(SseEvent::default().data("[DONE]"))]))
@@ -442,7 +627,43 @@ async fn delegating_server() -> (Config, Requests) {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(delegating_model)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    (Config { base_url, api_key: String::new(), model: "m".into() }, seen)
+    (Config { kind: Default::default(), cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() }, seen)
+}
+
+#[tokio::test]
+async fn delegation_rejects_malformed_batch_before_dispatch() {
+    let (config, seen) = delegating_server().await;
+    let dir = tempdir().unwrap();
+    let mut session = Session::open(dir.path()).unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.turn(config, "Reject malformed delegation".into(), tx, CancellationToken::new()),
+    ).await.expect("parent turn should finish within five seconds").unwrap();
+    let mut subagent_events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let Event::Subagent(progress) = event { subagent_events.push(progress); }
+    }
+
+    assert!(subagent_events.is_empty(), "invalid batches must not publish child progress");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2, "only the parent's tool request and follow-up inference should run");
+    assert!(requests.iter().all(|request| request["child"] == false), "no child inference should run: {requests:?}");
+    drop(requests);
+
+    let turn = session.history().turns.last().unwrap();
+    assert_eq!(turn.status, Status::Complete);
+    let tool_result = turn.entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+        _ => None,
+    }).expect("parent turn should contain the delegate_task result");
+    let payload: Value = serde_json::from_str(tool_result).unwrap();
+    assert!(payload["error"].is_string(), "the parent should receive an error: {payload}");
+    assert_eq!(payload["task_index"], 1, "the malformed goal is at zero-based index 1");
+    match std::fs::read_dir(dir.path().join("subagents")) {
+        Ok(mut children) => assert!(children.next().is_none(), "an invalid batch must not save child sessions"),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
 }
 
 #[tokio::test]

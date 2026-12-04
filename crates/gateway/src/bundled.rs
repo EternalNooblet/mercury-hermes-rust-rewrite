@@ -1,7 +1,7 @@
-//! The gateway executable and native clients bundle the stock messaging adapters.
+//! The gateway executable and native clients bundle the stock plugins.
 
 pub use hermes_gateway_core::{
-    GatewayConfig, METHODS, RunningGateway, client, messaging, replay, stock_plugins,
+    GatewayConfig, METHODS, RunningGateway, TlsConfig, client, messaging, replay, stock_plugins,
 };
 
 pub struct Gateway;
@@ -14,9 +14,17 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     hermes_whatsapp_plugin::CLOUD_ADAPTER,
 ];
 
+fn configure_stock_plugins(config: &mut GatewayConfig) {
+    config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+    config.teams_plugin = Some(stock_plugins::TeamsPlugin {
+        load: hermes_teams_plugin::load,
+        initialize: hermes_teams_plugin::initialize,
+    });
+}
+
 impl Gateway {
     pub async fn start(mut config: GatewayConfig) -> anyhow::Result<RunningGateway> {
-        config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+        configure_stock_plugins(&mut config);
         hermes_gateway_core::Gateway::start(config).await
     }
 }
@@ -27,6 +35,17 @@ pub mod owner {
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
-        hermes_gateway_core::owner::serve(args, super::STOCK_MESSENGERS.to_vec()).await
+        hermes_gateway_core::owner::serve(args, super::configure_stock_plugins).await
     }
+}
+
+pub fn run() -> anyhow::Result<()> {
+    if let Some(code) = owner::dispatch_role() {
+        std::process::exit(code);
+    }
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "gateway") {
+        args.next();
+    }
+    tokio::runtime::Runtime::new()?.block_on(owner::serve(args))
 }

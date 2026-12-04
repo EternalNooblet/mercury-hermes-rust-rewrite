@@ -4,6 +4,8 @@ A native rewrite of the [Hermes Agent](https://github.com/NousResearch/hermes-ag
 
 This is an independent community project, not an official Nous Research release. The upstream pull request is [NousResearch/hermes-agent#159125](https://github.com/NousResearch/hermes-agent/pull/159125).
 
+Start with [your first chat](docs/first-chat.md), [the contributor guide](CONTRIBUTING.md), or [the documentation index](docs/INDEX.md).
+
 ## Download
 
 | Platform | Download |
@@ -16,7 +18,7 @@ The Linux link is for the `linux-v0.2.0` prerelease, which also includes a Debia
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
-Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/7a9743578f2728340ac3909974bc2ade3a4d1a33).
+Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/0e554a5879c65ed90529bb162b073882e7e760bb).
 
 To enable Perception for a Reliquary profile, configure General, Embedding and General Decision in Switchboard. Observation Contribution and Verify use the endpoint and model selected in **General Decision**. Perception waits when that route is unset. If you previously used the separate Perception picker, select a structured completion endpoint under General Decision. Mercury runs Perception on the profile’s writable General and project RELs. Enable **Private PHY Perception** to publish Observations in the active private PHY. Ordinary memory queries search Memories and current Observations across the chat’s assigned REL and active PHY using one ranked selection with exact owner-qualified references. Archive and Echo reads remain explicit REL operations.
 
@@ -81,7 +83,8 @@ python3 benchmarks/summarize.py
 - **Accounts and models:**
   - Nous Portal, OpenAI Codex, xAI, MiniMax and Qwen device sign-ins;
   - API keys, custom endpoints;
-  - model picker, reasoning presets.
+  - model picker, reasoning presets;
+  - configure the remote gateway's provider from the connected desktop over its authenticated JSON-RPC connection.
 - **Capabilities:**
   - skills and MCP servers (HTTP, stdio, OAuth 2.1);
   - the plugin catalog, with Agent Plugins v1 packages running natively;
@@ -98,6 +101,93 @@ python3 benchmarks/summarize.py
 [`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists every screen against the Electron app and says what is verified live, covered by tests, or only built.
 
 The [backend parity plan](BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
+
+## Team gateways
+
+Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. Teams can use Reliquary for governed RELs when enabled. [Gateway setup](crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](docs/teams-governance-spec-2026-12-02.md)
+
+## CLIProxyAPI
+
+Mercury releases use the desktop launcher from the `hermes-cliproxyapi-launcher` crate. It registers the stock provider plugin with the engine and starts the Mercury desktop. The stock `hermes-gateway` and `hermes-desktop` crates build independently.
+
+Under **Providers → Custom Endpoints**, choose **Add CLIProxyAPI endpoint**. Enter the proxy URL and its client API key, then choose **Discover models**. The default URL is `http://127.0.0.1:8317/v1`. Mercury reads the proxy's public catalogs for context and output limits, image input, and supported reasoning levels. The model picker groups models by provider and uses the appropriate Chat Completions, Anthropic Messages, or Responses protocol.
+
+Add a **Management key** to group models by the upstream providers that serve them. A shared model appears under each provider. The management pass reads credential listings, sampled model lists, and model definitions. Mercury falls back to public grouping if management is unavailable and stops checking a key after the proxy rejects it with HTTP 401.
+
+Use **Group overrides** to name a group, replace its membership with case-sensitive shell patterns, or choose its protocol. Apply the override in the group editor and save the endpoint. Select a model in a specific group to use that group's protocol. The **Default route** uses Chat Completions when the model's providers use different protocols.
+
+Set a **Billing gateway URL** and key to route inference through that gateway. Mercury continues to discover models from the proxy, then filters each group against the billing gateway's model list for its key. A group can have its own billing key. When that group declares a key variable in YAML, its route needs that variable even if the default billing key is available. Groups with their own working keys can still serve when the default key is unset. CLIProxyAPI source and billing endpoints accept HTTPS and private-network HTTP addresses.
+
+For a headless gateway with CLIProxyAPI, run the launcher crate's gateway binary with the standard Mercury gateway arguments.
+
+```bash
+cargo run --locked -p hermes-cliproxyapi-launcher --features gateway --bin hermes-cliproxyapi-gateway -- gateway
+```
+
+Set `HERMES_RUST_PROVIDER_KIND=cliproxyapi` along with `HERMES_RUST_BASE_URL`, `HERMES_RUST_API_KEY`, and `HERMES_RUST_MODEL`. Optional settings go in the `HERMES_RUST_CLIPROXYAPI_SETTINGS` environment variable as JSON.
+
+```json
+{
+  "management_api_key": "your-management-key",
+  "billing": {
+    "base_url": "https://gateway.example/v1",
+    "api_key": "your-billing-key"
+  },
+  "groups": {
+    "xai": {
+      "api_mode": "codex_responses",
+      "billing_api_key": "your-xai-billing-key"
+    },
+    "fast": {
+      "display_name": "Fast models",
+      "models": ["gpt-*-mini", "claude-haiku-*"],
+      "api_mode": "chat_completions"
+    }
+  }
+}
+```
+
+All three settings sections are optional. You can also use the upstream plugin's `cliproxyapi.instances` section in the Mercury profile's `config.yaml` and supply its key variables through the profile's `.env`. Named instances are available as `cpa-<name>`, with a provider group suffix such as `cpa-main-devin`. Use `model.provider` and `model.default` to select a named default. The imported selection also honors `model.api_mode` and `model.base_url` when supplied. Set `model_overrides` or `catalog_provider` under `providers.<CPA profile name>` to override or fill in model metadata. Set `CPA_LOCAL_API_KEY` and optionally `CPA_LOCAL_BASE_URL` for the `cpa-local` instance. An unset key keeps that endpoint visible for setup.
+
+Native clients can list the current provider and saved CLIProxyAPI endpoints with `model.options`. Pass a provider or group handle from that response to `session.create` or the session model update. Clients can also use `generation_options.provider_group` to choose a group on the selected endpoint.
+
+Mercury saves the catalog after discovery, including group membership, model limits, and routing metadata. Startup loads it from disk. A new billing route can reuse the source catalog when it shares the proxy URL, client key, and management key. Opening the model picker or calling `model.options` refreshes a catalog after 30 seconds, with the saved list available if the refresh fails. A successful empty catalog clears the old models. When moving from Python, run discovery once to warm Mercury's credential-scoped cache. Choose **Refresh** in the model picker or pass `{"refresh":true}` to `model.options` to reload immediately.
+
+### Provider fallbacks
+
+In **Settings → Model → Provider fallbacks**, add backup models in priority order for chat, messaging, and scheduled jobs. Room model pins and scheduled job provider pins take precedence. A fallback can use the current provider or a saved endpoint with its own credentials. For CLIProxyAPI routes, choose a provider group to use its credentials and routing settings. Leave the protocol on **Discover automatically** to use model discovery or choose the protocol explicitly. Delegation can inherit the chat chain or have its own.
+
+Mercury tries the next route on authentication, quota, connectivity, or provider availability failures before the current request has streamed text. Completed tool calls stay in the conversation. A new turn starts with the primary route again unless the provider has declared a rate-limit window through `Retry-After`.
+
+Headless clients can set `fallback_providers` and `delegation_fallback_providers` in the profile's `agent-settings.json`. Each entry contains a `provider` target (`chat`, `endpoint:<saved ID>`, `account:<managed account ID>`, or a named `cpa-<name>[-<group>]` route), a `model` ID, and optional CLIProxyAPI `provider_group`, `api_mode`, and `base_url` fields. Omit the delegation setting to inherit the chat chain, or set it to an empty list to use only the configured delegation provider. Mercury also imports named CPA entries from the profile's YAML `fallback_providers` and `delegation.fallback_providers`. A native chain configured for the same scope takes precedence.
+
+### Using a Devin subscription
+
+Sign in to Cognition from CLIProxyAPI. On Windows, run the login command from your CLIProxyAPI installation and use the config file that the proxy normally runs with.
+
+```powershell
+.\cli-proxy-api.exe -config .\config.yaml -devin-login
+```
+
+Start the proxy with the same config, then enter its URL and client API key in Mercury. Choose **Discover models** and select a `devin/...` model under **Devin**. CLIProxyAPI holds the Cognition login and sends requests through the Devin credentials configured in the proxy. Your Cognition plan governs model access and usage. Leave the billing gateway URL blank for a direct connection to CLIProxyAPI. Add a separate **Management key** to check account health and quota from local chat.
+
+| Command | Result |
+| --- | --- |
+| `/cpa` | Account health by provider for each configured CLIProxyAPI instance |
+| `/cpa current devin` | Devin account state, cooldowns, request counts, and last recorded quota for the current proxy |
+| `/cpa quota current devin` | Live Devin daily and weekly usage, resets, and plan when the vendor supplies them |
+
+Use a saved endpoint's name with spaces replaced by hyphens, or its endpoint ID, in place of `current`. Devin live quota requires CLIProxyAPI v7.3.2 or newer so the proxy can fill in the provider token in the request body. Account reports show short labels, quota, and plan. The provider token stays in CLIProxyAPI.
+
+### Live quota and messaging
+
+`/cpa quota` shows usage. Run `/cpa quota <endpoint> [provider]` to check one proxy, optionally limited to one provider. Available adapters include Claude, Codex, xAI, Antigravity, Devin, Kimi, and quota plugins advertised by CLIProxyAPI, such as Kiro. Use `plugin` to select all quota plugins or the specific provider name to select one. Set `status_enabled: false` under `cliproxyapi` in the profile's `config.yaml` to disable `/cpa` while keeping model discovery and inference active.
+
+Operators can run the same `/cpa` commands through Mercury's stock Discord, Telegram, Slack, and WhatsApp connections. Discord takes the arguments in its optional `args` field. Slack uses the `/cpa` command from Mercury's app manifest and also accepts `!cpa` in messages. Update the Slack app manifest to add the slash command to an existing installation. Discord and Slack slash results are private to the requester. Telegram and WhatsApp reply to the command in the source conversation.
+
+On stock Telegram, `/model` opens the endpoint and provider-group picker. `/model --refresh` reloads the current proxy catalog and refreshes a saved endpoint when you open it from that picker. Use `/model show <saved endpoint ID> --refresh` to reload a saved proxy. Selection applies to the conversation where you opened the picker. An operator can set the profile default for new conversations with `/model <model ID> --provider <route> --global`.
+
+For Telegram configured through the desktop's manual setup, add the allowed users who can run `/cpa` to **CLIProxyAPI operators** under **Messaging → Telegram**. The headless setup accepts the same grants through `gateway telegram configure --cpa-operator-id ID`.
 
 ## Python plugins
 
@@ -118,6 +208,8 @@ Hermes plugins written in Python (`plugin.yaml` + `__init__.py` with `register(c
 - These hooks run around every tool call: `pre_tool_call` (it can block the call), `transform_tool_result` and `post_tool_call`.
 - A plugin's `python_dependencies` are installed as wheels into the plugin's own data folder when you install it. Nothing runs at install time.
 - A plugin that imports Hermes internals (`hermes_cli`, `tools`, ...) falls back to an installed Hermes Python agent, if there is one.
+
+The [Python host reference](crates/python-host/README.md) documents process startup, protocol versioning, framing, cancellation, and verification.
 
 ## Build from source
 
@@ -147,7 +239,7 @@ done <<EOF
 $python_settings
 EOF
 cargo build --locked -p hermes-python-host
-cargo run --locked --features embedded-herdr -p hermes-desktop
+cargo run --locked -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
 ```
 
 On Windows, add the Python DLL directory to this shell's `PATH` and stage the pinned ConPTY helpers next to the debug executables:
@@ -159,7 +251,7 @@ cargo build --locked -p hermes-python-host
 $fixture = ./scripts/prepare-herdr.ps1
 $target = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $fixture) "conpty") -Destination (Join-Path $target "debug") -Recurse -Force
-cargo run --locked --features embedded-herdr -p hermes-desktop
+cargo run --locked -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
 ```
 
 Run the workspace tests in the same shell after setting up Python:
@@ -181,6 +273,8 @@ The packaging scripts are `scripts/package-macos.sh`, `scripts/package-linux.sh`
 | `crates/python-host` | Embedded CPython that runs Python plugins |
 | `benchmarks/` | Benchmark harness and results |
 
+Chat history and the catalog live in `mercury.db`. The [session storage guide](crates/library/README.md#storage-and-concurrency) explains the profile layout and migration of earlier JSON data.
+
 ## Credentials
 
 Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Keychain, Windows Credential Manager or the Linux Secret Service. Without one (a headless Linux host), they stay in files only your account can read. Because builds are not signed with a developer certificate, macOS may ask once after an update whether Hermes may use the key.
@@ -191,8 +285,7 @@ Saved API keys and sign-in tokens are encrypted with a key kept in the macOS Key
 - **Missing:**
   - signing and notarization, which need paid certificates;
   - installing updates by itself: Hermes downloads, verifies and opens the installer when you ask;
-  - most of the stock gateway's methods ([`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists them), and desktop plugin surfaces other than pages;
-  - conversations in a database: they are JSON files, and only the running reply is rewritten while it streams.
+  - most of the stock gateway's methods ([`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists them), and desktop plugin surfaces other than pages.
 
 ## License
 

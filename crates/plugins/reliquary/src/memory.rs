@@ -34,6 +34,72 @@ use uuid::Uuid;
 #[cfg(test)]
 use reliquary_memory::{Phylactery, Rel};
 
+pub fn copied_turn_payload(
+    capture: &PendingMemoryCapture,
+    turn: &Turn,
+    author: Option<(&str, &str)>,
+) -> Result<(Vec<HermesCopiedMessage>, Vec<HermesCopiedEcho>)> {
+    let rows = capture.verified_rows(turn)?;
+    let messages = rows
+                .into_iter()
+                .map(|row| HermesCopiedMessage {
+                    author: author.filter(|(uid, _)| *uid == row.message_uid).map(|(_, principal)| {
+                        reliquary_memory::HermesCopiedAuthor { id: Some(principal.to_owned()), is_bot: Some(false) }
+                    }),
+                    message_uid: row.message_uid,
+                    role: if row.role == "user" {
+                        HermesCopiedRole::User
+                    } else if row.commentary {
+                        HermesCopiedRole::Commentary
+                    } else {
+                        HermesCopiedRole::Assistant
+                    },
+                    timestamp_ns: row.timestamp_ns,
+                    content: row.content,
+                })
+                .collect();
+        let echo = capture
+            .verified_echo(turn)?
+            .into_iter()
+            .map(|event| {
+                Ok(HermesCopiedEcho {
+                    timestamp_ns: capture.committed_ns,
+                    message_uid: event.message_uid,
+                    sequence: event.sequence.try_into()?,
+                    model_round: event.model_round.try_into()?,
+                    kind: match event.kind {
+                        CapturedEchoKind::ModelRoundStarted => {
+                            HermesCopiedEchoKind::ModelRoundStarted
+                        }
+                        CapturedEchoKind::ModelRoundCompleted => {
+                            HermesCopiedEchoKind::ModelRoundCompleted
+                        }
+                        CapturedEchoKind::ToolCall => HermesCopiedEchoKind::ToolCall {
+                            call_id: event.correlation_id,
+                            tool_name: event.name,
+                            redacted_arguments: event.content,
+                        },
+                        CapturedEchoKind::ToolResult => HermesCopiedEchoKind::ToolResult {
+                            call_id: event.correlation_id,
+                            outcome: if event.succeeded {
+                                HermesCopiedToolOutcome::Succeeded
+                            } else {
+                                HermesCopiedToolOutcome::Failed
+                            },
+                            redacted_result: event.content,
+                        },
+                        CapturedEchoKind::ReasoningSummary => {
+                            HermesCopiedEchoKind::ReasoningSummary {
+                                redacted_summary: event.content,
+                            }
+                        }
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+    Ok((messages, echo))
+}
+
 struct HistoricalCaptureOwner {
     path: PathBuf,
     knowledge_manager: Option<Instance>,
@@ -883,6 +949,19 @@ impl MemoryStore for EmbeddedMemory {
         }))
     }
 
+    fn binding_for_bot_chat(&self, summary: &SessionSummary) -> Result<Option<CaptureBinding>> {
+        if summary.archived || summary.bot.is_none() || !matches!(summary.source, SessionSource::Native) {
+            return Ok(None);
+        }
+        Ok(Some(CaptureBinding {
+            principal_id: self.principal_id.clone(),
+            profile_id: self.profile_id.clone(),
+            project_id: None,
+            rel_id: self.general.to_string(),
+            phy_id: self.phy.to_string(),
+        }))
+    }
+
     fn prepare_memory_retention(
         &self,
         binding: &CaptureBinding,
@@ -920,73 +999,19 @@ impl MemoryStore for EmbeddedMemory {
         previous: Option<[u8; 32]>,
     ) -> Result<CaptureReceipt> {
         let (rel, instance) = self.route(&capture.binding)?;
-        let rows = capture.verified_rows(turn)?;
         let explicit_uid = capture.memory_retention.map(|_| {
-            rows.iter().find(|row| row.role == "user").map(|row| row.message_uid.clone())
+            capture.verified_rows(turn)?.into_iter().find(|row| row.role == "user").map(|row| row.message_uid)
                 .context("explicit Memory requires the admitted user row")
         }).transpose()?;
+        let (messages, echo) = copied_turn_payload(
+            capture, turn, explicit_uid.as_deref().map(|uid| (uid, instance.principal())),
+        )?;
         let snapshot = HermesCopiedSnapshot {
             scope: HermesCopyScope::new(self.profile_id.clone(), capture.session_id.clone())?,
             branch_id: None,
             source_revision: Some(format!("generation-{}", capture.generation)),
-            messages: rows
-                .into_iter()
-                .map(|row| HermesCopiedMessage {
-                    author: (explicit_uid.as_deref() == Some(row.message_uid.as_str())).then(||
-                        reliquary_memory::HermesCopiedAuthor { id: Some(instance.principal().to_owned()), is_bot: Some(false) }
-                    ),
-                    message_uid: row.message_uid,
-                    role: if row.role == "user" {
-                        HermesCopiedRole::User
-                    } else if row.commentary {
-                        HermesCopiedRole::Commentary
-                    } else {
-                        HermesCopiedRole::Assistant
-                    },
-                    timestamp_ns: row.timestamp_ns,
-                    content: row.content,
-                })
-                .collect(),
+            messages,
         };
-        let echo = capture
-            .verified_echo(turn)?
-            .into_iter()
-            .map(|event| {
-                Ok(HermesCopiedEcho {
-                    timestamp_ns: capture.committed_ns,
-                    message_uid: event.message_uid,
-                    sequence: event.sequence.try_into()?,
-                    model_round: event.model_round.try_into()?,
-                    kind: match event.kind {
-                        CapturedEchoKind::ModelRoundStarted => {
-                            HermesCopiedEchoKind::ModelRoundStarted
-                        }
-                        CapturedEchoKind::ModelRoundCompleted => {
-                            HermesCopiedEchoKind::ModelRoundCompleted
-                        }
-                        CapturedEchoKind::ToolCall => HermesCopiedEchoKind::ToolCall {
-                            call_id: event.correlation_id,
-                            tool_name: event.name,
-                            redacted_arguments: event.content,
-                        },
-                        CapturedEchoKind::ToolResult => HermesCopiedEchoKind::ToolResult {
-                            call_id: event.correlation_id,
-                            outcome: if event.succeeded {
-                                HermesCopiedToolOutcome::Succeeded
-                            } else {
-                                HermesCopiedToolOutcome::Failed
-                            },
-                            redacted_result: event.content,
-                        },
-                        CapturedEchoKind::ReasoningSummary => {
-                            HermesCopiedEchoKind::ReasoningSummary {
-                                redacted_summary: event.content,
-                            }
-                        }
-                    },
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let plan = match (previous, echo.is_empty()) {
             (Some(previous), true) => {
                 NativeImportPlan::from_hermes_copy_extension(snapshot, previous)?
@@ -1498,7 +1523,7 @@ mod tests {
                 wrong_project.project_id = Some("another project".into());
                 assert!(memory.copied_source_owner(&wrong_project).is_err());
             }
-            let config = Config {base_url:String::new(),model:String::new(),api_key:String::new()};
+            let config = Config {base_url:String::new(),model:String::new(),api_key:String::new(), ..Default::default() };
             let contacts = endpoint.0.load(Ordering::Relaxed);
             if persistent {
                 // A rejected Core operation must restore the knowledge reader before returning.
@@ -1581,7 +1606,7 @@ mod tests {
         let (temp,memory,binding,session,config,manager,owner)=tokio::task::spawn_blocking(move || {
             let temp=tempfile::tempdir().unwrap();
             let library=hermes_library::Library::open(temp.path().join("profile")).unwrap();
-            let config=Config {base_url:format!("http://{address}/v1"),model:"fixture".into(),api_key:String::new()};
+            let config=Config {base_url:format!("http://{address}/v1"),model:"fixture".into(),api_key:String::new(), ..Default::default() };
             let endpoint=EndpointStore::open(&library.root().join("providers")).unwrap().save(Some("embedding"),"Fixture",&config).unwrap();
             ProfileSettings::update(library.root(),json!({"memory_context_enabled":false,
                 "memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}}).as_object().unwrap()).unwrap();
@@ -1672,7 +1697,7 @@ mod tests {
                     phy.owner_id().to_string():{"kind":"phylactery","path":phy.path()}}});
             fs::write(dir.join("capture-enrollment-v1.json"), br#"{"version":1,"cutoff":1}"#).unwrap();
             fs::write(dir.join("topology-v1.json"), serde_json::to_vec(&topology).unwrap()).unwrap();
-            let config = Config { base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new() };
+            let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new() };
             let endpoint = hermes_engine::credentials::EndpointStore::open(&tmp.path().join("providers")).unwrap()
                 .save(Some("embedding"), "Embedding", &config).unwrap();
             let settings = json!({"memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}});
@@ -1808,6 +1833,8 @@ mod tests {
         );
         // The open import can delay acknowledgment while the explicit deletion fences capture.
         let config = Config {
+            kind: Default::default(),
+            cliproxyapi: None,
             base_url: String::new(),
             model: String::new(),
             api_key: String::new(),

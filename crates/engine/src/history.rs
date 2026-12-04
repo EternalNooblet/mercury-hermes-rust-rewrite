@@ -16,8 +16,12 @@ pub struct ToolCall {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProviderContinuation {
+    #[serde(alias = "scope")]
     pub(crate) route: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) reasoning_content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parts: Vec<crate::provider::ResponsePart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,7 +30,7 @@ pub enum Entry {
     User { text: String },
     Assistant {
         text: String, calls: Vec<ToolCall>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "response_reasoning", skip_serializing_if = "Option::is_none")]
         continuation: Option<ProviderContinuation>,
     },
     Tool {
@@ -88,6 +92,22 @@ impl History {
     }
 
     /// The summary, unless the chat was rewound to before the turns it covers.
+    /// The parts of a transcript permitted as input to a restricted text turn.
+    pub fn restrict_to_text(&mut self) {
+        self.summary = None;
+        self.clear_provider_continuations();
+        for turn in &mut self.turns {
+            turn.context.clear();
+            turn.attachments.clear();
+            turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. }));
+            for entry in &mut turn.entries {
+                if let Entry::Assistant { calls, .. } = entry {
+                    calls.clear();
+                }
+            }
+        }
+    }
+
     pub fn active_summary(&self) -> Option<&Summary> {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }

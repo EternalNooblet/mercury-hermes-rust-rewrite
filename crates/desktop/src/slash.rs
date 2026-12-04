@@ -88,12 +88,15 @@ pub(super) struct Item { pub name: String, pub description: String, pub group: &
 
 #[derive(Default)]
 pub(super) struct State { pub index: usize, pub dismissed_for: Option<String>, catalog: Vec<Item>, catalog_profile: Option<String>, plugin_no_args: std::collections::HashSet<String> }
-impl State { pub fn reset_picker(&mut self) { self.index=0; self.dismissed_for=None; } }
+impl State {
+    pub fn reset_picker(&mut self) { self.index=0; self.dismissed_for=None; }
+    pub fn invalidate(&mut self) { self.catalog.clear(); self.catalog_profile = None; self.plugin_no_args.clear(); self.reset_picker(); }
+}
 
 pub(super) fn refresh(app: &mut Hermes) -> Task<Message> {
     let Ok(conn) = app.chat_connection() else { return Task::none() };
     let root=app.library.as_ref().map(|l|l.root().to_string_lossy().into_owned()).unwrap_or_default();
-    let profile=match &conn.route { super::remote::Route::Local=>format!("{root}:local"),super::remote::Route::Remote{origin,..}=>format!("{root}:{origin}") };
+    let profile=match &conn.route { super::remote::Route::Local=>format!("{root}:local"), route=>format!("{root}:{}", route.view_key().unwrap_or_default()) };
     if app.slash.catalog_profile.as_deref()!=Some(profile.as_str()){app.slash.catalog.clear();app.slash.catalog_profile=Some(profile.clone());}
     Task::perform(async move { conn.request("commands.catalog", serde_json::json!({})).await },
         move |result| Message::Slash(Action::CatalogLoaded(profile,result)))
@@ -221,7 +224,7 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
     let canonical = COMMANDS.iter().find(|(name, aliases, _, _)| *name == word || aliases.contains(&word.as_str())).map(|c| c.0);
     let clear = |app: &mut Hermes| { app.composer = text_editor::Content::new(); let _ = app.save_draft(); app.slash.reset_picker(); };
     if canonical.is_none() && (app.slash.catalog.iter().any(|item| item.name == word)
-        || word == "/identity" && app.profile_settings.saved.memory_ego_enabled) {
+        || word == "/cpa" || word == "/identity" && app.profile_settings.saved.memory_ego_enabled) {
         clear(app);
         return Some(app.run_plugin_command(word[1..].to_owned(),arg.to_owned()));
     }
@@ -231,15 +234,28 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
                 app.note("Enter an Archive search query after the command.");
                 return Some(Task::none());
             }
-            let Some(scope) = app.archive_scope() else { return Some(Task::none()); };
+            let Some(scope) = app.archive_scope() else {
+                app.note("Open a chat before searching this gateway's Archive.");
+                return Some(Task::none());
+            };
             let params = serde_json::json!({
                 "session_id":scope.session_id, "project_id":scope.project_id,
                 "query":arg, "include_related":canonical == Some("/archive-tree")
             });
             clear(app);
             app.archive_results = None;
+            let remote = scope.gateway.as_ref().and_then(|_| app.chat.connection());
+            let root = scope.profile_root.clone();
+            let provider = app.config.clone();
             Task::perform(
-                super::local_gateway::catalog_request(scope.profile_root.clone(), app.config.clone(), "plugins.memory.archive_search", params),
+                async move {
+                    const SEARCH: &str = "plugins.memory.archive_search";
+                    if let Some(connection) = remote {
+                        connection.request(SEARCH, params).await
+                    } else {
+                        super::local_gateway::catalog_request(root, provider, SEARCH, params).await
+                    }
+                },
                 move |result| Message::ArchiveResults(scope.clone(), result),
             )
         }

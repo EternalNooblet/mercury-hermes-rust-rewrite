@@ -147,8 +147,8 @@ struct PythonSource {
 }
 
 impl PythonSource {
-    fn protected(&self) -> [&str; 1] {
-        [&self.route.api_key]
+    fn protected(&self) -> Vec<&str> {
+        self.route.credential_values().collect()
     }
 
     fn history_for(&self, selection: &PythonSelection, through: Option<usize>) -> Authority {
@@ -498,7 +498,7 @@ impl Shared {
             || !matches!(turn.status, Status::Complete)
             || !turn.attachments.is_empty()
             || !turn.context.is_empty()
-            || (!config.api_key.is_empty() && turn.prompt.contains(&config.api_key))
+            || config.contains_credential(&turn.prompt)
         {
             return None;
         }
@@ -522,7 +522,7 @@ impl Shared {
             .get(id)
             .map(|live| lock(&live.config).clone())
             .unwrap_or_else(|| {
-                let mut route = self.provider.clone();
+                let mut route = self.provider();
                 if let Some(model) = &settings.model { route.model.clone_from(model); }
                 route
             });

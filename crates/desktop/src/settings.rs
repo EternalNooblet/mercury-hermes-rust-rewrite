@@ -25,7 +25,7 @@ pub(super) enum View {
     Models,
     Accounts,
     ApiKeys,
-    CustomEndpoints, Chat, Workspace, Safety, Memory, Advanced, Sessions, Appearance, Shortcuts, Notifications, Gateways, Backup, Voice, About, Vault, Billing,
+    CustomEndpoints, Chat, Workspace, Safety, Memory, Advanced, Sessions, Appearance, Shortcuts, Notifications, Gateways, Teams, Backup, Voice, About, Vault, Billing,
 }
 
 pub(super) fn provider(app: &Hermes) -> Element<'_, Message> {
@@ -40,7 +40,10 @@ fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, Element<'_, M
     match view {
         View::Models => (
             "Model",
-            settings_content(super::models::model_rows(app, compact)),
+            settings_content(column![
+                super::models::model_rows(app, compact),
+                super::models::fallbacks::view(app),
+            ].spacing(16).into()),
         ),
         View::About=>("About",about(app)),
         View::Billing=>("Billing",super::billing::view(app)),
@@ -48,6 +51,7 @@ fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, Element<'_, M
         View::Voice=>("Voice",super::voice::view(app)),
         View::Notifications=>("Notifications",super::notifications::view(app)),
         View::Gateways=>("Gateways",super::connections::view(app)),
+        View::Teams=>("Teams",super::teams::view(app)),
         View::Backup=>("Backup",super::backup::view(app)),
         View::Appearance=>("Appearance",super::appearance::view(app)),
         View::Shortcuts=>("Keyboard Shortcuts",super::shortcuts::view(app)),
@@ -215,6 +219,7 @@ fn navigation<'a>(app: &'a Hermes, view: View, importing: bool) -> Element<'a, M
         }
     }
     nav = push(nav, "globe", "Gateways", "local gateway connection", !importing && view == View::Gateways, false, Message::SettingsView(View::Gateways));
+    nav = push(nav, "account", "Teams", "members roles permissions audit", !importing && view == View::Teams, false, Message::SettingsView(View::Teams));
     nav = push(nav, "keyboard", "Keyboard Shortcuts", "keybinds hotkeys", !importing && view == View::Shortcuts, false, Message::SettingsView(View::Shortcuts));
     nav = push(nav, "archive", "Sessions", "archived import", !importing && view == View::Sessions, false, Message::SettingsView(View::Sessions));
     if importing || view == View::Sessions || query.contains("import") {
@@ -457,15 +462,31 @@ fn endpoints(app: &Hermes) -> Element<'_, Message> {
     let mut key=text_input("API key (optional)",&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
     let mut name=text_input("Endpoint name",&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
     if !app.running {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
-    let mut content=column![section_heading("globe","Local / custom endpoint",app.dark),
-        text("Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint.").size(12).color(p.muted),
+    let heading = if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+        "CLIProxyAPI endpoint"
+    } else {
+        "Local / custom endpoint"
+    };
+    let description = if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+        "Enter the proxy URL and its client API key, then discover its models."
+    } else {
+        "Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
+    };
+    let mut content=column![section_heading("globe",heading,app.dark),
+        text(description).size(12).color(p.muted),
         super::models::endpoint_rows(app),
-        button(text("Add local endpoint").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::Local)))).padding([6,10]).style(button::secondary),
+        row![
+            button(text("Add local endpoint").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::Local)))).padding([6,10]).style(button::secondary),
+            button(text("Add CLIProxyAPI endpoint").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(Preset::CliProxyApi)))).padding([6,10]).style(button::secondary),
+        ].spacing(8),
         Space::new().height(8),text("Name").size(12),name,text("Base URL").size(12),endpoint,text("Model").size(12),model,text("API key").size(12),key,
         row![button(text("Discover models").size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
             button(text("Choose model").size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
             button(text("Save").size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8),
     ].spacing(12);
+    if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+        content = content.push(super::models::cliproxyapi::view(app));
+    }
     if let Some(error)=&app.models.error {content=content.push(text(error).size(12).color(p.muted));}
     settings_content(content.into())
 }
