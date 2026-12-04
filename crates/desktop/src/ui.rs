@@ -4,12 +4,17 @@ use super::*;
 use crate::appearance::text;
 use hermes_engine::Status;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
-    widget::{button, column, container, mouse_area, row, rule, scrollable, stack, text_input, tooltip, Space}};
+    widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
     pub background: Color, pub sidebar: Color, pub foreground: Color, pub secondary: Color,
     pub muted: Color, pub accent: Color, pub border: Color, pub card: Color,
+}
+impl Palette {
+    /// The foreground at `alpha` over the page background, resolved to an opaque colour: iced
+    /// blends translucent colours in linear light, so CSS's sRGB ink ladder would read too bright.
+    pub fn ink(&self, alpha: f32) -> Color { appearance::srgb_mix(self.background, self.foreground, alpha) }
 }
 const fn hex(value: u32) -> Color {
     Color::from_rgb(((value >> 16) & 255) as f32 / 255.0, ((value >> 8) & 255) as f32 / 255.0, (value & 255) as f32 / 255.0)
@@ -19,9 +24,23 @@ pub(super) fn palette(dark: bool) -> Palette {
 }
 pub(super) fn theme_for(dark: bool) -> Theme {
     let p = palette(dark);
-    Theme::custom(if dark { "Nous Dark" } else { "Nous Light" }, iced::theme::Palette {
+    let palette = iced::theme::Palette {
         background: p.background, text: p.foreground, primary: shell_art::accent().fill(),
         success: if dark { hex(0x3fb950) } else { hex(0x1f8a65) }, danger: if dark { hex(0xf85149) } else { hex(0xcf222e) }, warning: hex(0xc08532),
+    };
+    Theme::custom_with_fn(if dark { "Nous Dark" } else { "Nous Light" }, palette, move |palette| {
+        // Iced derives its surface steps by lightening the base in Oklch with the hue kept, which
+        // on the navy stage turns every field, scrollbar and pick list saturated blue. The
+        // redesign's steps are its neutral ink ladder over the ground, mixed in sRGB.
+        use iced::theme::palette::{Background, Extended, Pair, Secondary};
+        let mut extended = Extended::generate(palette);
+        let step = |alpha: f32| Pair::new(p.ink(alpha), p.foreground);
+        extended.background = Background {
+            base: Pair::new(p.background, p.foreground), weakest: step(0.03), weaker: step(0.05), weak: step(0.07),
+            neutral: step(0.09), strong: step(0.12), stronger: step(0.16), strongest: step(0.22),
+        };
+        extended.secondary = Secondary { base: Pair::new(p.ink(0.45), p.foreground), weak: step(0.10), strong: Pair::new(p.ink(0.6), p.foreground) };
+        extended
     })
 }
 
@@ -119,17 +138,36 @@ impl Hermes {
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
         container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }).into()
     }
+    /// The floating surface on screen, if any: an overlay card, a menu or the model picker. A new
+    /// one starts its reveal (motion.rs).
+    pub(super) fn floating_surface(&self) -> Option<String> {
+        let portal_page = self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents);
+        let overlay = !portal_page && matches!(self.screen, Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
+        if self.models.picker { return Some("models".into()); }
+        if overlay { return Some(format!("{:?}", self.screen)); }
+        if self.layout_menu { return Some("layout".into()); }
+        self.statusbar.menu.map(|menu| format!("{menu:?}"))
+    }
+
     pub(super) fn view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
-        let overlay = matches!(self.screen, Screen::Provider | Screen::Import | Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
+        // In the portal shell Routines and the agents overview are rail destinations: pages, not cards.
+        let portal_page = self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents);
+        // Agents is a list→detail page: in the portal its roster rides the frame's leading panel.
+        let portal_list_page = self.artwork.is_some() && matches!(self.screen, Screen::Profiles | Screen::Cron);
+        let overlay = !portal_page && matches!(self.screen, Screen::Provider | Screen::Import | Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
         let body: Element<'_, _> = match self.screen {
+            Screen::Cron if portal_page => page_stage(self.scheduled.portal_stage(self.dark).map(Message::Scheduled)),
+            Screen::Agents if portal_page => container(command_center::agents(self)).padding(Padding { top: 24.0, right: 28.0, bottom: 16.0, left: 28.0 }).height(Fill).into(),
             Screen::Tools if !overlay => self.capabilities(),
             Screen::Messaging => column![page_title("Messaging"), self.messaging.view(self.dark).map(Message::Messaging)].height(Fill).into(),
             Screen::Webhooks => column![page_title("Webhooks"), super::webhooks::view(self)].height(Fill).into(),
-            Screen::Profiles => column![page_title("Profiles"), super::profiles::view(self)].height(Fill).into(),
+            Screen::Profiles if portal_list_page => page_stage(super::profiles::portal_stage(self)),
+            Screen::Profiles => column![page_title("Agents"), super::profiles::view(self)].height(Fill).into(),
             Screen::Starmap => column![page_title("Star map"), super::starmap::view(self)].height(Fill).into(),
             Screen::PluginPage => self.plugin_page_view(),
             Screen::Pets => column![page_title("Pets"), super::pets::view(self)].height(Fill).into(),
+            Screen::Artifacts if self.artwork.is_some() => page_stage(self.artifacts.portal_stage(self.dark).map(Message::Artifacts)),
             Screen::Artifacts => self.artifacts(),
             Screen::Bots => bots::view(self),
             _ => self.chat(),
@@ -139,9 +177,11 @@ impl Hermes {
             stack![background,body].width(Fill).height(Fill).into()
         } else {body};
         let portal = self.artwork.is_some(); let dark = self.dark;
-        // The stage is a veil over the artwork (--portal-surface-stage-veil-conversation).
-        let chat: Element<'_, Message> = container(column![self.header(overlay), body].width(Fill).height(Fill))
-            .style(move |_| container::Style { background: portal.then(|| shell_art::roles::stage_veil(dark).into()), ..Default::default() }).into();
+        // The portal frame paints the stage veil under this column (portal_shell.rs).
+        // In the portal shell only the chat stage has a chat bar; a page brings its own header.
+        let chat_stage = matches!(self.screen, Screen::Chat | Screen::Files | Screen::Git | Screen::Terminal);
+        let chat: Element<'_, Message> = if portal && !overlay && !chat_stage { body }
+            else { container(column![if portal { self.portal_header() } else { self.header(overlay) }, body].width(Fill).height(Fill)).into() };
         let main: Element<'_, Message> = if let Some(preview) = self.files.preview_view() {
             row![container(chat).width(iced::Length::FillPortion(1)), hairline(p),
                 container(preview.map(Message::Files)).width(iced::Length::FillPortion(1))].height(Fill).into()
@@ -149,7 +189,20 @@ impl Hermes {
         // Settings is a page in the redesign: its nav panel and column replace the chat columns.
         let settings_page = matches!(self.screen, Screen::Provider | Screen::Import);
         let mut panes = row![].height(Fill);
-        if settings_page {
+        if portal {
+            let stage = if !settings_page { main } else if self.screen == Screen::Import { settings::imports(self) } else { settings::provider(self) };
+            // A list→detail page carries its list in the frame's leading panel, as Chats does.
+            let page_panel = match self.screen {
+                Screen::Cron => Some(self.page_panel("Routines",
+                    ("add", "New routine", self.scheduled.can_create().then_some(Message::Scheduled(scheduled::Action::New))),
+                    self.scheduled.portal_list(dark).map(Message::Scheduled))),
+                Screen::Profiles => Some(self.page_panel("Agents", ("add", "New agent", Some(Message::Profile(super::profiles::Action::New))), super::profiles::portal_list(self))),
+                Screen::Artifacts => Some(self.page_panel_with("Library", Some(self.artifacts.portal_summary()),
+                    Some(super::artifacts::Artifacts::portal_search(dark).map(Message::Artifacts)), None, self.artifacts.portal_panel(dark).map(Message::Artifacts))),
+                _ => None,
+            };
+            panes = panes.push(self.portal_frame(stage, chat_stage || (overlay && !settings_page), page_panel));
+        } else if settings_page {
             panes = panes.push(if self.screen == Screen::Import { settings::imports(self) } else { settings::provider(self) });
         } else {
         if !self.flipped && self.sidebar_open { panes = panes.push(self.sidebar()).push(hairline(p)); }
@@ -158,7 +211,7 @@ impl Hermes {
         if !self.flipped && let Some(pane) = self.right_pane { panes = panes.push(hairline(p)).push(self.right_sidebar(pane)); }
         if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
         }
-        let base = container(column![panes, self.statusbar()]).width(Fill).height(Fill)
+        let base = container(if portal { column![panes] } else { column![panes, self.statusbar()] }).width(Fill).height(Fill)
             .style(move |_| container::Style { background: (!portal).then(|| p.background.into()), text_color: Some(p.foreground), ..Default::default() });
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
@@ -170,9 +223,11 @@ impl Hermes {
                 Screen::Cron => self.scheduled.view().map(Message::Scheduled),
                 Screen::Workspaces => self.workspaces(), _ => self.about(),
             };
-            layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(|_| container::Style {
-                background: Some(Color { a: 0.22, ..Color::BLACK }.into()), ..Default::default()
-            })).push(container(card).width(Fill).height(Fill).padding(Padding { top: 32.0, right: 46.0, bottom: 46.0, left: 46.0 }));
+            let scrim = self.reveal.scrim(0.22);
+            layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
+                background: Some(Color { a: scrim, ..Color::BLACK }.into()), ..Default::default()
+            })).push(container(self.reveal.surface(card, p.background, 8.0)).width(Fill).height(Fill)
+                .padding(Padding { top: 32.0 + self.reveal.rise(), right: 46.0, bottom: 46.0 - self.reveal.rise(), left: 46.0 }));
         } else if self.layout_menu {
             let menu = container(column![text("Layout").size(12).font(medium()),
                 menu_action("layout-sidebar-left", "Sessions", Message::ToggleSidebar, p),
@@ -181,26 +236,35 @@ impl Hermes {
                 menu_action("terminal", "Terminal", Message::Navigate(Screen::Terminal), p),
                 menu_action("arrow-swap", "Flip panes", Message::FlipPanes, p),
             ].spacing(4)).padding(8).width(200).style(move |_| panel(p.background, 6.0, Some(p.border)));
-            layers = layers.push(container(menu).width(Fill).height(Fill).align_right(Fill).padding(Padding { top: 34.0, right: 14.0, bottom: 0.0, left: 0.0 }));
+            layers = layers.push(container(self.reveal.surface(menu.into(), p.background, 6.0)).width(Fill).height(Fill).align_right(Fill)
+                .padding(Padding { top: 34.0 + self.reveal.rise(), right: 14.0, bottom: 0.0, left: 0.0 }));
         }
         if !overlay && let Some(menu) = self.statusbar.menu {
-            layers = layers.push(mouse_area(container(self.statusbar_popup(menu)).width(Fill).height(Fill).align_right(Fill).align_bottom(Fill)
-                .padding(Padding { top: 0.0, right: 6.0, bottom: 22.0, left: 6.0 })).on_press(Message::Statusbar(statusbar::Action::Close)));
+            layers = layers.push(mouse_area(container(self.reveal.surface(self.statusbar_popup(menu), p.background, 6.0)).width(Fill).height(Fill).align_right(Fill).align_bottom(Fill)
+                .padding(Padding { top: 0.0, right: 6.0, bottom: 22.0 - self.reveal.rise(), left: 6.0 })).on_press(Message::Statusbar(statusbar::Action::Close)));
         }
         if self.onboarding.open { layers = layers.push(onboarding::view(self)); }
         if self.commands.is_open() { layers = layers.push(self.commands.view(self.dark).map(Message::Commands)); }
         if self.models.picker {
-            layers=layers.push(container(Space::new().width(Fill).height(Fill)).style(|_|container::Style {background:Some(Color {a:0.22,..Color::BLACK}.into()),..Default::default()}))
-                .push(container(models::picker(self)).width(Fill).height(Fill).center_x(Fill).center_y(Fill).padding(24));
+            let scrim = self.reveal.scrim(0.22);
+            layers=layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_|container::Style {background:Some(Color {a:scrim,..Color::BLACK}.into()),..Default::default()}))
+                .push(container(self.reveal.surface(models::picker(self), p.background, 8.0)).width(Fill).height(Fill).center_x(Fill).center_y(Fill)
+                    .padding(Padding { top: 24.0 + 2.0 * self.reveal.rise(), right: 24.0, bottom: 24.0, left: 24.0 }));
         }
         if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(reasoning::overlay(self,anchor,false));}
+        if portal && let Some(tray) = { let (left, bottom) = Self::tray_anchor(); super::tray::popover(self, left, bottom) } { layers = layers.push(tray); }
+        if let Some(dialog) = super::usage_stats::dialog(self) { layers = layers.push(dialog); }
+        if let Some(pane) = super::bot_screen::pane(self) { layers = layers.push(pane); }
+        // The Library's full-window image view covers the whole window, rails included.
+        if portal && self.screen == Screen::Artifacts && let Some(lightbox) = self.artifacts.portal_lightbox() { layers = layers.push(lightbox.map(Message::Artifacts)); }
+        if self.tls_prompt.is_some() { layers = layers.push(super::tls_prompt::view(self)); }
         layers.width(Fill).height(Fill).into()
     }
 
     /// Sidebar › Cron jobs (app/chat/sidebar/cron-jobs-section.tsx): soonest
     /// first, a state dot and countdown per job, Run now / Manage on hover, the
     /// full menu on right-click, and a peek at the last five runs.
-    fn cron_section(&self) -> Element<'_, Message> {
+    pub(super) fn cron_section(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let ui_state = &self.cron_ui;
         let now = chrono::Utc::now();
@@ -236,7 +300,7 @@ impl Hermes {
                 icon(if peeking { "chevron-down" } else { "chevron-right" }, 10, if hovered || peeking { p.muted } else { Color::TRANSPARENT })].spacing(8).align_y(Alignment::Center))
                 .padding([4, 6]).width(Fill).style(button::text).on_press(Message::Cron(CronUi::Peek(id.clone())));
             let line = row![body, trailing].spacing(4).align_y(Alignment::Center).height(27);
-            col = col.push(mouse_area(container(line).style(move |_| panel(if hovered { Color { a: 0.05, ..p.foreground } } else { Color::TRANSPARENT }, 5.0, None)))
+            col = col.push(mouse_area(container(line).style(move |_| panel(if hovered { p.ink(0.05) } else { Color::TRANSPARENT }, 5.0, None)))
                 .on_enter(Message::Cron(CronUi::Hover(Some(id.clone())))).on_exit(Message::Cron(CronUi::Hover(None))).on_right_press(Message::Cron(CronUi::Menu(id.clone()))));
             if ui_state.menu.as_deref() == Some(id.as_str()) {
                 col = col.push(container(column![
@@ -303,12 +367,15 @@ impl Hermes {
                 ).padding([0, 4]));
             }
         }
-        // Date dividers apply to the flat recents list, not to pins or search results.
-        let recents: Vec<_> = visible.iter().filter(|s| !s.pinned).copied().collect();
-        let labels = if query.is_empty() {
-            let now = chrono::Utc::now().timestamp_millis();
-            date_groups::dividers(&recents.iter().map(|s| date_groups::millis(s.recency())).collect::<Vec<_>>(), now)
-        } else { vec![None; recents.len()] };
+        // Date dividers apply to the flat recents list in a time ordering, not to pins or search results.
+        let order = self.session_order;
+        let mut recents: Vec<_> = visible.iter().filter(|s| !s.pinned).copied().collect();
+        order.sort(&mut recents);
+        let times: Option<Vec<_>> = recents.iter().map(|s| order.time(s).map(date_groups::millis)).collect();
+        let labels = match times {
+            Some(times) if query.is_empty() => date_groups::dividers(&times, chrono::Utc::now().timestamp_millis()),
+            _ => vec![None; recents.len()],
+        };
         for summary in visible.iter().filter(|s| s.pinned) { pinned = pinned.push(self.session_row(summary)); }
         for (summary, label) in recents.into_iter().zip(labels) {
             if let Some(label) = label {
@@ -320,13 +387,14 @@ impl Hermes {
             pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text("Shift-click a chat to pin").size(12).color(p.muted)].spacing(7)).padding([4, 8]));
         }
         let count = format!("{}", self.sessions.iter().filter(|s| !s.pinned && self.visible_session(s)).count());
+        let projects_label = if self.chat.is_remote() { "Gateway scopes" } else { "New project" };
         let sessions_header = row![section_label(if self.search.is_empty() { "SESSIONS" } else { "RESULTS" }, Some(count), p),
-            Space::new().width(Fill), icon_button("add", "New project", Message::Navigate(Screen::Workspaces), p),
+            Space::new().width(Fill), icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
             icon_button("list-filter", "Session filters", Message::ToggleSessionFilter, p)].align_y(Alignment::Center);
         let rail = row![
-            button(icon("home", 14, p.foreground)).on_press(Message::SelectWorkspace(None)).padding(4).style(move |theme, status| nav_button(theme, status, true)),
+            button(icon("home", 14, p.foreground)).on_press(if self.connections.config.mode == super::connections::Mode::Local { Message::SelectWorkspace(None) } else { Message::GatewayScope(None) }).padding(4).style(move |theme, status| nav_button(theme, status, true)),
             Space::new().width(Fill),
-            icon_button("add", "New project", Message::Navigate(Screen::Workspaces), p),
+            icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
             icon_button("cloud", "Gateways", Message::SettingsView(settings::View::Gateways), p),
             icon_button("ellipsis", "Import sessions", Message::Navigate(Screen::Import), p),
             icon_button("plug", "Backend", Message::Statusbar(statusbar::Action::Backend), p),
@@ -349,8 +417,8 @@ impl Hermes {
             && self.sessions.iter().all(|s| !self.visible_session(s));
         let mut body = column![top, tabs, container(nav).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 })];
         if no_sessions {
-            body = body.push(container(column![icon("root-folder", 20, Color { a: 0.36, ..p.foreground }),
-                text("No sessions yet").size(12).color(Color { a: 0.54, ..p.foreground }),
+            body = body.push(container(column![icon("root-folder", 20, p.ink(0.36)),
+                text("No sessions yet").size(12).color(p.ink(0.54)),
                 button(row![icon("add", 12, p.muted), text("New project").size(12).color(p.muted)].spacing(5).align_y(Alignment::Center))
                     .on_press(Message::Navigate(Screen::Workspaces)).padding([6, 9]).style(quiet_button),
             ].spacing(8).align_x(Alignment::Center)).center_x(Fill).center_y(Fill).height(Fill));
@@ -358,11 +426,22 @@ impl Hermes {
             body = body.push(container(search).padding([6, 18])).push(container(pinned).padding([4, 10])).push(Space::new().height(8))
                 .push(container(sessions_header).padding([0, 10]));
             if self.session_filter_menu {
-                body = body.push(container(column![
-                    menu_action("circle-filled", "Active sessions", Message::ArchiveFilter(ArchiveFilter::Active), p),
-                    menu_action("archive", "Archived sessions", Message::ArchiveFilter(ArchiveFilter::Archived), p),
-                    menu_action("list-unordered", "All sessions", Message::ArchiveFilter(ArchiveFilter::All), p),
-                ].spacing(1)).padding([3, 10]));
+                let current = self.archive_filter;
+                let show = |name: &'static str, label: &'static str, filter: ArchiveFilter| {
+                    menu_action(if current == filter { "check" } else { name }, label, Message::ArchiveFilter(filter), p)
+                };
+                let mut menu = column![
+                    container(text("Show").size(11).color(p.muted)).padding([4, 8]),
+                    show("circle-filled", "Active sessions", ArchiveFilter::Active),
+                    show("archive", "Archived sessions", ArchiveFilter::Archived),
+                    show("list-unordered", "All sessions", ArchiveFilter::All),
+                    container(text("Order by").size(11).color(p.muted)).padding([4, 8]),
+                ].spacing(1);
+                for order in session_order::SessionOrder::ALL {
+                    let icon = if order == self.session_order { "check" } else { order.icon() };
+                    menu = menu.push(menu_action(icon, order.label(), Message::SessionOrder(order), p));
+                }
+                body = body.push(container(menu).padding([3, 10]));
             }
             // Cron jobs sit at the bottom of the list, as in the redesign; hidden while searching.
             let chats = if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats.push(self.cron_section()) } else { chats };
@@ -401,7 +480,7 @@ impl Hermes {
 
     fn header(&self, overlay: bool) -> Element<'_, Message> {
         let p = palette(self.dark);
-        let mut tab_menu: Option<Element<'_, Message>> = None;
+        let mut tab_menu_target: Option<(String, usize)> = None;
         let title:Element<'_,Message>=if self.screen==Screen::Tools {Space::new().width(Fill).into()}
         else if let Some(rename)=&self.rename {
             row![text_input("Session title",rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180),button("Save").on_press(Message::RenameSave)].into()
@@ -422,16 +501,12 @@ impl Hermes {
                     .on_exit(Message::Tab(tabs::Action::Hover(None))));
             }
             let visible=self.tabs.entries.iter().map(tabs::tab_width).sum::<f32>().clamp(112.,640.);
-            let tabs_row=row![scrollable(strip).id("hermes-session-tabs").direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1))).width(visible),
+            let tabs_row=row![scrollable(strip).id("hermes-session-tabs")
+                .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(1)))
+                .on_scroll(|viewport| Message::Tab(tabs::Action::Scroll(viewport.absolute_offset().x)))
+                .width(visible),
                 icon_button("add","New session",Message::NewChat,p)].align_y(Alignment::Center);
-            if let Some((id,index)) = self.tabs.menu.as_ref().and_then(|id|self.tabs.entries.iter().position(|tab|&tab.id==id).map(|index|(id,index))) {
-                let mut menu=column![menu_action("close","Close",Message::Tab(tabs::Action::Close(id.clone())),p)].spacing(1);
-                if self.tabs.entries.len()>1 { menu=menu.push(menu_action("close","Close others",Message::Tab(tabs::Action::CloseOthers(id.clone())),p)); }
-                if index+1<self.tabs.entries.len() { menu=menu.push(menu_action("chevron-right","Close to the right",Message::Tab(tabs::Action::CloseToRight(id.clone())),p)); }
-                menu=menu.push(menu_action("close","Close all",Message::Tab(tabs::Action::CloseAll),p))
-                    .push(menu_action("close","Dismiss",Message::Tab(tabs::Action::Dismiss),p));
-                tab_menu = Some(container(menu).width(180).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border))).into());
-            }
+            tab_menu_target = self.tabs.menu.as_ref().and_then(|id|self.tabs.entries.iter().position(|tab|&tab.id==id).map(|index|(id.clone(),index)));
             tabs_row.into()
         };
         let mut controls = row![].spacing(0).align_y(Alignment::Center);
@@ -448,10 +523,11 @@ impl Hermes {
                     p,
                 ));
         }
-        let top = mouse_area(container(row![title, Space::new().width(Fill), controls].align_y(Alignment::Center)).padding([0, 12]).height(34).width(Fill))
-            .on_press(Message::DragWindow);
-        if let Some(menu) = tab_menu {
-            column![top, container(menu).padding(Padding { top: 2.0, right: 12.0, bottom: 4.0, left: 12.0 }).width(Fill)].into()
+        let top = mouse_area(container(row![title, Space::new().width(Fill), controls].align_y(Alignment::Center))
+            .padding([0.0, tabs::HEADER_PADDING_X]).height(34).width(Fill)).on_press(Message::DragWindow);
+        if let Some((menu_id, menu_index)) = tab_menu_target {
+            let offset = tabs::tab_offset(&self.tabs.entries, menu_index);
+            column![top, session_tab_menu(&self.tabs, menu_id, menu_index, offset, false, p)].into()
         } else {
             top.into()
         }
@@ -463,7 +539,7 @@ impl Hermes {
         container(column![Space::new().height(34), content].height(Fill)).width(237).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
     }
 
-    fn statusbar(&self) -> Element<'_, Message> {
+    pub(super) fn statusbar(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         if !self.statusbar.preferences.visible { return Space::new().height(0).width(Fill).into(); }
         let sb = &self.statusbar;
@@ -488,14 +564,13 @@ impl Hermes {
             right = right.push(bar_item("loading", format!("Running {}", statusbar::duration(started)), "Turn running", Message::Statusbar(statusbar::Action::Close), false, p));
         }
         if sb.shows("context-usage") {
-            let used = self.history.turns.iter().map(|turn| turn.prompt.len() + turn.entries.iter().map(|entry| match entry {
-                Entry::User { text } | Entry::Assistant { text, .. } => text.len(), Entry::Tool { result, .. } => result.len() }).sum::<usize>()).sum::<usize>() as u64 / 4;
+            let used = self.context_parts().iter().map(|(_, tokens)| tokens).sum::<u64>();
             let label = match self.models.current_model(&self.config).and_then(|m| m.context_length) {
                 Some(window) if window > 0 => format!("{} / {} · {}%", statusbar::tokens(used), statusbar::tokens(window), (used * 100 / window).min(100)),
                 _ if used > 0 => statusbar::tokens(used),
                 _ => "—".into(),
             };
-            right = right.push(bar_item("layout", label, "Estimated context in use", Message::Statusbar(statusbar::Action::Close), false, p));
+            right = right.push(bar_item("layout", label, "Context usage", Message::Statusbar(statusbar::Action::Context), sb.menu == Some(statusbar::Menu::Context), p));
         }
         if sb.shows("cache-hit-rate") {
             right = right.push(bar_item("layers", "—".into(), "Prompt cache hit rate (not reported by this provider)", Message::Statusbar(statusbar::Action::Close), false, p));
@@ -509,7 +584,7 @@ impl Hermes {
         }
         if sb.shows("system-resources") {
             let label = sb.memory.map_or("RAM —".into(), |(used, total)| format!("RAM {}/{}", statusbar::gigabytes(used), statusbar::gigabytes(total)));
-            right = right.push(bar_item("pulse", label, "System memory in use", Message::Statusbar(statusbar::Action::Close), false, p));
+            right = right.push(bar_item("pulse", label, "System resources", Message::Statusbar(statusbar::Action::Resources), sb.menu == Some(statusbar::Menu::Resources), p));
         }
         if backend_ready && sb.shows("approval-mode") {
             let mode = self.profile_settings.saved.approval_mode.as_str();
@@ -527,15 +602,44 @@ impl Hermes {
         mouse_area(bar).on_right_press(Message::Statusbar(statusbar::Action::Customize)).into()
     }
 
+    /// The conversation's estimated context by kind (about four characters a token), for the
+    /// status bar's gauge and its breakdown (context-usage-panel.tsx).
+    fn context_parts(&self) -> [(&'static str, u64); 3] {
+        let (mut yours, mut replies, mut tools) = (0usize, 0usize, 0usize);
+        for turn in &self.history.turns {
+            yours += turn.prompt.len();
+            for entry in &turn.entries {
+                match entry { Entry::User { text } => yours += text.len(), Entry::Assistant { text, .. } => replies += text.len(), Entry::Tool { result, .. } => tools += result.len() }
+            }
+        }
+        [("Your messages", yours as u64 / 4), ("Replies", replies as u64 / 4), ("Tool results", tools as u64 / 4)]
+    }
+
     fn statusbar_popup(&self, menu: statusbar::Menu) -> Element<'_, Message> {
         let p = palette(self.dark);
         let mut content = column![].spacing(2);
         let heading = |label: &'static str| container(text(label).size(11).font(medium()).color(p.muted)).padding([5, 8]);
         match menu {
             statusbar::Menu::Backend => {
-                content = content.push(heading("Backend")).push(rule::horizontal(1)).push(container(row![text("Local Rust backend").size(12), Space::new().width(Fill),
-                        text(if self.chat.ready { "Ready" } else { "Unavailable" }).size(12).color(p.muted)].spacing(10)).padding(8))
-                    .push(menu_action("settings-gear", "Provider settings", Message::SettingsView(settings::View::Models), p))
+                let route_origin = match self.chat.backend_route() {
+                    Some(remote::Route::Remote { origin, .. }) => Some(origin.as_str()),
+                    _ => None,
+                };
+                let (label, detail) = match self.connections.config.mode {
+                    connections::Mode::Ssh => ("SSH Rust backend", self.connections.config.ssh.host.trim()),
+                    connections::Mode::Cloud => ("Hermes Cloud backend", self.connections.config.url.trim()),
+                    connections::Mode::Remote => ("Remote Rust backend", route_origin.unwrap_or_else(|| self.connections.config.url.trim())),
+                    connections::Mode::Local => match route_origin {
+                        Some(origin) => ("Remote Rust backend", origin),
+                        None => ("Local Rust backend", ""),
+                    },
+                };
+                content = content.push(heading("Backend")).push(rule::horizontal(1)).push(container(row![text(label).size(12), Space::new().width(Fill),
+                        text(if self.chat.ready { "Ready" } else { "Unavailable" }).size(12).color(p.muted)].spacing(10)).padding(8));
+                if !detail.is_empty() {
+                    content = content.push(container(text(detail).size(11).color(p.muted)).padding(Padding { top: 0.0, right: 8.0, bottom: 6.0, left: 8.0 }));
+                }
+                content = content.push(menu_action("settings-gear", "Provider settings", Message::SettingsView(settings::View::Models), p))
                     .push(menu_action("folder", "Change workspace", Message::Navigate(Screen::Workspaces), p));
             }
             statusbar::Menu::Approval => {
@@ -549,6 +653,68 @@ impl Hermes {
                         .on_press(Message::Statusbar(statusbar::Action::SetApproval(value))).padding([6, 8]).width(Fill)
                         .style(move |t, s| bar_button(t, s, false)));
                 }
+            }
+            statusbar::Menu::Context => {
+                let parts = self.context_parts();
+                let used: u64 = parts.iter().map(|(_, tokens)| tokens).sum();
+                let window = self.models.current_model(&self.config).and_then(|m| m.context_length).filter(|w| *w > 0);
+                let percent = window.map(|w| (used * 100 / w).min(100));
+                let colors = [Color::from_rgb8(0x60, 0x8b, 0xf6), Color::from_rgb8(0x2f, 0xb3, 0x80), Color::from_rgb8(0xe0, 0x9b, 0x3d)];
+                let mut bar = row![].height(6).width(Fill);
+                let total = used.max(1);
+                for ((_, tokens), color) in parts.iter().zip(colors) {
+                    if *tokens == 0 { continue; }
+                    let share = ((*tokens * 1000 / total) as u16).max(1);
+                    bar = bar.push(container(Space::new().height(6)).width(iced::Length::FillPortion(share)).style(move |_| panel(color, 0.0, None)));
+                }
+                if let (Some(w), true) = (window, used > 0) {
+                    let free = ((w - used.min(w)) * 1000 / total).min(u16::MAX as u64) as u16;
+                    if free > 0 { bar = bar.push(Space::new().width(iced::Length::FillPortion(free))); }
+                }
+                let mut panel_body = column![
+                    row![text("Context").size(12).font(medium()), Space::new().width(Fill),
+                        text(format!("~{} / {} tokens", statusbar::tokens(used), window.map_or("—".into(), statusbar::tokens))).size(11).color(p.muted)].align_y(Alignment::Center),
+                    text(percent.map_or("Context window unknown for this model".into(), |pc| format!("~{pc}% full"))).size(11),
+                    container(bar).width(Fill).height(6).clip(true).style(move |_| panel(p.border, 3.0, None)),
+                ].spacing(10);
+                for ((label, tokens), color) in parts.iter().zip(colors) {
+                    panel_body = panel_body.push(row![container(Space::new().width(8).height(8)).style(move |_| panel(color, 2.0, None)),
+                        text(*label).size(12).color(p.muted).width(Fill), text(format!("~{}", statusbar::tokens(*tokens))).size(12)].spacing(8).align_y(Alignment::Center));
+                }
+                if used == 0 { panel_body = panel_body.push(text("Nothing in this conversation yet.").size(11).color(p.muted)); }
+                panel_body = panel_body.push(rule::horizontal(1))
+                    .push(text(if self.running { "Compacting waits until this reply finishes." } else { "Summarise earlier turns to free up room." }).size(11).color(p.muted))
+                    .push(button(row![icon("layers", 12, p.foreground), text("Compact conversation").size(12)].spacing(6).align_y(Alignment::Center))
+                        .on_press_maybe((!self.running && used > 0).then_some(Message::Statusbar(statusbar::Action::Compact))).padding([5, 8]).width(Fill)
+                        .style(move |t, s| bar_button(t, s, false)));
+                content = content.push(container(panel_body).padding(8));
+            }
+            statusbar::Menu::Resources => {
+                let meter = |label: &'static str, value: String, percent: Option<f32>| {
+                    let mut block = column![row![text(label).size(12).color(p.muted).width(Fill), text(value).size(12)].align_y(Alignment::Center)].spacing(4);
+                    if let Some(percent) = percent {
+                        let filled = ((percent.clamp(1.0, 100.0)) * 10.0) as u16;
+                        block = block.push(container(row![container(Space::new().height(6)).width(iced::Length::FillPortion(filled)).style(move |_| panel(p.accent, 3.0, None)),
+                            Space::new().width(iced::Length::FillPortion(1000 - filled.min(999)))]).height(6).width(Fill).style(move |_| panel(p.border, 3.0, None)));
+                    }
+                    block
+                };
+                let (value, percent) = self.statusbar.memory.map_or(("—".to_owned(), None), |(used, total)|
+                    (format!("{} / {}", statusbar::gigabytes(used), statusbar::gigabytes(total)), (total > 0).then(|| used as f32 * 100.0 / total as f32)));
+                let mut rows = column![text("System resources").size(12).font(medium()), meter("Memory", value, percent)].spacing(10);
+                match self.statusbar.gpu {
+                    Some(gpu) => {
+                        rows = rows.push(meter("GPU", format!("{}%", gpu.percent), Some(gpu.percent as f32)));
+                        let vram = match gpu.memory_total {
+                            Some(total) if total > 0 => meter("VRAM", format!("{:.1} GB / {:.1} GB", gpu.memory_used as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64), Some(gpu.memory_used as f32 * 100.0 / total as f32)),
+                            _ => meter("GPU memory", format!("{:.1} GB", gpu.memory_used as f64 / (1u64 << 30) as f64), None),
+                        };
+                        rows = rows.push(vram);
+                    }
+                    None => rows = rows.push(meter("GPU", "—".into(), None)),
+                }
+                content = content.push(container(column![rows,
+                    text("Sampled every few seconds while the status bar shows it.").size(11).color(p.muted)].spacing(10)).padding(8));
             }
             statusbar::Menu::Customize => {
                 content = content.push(heading("Customize status bar")).push(rule::horizontal(1));
@@ -568,7 +734,11 @@ impl Hermes {
     fn chat(&self) -> Element<'_, Message> {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
-        content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) });
+        let portal = self.artwork.is_some();
+        // The redesign's new chat is the composer alone, centred on the artwork.
+        let fresh = self.history.turns.is_empty() && !self.running;
+        if !(portal && fresh) { content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
+        else { content = content.push(Space::new().height(Fill)); }
         if self.attach_menu {
             let p = palette(self.dark);
             content = content.push(container(column![
@@ -597,6 +767,14 @@ impl Hermes {
                     icon_button("close", "Dismiss results", Message::DismissArchiveResults, p)].align_y(Alignment::Center),
                 scrollable(results).height(iced::Length::Shrink).width(Fill),
             ].spacing(8)).padding([8, 20]).max_height(230).width(Fill).style(move |_| panel(p.background, 0.0, Some(p.border))));
+        }
+        if portal {
+            let width = if fresh { portal_shell::COMPOSER_WIDTH } else { portal_shell::CONVERSATION_WIDTH };
+            if fresh && let Some(greeting) = super::starter::greeting(self) { content = content.push(greeting); }
+            content = content.push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
+            if fresh && let Some(ideas) = super::starter::ideas_view(self) { content = content.push(ideas); }
+            if fresh { content = content.push(Space::new().height(iced::Length::FillPortion(1))); }
+            return content.into();
         }
         content.push(self.composer_view()).into()
     }
@@ -654,6 +832,7 @@ impl Hermes {
     }
 
     fn transcript(&self, hud: bool) -> Element<'_, Message> {
+        let portal = self.artwork.is_some();
         let p = palette(self.dark);
         let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, hermes_library::SessionSource::Hermes { .. }));
         let mut messages = column![].spacing(18).padding([20, 24]);
@@ -664,9 +843,15 @@ impl Hermes {
             if !visible.is_empty() || !turn.attachments.is_empty() {
                 let mut user_content=column![text(visible).size(appearance::chat_size(13.0)).line_height(1.4)].spacing(3);
                 for file in &turn.attachments { user_content=user_content.push(text(&file.name).size(12).color(p.muted)); }
-                let user = container(user_content).padding([9, 12]).width(Fill)
-                    .style(move |_| panel(p.card, 4.0, Some(Color { a: 0.5, ..p.border })));
-                turn_block = turn_block.push(user);
+                let user = user_bubble(user_content.into(), portal, p);
+                let mut user_block = column![mouse_area(user).on_right_press(Message::MessageMenu(self.run_id, turn_index, usize::MAX))].spacing(4);
+                if self.message_menu == Some((self.run_id, turn_index, usize::MAX)) {
+                    let mut menu = column![];
+                    if !visible.is_empty() { menu = menu.push(menu_action("copy", "Copy", Message::Copy(visible.to_owned()), p)); }
+                    menu = menu.push(menu_action("arrow-up", "Resend", Message::Resend(self.run_id, turn_index), p));
+                    user_block = user_block.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+                }
+                turn_block = turn_block.push(user_block);
             }
             if let Some(name) = speaker {
                 turn_block = turn_block.push(row![icon("hubot", 12, p.accent), text(name).size(12).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center));
@@ -674,9 +859,7 @@ impl Hermes {
             for (entry_index, entry) in turn.entries.iter().enumerate() {
                 match entry {
                     Entry::User { text: body } => {
-                        turn_block = turn_block.push(container(text(body).size(appearance::chat_size(13.0)).line_height(1.4))
-                            .padding([9, 12]).width(Fill)
-                            .style(move |_| panel(p.card, 4.0, Some(Color { a: 0.5, ..p.border }))));
+                        turn_block = turn_block.push(user_bubble(text(body).size(appearance::chat_size(13.0)).line_height(1.4).into(), portal, p));
                     }
                     Entry::Assistant { text: body, calls, .. } => {
                         let mut assistant = column![].spacing(12);
@@ -687,7 +870,7 @@ impl Hermes {
                             settings.style.font = appearance::font();
                             settings.style.inline_code_font = Font::with_name("JetBrains Mono");
                             settings.style.code_block_font = Font::with_name("JetBrains Mono");
-                            assistant = assistant.push(markdown::view(content.items(), settings).map(Message::Link));
+                            assistant = assistant.push(markdown::view_with(content.items(), settings, &Reply));
                         }
                         for call in calls {
                             assistant = assistant.push(row![icon("chevron-right", 11, p.muted), icon("tools", 12, p.muted), text(tool_label(&call.name)).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center));
@@ -701,7 +884,14 @@ impl Hermes {
                             }
                             assistant = assistant.push(actions);
                         }
-                        turn_block = turn_block.push(container(assistant).padding([0, 12]));
+                        let mut assistant_block = column![mouse_area(container(assistant).padding([0, 12]).width(Fill)).on_right_press(Message::MessageMenu(self.run_id, turn_index, entry_index))].spacing(4);
+                        if self.message_menu == Some((self.run_id, turn_index, entry_index)) {
+                            let mut menu = column![];
+                            if !body.is_empty() { menu = menu.push(menu_action("copy", "Copy", Message::Copy(body.clone()), p)); }
+                            menu = menu.push(menu_action("arrow-up", "Resend prompt", Message::Resend(self.run_id, turn_index), p));
+                            assistant_block = assistant_block.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+                        }
+                        turn_block = turn_block.push(assistant_block);
                     }
                     Entry::Tool { id, name, approved, result, .. } => {
                         let failed = serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some());
@@ -733,7 +923,9 @@ impl Hermes {
             messages = messages.push(container(row![icon("watch", 12, p.accent), text(status).size(11).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center)).padding([0, 12]));
         }
         for approval in &self.approvals { messages = messages.push(self.approval_view(approval)); }
-        scrollable(container(messages).width(Fill)).id(super::chat_scroll::scroll_id(hud)).height(Fill)
+        // The portal stage reads as one centred column (--portal conversation width), like the composer.
+        let column: Element<'_, Message> = if self.artwork.is_some() && !hud { container(container(messages).max_width(portal_shell::CONVERSATION_WIDTH + 48.0)).center_x(Fill).into() } else { container(messages).width(Fill).into() };
+        scrollable(column).id(super::chat_scroll::scroll_id(hud)).height(Fill)
             .on_scroll(move |viewport| Message::Scrolled(hud, viewport.absolute_offset_reversed().y < 48.0, viewport.absolute_offset())).into()
     }
 
@@ -813,10 +1005,16 @@ impl Hermes {
         } else {
             controls = controls.push(tooltip(action, text(if show_stop { "Stop" } else if self.running { "Queue message" } else { "Send" }).size(11), tooltip::Position::Top));
         }
-        let surface = container(row![
-            icon_button("add", "Attach", Message::ToggleAttach, p), editor, controls,
-        ].spacing(4).align_y(Alignment::Center)).padding([8, 10]).width(Fill).style(move |_| panel(p.card, 4.0,
-            Some(if has_payload || self.running { p.accent } else if self.dark { Color { a: 0.4, ..p.accent } } else { p.border })));
+        let has_selection = self.composer.selection().is_some();
+        let editor = mouse_area(editor).on_right_press(Message::ComposerMenu);
+        let surface: Element<'_, Message> = if self.artwork.is_some() {
+            self.portal_composer(editor.into(), has_payload, show_stop)
+        } else {
+            container(row![
+                icon_button("add", "Attach", Message::ToggleAttach, p), editor, controls,
+            ].spacing(4).align_y(Alignment::Center)).padding([8, 10]).width(Fill).style(move |_| panel(p.card, 4.0,
+                Some(if has_payload || self.running { p.accent } else if self.dark { Color { a: 0.4, ..p.accent } } else { p.border }))).into()
+        };
         let mut dock = column![].spacing(6);
         if self.voice.conversation {
             let state = if self.voice.speaking.is_some() { "Speaking…" } else if self.running { "Thinking…" } else if self.voice.recording { "Listening… pause to send" } else { "Voice conversation" };
@@ -849,6 +1047,15 @@ impl Hermes {
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
+        if self.composer_menu {
+            let has_text = !self.composer.is_empty();
+            let mut menu = column![];
+            if has_selection { menu = menu.push(menu_action("content-cut", "Cut", Message::ComposerCut, p)); }
+            if has_selection { menu = menu.push(menu_action("copy", "Copy", Message::ComposerCopy, p)); }
+            menu = menu.push(menu_action("clipboard", "Paste", Message::ComposerPaste, p));
+            if has_text { menu = menu.push(menu_action("select-all", "Select all", Message::ComposerSelectAll, p)); }
+            dock = dock.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
+        }
         dock = dock.push(surface);
         container(dock).padding(Padding { top: 8.0, right: 16.0, bottom: 10.0, left: 16.0 }).width(Fill).into()
     }
@@ -858,14 +1065,31 @@ impl Hermes {
     }
 
     fn artifacts(&self) -> Element<'_, Message> {
-        column![page_title("Artifacts"), self.artifacts.view(self.dark, self.running, self.webview.offered_link()).map(Message::Artifacts)].height(Fill).into()
+        // The portal shell shows the redesign's Library page instead (artifacts/portal.rs).
+        let library = self.artifacts.view(self.dark, false, self.running, self.webview.offered_link()).map(Message::Artifacts);
+        column![page_title("Library"), library].height(Fill).into()
     }
 
 
     fn workspaces(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
+        if self.connections.config.mode != super::connections::Mode::Local {
+            let mut scopes = column![text("Gateway scopes").size(18).font(medium())].spacing(8);
+            if self.chat.scopes_available {
+                scopes = scopes.push(button(text(if self.chat.scope.is_none() { "General · selected" } else { "General" }).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then_some(Message::GatewayScope(None))));
+                for (id, name) in &self.chat.remote_projects {
+                    let label = if self.chat.scope.as_ref() == Some(id) { format!("{name} · selected") } else { name.clone() };
+                    scopes = scopes.push(button(text(label).size(13)).padding(10).width(Fill).style(quiet_button).on_press_maybe((!self.running).then(|| Message::GatewayScope(Some(id.clone())))));
+                }
+            } else {
+                scopes = scopes.push(text("This gateway does not advertise project-scoped chat lists.").size(13).color(p.muted));
+            }
+            scopes = scopes.push(button(text("Close").size(12)).style(quiet_button).on_press(Message::Navigate(Screen::Chat)));
+            return container(container(scopes).padding(24).width(560).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into();
+        }
         let mut list = column![].spacing(6);
-        for project in &self.projects {
+        let last = self.projects.len().saturating_sub(1);
+        for (index, project) in self.projects.iter().enumerate() {
             if let Some((id, name)) = &self.workspace_rename && id == &project.id {
                 list = list.push(row![
                     text_input("Project name", name).size(13).padding(9).style(field_input)
@@ -878,7 +1102,10 @@ impl Hermes {
             let mut item = button(row![icon("folder", 15, p.muted), column![text(&project.name).size(13), text(project.path.to_string_lossy().into_owned()).size(11).color(p.muted)].spacing(3)].spacing(10).align_y(Alignment::Center))
                 .padding(10).width(Fill).style(quiet_button);
             if !self.running { item = item.on_press(Message::SelectWorkspace(Some(project.id.clone()))); }
-            list = list.push(row![item, icon_button("edit", "Rename project", Message::RenameWorkspace(project.id.clone()), p)].align_y(Alignment::Center));
+            let mut actions = row![item].align_y(Alignment::Center);
+            if index > 0 { actions = actions.push(icon_button("arrow-up", "Move up", Message::MoveWorkspace(project.id.clone(), true), p)); }
+            if index < last { actions = actions.push(icon_button("arrow-down", "Move down", Message::MoveWorkspace(project.id.clone(), false), p)); }
+            list = list.push(actions.push(icon_button("edit", "Rename project", Message::RenameWorkspace(project.id.clone()), p)));
         }
         let mut path = text_input("Project folder", &self.workspace_path).padding(9).size(13).style(field_input);
         let mut browse = button(text("Browse…").size(12)).padding([8, 12]).style(outline_button);
@@ -903,7 +1130,7 @@ impl Hermes {
 }
 
 pub(super) fn medium() -> Font { Font { weight: iced::font::Weight::Medium, ..appearance::font() } }
-fn short(value: &str, limit: usize) -> String { if value.chars().count() > limit { format!("{}…", value.chars().take(limit.saturating_sub(1)).collect::<String>()) } else { value.into() } }
+pub(super) fn short(value: &str, limit: usize) -> String { if value.chars().count() > limit { format!("{}…", value.chars().take(limit.saturating_sub(1)).collect::<String>()) } else { value.into() } }
 fn tool_label(name: &str) -> &str { match name { "get_current_time" => "Read system clock", "read_file" => "Read file", "list_directory" => "List directory", "search_files" => "Search files", "write_file" => "Write file", "skills_list" => "Skills", "skill_view" => "Read skill", _ => name } }
 fn section_label(label: &str, count: Option<String>, p: Palette) -> Element<'_, Message> {
     // sidebar-label.tsx: an 8px dithered square in the theme primary, not a glyph.
@@ -916,12 +1143,12 @@ pub(super) fn icon<'a>(name: &str, size: u16, color: Color) -> widget::Text<'a> 
         "search" => '\u{ea6d}', "pinned" => '\u{eba0}', "list-filter" => '\u{eb83}', "settings-gear" => '\u{eb51}',
         "layout-sidebar-left" => '\u{ebf3}', "layout-sidebar-right" => '\u{ebf4}', "arrow-swap" => '\u{ebcb}', "layout" => '\u{ebeb}',
         "multiple-windows" => '\u{eb78}', "comment-discussion" => '\u{eac7}', "screen-full" => '\u{eb4c}', "screen-normal" => '\u{eb4d}', "close" => '\u{ea76}', "add" => '\u{ea60}', "mic" => '\u{ec12}', "unmute" => '\u{eb75}', "arrow-up" => '\u{eaa1}',
-        "arrow-down" => '\u{ea9a}', "git-branch" => '\u{ec6f}', "folder" => '\u{ea83}', "chevron-up" => '\u{eab7}', "chevron-down" => '\u{eab4}', "chevron-right" => '\u{eab6}', "chevron-left" => '\u{eab5}', "cloud" => '\u{ebaa}', "bell-slash" => '\u{ec08}', "arrow-left" => '\u{ea9b}', "hubot" => '\u{eb08}', "organization" => '\u{ea7e}', "new-folder" => '\u{ea80}', "link-external" => '\u{eb14}',
+        "arrow-down" => '\u{ea9a}', "git-branch" => '\u{ec6f}', "folder" => '\u{ea83}', "chevron-up" => '\u{eab7}', "chevron-down" => '\u{eab4}', "chevron-right" => '\u{eab6}', "chevron-left" => '\u{eab5}', "cloud" => '\u{ebaa}', "bell-slash" => '\u{ec08}', "arrow-left" => '\u{ea9b}',  "arrow-right" => '\u{ea9c}', "hubot" => '\u{eb08}', "organization" => '\u{ea7e}', "new-folder" => '\u{ea80}', "link-external" => '\u{eb14}',
         "home" => '\u{eb06}', "account" => '\u{eb99}', "circle-filled" => '\u{ea71}', "bell" => '\u{eaa2}', "terminal" => '\u{ea85}', "refresh" => '\u{eb37}',
         "folder-opened" => '\u{eaf7}', "file" => '\u{ea7b}', "eye" => '\u{ea70}', "eye-closed" => '\u{eae7}', "three-bars" => '\u{eb6a}', "warning" => '\u{ea6c}', "loading" => '\u{eb19}',
         "layers" => '\u{ebd2}', "archive" => '\u{ea98}', "edit" => '\u{ea73}', "list-unordered" => '\u{eb17}', "debug-pause" => '\u{ead1}', "play" => '\u{eb2c}', "save" => '\u{eb4b}',
         "zap" => '\u{ea86}', "pulse" => '\u{eb31}', "error" => '\u{ea87}', "smiley" => '\u{eb54}', "trash" => '\u{ea81}', "sparkle" => '\u{ec10}', "plug" => '\u{eb2d}', "dash" => '\u{eacc}', "hash" => '\u{ea90}',
-        "copy" => '\u{ebcc}', "ellipsis" => '\u{ea7c}', "check" => '\u{eab2}', "tools" => '\u{eb6d}', "shield" => '\u{eb53}', "remote" => '\u{eb3a}', "root-folder" => '\u{eb46}', "primitive-square" => '\u{ea72}', _ => '\u{ea71}' };
+        "copy" => '\u{ebcc}', "dashboard" => '\u{eacd}', "file-media" => '\u{eaea}', "link" => '\u{eb15}', "zoom-in" => '\u{eb81}', "zoom-out" => '\u{eb82}', "desktop-download" => '\u{ea78}', "ellipsis" => '\u{ea7c}', "check" => '\u{eab2}', "tools" => '\u{eb6d}', "shield" => '\u{eb53}', "remote" => '\u{eb3a}', "root-folder" => '\u{eb46}', "primitive-square" => '\u{ea72}', "clock" => '\u{ea82}', "check-all" => '\u{ebb1}', "globe" => '\u{eb01}', "library" => '\u{eb9c}', "graph-line" => '\u{ebe2}', "ruby" => '\u{eb48}', "arrow-both" => '\u{ea99}', "window" => '\u{eb7f}', "settings" => '\u{eb52}', "extensions" => '\u{eae6}', "newline" => '\u{ebea}', _ => '\u{ea71}' };
     text(glyph.to_string()).font(Font::with_name("codicon")).size(u32::from(size)).color(color)
 }
 fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
@@ -938,7 +1165,33 @@ fn icon_button<'a>(
 ) -> Element<'a, Message> {
     tooltip(button(icon(name, 14, p.muted)).on_press(message).width(24).height(24).padding(5).style(quiet_button), text(label).size(11), tooltip::Position::Bottom).into()
 }
-fn menu_action<'a>(name: &str, label: &'a str, message: Message, p: Palette) -> Element<'a, Message> {
+pub(super) fn session_tab_menu<'a>(
+    state: &tabs::State, id: String, index: usize, offset: f32, portal: bool, p: Palette,
+) -> Element<'a, Message> {
+    let has_others = state.entries.len() > 1;
+    let has_right = index + 1 < state.entries.len();
+    let (scroll, inset) = if portal {
+        (state.portal_scroll_x, tabs::PORTAL_HEADER_PADDING_X)
+    } else {
+        (state.scroll_x, tabs::HEADER_PADDING_X)
+    };
+    responsive(move |size| {
+        let (left, width) = tabs::menu_layout(offset, scroll, size.width, inset);
+        let mut menu = column![menu_action("close", "Close", Message::Tab(tabs::Action::Close(id.clone())), p)].spacing(1);
+        if has_others {
+            menu = menu.push(menu_action("close", "Close others", Message::Tab(tabs::Action::CloseOthers(id.clone())), p));
+        }
+        if has_right {
+            menu = menu.push(menu_action("chevron-right", "Close to the right", Message::Tab(tabs::Action::CloseToRight(id.clone())), p));
+        }
+        menu = menu.push(menu_action("close", "Close all", Message::Tab(tabs::Action::CloseAll), p))
+            .push(menu_action("close", "Dismiss", Message::Tab(tabs::Action::Dismiss), p));
+        let card = container(menu).width(width).padding(4).style(move |_| panel(p.background, 5.0, Some(p.border)));
+        container(card).padding(Padding { top: 2.0, right: inset, bottom: 4.0, left }).width(Fill).into()
+    }).height(Length::Shrink).into()
+}
+
+pub(super) fn menu_action<'a>(name: &str, label: &'a str, message: Message, p: Palette) -> Element<'a, Message> {
     button(row![icon(name, 14, p.muted), text(label).size(12)].spacing(8).align_y(Alignment::Center)).on_press(message).padding([7, 8]).width(Fill).style(quiet_button).into()
 }
 pub(super) fn panel(background: Color, radius: f32, border: Option<Color>) -> container::Style {
@@ -968,6 +1221,12 @@ fn composer_placeholder(conversation: Option<&str>, fresh: bool) -> &'static str
     list[seed as usize % list.len()]
 }
 /// PageHeader H1: the display face at 40px on the page's 60px top.
+/// A portal page's stage: its column centred at the page width, the page's own top inset.
+fn page_stage(content: Element<'_, Message>) -> Element<'_, Message> {
+    container(container(content).max_width(super::portal_shell::PAGE_COLUMN).height(Fill))
+        .center_x(Fill).height(Fill).padding(Padding { top: 18.0, right: 40.0, bottom: 24.0, left: 40.0 }).into()
+}
+
 fn page_title<'a>(title: &'a str) -> Element<'a, Message> {
     container(text(title).size(40).font(appearance::DISPLAY_FONT).line_height(1.1)).padding(Padding { top: 60.0, right: 40.0, bottom: 12.0, left: 40.0 }).into()
 }
@@ -982,7 +1241,7 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 /// hair spaces, so labels are drawn as-is.
 fn spaced(label: &str) -> String { label.to_owned() }
 fn keycap<'a>(label: String, p: Palette) -> Element<'a, Message> {
-    container(text(label).size(10).color(Color { a: 0.8, ..p.foreground }))
+    container(text(label).size(10).color(p.ink(0.8)))
         .padding([0, 5])
         .center_y(18)
         .style(move |_| panel(Color { a: 0.5, ..p.secondary }, 4.0, Some(p.border))).into()
@@ -992,11 +1251,11 @@ fn hairline<'a>(p: Palette) -> rule::Rule<'a, Theme> {
     rule::vertical(1).style(move |theme| rule::Style { color: p.border, ..rule::default(theme) })
 }
 pub(super) fn quiet_button(theme: &Theme, status: button::Status) -> button::Style {
-    let p = theme.palette(); button::Style { background: (status == button::Status::Hovered).then_some(Color { a: 0.06, ..p.primary }.into()), text_color: p.text,
+    let p = theme.palette(); button::Style { background: (status == button::Status::Hovered).then_some(appearance::srgb_mix(p.background, p.text, 0.06).into()), text_color: p.text,
         border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }
 }
 fn nav_button(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
-    let p = theme.palette(); button::Style { background: (selected || status == button::Status::Hovered).then_some(Color { a: if selected { 0.08 } else { 0.04 }, ..p.primary }.into()),
+    let p = theme.palette(); button::Style { background: (selected || status == button::Status::Hovered).then_some(appearance::srgb_mix(p.background, p.text, if selected { 0.08 } else { 0.04 }).into()),
         text_color: p.text, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }
 }
 fn primary_button(theme: &Theme, status: button::Status) -> button::Style {
@@ -1031,4 +1290,35 @@ pub(super) fn cached_svg(source: String) -> iced::widget::svg::Handle {
     let handle = iced::widget::svg::Handle::from_memory(source.clone().into_bytes());
     cache.insert(source, handle.clone());
     handle
+}
+
+/// A user prompt: a full-width card in the classic shell; in portal, a right-aligned bubble
+/// that hugs its text up to most of the column, like the redesign's message-user.
+fn user_bubble<'a>(content: Element<'a, Message>, portal: bool, p: Palette) -> Element<'a, Message> {
+    if !portal {
+        return container(content).padding([9, 12]).width(Fill)
+            .style(move |_| panel(p.card, 4.0, Some(Color { a: 0.5, ..p.border }))).into();
+    }
+    let bubble = container(content).padding([10, 14]).max_width(CONVERSATION_BUBBLE)
+        .style(move |_| panel(p.ink(0.07), 12.0, None));
+    container(bubble).width(Fill).align_x(iced::alignment::Horizontal::Right).into()
+}
+
+const CONVERSATION_BUBBLE: f32 = 560.0;
+
+/// Replies in the bundled faces. iced draws **strong** at `Weight::Bold`, which Mona Sans does not
+/// ship (Regular, Medium, SemiBold), and cosmic-text's fallback then takes another family's bold:
+/// a monospace face mid-sentence. Strong spans take SemiBold, the heaviest face Hermes bundles.
+struct Reply;
+
+impl<'a> markdown::Viewer<'a, Message> for Reply {
+    fn on_link_click(url: markdown::Uri) -> Message { Message::Link(url) }
+
+    fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> Element<'a, Message> {
+        let spans: Vec<_> = text.spans(settings.style).iter().cloned().map(|mut span| {
+            if let Some(font) = span.font.as_mut() && font.weight == iced::font::Weight::Bold { font.weight = iced::font::Weight::Semibold; }
+            span
+        }).collect();
+        widget::rich_text(spans).size(settings.text_size).on_link_click(Message::Link).into()
+    }
 }

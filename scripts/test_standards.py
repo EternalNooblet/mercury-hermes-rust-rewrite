@@ -24,6 +24,9 @@ class CrateBoundaries(unittest.TestCase):
         self.package("plugins/matrix/protocol", "hermes-matrix-protocol")
         self.package("plugins/slack", "hermes-slack-plugin")
         self.package("telegram", "hermes-telegram", 'engine = { package = "hermes-engine", path = "../engine" }')
+        self.members_written()
+
+    def members_written(self):
         (self.root / "Cargo.toml").write_text(
             f'[workspace]\nmembers = {json.dumps(self.members)}\nresolver = "2"\n',
             encoding="utf-8",
@@ -56,6 +59,23 @@ class CrateBoundaries(unittest.TestCase):
             "Foundation reaches an integration: hermes-library -> hermes-storage-model -> hermes-telegram",
             "Gateway core or adapter reaches a stock adapter or assembly: hermes-matrix-plugin -> hermes-slack-plugin",
         ])
+
+    def test_launcher_and_provider_stay_outside_the_adapter_graph(self):
+        self.package("providers/cliproxyapi", "hermes-cliproxyapi-plugin")
+        self.package("providers/cliproxyapi-launcher", "hermes-cliproxyapi-launcher", 'gateway = { package = "hermes-gateway", path = "../../gateway", optional = true }')
+        self.members_written()
+        self.assertEqual(self.findings(), [])
+        self.append("plugins/slack", 'launcher = { package = "hermes-cliproxyapi-launcher", path = "../../providers/cliproxyapi-launcher" }')
+        self.append("plugins/slack", 'provider = { package = "hermes-cliproxyapi-plugin", path = "../../providers/cliproxyapi" }')
+        findings = self.findings()
+        self.assertIn(
+            "Gateway core or adapter reaches a stock adapter or assembly: hermes-slack-plugin -> hermes-cliproxyapi-launcher",
+            findings,
+        )
+        self.assertIn(
+            "Gateway core or adapter reaches a concrete provider: hermes-slack-plugin -> hermes-cliproxyapi-plugin",
+            findings,
+        )
 
     def test_skips_test_only_direction_and_checks_python_aliases(self):
         self.append("library", '\n[dev-dependencies]\ntelegram = { package = "hermes-telegram", path = "../telegram" }')

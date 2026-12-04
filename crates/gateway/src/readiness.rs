@@ -98,7 +98,7 @@ impl Readiness {
             timeout(DEADLINE, shared.telegram.status()),
         );
         let mut reasons = Vec::new();
-        if shared.provider.validate().is_err() {
+        if shared.provider().validate().is_err() {
             reasons.push(Reason::new(
                 "configuration",
                 "invalid_provider",

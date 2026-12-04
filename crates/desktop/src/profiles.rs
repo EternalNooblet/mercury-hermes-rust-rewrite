@@ -10,12 +10,98 @@ use iced::{Alignment, Color, Element, Fill, Task, widget::{Space, button, column
 pub(super) enum Action {
     Refresh, Select(String), New, NewName(String), Create, Cancel, Rename, RenameValue(String), RenameSave, Delete, ConfirmDelete,
     Soul(text_editor::Action), SaveSoul, Export, Import, Open(String), Search(String),
+    /// The agent page's Settings tab at a section; `None` is its Overview ("Back to agents").
+    Settings(Option<Section>),
+    /// A section whose page lives elsewhere in the app (Capabilities, Messaging, Routines).
+    Elsewhere(Section),
+    /// Another agent's Model, Voice or Providers, edited in place.
+    Prefs(super::agent_prefs::Action),
+}
+
+/// The agent's settings sections (agent-settings/settings-routes.ts AGENT_SETTINGS_GROUPS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Section {
+    General, Instructions, Model, Chat, Memory, Voice, Tools, Skills, Connectors, Plugins, Messaging, Schedules,
+    Safety, Browser, Providers, Workspace, Limits,
+}
+
+pub(super) const GROUPS: [(&str, &[Section]); 5] = [
+    ("Agent", &[Section::General, Section::Instructions]),
+    ("Behavior", &[Section::Model, Section::Chat, Section::Memory, Section::Voice]),
+    ("Capabilities", &[Section::Tools, Section::Skills, Section::Connectors, Section::Plugins, Section::Messaging, Section::Schedules]),
+    ("Access", &[Section::Safety, Section::Browser, Section::Providers]),
+    ("Runtime", &[Section::Workspace, Section::Limits]),
+];
+
+impl Section {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::General => "General", Self::Instructions => "Instructions", Self::Model => "Model", Self::Chat => "Chat",
+            Self::Memory => "Memory", Self::Voice => "Voice", Self::Tools => "Tools", Self::Skills => "Skills",
+            Self::Connectors => "Connectors & MCP", Self::Plugins => "Plugins", Self::Messaging => "Messaging",
+            Self::Schedules => "Routines", Self::Safety => "Safety", Self::Browser => "Browser", Self::Providers => "Providers",
+            Self::Workspace => "Workspace", Self::Limits => "Limits",
+        }
+    }
+    /// The line under the section's title (settings-layout-copy.ts summaries).
+    fn summary(self) -> &'static str {
+        match self {
+            Self::General => "Name, folder and whether this is the default agent",
+            Self::Instructions => "The persona this agent always uses (SOUL.md)",
+            Self::Model => "Context window, subagents and multi-model setups",
+            Self::Chat => "Attachments and timezone",
+            Self::Memory => "Budgets and compression tuning",
+            Self::Voice => "Speech in and out",
+            Self::Tools => "Toolsets this agent can call",
+            Self::Skills => "Skills installed for this agent",
+            Self::Connectors => "Connected apps and MCP servers",
+            Self::Plugins => "Plugins this agent loads",
+            Self::Messaging => "The platforms this agent answers on",
+            Self::Schedules => "Routines this agent runs on a schedule",
+            Self::Safety => "Timeouts, allowlists and recovery",
+            Self::Browser => "Browser profile and private network access",
+            Self::Providers => "Custom endpoints and environment variables",
+            Self::Workspace => "Repository discovery, shell environment and file limits",
+            Self::Limits => "Retries, timeouts and output limits",
+        }
+    }
+    /// A section whose page is the agent's own settings file, editable for any agent from here.
+    fn agent_file(self) -> bool { matches!(self, Self::Chat | Self::Memory | Self::Safety | Self::Workspace | Self::Limits) }
+    /// A section edited here for any agent: its settings file, its model, voice and providers
+    /// files (agent_prefs), or its credential vault.
+    fn in_place(self) -> bool { self.agent_file() || matches!(self, Self::Model | Self::Voice | Self::Providers | Self::Browser) }
+    /// The app Settings page a section draws in place, when it has one.
+    fn page(self) -> Option<super::settings::View> {
+        use super::settings::View;
+        Some(match self {
+            Self::Model => View::Models, Self::Chat => View::Chat, Self::Memory => View::Memory, Self::Voice => View::Voice,
+            Self::Safety => View::Safety, Self::Browser => View::Vault, Self::Providers => View::CustomEndpoints,
+            Self::Workspace => View::Workspace, Self::Limits => View::Advanced,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Default)]
 pub(super) struct State {
     list: Vec<Profile>, selected: Option<String>, creating: Option<String>, renaming: Option<String>, deleting: bool,
     soul: text_editor::Content, soul_saved: String, error: Option<String>, notice: Option<String>, search: String,
+    settings: Option<Section>,
+    /// Another agent whose settings pages are open here: its library and its settings.
+    owner: Option<Owner>,
+}
+
+pub(super) struct Owner {
+    name: String, pub(super) library: Option<hermes_library::Library>, pub(super) settings: super::profile_settings::State,
+    /// Its model, voice and providers, read when one of those sections is first opened.
+    prefs: Option<super::agent_prefs::State>,
+}
+
+impl State {
+    /// Every agent (profile) on this machine, for the sidebar's machine card.
+    pub(super) fn agents(&self) -> &[Profile] { &self.list }
+    /// The bot whose page is open in Agents.
+    pub(super) fn selected_bot(&self) -> Option<&Profile> { self.selected.as_ref().and_then(|n| self.list.iter().find(|p| &p.name == n)).filter(|p| p.is_bot) }
 }
 
 /// The profile this window runs (its data directory is `<root>/profiles/<name>`), else "default".
@@ -24,7 +110,76 @@ pub(super) fn current_name() -> String {
         .unwrap_or_else(|_| "default".into())
 }
 
+/// Whether this window's settings pages are drawing another agent's settings right now.
+pub(super) fn owner_active(app: &Hermes) -> bool {
+    app.screen == super::Screen::Profiles && app.profiles.settings.is_some_and(Section::in_place)
+        && app.profiles.owner.as_ref().is_some_and(|owner| app.profiles.selected.as_deref() == Some(owner.name.as_str()))
+}
+
+pub(super) fn owner_settings(app: &Hermes) -> Option<&super::profile_settings::State> {
+    owner_active(app).then(|| app.profiles.owner.as_ref().map(|owner| &owner.settings)).flatten()
+}
+
+/// Runs a settings change against the viewed agent's folder: its library and settings stand in for
+/// this window's while the change runs, as upstream pins each write to the page's owner.
+pub(super) fn with_owner(app: &mut Hermes, run: impl FnOnce(&mut Hermes) -> Task<Message>) -> Task<Message> {
+    if !owner_active(app) { return run(app); }
+    let Some(mut owner) = app.profiles.owner.take() else { return run(app) };
+    std::mem::swap(&mut app.library, &mut owner.library);
+    std::mem::swap(&mut app.profile_settings, &mut owner.settings);
+    // A stand-in keeps the scope visible to the change (its gateway calls go to the owner's).
+    app.profiles.owner = Some(Owner { name: owner.name.clone(), library: None, settings: Default::default(), prefs: None });
+    let task = run(app);
+    std::mem::swap(&mut app.library, &mut owner.library);
+    std::mem::swap(&mut app.profile_settings, &mut owner.settings);
+    app.profiles.owner = Some(owner);
+    task
+}
+
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+    match action {
+        Action::Settings(section) => {
+            app.profiles.settings = section;
+            let viewed = app.profiles.selected.clone().filter(|name| *name != current_name());
+            let Some((section, name)) = section.filter(|s| s.in_place()).zip(viewed) else { return Task::none() };
+            if app.profiles.owner.as_ref().is_none_or(|owner| owner.name != name) {
+                let Some(path) = app.profiles.list.iter().find(|p| p.name == name).map(|p| p.path.clone()) else { return Task::none() };
+                match hermes_library::Library::open(&path) {
+                    Ok(library) => app.profiles.owner = Some(Owner { name, settings: super::profile_settings::State::load_for_agent(library.root()), library: Some(library), prefs: None }),
+                    Err(error) => { app.profiles.error = Some(format!("Could not open {name}'s settings: {error:#}")); return Task::none(); }
+                }
+            }
+            match section {
+                Section::Memory => return with_owner(app, super::profile_settings::load_memory_providers),
+                Section::Browser => return with_owner(app, |app| super::vault::update(app, super::vault::Message::Refresh)),
+                Section::Model | Section::Voice | Section::Providers => if let Some(owner) = app.profiles.owner.as_mut()
+                    && let Some(root) = owner.library.as_ref().map(|library| library.root().to_path_buf()) {
+                    // Read afresh each time a section opens, so its own window's changes show.
+                    owner.prefs = Some(super::agent_prefs::State::load(&root));
+                },
+                _ => {}
+            }
+            return Task::none();
+        }
+        Action::Prefs(action) => {
+            if let Some(prefs) = app.profiles.owner.as_mut().and_then(|owner| owner.prefs.as_mut()) { super::agent_prefs::update(prefs, action); }
+            return Task::none();
+        }
+        Action::Elsewhere(section) => {
+            use super::capabilities::{Action as Show, Page};
+            let (screen, page) = match section {
+                Section::Messaging => (super::Screen::Messaging, None),
+                Section::Schedules => (super::Screen::Cron, None),
+                Section::Skills => (super::Screen::Tools, Some(Page::Skills)),
+                Section::Plugins => (super::Screen::Tools, Some(Page::Plugins)),
+                Section::Connectors => (super::Screen::Tools, Some(Page::Connectors)),
+                _ => (super::Screen::Tools, Some(Page::Toolsets)),
+            };
+            let opened = app.update(Message::Navigate(screen));
+            return match page { Some(page) => Task::batch([opened, app.update(Message::Capability(Show::Show(page)))]), None => opened };
+        }
+        _ => {}
+    }
     // A named profile's window manages its siblings from the shared registry, not its own folder.
     let Some(library) = app.library.as_ref().and_then(|library| library.registry().ok()) else { return Task::none() };
     let state = &mut app.profiles;
@@ -34,9 +189,9 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         state.selected = Some(name); state.renaming = None; state.deleting = false;
     };
     match action {
-        Action::Refresh => {}
+        Action::Refresh | Action::Settings(_) | Action::Elsewhere(_) | Action::Prefs(_) => {}
         Action::Search(v) => state.search = v,
-        Action::Select(name) => { select(state, name); state.error = None; state.notice = None; }
+        Action::Select(name) => { select(state, name); state.error = None; state.notice = None; state.settings = None; }
         Action::New => state.creating = Some(String::new()),
         Action::NewName(v) => state.creating = Some(v.to_lowercase()),
         Action::Cancel => { state.creating = None; state.renaming = None; state.deleting = false; }
@@ -163,4 +318,260 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         }
     };
     row![container(scrollable(list)).width(260).padding([8, 16]), container(Space::new().width(1).height(Fill)).style(move |_| iced::widget::container::Style { background: Some(p.border.into()), ..Default::default() }), container(detail).width(Fill)].height(Fill).into()
+}
+
+/// The redesign shows the panel's search once a roster this long needs it.
+const PORTAL_SEARCH_FROM: usize = 9;
+
+/// The Agents page panel's list (directory.tsx AgentRows): "N AGENTS", then one row per agent
+/// with its tile, name and a DEFAULT chip; creating a profile opens its name field here.
+pub(super) fn portal_list(app: &Hermes) -> Element<'_, Message> {
+    use super::portal_shell::{caption, mono, roles};
+    let state = &app.profiles; let dark = app.dark; let act = Message::Profile;
+    if let (Some(section), Some(profile)) = (state.settings, state.selected.as_ref().and_then(|n| state.list.iter().find(|p| &p.name == n))) {
+        return settings_menu(profile, section, dark);
+    }
+    let mut list = column![].spacing(2);
+    if let Some(name) = &state.creating {
+        list = list.push(column![
+            text_input("new-agent", name).on_input(move |v| act(Action::NewName(v))).on_submit(act(Action::Create)).size(13).padding([8, 10]),
+            text("Lowercase letters, digits, hyphens, and underscores.").size(11).color(roles::ink(dark, 0.5)),
+            row![Space::new().width(Fill), button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
+                button(text("Create").size(12)).padding([5, 12]).on_press(act(Action::Create))].spacing(6),
+        ].spacing(6).padding(iced::Padding { bottom: 14.0, ..iced::Padding::ZERO }));
+    }
+    if state.list.len() >= PORTAL_SEARCH_FROM {
+        list = list.push(container(text_input("Search agents", &state.search).on_input(move |v| act(Action::Search(v))).size(13).padding([8, 10]))
+            .padding(iced::Padding { bottom: 10.0, ..iced::Padding::ZERO }));
+    }
+    let q = state.search.to_lowercase();
+    let shown: Vec<_> = state.list.iter().filter(|p| q.is_empty() || p.name.contains(&q)).collect();
+    list = list.push(container(text(caption(&format!("{} agent{}", shown.len(), if shown.len() == 1 { "" } else { "s" })))
+        .size(10).font(mono()).color(roles::ink(dark, 0.45))).padding(iced::Padding { top: 0.0, right: 10.0, bottom: 6.0, left: 10.0 }));
+    for profile in shown {
+        let selected = state.selected.as_deref() == Some(profile.name.as_str());
+        let ink = roles::ink(dark, if selected { 1.0 } else { 0.78 });
+        let mut row = row![agent_tile(&profile.name, 22.0, dark), text(profile.name.clone()).size(13).font(if selected { ui::medium() } else { crate::appearance::font() }).color(ink).width(Fill)]
+            .spacing(10).align_y(Alignment::Center);
+        if profile.is_default { row = row.push(default_chip(dark)); }
+        list = list.push(button(container(row).center_y(Fill)).height(40).padding([0, 10]).width(Fill).on_press(act(Action::Select(profile.name.clone())))
+            .style(move |_, status| button::Style {
+                background: (selected || matches!(status, button::Status::Hovered)).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
+                text_color: ink, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
+    }
+    list.into()
+}
+
+/// The agent's Settings tab trades the panel's agent list for this agent's settings menu
+/// (settings-panel.tsx): Back to agents, the agent, then its sections under their groups.
+fn settings_menu<'a>(profile: &Profile, section: Section, dark: bool) -> Element<'a, Message> {
+    use super::portal_shell::{caption, mono, roles};
+    let act = Message::Profile;
+    let back = button(row![text("←").size(13), text("Back to agents").size(13)].spacing(8).align_y(Alignment::Center))
+        .padding([6, 10]).on_press(act(Action::Settings(None)))
+        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.04).into()),
+            text_color: roles::ink(dark, 0.7), border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+    let mut agent = row![agent_tile(&profile.name, 22.0, dark), text(profile.name.clone()).size(13).font(ui::medium()).width(Fill)].spacing(10).align_y(Alignment::Center);
+    if profile.is_default { agent = agent.push(default_chip(dark)); }
+    let mut menu = column![back, container(agent).padding([8, 10])].spacing(4);
+    for (group, sections) in GROUPS {
+        menu = menu.push(container(text(caption(group)).size(10).font(mono()).color(roles::ink(dark, 0.45)))
+            .padding(iced::Padding { top: 14.0, right: 10.0, bottom: 4.0, left: 10.0 }));
+        for &item in sections {
+            let selected = item == section;
+            let ink = roles::ink(dark, if selected { 1.0 } else { 0.78 });
+            let mut line = row![text(item.label()).size(13).font(if selected { ui::medium() } else { crate::appearance::font() }).width(Fill)].align_y(Alignment::Center);
+            if item.page().is_none() && !matches!(item, Section::General | Section::Instructions) {
+                line = line.push(ui::icon("link-external", 11, roles::ink(dark, 0.4)));
+            }
+            menu = menu.push(button(container(line).center_y(Fill)).height(36).padding([0, 10]).width(Fill).on_press(act(Action::Settings(Some(item))))
+                .style(move |_, status| button::Style {
+                    background: (selected || matches!(status, button::Status::Hovered)).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
+                    text_color: ink, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
+        }
+    }
+    menu.into()
+}
+
+/// The Agents stage (agent-settings/index.tsx): the header with the agent's tile, its machine and
+/// folder, Open chat and the tab bar, then the overview: what it runs and its SOUL.md.
+pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
+    use super::portal_shell::{mono, page_tabs, roles};
+    let state = &app.profiles; let dark = app.dark; let act = Message::Profile;
+    let Some(profile) = state.selected.as_ref().and_then(|n| state.list.iter().find(|p| &p.name == n)) else {
+        return column![super::portal_shell::page_header("Agents", Some("Each one is its own Hermes: own keys, own memory, own sessions.".into()), None, dark),
+            container(text("Pick an agent").size(15).color(roles::ink(dark, 0.6))).center(Fill)].into();
+    };
+    let current = current_name();
+    let this_window = profile.name == current;
+    let connected = app.library.is_some() && app.chat.ready;
+    let mut meta = row![
+        container(Space::new().width(6).height(6)).style(move |_| ui::panel(if connected { roles::online(dark) } else { roles::ink(dark, 0.4) }, 3.0, None)),
+        text("This device").size(13).color(roles::ink(dark, 0.7)),
+        text(ui::short(&profile.path.display().to_string(), 56)).size(12).font(mono()).color(roles::ink(dark, 0.45)),
+    ].spacing(8).align_y(Alignment::Center);
+    if profile.is_default { meta = meta.push(default_chip(dark)); }
+    if profile.is_bot { meta = meta.push(text("Bot").size(12).color(roles::ink(dark, 0.55))); }
+    let open = if this_window { Message::Navigate(super::Screen::Chat) } else { act(Action::Open(profile.name.clone())) };
+    let brand = super::shell_art::accent().fill();
+    let open_chat = button(container(text(if this_window { "Open chat" } else { "Open in its window" }).size(14).font(ui::medium())).center_y(Fill))
+        .height(40).padding([0, 16]).on_press(open)
+        .style(move |_, status| button::Style { background: Some((if matches!(status, button::Status::Hovered) { roles::over(dark, brand, 0.85) } else { brand }).into()),
+            text_color: Color::WHITE, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+    let mut actions = row![open_chat].spacing(8).align_y(Alignment::Center);
+    if !profile.is_default {
+        actions = actions.push(icon_button("\u{eac3}", "Export", Some(act(Action::Export)), dark));
+        if !profile.is_bot {
+            actions = actions.push(icon_button("\u{ea73}", "Rename", Some(act(Action::Rename)), dark))
+                .push(icon_button("\u{ea81}", "Delete", Some(act(Action::Delete)), dark));
+        }
+    }
+    let titles = column![text(profile.name.clone()).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), meta].spacing(8).width(Fill);
+    let header = row![agent_tile(&profile.name, 56.0, dark), titles, actions].spacing(18).align_y(Alignment::Center);
+    let tabs = page_tabs(vec![
+        ("Overview", None, Some(act(Action::Settings(None))), state.settings.is_none()),
+        ("Settings", None, Some(act(Action::Settings(Some(state.settings.unwrap_or(Section::General))))), state.settings.is_some()),
+    ], dark);
+    let page = |body: Element<'a, Message>| -> Element<'a, Message> {
+        column![container(header).padding(iced::Padding { top: 18.0, bottom: 24.0, ..iced::Padding::ZERO }), tabs, Space::new().height(28), body].into()
+    };
+    if let Some(section) = state.settings {
+        return page(settings_body(app, profile, section, this_window));
+    }
+
+    let fact = |label: &'static str, value: String| column![text(super::portal_shell::caption(label)).size(10).font(mono()).color(roles::ink(dark, 0.45)), text(value).size(15)].spacing(6).width(Fill);
+    let facts = row![
+        fact("Model", if profile.model.is_empty() { "Not set".to_owned() } else { profile.model.clone() }),
+        fact("Skills", profile.skill_count.to_string()),
+        fact("Sessions", profile.sessions.to_string()),
+    ].spacing(16);
+    let facts = container(facts).padding([16, 18]).width(Fill).style(move |_| ui::panel(roles::ink(dark, 0.03), 9.0, Some(roles::ink(dark, 0.07))));
+    let soul = soul_editor(state, dark);
+    let mut body = column![facts].spacing(28);
+    if profile.is_bot { body = body.push(super::bot_screen::hero(app, &profile.name, &profile.path)); }
+    let mut body = body.push(soul);
+    if let Some(name) = &state.renaming {
+        body = body.push(row![text_input("new-name", name).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(13).padding([8, 10]).width(240),
+            button(text("Rename").size(12)).padding([6, 12]).on_press(act(Action::RenameSave)), button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))].spacing(8).align_y(Alignment::Center));
+    }
+    if state.deleting {
+        body = body.push(row![text(format!("Delete {} and everything in it?", profile.name)).size(13).color(roles::ink(dark, 0.7)).width(Fill),
+            button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
+            button(text("Delete").size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
+    }
+    if let Some(e) = &state.error { body = body.push(text(e.clone()).size(13).color(roles::danger(dark))); }
+    else if let Some(n) = &state.notice { body = body.push(text(n.clone()).size(13).color(roles::ink(dark, 0.55))); }
+    page(scrollable(body).height(Fill).into())
+}
+
+/// SOUL.md, with Save while it has unsaved changes.
+fn soul_editor(state: &State, dark: bool) -> Element<'_, Message> {
+    use super::portal_shell::roles;
+    let act = Message::Profile;
+    let dirty = state.soul.text() != state.soul_saved;
+    column![
+        row![column![text("SOUL.md").size(15).font(ui::medium()), text(if state.soul_saved.is_empty() { "No SOUL.md yet: write the persona this agent always uses." } else { "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
+            text(if dirty { "Unsaved changes" } else { "" }).size(12).color(roles::ink(dark, 0.5)),
+            button(container(text("Save").size(13).font(ui::medium())).center_y(Fill)).height(32).padding([0, 14]).on_press_maybe(dirty.then(|| act(Action::SaveSoul)))
+                .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.06 }).into()),
+                    text_color: roles::ink(dark, if dirty { 1.0 } else { 0.4 }), border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() })]
+            .spacing(12).align_y(Alignment::Center),
+        text_editor(&state.soul).on_action(move |a| act(Action::Soul(a))).height(240).size(14).padding(14)
+            .style(move |theme, status| { let mut style = text_editor::default(theme, status); style.background = roles::ink(dark, 0.03).into();
+                style.border = iced::Border { radius: 9.0.into(), color: roles::ink(dark, 0.08), width: 1.0 }; style }),
+    ].spacing(12).into()
+}
+
+/// A Settings section: its title and line, then its page. For another agent, every config page
+/// edits that agent's own files in place: its settings file through the swapped-in owner state,
+/// its vault through its library, and its model, voice and providers through agent_prefs.
+fn settings_body<'a>(app: &'a Hermes, profile: &'a Profile, section: Section, this_window: bool) -> Element<'a, Message> {
+    use super::portal_shell::roles;
+    let dark = app.dark; let act = Message::Profile;
+    let head = column![text(section.label()).size(22).font(ui::medium()), text(section.summary()).size(13).color(roles::ink(dark, 0.55))].spacing(4);
+    let secondary = move |label: &'a str, message: Message| button(container(text(label).size(13).font(ui::medium())).center_y(Fill)).height(32).padding([0, 14]).on_press(message)
+        .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.06 }).into()),
+            text_color: roles::ink(dark, 0.95), border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+    let body: Element<'a, Message> = match section {
+        Section::General => {
+            let line = |label: &'static str, value: String| super::settings::card_row_owned(label.into(), value, Space::new().into(), dark);
+            let mut rows = vec![
+                line("Name", profile.name.clone()),
+                line("Folder", ui::short(&profile.path.display().to_string(), 64)),
+                line("Default agent", if profile.is_default { "Yes: new windows open this agent".into() } else { "No".into() }),
+                line("Model", if profile.model.is_empty() { "Not set".into() } else { profile.model.clone() }),
+            ];
+            if !profile.is_default {
+                let mut actions = row![secondary("Export", act(Action::Export))].spacing(8);
+                if !profile.is_bot { actions = actions.push(secondary("Rename", act(Action::Rename))).push(secondary("Delete", act(Action::Delete))); }
+                rows.push(super::settings::card_row("Manage", "Export a copy, rename it or delete it.", actions.into(), dark));
+            }
+            let mut body = column![super::settings::card(rows, dark)].spacing(16);
+            let state = &app.profiles;
+            if let Some(name) = &state.renaming {
+                body = body.push(row![text_input("new-name", name).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(13).padding([8, 10]).width(240),
+                    button(text("Rename").size(12)).padding([6, 12]).on_press(act(Action::RenameSave)), button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))].spacing(8).align_y(Alignment::Center));
+            }
+            if state.deleting {
+                body = body.push(row![text(format!("Delete {} and everything in it?", profile.name)).size(13).color(roles::ink(dark, 0.7)).width(Fill),
+                    button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
+                    button(text("Delete").size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
+            }
+            if let Some(e) = &state.error { body = body.push(text(e.clone()).size(13).color(roles::danger(dark))); }
+            else if let Some(n) = &state.notice { body = body.push(text(n.clone()).size(13).color(roles::ink(dark, 0.55))); }
+            scrollable(body).height(Fill).into()
+        }
+        Section::Instructions => scrollable(soul_editor(&app.profiles, dark)).height(Fill).into(),
+        Section::Model | Section::Voice | Section::Providers if !this_window => {
+            let note = text(format!("Saved to {}'s own settings; it uses them from its next chat.", profile.name)).size(12).color(roles::ink(dark, 0.5));
+            let prefs = app.profiles.owner.as_ref().filter(|owner| owner.name == profile.name).and_then(|owner| owner.prefs.as_ref());
+            let page = match (prefs, section) {
+                (None, _) => text(format!("{}'s settings could not be read.", profile.name)).size(14).color(roles::ink(dark, 0.7)).into(),
+                (Some(prefs), Section::Model) => super::agent_prefs::model_view(prefs, dark),
+                (Some(prefs), Section::Voice) => super::agent_prefs::voice_view(prefs, dark),
+                (Some(prefs), _) => super::agent_prefs::providers_view(prefs, dark),
+            };
+            column![note, page].spacing(10).into()
+        }
+        _ => match section.page() {
+            Some(view) => {
+                let page = super::settings::page(app, view, false).1;
+                if this_window { page } else {
+                    column![text(format!("Saved to {}'s own settings; it uses them from its next chat.", profile.name)).size(12).color(roles::ink(dark, 0.5)), page].spacing(10).into()
+                }
+            }
+            None => column![
+                text(format!("{} has its own page; it shows this agent's {}.", match section {
+                    Section::Messaging => "Messaging", Section::Schedules => "Routines", _ => "Capabilities" }, section.label().to_lowercase())).size(14).color(roles::ink(dark, 0.7)),
+                row![secondary("Open", act(Action::Elsewhere(section)))],
+            ].spacing(12).into(),
+        },
+    };
+    column![head, Space::new().height(20), container(body).height(Fill)].into()
+}
+
+/// An agent's tile (FigmaAgentIcon): the robot glyph on its tint; the brand for this window's
+/// agent, violet for the others.
+fn agent_tile<'a>(name: &str, size: f32, dark: bool) -> Element<'a, Message> {
+    use super::portal_shell::roles;
+    let tint = if name == current_name() { super::shell_art::accent().fill() } else { Color::from_rgb8(0x7c, 0x3a, 0xed) };
+    let (fill, glyph) = if size > 30.0 { (roles::over(dark, tint, 0.30), tint) } else { (tint, Color::WHITE) };
+    container(ui::icon("robot", (size * 0.55) as u16, glyph)).width(size).height(size).center_x(size).center_y(size)
+        .style(move |_| ui::panel(fill, if size > 30.0 { 12.0 } else { 5.0 }, None)).into()
+}
+
+/// The DEFAULT chip (agent-management-default): mono caption on a faint fill.
+fn default_chip<'a>(dark: bool) -> Element<'a, Message> {
+    use super::portal_shell::{mono, roles};
+    container(text("DEFAULT").size(10).font(mono()).color(roles::ink(dark, 0.6))).padding([2, 6]).style(move |_| ui::panel(roles::ink(dark, 0.07), 3.0, None)).into()
+}
+
+/// A 32px secondary icon button with its tooltip.
+fn icon_button<'a>(glyph: &'static str, label: &'a str, message: Option<Message>, dark: bool) -> Element<'a, Message> {
+    use super::portal_shell::roles;
+    iced::widget::tooltip(button(container(text(glyph).font(iced::Font::with_name("codicon")).size(15).color(roles::ink(dark, 0.7))).center_x(32).center_y(32))
+        .width(32).height(32).padding(0).on_press_maybe(message)
+        .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.05 }).into()),
+            border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }),
+        text(label).size(11), iced::widget::tooltip::Position::Bottom).into()
 }

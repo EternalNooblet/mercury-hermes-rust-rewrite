@@ -7,6 +7,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use reliquary_governance::MemberId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -24,10 +25,11 @@ pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Deserialize)]
 pub(super) struct UploadQuery {
     profile: Option<String>,
+    session_id: Option<String>,
 }
 
 pub(super) async fn receive(
-    _: Access,
+    access: Access,
     State(shared): State<Arc<Shared>>,
     Query(query): Query<UploadQuery>,
     mut multipart: Multipart,
@@ -36,6 +38,23 @@ pub(super) async fn receive(
     if !profile_matches(&shared, query.profile.as_deref(), false) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let scoped = if let Some(member) = access.member() {
+        let Some(id) = query.session_id.as_deref() else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let Ok(summary) = shared.library.session(id) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if shared
+            .authorize_member_session(&member, &summary, &["view_session", "attach_files"])
+            .is_err()
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Some((member, summary))
+    } else {
+        None
+    };
     let operation = match shared.admit_operation() {
         Ok(operation) => operation,
         Err(error) => return super::auth::error(StatusCode::SERVICE_UNAVAILABLE, &error.message),
@@ -69,6 +88,26 @@ pub(super) async fn receive(
     let Some((name, bytes)) = upload else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if let Some((member, summary)) = scoped {
+        return match tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            shared.member_session_publication(
+                Some(member),
+                &summary,
+                &["view_session", "attach_files"],
+                || {
+                    publish_scoped(&summary.directory, member.member(), &name, &bytes)
+                        .map_err(super::RpcError::internal)
+                },
+            )
+        })
+        .await
+        {
+            Ok(Ok(reply)) => super::auth::protected(reply),
+            Ok(Err(error)) if error.code == 4403 => StatusCode::FORBIDDEN.into_response(),
+            _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
     let publish = tokio::task::spawn_blocking(move || {
         let _operation = operation;
         publish(&root, &name, &bytes)
@@ -207,6 +246,56 @@ fn publish(root: &Path, name: &str, bytes: &[u8]) -> Result<Value> {
     Ok(
         json!({"ok":true,"size":bytes.len(),"path":target,"staged_upload":{"install_id":identity,"profile_home":home,"path":target}}),
     )
+}
+
+fn scoped_upload_path(dir: &Path, actor: MemberId, id: Uuid, name: &str) -> PathBuf {
+    dir.join(format!(
+        "teams-{actor}-{}-{}",
+        id.simple(),
+        safe_filename(name)
+    ))
+}
+
+fn publish_scoped(session: &Path, actor: MemberId, name: &str, bytes: &[u8]) -> Result<Value> {
+    let root = fs::canonicalize(session)?;
+    let dir = uploads(&root, true)?;
+    let id = Uuid::new_v4();
+    let target = scoped_upload_path(&dir, actor, id, name);
+    let mut staged = NamedTempFile::new_in(&dir)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(target)?;
+    Ok(
+        json!({"ok":true, "size":bytes.len(), "staged_upload":{"request":id.to_string(),"name":name}}),
+    )
+}
+
+pub(super) fn resolve_scoped(
+    session: &Path,
+    actor: MemberId,
+    descriptor: &Value,
+) -> Result<PathBuf> {
+    let id = descriptor["request"]
+        .as_str()
+        .context("Missing upload request ID")?
+        .parse::<Uuid>()?;
+    let name = descriptor["name"]
+        .as_str()
+        .context("Missing upload filename")?;
+    let root = fs::canonicalize(session)?;
+    let dir = uploads(&root, false)?;
+    let source = scoped_upload_path(&dir, actor, id, name);
+    let meta = fs::symlink_metadata(&source)?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX_BYTES as u64,
+        "Invalid staged file"
+    );
+    let source = fs::canonicalize(source)?;
+    ensure!(
+        source.parent() == Some(dir.as_path()),
+        "Outside conversation upload directory"
+    );
+    Ok(source)
 }
 
 pub(super) fn resolve_staged(root: &Path, descriptor: &Value) -> Result<PathBuf> {

@@ -99,6 +99,14 @@ impl FromRequestParts<Arc<Shared>> for RunAccess {
                 };
                 failure(status, 4403, reason, "Access denied")
             })?;
+        if access.member().is_some() {
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                4403,
+                "permission_denied",
+                "HTTP run access requires a full-profile credential",
+            ));
+        }
         if revoked(&access) {
             return Err(failure(
                 StatusCode::UNAUTHORIZED,
@@ -206,7 +214,7 @@ async fn submit(
     }
     let mut params = serde_json::to_value(input).map_err(|_| invalid("Invalid JSON body"))?;
     params["session_id"] = json!(session_id);
-    let response = shared.submit_http(&params).await;
+    let response = shared.submit_http(&params, access.verified_identity().cloned()).await;
     let status = match &response {
         Ok(receipt)
             if matches!(

@@ -78,6 +78,13 @@ Version-one catalogs written before these fields existed upgrade additively.
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
 
+
+## Roster transcripts
+
+The catalog keeps canonical Bot Chat and Group Chat transcripts under their existing session IDs. `registered_bots` returns stable registrations. Renaming a bot's display name leaves its registration unchanged. `roster_audience(session_id)` reads the original bot registration and profile name or durable group ID from the session record. Existing active roster chats derive the binding from the current registry and persist it on their next open.
+
+A deleted bot or group leaves its transcript archived for the owner. The record keeps the original roster audience for source maintenance. Detached backups imported into another profile keep their history and receive a new local session ID. Their former scope stays outside the receiving profile's member policy until the host can establish ownership.
+
 ## Manual Hermes import
 
 The compatibility reader follows upstream `persistence/sqlite/_schema_ddl.py`

@@ -22,7 +22,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicU32, Ordering}},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -83,6 +83,10 @@ struct Settings {
     burst_ms: u16,
     #[serde(default)]
     home: Option<String>,
+    /// An emergency pin for the WhatsApp Web build the bridge presents, such as
+    /// `2.3000.1023223821`, for when WhatsApp refuses the bundled build with a 405.
+    #[serde(default)]
+    web_version: Option<String>,
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(test, serde(default))]
     #[cfg_attr(not(test), serde(skip))]
@@ -102,6 +106,10 @@ impl Settings {
         ensure!(
             self.home.as_deref().is_none_or(jid),
             "Invalid WhatsApp home destination"
+        );
+        ensure!(
+            self.web_version.as_deref().is_none_or(|pin| web_build(pin).is_some()),
+            "WhatsApp web_version must be three numbers separated by dots, such as 2.3000.1023223821"
         );
         ensure!(
             self.mention_patterns
@@ -192,6 +200,7 @@ fn configuration(root: &Path, settings: Settings) -> Result<StockConfiguration> 
             settings,
             status: Arc::new(Mutex::new(json!({"bridge":"setup_required"}))),
             pending: tokio::sync::Mutex::new(None),
+            refusals: AtomicU32::new(0),
         }),
     })
 }
@@ -213,6 +222,20 @@ pub fn fixture_linked_adapter(
     })
 }
 
+/// A `major.minor.build` WhatsApp Web version.
+fn web_build(pin: &str) -> Option<[u32; 3]> {
+    let mut parts = pin.trim().split('.').map(|part| {
+        (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())).then(|| part.parse().ok()).flatten()
+    });
+    let build = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(build)
+}
+
+fn refused_wait(refusals: u32) -> Duration {
+    let doubling = refusals.saturating_sub(1).min(7);
+    Duration::from_secs(3u64 << doubling).min(Duration::from_secs(300))
+}
+
 fn replace_credential(old: &Value, new: &Value) -> bool {
     old["account"] != new["account"]
 }
@@ -227,6 +250,8 @@ struct Factory {
     settings: Settings,
     status: Arc<Mutex<Value>>,
     pending: tokio::sync::Mutex<Option<Pending>>,
+    /// Consecutive connects WhatsApp refused for the Web build (close 405).
+    refusals: AtomicU32,
 }
 
 struct Linked {
@@ -238,6 +263,48 @@ struct Linked {
 }
 
 impl Factory {
+    fn web_build(&self) -> Option<[u32; 3]> {
+        self.settings.web_version.as_deref().and_then(web_build)
+    }
+
+    /// A bridge that WhatsApp closed with 405 presented a Web build WhatsApp no longer accepts.
+    /// Every retry gets the same refusal, so consecutive refusals back off from 3 s to 5 min and
+    /// the status names the build and, from the third, the remedy. A 405 never touches the session.
+    async fn closed(&self, bridge: &Bridge, failure: ConnectionFailure, cancel: &CancellationToken) -> ConnectionFailure {
+        if bridge.state().close != Some(405) {
+            return failure;
+        }
+        let refusals = self.refusals.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let wait = refused_wait(refusals);
+        {
+            let mut status = lock(&self.status);
+            status["bridge"] = json!("web_version_refused");
+            status["close_code"] = json!(405);
+            status["web_version"] = json!(self.settings.web_version.as_deref().unwrap_or("bundled"));
+            status["refusals"] = json!(refusals);
+            status["retry_in_s"] = json!(wait.as_secs());
+            if refusals >= 3 {
+                status["hint"] = json!(
+                    "WhatsApp keeps refusing this WhatsApp Web build. Set web_version in the WhatsApp settings to a current build, such as 2.3000.1023223821."
+                );
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+        failure
+    }
+
+    fn accepted(&self) {
+        self.refusals.store(0, Ordering::Relaxed);
+        if let Some(status) = lock(&self.status).as_object_mut() {
+            for key in ["close_code", "refusals", "retry_in_s", "hint"] {
+                status.remove(key);
+            }
+        }
+    }
+
     fn launch(&self) -> Result<Arc<Bridge>, ConnectionFailure> {
         let script = self.settings.bridge_source().map_err(|error| {
             lock(&self.status)["bridge"] = json!("bridge_assets_unavailable");
@@ -333,7 +400,7 @@ impl AdapterFactory for Factory {
             if let Some(old) = old {
                 old.bridge.stop().await;
             }
-            bridge.start(None, &self.settings.account, self.settings.burst_ms)?;
+            bridge.start(None, &self.settings.account, self.settings.burst_ms, self.web_build())?;
             lock(&self.status)["bridge"] = json!("pairing");
             let deadline = lease.expires_at.saturating_sub(now()).max(0) as u64;
             let expires = bridge.clone();
@@ -341,12 +408,16 @@ impl AdapterFactory for Factory {
                 tokio::time::sleep(Duration::from_millis(deadline)).await;
                 expires.stop().await;
             });
-            let state = bridge
+            let state = match bridge
                 .wait(
                     |state| state.pairing.is_some() || state.browser.is_some(),
                     &cancel,
                 )
-                .await?;
+                .await
+            {
+                Ok(state) => state,
+                Err(error) => return Err(self.closed(&bridge, error, &cancel).await),
+            };
             if let Some(url) = state.browser {
                 lock(&self.status)["bridge"] = json!("passkey_required");
                 let provider = reqwest::Url::parse(&url).is_ok_and(|url| {
@@ -415,7 +486,7 @@ impl AdapterFactory for Factory {
             let auth: Value = serde_json::from_str(&authentication)
                 .map_err(|_| ConnectionFailure::Credentials)?;
             let bridge = self.launch()?;
-            bridge.start(Some(auth), &self.settings.account, self.settings.burst_ms)?;
+            bridge.start(Some(auth), &self.settings.account, self.settings.burst_ms, self.web_build())?;
             lock(&self.status)["bridge"] = json!("reconnecting");
             let clock = tokio::time::timeout(
                 Duration::from_secs(25),
@@ -430,9 +501,10 @@ impl AdapterFactory for Factory {
                     lock(&self.status)["bridge"] = json!("revoked");
                     return Err(ConnectionFailure::Credentials);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(self.closed(&bridge, error, &cancel).await),
             };
             let device = self.verified(&state)?;
+            self.accepted();
             Ok(self.adapter(device, auth_file, Some(bridge)))
         })
     }
@@ -577,4 +649,19 @@ impl Adapter for Linked {
 async fn persist_active(ingress: &Ingress, path: &Path, auth: Value) -> Result<(), GatewayError> {
     let (scope, path) = (ingress.clone(), path.to_owned());
     blocking(move || scope.checked(true, |_| db(save_auth(scope.root(), &path, &auth)))).await
+}
+
+#[cfg(test)]
+mod web_build_tests {
+    use super::{Duration, refused_wait, web_build};
+
+    #[test]
+    fn a_web_version_pin_is_three_numbers_and_refusals_back_off_to_five_minutes() {
+        assert_eq!(web_build("2.3000.1023223821"), Some([2, 3000, 1_023_223_821]));
+        for bad in ["", "2.3000", "2.3000.1.4", "2.x.1", "2..1", "-2.3000.1", "2.3000.99999999999"] {
+            assert_eq!(web_build(bad), None, "{bad}");
+        }
+        let waits: Vec<_> = [1, 2, 3, 7, 8, 40].map(refused_wait).to_vec();
+        assert_eq!(waits, [3, 6, 12, 192, 300, 300].map(Duration::from_secs).to_vec());
+    }
 }

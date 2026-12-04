@@ -94,14 +94,15 @@ struct DefaultModel {
 
 impl Shared {
     pub(super) fn profile_model(&self) -> Selection {
+        let provider = self.provider();
         let file = self.library.root().join("default-cpa-model.json");
         let saved: Option<DefaultModel> = fs::File::open(file)
             .ok()
             .and_then(|file| serde_json::from_reader(file.take(4096)).ok());
         if let Some(saved) = saved {
             let config = match &saved.endpoint {
-                Some(endpoint) => endpoint.load(self.library.root(), &self.provider).ok(),
-                None => Some(self.provider.clone()),
+                Some(endpoint) => endpoint.load(self.library.root(), &provider).ok(),
+                None => Some(provider.clone()),
             };
             if let Some(mut config) = config
                 && scope(&config) == Some(saved.scope)
@@ -122,7 +123,7 @@ impl Shared {
         let mut route = Selection {
             endpoint: None,
             group: None,
-            config: self.provider.clone(),
+            config: provider,
         };
         if route.config.kind == ProviderKind::CliProxyApi
             && let Some(entry) = models::configured_cliproxyapi(self.library.root())

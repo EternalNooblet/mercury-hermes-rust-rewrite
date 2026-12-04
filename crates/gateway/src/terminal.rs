@@ -36,7 +36,8 @@ pub(super) async fn ticket(
     }
     let tickets = match req.socket.as_str() {
         "gateway" => &shared.tickets,
-        "host-terminal" => &shared.terminal.tickets,
+        "host-terminal" if access.member().is_none() => &shared.terminal.tickets,
+        "host-terminal" => return StatusCode::FORBIDDEN.into_response(),
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     tickets.mint(access, &shared.profile_id)
@@ -59,14 +60,16 @@ pub(super) async fn upgrade(
     Query(req): Query<Request>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(&shared, &headers, peer) {
+    let audience = match shared.auth.audience(shared.address, &headers, peer) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
     if !rest::profile_matches(&shared, req.profile.as_deref(), false) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience, &shared.profile_id, false) else {
+    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience, &shared.profile_id, false)
+        .filter(|ticket| ticket.member().is_none() && shared.auth.permits_ticket(ticket))
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if req.attach.is_none() && req.action.is_none() && !shared.is_accepting_work() {
@@ -76,7 +79,8 @@ pub(super) async fn upgrade(
     ws.max_frame_size(1 << 20)
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
-            serve(shared, socket, req, ticket.revocation()).await;
+            let (revoked, _finished) = ticket.watch_session();
+            serve(shared, socket, req, revoked).await;
             drop(handler);
         })
 }

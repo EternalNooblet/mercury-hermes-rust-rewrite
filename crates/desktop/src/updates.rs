@@ -1,12 +1,15 @@
-//! Settings › About › Updates. Hermes looks for a newer release when asked, or at startup if that
-//! was turned on, and downloads it when asked. Nothing is installed by itself.
+//! Settings › About › Updates. Hermes looks for a newer release when asked, or, if that was turned
+//! on, at startup and every few hours while it runs, so a merged change (each merge to main is a
+//! release) reaches an open app. It downloads when asked. Nothing is installed by itself.
 use super::{Hermes, Message, Session};
 use iced::Task;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf, time::Duration};
 
-/// By repository ID, which a rename does not change. Download addresses carry the current name.
-const LATEST: &str = "https://api.github.com/repositories/1468454330/releases/latest";
+/// The Mercury repository, by ID, which a rename does not change. Download addresses carry the
+/// current name. Every release is listed, pre-releases included: each merge to main is published
+/// as `v<version>-main.<run>` (.github/workflows/build.yml), and `releases/latest` skips those.
+const LIST: &str = "https://api.github.com/repositories/1468454330/releases?per_page=30";
 const OWNER: &str = "https://github.com/itsflownium/";
 pub(super) const RELEASES: &str = "https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases";
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
@@ -21,6 +24,8 @@ pub(super) enum Action {
     /// Open what was downloaded and close Hermes so it can be replaced.
     Install,
     AtStartup(bool),
+    /// The periodic look while the app runs (only when checking automatically is on).
+    Recheck,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +35,11 @@ pub(super) struct Update {
     name: String,
     url: String,
     sha256: String,
+}
+
+#[cfg(test)]
+impl Update {
+    pub(super) fn for_test(version: &str) -> Self { Self { version: version.into(), page: String::new(), name: String::new(), url: String::new(), sha256: String::new() } }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -58,11 +68,22 @@ impl State {
     }
 }
 
-/// `1.2.3` from `v1.2.3`. A pre-release suffix is not newer than its release.
-fn version(text: &str) -> Option<(u64, u64, u64)> {
-    let text = text.trim().trim_start_matches('v').split(['-', '+']).next()?;
-    let mut parts = text.split('.').map(|part| part.parse::<u64>().ok());
-    let found = (parts.next()??, parts.next()??, parts.next()??);
+/// The build number CI stamps into a build of main (its run number); 0 for any other build.
+fn build() -> u64 { option_env!("HERMES_BUILD").and_then(|build| build.parse().ok()).unwrap_or(0) }
+
+/// This app's version as its release is tagged: `0.2.0`, or `0.2.0-main.57` for a build of main.
+pub(super) fn current() -> String {
+    match build() { 0 => env!("CARGO_PKG_VERSION").to_owned(), build => format!("{}-main.{build}", env!("CARGO_PKG_VERSION")) }
+}
+
+/// `(1, 2, 3, 0)` from `v1.2.3`, `(1, 2, 3, 57)` from `v1.2.3-main.57`: a build of main orders by
+/// its run number after the release of the same version. Any other suffix (an rc) is not offered.
+fn version(text: &str) -> Option<(u64, u64, u64, u64)> {
+    let text = text.trim().trim_start_matches('v').split('+').next()?;
+    let (core, suffix) = text.split_once('-').map_or((text, None), |(core, suffix)| (core, Some(suffix)));
+    let build = match suffix { None => 0, Some(suffix) => suffix.strip_prefix("main.")?.parse().ok()? };
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    let found = (parts.next()??, parts.next()??, parts.next()??, build);
     parts.next().is_none().then_some(found)
 }
 
@@ -79,6 +100,8 @@ fn asset_name() -> Option<&'static str> {
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
     html_url: String,
     #[serde(default)]
     assets: Vec<Asset>,
@@ -117,7 +140,7 @@ fn client() -> reqwest::Result<reqwest::Client> {
 }
 
 async fn check() -> Result<Option<Update>, String> {
-    let response = client().map_err(|e| e.to_string())?.get(LATEST).header("accept", "application/vnd.github+json").send().await
+    let response = client().map_err(|e| e.to_string())?.get(LIST).header("accept", "application/vnd.github+json").send().await
         .map_err(|_| "Could not reach GitHub to look for updates.".to_owned())?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -125,13 +148,22 @@ async fn check() -> Result<Option<Update>, String> {
     if !response.status().is_success() {
         return Err(format!("GitHub answered {} when asked for updates.", response.status()));
     }
-    let release: Release = response.json().await.map_err(|_| "The release information could not be read.".to_owned())?;
-    Ok(newer(release, env!("CARGO_PKG_VERSION"), asset_name().unwrap_or_default()))
+    let releases: Vec<Release> = response.json().await.map_err(|_| "The release information could not be read.".to_owned())?;
+    Ok(newest(releases).and_then(|release| newer(release, &current(), asset_name().unwrap_or_default())))
 }
 
-async fn download(update: Update) -> Result<PathBuf, String> {
+/// The newest published release, by version and then build.
+fn newest(releases: Vec<Release>) -> Option<Release> {
+    releases.into_iter().filter(|release| !release.draft).filter_map(|release| Some((version(&release.tag_name)?, release))).max_by_key(|(key, _)| *key).map(|(_, release)| release)
+}
+
+/// Where downloaded updates are saved: the person's Downloads folder, else their home folder.
+fn downloads() -> Result<PathBuf, String> {
     let dirs = directories::UserDirs::new().ok_or("No Downloads folder was found.")?;
-    let folder = dirs.download_dir().unwrap_or_else(|| dirs.home_dir()).to_path_buf();
+    Ok(dirs.download_dir().unwrap_or_else(|| dirs.home_dir()).to_path_buf())
+}
+
+async fn download(update: Update, folder: PathBuf) -> Result<PathBuf, String> {
     let mut response = client().map_err(|e| e.to_string())?.get(&update.url).send().await.and_then(reqwest::Response::error_for_status)
         .map_err(|_| "The update could not be downloaded.".to_owned())?;
     let mut file = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
@@ -173,6 +205,9 @@ fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
+/// How often a running app looks again when checking automatically.
+pub(super) const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
+
 pub(super) fn at_startup(app: &mut Hermes) -> Task<Message> {
     if !app.updates.at_startup {
         return Task::none();
@@ -187,14 +222,19 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             (state.busy, state.note, state.saved) = (true, None, None);
             return Task::perform(check(), |result| Message::Updates(Action::Checked(true, result)));
         }
+        Action::Recheck if state.at_startup && !state.busy && state.saved.is_none() => {
+            return Task::perform(check(), |result| Message::Updates(Action::Checked(false, result)));
+        }
         Action::Checked(asked, result) => {
             state.busy = false;
             match result {
                 Ok(Some(update)) => {
                     let text = format!("Hermes {} is available.", update.version);
+                    // A periodic look that finds the same release again says nothing new.
+                    let fresh = state.update.as_ref().is_none_or(|known| known.version != update.version);
                     state.note = Some(text.clone());
                     state.update = Some(update);
-                    if !asked { app.note(format!("{text} See Settings › About.")); }
+                    if !asked && fresh { app.note(format!("{text} See Settings › About.")); }
                 }
                 Ok(None) if asked => state.note = Some("You have the latest release.".into()),
                 Err(error) if asked => state.note = Some(error),
@@ -207,7 +247,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 return Task::done(Message::Link(found.page));
             }
             (state.busy, state.note) = (true, Some("Downloading…".into()));
-            return Task::perform(download(found), |result| Message::Updates(Action::Downloaded(result)));
+            let folder = match downloads() { Ok(folder) => folder, Err(error) => { (state.busy, state.note) = (false, Some(error)); return Task::none(); } };
+            return Task::perform(download(found, folder), |result| Message::Updates(Action::Downloaded(result)));
         }
         Action::Downloaded(result) => {
             state.busy = false;
@@ -277,5 +318,54 @@ mod tests {
         }
         assert!(version("0.10.0") > version("0.9.9"));
         assert_eq!(version("1.2"), None);
+    }
+
+    #[test]
+    fn every_merge_to_main_is_an_update_and_the_newest_build_wins() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let at = |tag: &str| release(tag, &digest, &format!("{RELEASES}/download/{tag}/Hermes-macOS.dmg"));
+        // Builds of main order by run number, after the release they build on.
+        assert!(version("v0.2.0-main.58") > version("v0.2.0-main.57"));
+        assert!(version("v0.2.0-main.1") > version("v0.2.0"));
+        assert!(version("v0.3.0") > version("v0.2.0-main.900"));
+        assert_eq!((version("v0.3.0-rc.1"), version("linux-v0.2.0")), (None, None));
+        let mut draft = at("v9.0.0"); draft.draft = true;
+        let pick = newest(vec![at("v0.2.0"), at("v0.2.0-main.58"), at("v0.3.0-rc.1"), draft, at("v0.2.0-main.57"), at("linux-v0.2.0")]).unwrap();
+        assert_eq!(pick.tag_name, "v0.2.0-main.58");
+        let found = newer(pick, "0.2.0-main.57", "Hermes-macOS.dmg").unwrap();
+        assert_eq!((found.version.as_str(), found.url.is_empty()), ("0.2.0-main.58", false));
+        assert!(newer(at("v0.2.0-main.57"), "0.2.0-main.57", "Hermes-macOS.dmg").is_none(), "the build already installed");
+        assert!(newer(at("v0.2.0-main.3"), "0.2.0", "Hermes-macOS.dmg").is_some(), "a release install takes later merges");
+    }
+
+    /// A published file is fetched, checked against its SHA-256 and kept; a file that does not match
+    /// is thrown away. A local server stands in for GitHub's download address.
+    #[test]
+    fn a_downloaded_update_is_kept_only_when_it_matches_its_published_checksum() {
+        use std::io::{Read, Write};
+        let body = b"pretend installer bytes".repeat(4096);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = body.clone();
+        std::thread::spawn(move || for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len());
+            let _ = stream.write_all(&served);
+        });
+        let digest: String = ring::digest::digest(&ring::digest::SHA256, &body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let folder = tempfile::tempdir().unwrap();
+        let update = |sha256: String| Update { version: "0.2.0-main.58".into(), page: String::new(), name: "Hermes-macOS.dmg".into(), url: format!("http://{address}/Hermes-macOS.dmg"), sha256 };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let saved = runtime.block_on(download(update(digest), folder.path().to_owned())).unwrap();
+        assert_eq!(saved, folder.path().join("0.2.0-main.58-Hermes-macOS.dmg"));
+        assert_eq!(std::fs::read(&saved).unwrap(), body, "the whole file is kept");
+
+        std::fs::remove_file(&saved).unwrap();
+        let refused = runtime.block_on(download(update("0".repeat(64)), folder.path().to_owned()));
+        assert!(refused.unwrap_err().contains("does not match"));
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0, "nothing is left behind");
     }
 }
