@@ -739,8 +739,6 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture".into(),
         api_key: String::new(),
-        kind: Default::default(),
-        cliproxyapi: None,
     };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
 
