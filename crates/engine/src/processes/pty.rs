@@ -194,7 +194,7 @@ mod tests {
                 json!({"command":r#"pwd > cwd-proof.txt; read -r word; printf 'GOT:%s\n' "$word"; read -r next"#,"workdir":cwd,"background":true,"pty":true,"persist_on_release":true}),
             )
         };
-        let started = owner.invoke(make()?, 1, "agent-run").await?;
+        let started = owner.invoke(make()?, 1, "agent-run", None).await?;
         let id = started["terminal_id"]
             .as_str()
             .context("missing terminal identity")?
@@ -211,11 +211,11 @@ mod tests {
         let mut foreign = Registry::new(workspace.path(), workspace.path());
         foreign.bind_terminals(profile.path(), "chat-b")?;
         let poll = || Request::parse("process_manage", json!({"action":"poll","session_id":id}));
-        assert!(foreign.invoke(poll()?, 0, "poll").await.is_err());
+        assert!(foreign.invoke(poll()?, 0, "poll", None).await.is_err());
         drop(owner);
         let mut resumed = Registry::new(workspace.path(), profile.path());
         resumed.bind_terminals(profile.path(), "chat-a")?;
-        let replay = resumed.invoke(make()?, 1, "agent-run").await?;
+        let replay = resumed.invoke(make()?, 1, "agent-run", None).await?;
         assert_eq!(replay["terminal_id"], id);
         assert_eq!(core.status(&binding).await?["pid"], pid);
         resumed
@@ -226,12 +226,13 @@ mod tests {
                 )?,
                 1,
                 "input",
+                None,
             )
             .await?;
         let output = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut text = String::new();
             loop {
-                let v = resumed.invoke(poll()?, 1, "poll").await?;
+                let v = resumed.invoke(poll()?, 1, "poll", None).await?;
                 text.push_str(v["output"].as_str().unwrap_or_default());
                 if text.contains("GOT:works") {
                     return Ok::<_, anyhow::Error>(text);
@@ -249,6 +250,7 @@ mod tests {
                 Request::parse("process_manage", json!({"action":"close","session_id":id}))?,
                 1,
                 "eof",
+                None,
             )
             .await?;
         assert!(resumed
@@ -256,6 +258,7 @@ mod tests {
                 Request::parse("process_manage", json!({"action":"submit","session_id":id,"data":"too-late"}))?,
                 1,
                 "after-eof",
+                None,
             )
             .await
             .is_err());
@@ -264,6 +267,7 @@ mod tests {
                 Request::parse("process_manage", json!({"action":"wait","session_id":id,"timeout":10}))?,
                 1,
                 "wait-after-eof",
+                None,
             )
             .await?;
         assert_eq!(exited["status"], "exited", "{exited}");

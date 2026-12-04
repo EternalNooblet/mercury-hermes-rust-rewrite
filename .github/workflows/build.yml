@@ -12,12 +12,18 @@ on:
         default: false
 permissions:
   contents: read
+# A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
+# so none is dropped.
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # Mercury is Rust: a change that brings in another language, package ecosystem or UI stack fails
   # here, and so does an upstream port PR with no Rust in it (scripts/check-rust-only.sh). The
   # release needs it, so nothing that fails it is ever offered as an update.
   rust-only:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -36,11 +42,19 @@ jobs:
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
       - run: rustup update stable && rustup component add clippy
+      # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
+      # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
+      - if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
       - run: >
           sudo apt-get update && sudo apt-get install -y
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
@@ -54,6 +68,7 @@ jobs:
   # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
   bot-screen:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
@@ -72,6 +87,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022, macos-15]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     env:
       MERCURY_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
       # A merge to main is a release of its own (the release job): the app carries its run number,
@@ -86,6 +102,13 @@ jobs:
           version: 0.16.0
           use-cache: false # a cache written elsewhere must not reach a release build
       - run: rustup update stable
+      # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
+      # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
+      - if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
       # Iced (winit, wgpu), the OS webview (wry → WebKitGTK), global-hotkey (X11) and audio.
       - if: runner.os == 'Linux'
         run: >
@@ -101,7 +124,8 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
-      - run: cargo test --locked --workspace
+      # Every failing test is reported, not only the first crate's.
+      - run: cargo test --locked --workspace --no-fail-fast
         shell: bash
       - name: Record the Windows desktop dependency footprint
         if: runner.os == 'Windows'
@@ -223,12 +247,81 @@ jobs:
             dist/*.deb
             dist/*-setup.exe
           if-no-files-found: error
+  # Green must mean the change is tested, not only that its tests pass. cargo-mutants breaks each
+  # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
+  # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
+  mutants:
+    name: Changed code is tested (${{ matrix.shard }}/4)
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: rustup update stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mutants
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - run: >
+          sudo apt-get update && sudo apt-get install -y
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - run: cargo install cargo-mutants --locked --version 27.1.0
+      - name: Break each changed line and require a test to notice
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # Match the line numbers in the PR merge commit checked out above.
+          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          if [[ ! -s "$RUNNER_TEMP/pr.diff" ]]; then echo "No Rust source changed."; exit 0; fi
+          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle --timeout-multiplier 3 --jobs 2 --shard "$SHARD/4" --output "$RUNNER_TEMP" -- --locked
+      - if: failure()
+        name: List the changes no test noticed
+        run: |
+          for kind in missed timeout; do
+            [[ -s "$RUNNER_TEMP/mutants.out/$kind.txt" ]] || continue
+            echo "### $kind" >> "$GITHUB_STEP_SUMMARY"
+            sed 's/^/- /' "$RUNNER_TEMP/mutants.out/$kind.txt" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mutants.out
+          if-no-files-found: ignore
+  # The one check branch protection needs from this workflow: it passes only when every job above
+  # passed, so a job added here later is required without a settings change. List each new job.
+  build-passed:
+    name: Build passed
+    if: always()
+    needs: [lint, build, rust-only, bot-screen, mutants]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          MUTANTS: ${{ needs.mutants.result }}
+          PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+        run: |
+          echo "Job results: $RESULTS"
+          # The mutation job runs only on pull requests, so it may be skipped elsewhere and nowhere else.
+          if [[ "$PULL_REQUEST" != true && "$MUTANTS" == skipped ]]; then RESULTS="${RESULTS/skipped/success}"; fi
+          for result in $RESULTS; do [[ "$result" == success ]] || exit 1; done
   # A version tag publishes that release; every merge to main publishes `v<version>-main.<run>` as
   # a pre-release, which the app's update button offers (it lists pre-releases too).
   release:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    needs: [build, lint, rust-only]
+    needs: [build-passed]
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
       contents: write
     concurrency:

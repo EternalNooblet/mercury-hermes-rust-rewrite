@@ -29,12 +29,38 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) fn local_origin(origin: &str) -> Result<reqwest::Url, ClientError> {
-    let url = reqwest::Url::parse(origin).map_err(|_| ClientError::Transport("invalid gateway origin"))?;
-    if !matches!(url.scheme(), "http" | "https") || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() || url.path() != "/" {
+fn loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+    })
+}
+
+fn local_gateway_url(origin: &str) -> Result<reqwest::Url, ClientError> {
+    let url = reqwest::Url::parse(origin)
+        .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
+    if !matches!(url.scheme(), "http" | "https") || !loopback(&url) || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+    {
         return Err(ClientError::Transport("expected an HTTP or HTTPS loopback origin"));
     }
     Ok(url)
+}
+
+pub(crate) fn local_origin(origin: &str) -> Result<reqwest::Url, ClientError> {
+    let url = local_gateway_url(origin)?;
+    if url.path() != "/" {
+        return Err(ClientError::Transport("expected an HTTP or HTTPS loopback origin"));
+    }
+    Ok(url)
+}
+
+fn reuse_existing_connection(allowed: bool) -> Result<(), ClientError> {
+    if allowed {
+        Ok(())
+    } else {
+        Err(ClientError::Transport("close the active gateway connection before connecting to this authority"))
+    }
 }
 
 fn build_client_config(
@@ -423,6 +449,7 @@ pub struct GatewayClient {
 }
 struct Connection {
     generation: u64,
+    allow_reuse: bool,
     tx: mpsc::Sender<Value>,
     stop: CancellationToken,
 }
@@ -517,7 +544,7 @@ impl GatewayClient {
         let request = url
             .into_client_request()
             .map_err(|_| ClientError::Transport("invalid gateway WebSocket request"))?;
-        self.open(request, self.connector()?).await
+        self.open(request, true, self.connector()?).await
     }
     /// Mint the actual upstream 30-second ticket and remove it from the URL;
     /// it travels only in the native WebSocket subprotocol. Loopback only.
@@ -539,25 +566,17 @@ impl GatewayClient {
         }
         Ok(Some(Connector::Rustls(client_config(ca, pin)?)))
     }
-    async fn connect_ticketed(
-        &self,
-        origin: &str,
-        token: &str,
-        remote: bool,
-    ) -> Result<(), ClientError> {
-        if lock(&self.inner.connection).is_some() {
-            return Ok(());
-        }
+    async fn connect_ticketed(&self, origin: &str, token: &str, remote: bool) -> Result<(), ClientError> {
         let base = reqwest::Url::parse(origin)
             .map_err(|_| ClientError::Transport("invalid gateway origin"))?;
-        let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        let scheme_ok = base.scheme() == "https" || (base.scheme() == "http" && loopback);
+        let loopback = loopback(&base);
+        let scheme_ok = if remote { base.scheme() == "https" || (base.scheme() == "http" && loopback) } else { matches!(base.scheme(), "http" | "https") && loopback };
         if !scheme_ok
             || !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()
             || base.fragment().is_some()
-            || (!remote && !matches!(base.path(), "" | "/"))
+            || (!remote && !crate::host::valid_mount(base.path().trim_end_matches('/')))
         {
             return Err(ClientError::Transport(if remote {
                 "remote gateway URL must be HTTPS (or HTTP on this computer)"
@@ -566,6 +585,10 @@ impl GatewayClient {
             }));
         }
         let prefix = base.path().trim_end_matches('/').to_owned();
+        let allow_reuse = prefix.is_empty() || !crate::host::valid_mount(&prefix);
+        if let Some(connection) = lock(&self.inner.connection).as_ref() {
+            return reuse_existing_connection(allow_reuse && connection.allow_reuse);
+        }
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.inner.options.connect_timeout);
@@ -580,7 +603,7 @@ impl GatewayClient {
                 builder = builder.add_root_certificate(cert);
             }
         }
-        let http = builder
+        let http = if remote { builder } else { builder.no_proxy() }
             .build()
             .map_err(|_| ClientError::Transport("could not create native ticket client"))?;
         let response = http
@@ -606,12 +629,23 @@ impl GatewayClient {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or(ClientError::Transport("native gateway returned no ticket"))?;
-        self.open_ticket(base, &prefix, ticket).await
+        self.open_ticket(base, &prefix, ticket, allow_reuse).await
     }
-    pub(crate) async fn connect_local_grant(&self, origin: &str, ticket: &str) -> Result<(), ClientError> {
-        self.open_ticket(local_origin(origin)?, "", ticket).await
+    pub(crate) async fn connect_local_grant(&self, api_base: &str, ticket: &str) -> Result<(), ClientError> {
+        self.connect_local_ticket(api_base, ticket, false).await
     }
-    async fn open_ticket(&self, mut base: reqwest::Url, prefix: &str, ticket: &str) -> Result<(), ClientError> {
+    pub(crate) async fn connect_scoped_grant(&self, api_base: &str, ticket: &str) -> Result<(), ClientError> {
+        self.connect_local_ticket(api_base, ticket, true).await
+    }
+    async fn connect_local_ticket(&self, api_base: &str, ticket: &str, scoped: bool) -> Result<(), ClientError> {
+        let base = local_gateway_url(api_base)?;
+        let mount = base.path().trim_end_matches('/').to_owned();
+        if !crate::host::valid_mount(&mount) {
+            return Err(ClientError::Transport("invalid local profile mount"));
+        }
+        self.open_ticket(base, &mount, ticket, !scoped && mount.is_empty()).await
+    }
+    async fn open_ticket(&self, mut base: reqwest::Url, prefix: &str, ticket: &str, allow_reuse: bool) -> Result<(), ClientError> {
         base.set_scheme(if base.scheme() == "https" { "wss" } else { "ws" })
             .map_err(|_| ClientError::Transport("invalid native WebSocket origin"))?;
         base.set_path(&format!("{prefix}/api/ws"));
@@ -627,16 +661,17 @@ impl GatewayClient {
             ))
             .map_err(|_| ClientError::Transport("invalid native ticket"))?,
         );
-        self.open(request, self.connector()?).await
+        self.open(request, allow_reuse, self.connector()?).await
     }
     async fn open(
         &self,
         request: tokio_tungstenite::tungstenite::http::Request<()>,
+        allow_reuse: bool,
         connector: Option<Connector>,
     ) -> Result<(), ClientError> {
         let _guard = self.inner.connect_guard.lock().await;
-        if lock(&self.inner.connection).is_some() {
-            return Ok(());
+        if let Some(connection) = lock(&self.inner.connection).as_ref() {
+            return reuse_existing_connection(allow_reuse && connection.allow_reuse);
         }
         let generation = self.inner.socket_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.inner.set_state(ConnectionState::Connecting);
@@ -664,6 +699,7 @@ impl GatewayClient {
         let _processing = lock(&self.inner.processing);
         *lock(&self.inner.connection) = Some(Connection {
             generation,
+            allow_reuse,
             tx,
             stop: stop.clone(),
         });
@@ -1010,6 +1046,7 @@ mod tests {
         let client = GatewayClient::default();
         let (tx, rx) = mpsc::channel(16);
         *lock(&client.inner.connection) = Some(Connection {
+            allow_reuse: true,
             generation: 1,
             tx,
             stop: CancellationToken::new(),

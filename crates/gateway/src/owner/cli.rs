@@ -1,9 +1,9 @@
-mod skills;
 mod client;
+mod skills;
 mod telegram;
 
 use super::{discover, serve_control, transport};
-use crate::{Gateway, GatewayConfig, TlsConfig};
+use crate::{Gateway, GatewayConfig, GatewayHost, TlsConfig};
 use anyhow::{Context, Result, bail, ensure};
 use hermes_engine::{Config, Session};
 use std::{
@@ -36,17 +36,21 @@ pub async fn serve(
     let mut ephemeral = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
-    if args.peek().is_some_and(|argument| argument == "skills") {
-        args.next();
-        return skills::run(args).await;
-    }
     if args.peek().is_some_and(|argument| argument == "client") {
         args.next();
         return client::run(args).await;
     }
+    if args.peek().is_some_and(|argument| argument == "skills") {
+        args.next();
+        return skills::run(args).await;
+    }
     if args.peek().is_some_and(|argument| argument == "telegram") {
         args.next();
         return telegram::run(args).await;
+    }
+    if args.peek().is_some_and(|argument| argument == "host") {
+        args.next();
+        return serve_host(args, configure_stock_plugins).await;
     }
     if args.peek().is_some_and(|argument| argument == "run") { args.next(); }
     while let Some(arg) = args.next() {
@@ -159,6 +163,62 @@ pub async fn serve(
     };
     gateway.shutdown().await?;
     cause
+}
+
+async fn serve_host(
+    mut args: impl Iterator<Item = String>,
+    configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
+) -> Result<()> {
+    use serde_json::json;
+
+    let mut port = 8765;
+    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut homes = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--host" => {
+                host = args.next().context("--host requires an address")?.parse()?;
+            }
+            "--port" => {
+                port = args.next().context("--port requires a number")?.parse()?;
+            }
+            "--profile" => homes.push(PathBuf::from(
+                args.next().context("--profile requires a profile home")?,
+            )),
+            "--help" | "-h" => {
+                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] --profile PATH [--profile PATH ...]");
+                return Ok(());
+            }
+            _ => bail!("Unknown host option {arg}. Use --help"),
+        }
+    }
+    ensure!(!homes.is_empty(), "Supply at least one --profile home");
+    let gateway = GatewayHost::bind((host, port).into()).await?;
+    let mut plugins = GatewayConfig::new(&homes[0], Config::from_env());
+    configure_stock_plugins(&mut plugins);
+    let mut profiles = Vec::new();
+    let mut served = 0;
+    for home in homes {
+        let mut config = GatewayConfig::new(&home, Config::from_env());
+        config.stock_adapters.clone_from(&plugins.stock_adapters);
+        config.teams_plugin = plugins.teams_plugin.clone();
+        profiles.push(match gateway.start_profile(config).await {
+            Ok(owner) => {
+                served += 1;
+                json!({"home":home,"state":"ready","api_base_url":owner.api_base_url(),
+                    "instance_id":owner.instance_id()})
+            }
+            Err(error) => json!({"home":home,"state":"error","message":error.to_string()}),
+        });
+    }
+    println!("{}", json!({"implementation":"hermes-rust","http_url":format!("http://{}", gateway.address()),"profiles":profiles}));
+    if served == 0 {
+        gateway.shutdown().await?;
+        bail!("Could not start any requested profile");
+    }
+    let signal = shutdown_signal().await;
+    gateway.shutdown().await?;
+    signal
 }
 
 async fn shutdown_signal() -> Result<()> {

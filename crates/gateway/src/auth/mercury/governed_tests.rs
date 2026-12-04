@@ -346,6 +346,8 @@ async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
         provider_admin: false,
         verified_identity: Some(login.clone()),
         member: Some(actor),
+        principal: None,
+        allow_unattached: false,
     };
     let peer = &peer;
     let rpc = |method: &'static str, params: Value| async move {

@@ -19,6 +19,9 @@ mod native_command_runner;
 mod cpa_status;
 mod ego_commands;
 mod methods;
+mod permissions;
+pub use permissions::{SessionGrant, SessionOperation};
+use permissions::Principal;
 mod provider;
 mod provider_catalog;
 mod skill_reviews;
@@ -31,6 +34,7 @@ mod teams;
 mod rest;
 mod roster_sessions;
 mod shell_exec;
+mod workspace_recovery;
 mod upload;
 mod webhooks;
 mod terminal;
@@ -39,9 +43,11 @@ mod plugin_updates;
 mod scheduler;
 mod session_loop;
 mod catalog;
+mod host;
 mod socket_events;
 mod turn_control;
 use authority::{Authority, Receipt};
+pub use host::GatewayHost;
 mod telegram_host;
 use hermes_engine::{
     Attachment, ConversationWriter,
@@ -85,7 +91,7 @@ use tokio::{
 use uuid::Uuid;
 
 const PROTOCOL: &str = "hermes-gateway-v1";
-const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1"];
+const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1"];
 const TICKET_PREFIX: &str = "hermes-gateway-ticket.";
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 64;
@@ -115,6 +121,7 @@ pub const METHODS: &[&str] = &[
     "session.close",
     "session.title",
     "session.mutate",
+    "session.rewind.preview",
     "cron.chat",
     "cron.trigger",
     "prompt.submit",
@@ -220,6 +227,7 @@ pub struct RunningGateway {
     shared: Arc<Shared>,
     task: Option<JoinHandle<Result<()>>>,
     scheduler_task: Option<JoinHandle<()>>,
+    services_task: Option<JoinHandle<()>>,
     profile_released: CancellationToken,
 }
 
@@ -301,16 +309,22 @@ impl RunningGateway {
     /// Stop the gateway and wait for its profile lock to be released.
     pub async fn shutdown(mut self) -> Result<()> {
         self.shared.shutdown.cancel();
-        self.shared.stop_turns().await;
-        if let Some(task) = self.scheduler_task.take() { let _ = task.await; }
-        if let Some(task) = self.task.take() {
-            task.await.context("Gateway task stopped unexpectedly")??;
+        if let Some(task) = self.scheduler_task.take() {
+            let _ = task.await;
         }
+        let listener_result = match self.task.take() {
+            Some(task) => task.await.context("Gateway task stopped unexpectedly").and_then(|result| result),
+            None => Ok(()),
+        };
+        let services_result = match self.services_task.take() {
+            Some(task) => task.await.context("Profile services stopped unexpectedly"),
+            None => Ok(()),
+        };
         // Closing HTTP connections can still hold the router state after the listener finishes.
         let profile_released = self.profile_released.clone();
         drop(self);
         profile_released.cancelled().await;
-        Ok(())
+        listener_result.and(services_result)
     }
 }
 
@@ -328,7 +342,7 @@ impl Gateway {
         Self::start_profile(config, "default".into(), name, lock).await
     }
     async fn start_profile(
-        mut config: GatewayConfig,
+        config: GatewayConfig,
         profile_id: String,
         profile_name: String,
         owner_lock: owner::ProfileLock,
@@ -341,11 +355,66 @@ impl Gateway {
             config.bind.ip().is_loopback() || config.tls.is_some(),
             "Remote mode requires TLS: pass --tls-cert and --tls-key"
         );
-        let tls_enabled = config.tls.is_some();
         let tls_config = match config.tls.as_ref() {
             Some(tls) => Some(tls::config(tls).await?),
             None => None,
         };
+        let listener = TcpListener::bind(config.bind)
+            .await
+            .context("Could not bind gateway")?;
+        let bound = listener.local_addr()?;
+        let (mut runtime, router) = Self::build_profile(
+            config, profile_id, profile_name, owner_lock, bound, String::new(),
+        ).await?;
+        let stop = runtime.shared.shutdown.clone();
+        runtime.task = Some(tokio::spawn(async move {
+            let _cancel_profile = stop.clone().drop_guard();
+            match tls_config {
+                Some(tls) => {
+                    let handle: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
+                    let shutdown = handle.clone();
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        stop.cancelled().await;
+                        shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
+                    });
+                    match listener.into_std().and_then(|listener| {
+                        axum_server::tls_rustls::from_tcp_rustls(listener, tls)
+                    }) {
+                        Ok(server) => {
+                            server
+                                .handle(handle)
+                                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+                }
+            }
+            .context("Gateway listener failed")
+        }));
+        Ok(runtime)
+    }
+
+    async fn build_profile(
+        mut config: GatewayConfig,
+        profile_id: String,
+        profile_name: String,
+        owner_lock: owner::ProfileLock,
+        bound: SocketAddr,
+        mount: String,
+    ) -> Result<(RunningGateway, Router)> {
+        ensure!(mount.is_empty() || (!config.allow_remote && config.tls.is_none()),
+            "Hosted profiles use the shared loopback listener");
+        let tls_enabled = config.tls.is_some();
         if config.token.is_empty() {
             config.token = format!("{}{}", new_id(), new_id());
         }
@@ -374,10 +443,6 @@ impl Gateway {
         let provider_config = saved_provider.unwrap_or_else(|| config.provider.clone());
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
-        let listener = TcpListener::bind(config.bind)
-            .await
-            .context("Could not bind gateway")?;
-        let bound = listener.local_addr()?;
         // A wildcard bind serves remote peers, but the local control plane and
         // native clients still address loopback.
         let address = if bound.ip().is_unspecified() {
@@ -390,7 +455,7 @@ impl Gateway {
         } else {
             bound
         };
-        let auth = auth::Auth::load(
+        let mut auth = auth::Auth::load(
             library.root(),
             &config.token,
             address,
@@ -399,6 +464,9 @@ impl Gateway {
             #[cfg(test)]
             config.oauth_fixture.as_deref(),
         )?;
+        if !mount.is_empty() {
+            auth.use_local_origin();
+        }
         ensure!(
             bound.ip().is_loopback() || auth.has_remote_credential(),
             "Remote mode requires HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
@@ -434,6 +502,7 @@ impl Gateway {
             provider,
             token: config.token,
             address,
+            mount,
             tls: tls_enabled,
             epoch: new_id(),
             instance_id: new_id(),
@@ -481,7 +550,39 @@ impl Gateway {
             shared.selected_memory().await;
             shared.memory.wake.notify_one();
         }
-        let router = Router::new()
+        let router = profile_router(shared.clone());
+        let services = shared.clone();
+        let services_task = tokio::spawn(async move {
+            services.shutdown.cancelled().await;
+            services.stop_turns().await;
+            services.stop_services().await;
+        });
+        Ok((RunningGateway {
+            address,
+            tls: tls_enabled,
+            shared,
+            task: None,
+            scheduler_task: Some(scheduler_task),
+            services_task: Some(services_task),
+            profile_released,
+        }, router))
+    }
+}
+
+async fn bind_listener(bind: SocketAddr) -> Result<TcpListener> {
+    ensure!(bind.ip().is_loopback(), "The Rust gateway only binds to a loopback address");
+    TcpListener::bind(bind).await.context("Could not bind gateway")
+}
+
+async fn serve_listener(listener: TcpListener, router: Router, stop: CancellationToken) -> Result<()> {
+    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(stop.cancelled_owned())
+        .await
+        .context("Gateway listener failed")
+}
+
+fn profile_router(shared: Arc<Shared>) -> Router {
+    Router::new()
             .route("/health", get(health))
             .route("/", get(auth::landing))
             .route("/api/status", get(auth::status))
@@ -513,53 +614,7 @@ impl Gateway {
             .route("/webhooks/{name}", post(webhooks::receive))
             .route("/api/messaging/webhooks/{key}", get(messaging::webhook_receiver::challenge).post(messaging::webhook_receiver::receive))
             .layer(axum::middleware::from_fn(restore_authority_host))
-            .with_state(shared.clone());
-        let stop = shared.shutdown.clone();
-        let on_stop = shared.clone();
-        let task = tokio::spawn(async move {
-            let result = match tls_config {
-                Some(tls) => {
-                    let handle: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
-                    let shutdown = handle.clone();
-                    let stop = stop.clone();
-                    tokio::spawn(async move {
-                        stop.cancelled().await;
-                        shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
-                    });
-                    match listener.into_std().and_then(|listener| {
-                        axum_server::tls_rustls::from_tcp_rustls(listener, tls)
-                    }) {
-                        Ok(server) => {
-                            server
-                                .handle(handle)
-                                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                None => {
-                    axum::serve(
-                        listener,
-                        router.into_make_service_with_connect_info::<SocketAddr>(),
-                    )
-                    .with_graceful_shutdown(stop.cancelled_owned())
-                    .await
-                }
-            }
-            .context("Gateway listener failed");
-            on_stop.stop_services().await;
-            result
-        });
-        Ok(RunningGateway {
-            address,
-            tls: tls_enabled,
-            shared,
-            task: Some(task),
-            scheduler_task: Some(scheduler_task),
-            profile_released,
-        })
-    }
+            .with_state(shared)
 }
 
 /// HTTP/2 carries the requested authority in `:authority`, not a `Host`
@@ -608,6 +663,7 @@ struct ListFilter {
     live_only: bool,
     canonical: bool,
     compact: bool,
+    scoped_sessions: Option<std::collections::BTreeSet<String>>,
 }
 
 struct Shared {
@@ -623,6 +679,7 @@ struct Shared {
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
     address: SocketAddr,
+    mount: String,
     tls: bool,
     epoch: String,
     instance_id: String,
@@ -669,6 +726,8 @@ struct Peer {
     canonical: bool,
     // A private local control-socket grant establishes native caller provenance.
     pub(crate) local_native: bool,
+    principal: Option<Principal>,
+    allow_unattached: bool,
     verified_identity: Option<auth::mercury::VerifiedLogin>,
     member: Option<teams::PolicyActor>,
     // The credential that opened this socket may change gateway settings.
@@ -676,6 +735,14 @@ struct Peer {
 }
 
 impl Peer {
+    fn grant(&self) -> Option<&SessionGrant> {
+        self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
+    }
+
+    fn scoped(&self) -> bool {
+        self.grant().is_some()
+    }
+
     fn subscribe(&self, session: &LiveSession, sid: &str) {
         let mut peers = lock(&session.peers);
         self.events.ensure_attached(sid);
@@ -687,6 +754,22 @@ impl Peer {
         if peers.remove(&self.id).is_some() {
             self.events.remove(sid);
         }
+    }
+}
+
+// Keep the sequence position so replay cursors and the live stream agree, but
+// never send the identity review payload to a session-scoped principal.
+fn project_event(event: &Value, scoped: bool) -> Value {
+    let payload = &event["payload"];
+    if scoped && event["type"] == "approval.request"
+        && (payload.get("identity_draft").is_some() || payload["tool_name"] == "ego_identity")
+    {
+        let mut projected = event.clone();
+        projected["type"] = json!("event.redacted");
+        projected["payload"] = Value::Null;
+        projected
+    } else {
+        event.clone()
     }
 }
 
@@ -764,6 +847,22 @@ struct LiveSession {
     writer: Arc<ConversationWriter>,
     view: StdMutex<View>,
     peers: StdMutex<HashMap<String, Peer>>,
+}
+
+fn operator_conversation(summary: &SessionSummary, settings: &Settings) -> bool {
+    matches!(summary.source, hermes_library::SessionSource::Native)
+        && !summary.archived
+        && summary.bot.is_none()
+        && settings.channel_route.is_none()
+        && matches!(settings.source.as_str(), "" | "rust" | "native" | "cli" | "tui" | "gui" | "acp" | "tool" | "oneshot")
+}
+
+fn require_recovery_owner(peer: &Peer) -> Result<(), RpcError> {
+    if peer.canonical && peer.local_native {
+        Ok(())
+    } else {
+        Err(RpcError::new(4403, "permission_denied", "Session recovery needs the private native profile client"))
+    }
 }
 
 impl LiveSession {
@@ -1111,6 +1210,9 @@ impl Shared {
                 )
             })?;
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
+        if operator_conversation(&summary, &settings) {
+            engine.allow_terminal_checkpoints(id);
+        }
         if !settings.is_telegram_session() {
             engine.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
@@ -1121,6 +1223,8 @@ impl Shared {
         let history = engine.history().clone();
         let writer = engine.writer();
         let authority = Authority::recover(&writer, &dir, &settings, history.turns.len()).map_err(RpcError::internal)?;
+        let process_epoch = authority.source_rewinds.iter().rev().find_map(|rewind| rewind.process_epoch()).unwrap_or(0);
+        engine.set_process_rewind_epoch(process_epoch);
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
         if let Some(model) = &settings.model {
             config.model.clone_from(model);
@@ -1201,7 +1305,12 @@ impl Shared {
         // Queueing is synchronous and ordered with the view.  A lagging subscription
         // is isolated by SocketEvents; it must not close the whole peer connection.
         for peer in lock(&session.peers).values() {
-            peer.events.publish(id, frame.clone(), || {
+            let frame = if peer.scoped() {
+                json!({"jsonrpc":"2.0","method":"event","params":project_event(&params, true)}).to_string().into()
+            } else {
+                frame.clone()
+            };
+            peer.events.publish(id, frame, || {
                 json!({"jsonrpc":"2.0","method":"event","params":{
                     "type":"session.replay_gap","session_id":id,
                     "payload":{"latest_seq":view.sequence,"replay_epoch":view.replay_epoch,
@@ -1292,7 +1401,9 @@ impl Shared {
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
         let can_view_requests = self.can_view_replay_approvals(peer, summary);
-        let prompts: Vec<_> = view.approvals.values().filter(|_| can_view_requests).map(|p| p.payload.clone()).collect();
+        let prompts: Vec<_> = view.approvals.values()
+            .filter(|approval| can_view_requests && (!peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. })))
+            .map(|approval| approval.payload.clone()).collect();
         let pending = can_view_requests.then(|| live_tool_approvals(&view.approvals).next().map(|(_, approval)| &approval.payload)).flatten();
         let mut result = json!({"session_id":id,"stored_session_id":id,"message_count":messages.len(),
             "messages":if omit {vec![]} else {messages},"info":info,"running":view.running,
@@ -1324,7 +1435,21 @@ impl Shared {
         result
     }
 
+    fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        (self.mount.is_empty() || method != "profiles.create")
+            && peer.grant().is_none_or(|grant| {
+                permissions::handshake(method) || permissions::operation(method)
+                    .is_some_and(|op| grant.operations.contains(&op))
+            })
+    }
+
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
+        let denied = || RpcError::new(4403, "permission_denied", "Permission denied");
+        let bound_profile = peer.principal.as_ref()
+            .map_or(cfg!(test), |principal| principal.profile == self.profile_id);
+        if !bound_profile || !self.allows_method(peer, method) {
+            return Err(denied());
+        }
         if teams::METHODS.contains(&method) {
             return self.teams_method(method, params, peer).await;
         }
@@ -1332,12 +1457,17 @@ impl Shared {
         if let Some(actor) = peer.member && !roster {
             self.authorize_member_rpc(&actor, method, params)?;
         }
-        if method == "shell.exec" {
-            return shell_exec::exec(self, params, peer).await;
-        }
         params
             .as_object()
             .ok_or_else(|| RpcError::invalid("params must be an object"))?;
+        let operation = permissions::operation(method);
+        if let Some(grant) = peer.grant() && operation.is_some_and(|op| op != SessionOperation::Discover) {
+            let id = required_string(params, "session_id")?;
+            let nested = optional_string(&params["ref"], "session_id")?;
+            if !grant.sessions.contains(id) || nested.is_some_and(|session| session != id) {
+                return Err(denied());
+            }
+        }
         let label = optional_string(params, "profile")?;
         let explicit = optional_string(params, "profile_id")?;
         let nested = optional_string(&params["ref"], "profile_id")?;
@@ -1346,18 +1476,37 @@ impl Shared {
         {
             return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
         }
+        let scoped_action = peer.scoped()
+            && matches!(operation, Some(SessionOperation::Submit | SessionOperation::Control));
+        let scoped_peer = scoped_action.then(|| Peer { allow_unattached: true, ..peer.clone() });
+        let peer = scoped_peer.as_ref().unwrap_or(peer);
         if roster {
             return self.roster_method(method, params, peer).await;
+        }
+        if method == "shell.exec" {
+            return shell_exec::exec(self, params, peer).await;
         }
         match method {
             "ping" => Ok(json!({"pong":true})),
             "gateway.ping" => Ok(json!({"ok":true})),
-            "runtime.describe" => Ok(
-                json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"session_create":{"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]},"skin":{}}),
-            ),
-            "rpc.discover" => Ok(
-                json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":["legacy",PROTOCOL],"methods":METHODS.iter().chain(methods::METHODS).chain(teams::METHODS).chain(roster_sessions::METHODS).chain(governed_memory::METHODS).filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method))).map(|method| (*method).to_owned()).chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none())).collect::<Vec<_>>(),"limitations":["one running turn per session","event replay is bounded to the current process"]}),
-            ),
+            "runtime.describe" => {
+                let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                if !peer.scoped() {
+                    result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
+                }
+                Ok(result)
+            },
+            "rpc.discover" => {
+                let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
+                let methods: Vec<_> = METHODS.iter().chain(methods::METHODS).chain(teams::METHODS)
+                    .chain(roster_sessions::METHODS).chain(governed_memory::METHODS)
+                    .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
+                    .map(|method| (*method).to_owned())
+                    .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
+                    .filter(|method| self.allows_method(peer, method)).collect();
+                Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
+                    "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
+            }
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
@@ -1515,6 +1664,7 @@ impl Shared {
                 let approvals: Vec<_> = lock(&session.view)
                     .approvals
                     .values()
+                    .filter(|approval| !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. }))
                     .map(|a| a.payload.clone())
                     .collect();
                 Ok(json!({"approvals":approvals}))
@@ -1522,7 +1672,10 @@ impl Shared {
             "approval.received" => {
                 let session = self.attached(params, peer).await?;
                 let id = required_string(params, "request_id")?;
-                Ok(json!({"acknowledged":lock(&session.view).approvals.contains_key(id)}))
+                let acknowledged = lock(&session.view).approvals.get(id).is_some_and(|approval| {
+                    !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. })
+                });
+                Ok(json!({"acknowledged":acknowledged}))
             }
             "approval.respond" => self.respond(params, peer).await,
             method if method.starts_with("messaging.") && !peer.local_native => {
@@ -1667,6 +1820,11 @@ impl Shared {
             "session.title" | "session.mutate" => {
                 self.mutate(params, peer, method == "session.mutate").await
             }
+            "session.rewind.preview" => {
+                require_recovery_owner(peer)?;
+                let session = self.attached(params, peer).await?;
+                self.rewind_preview(&session, params, peer).await
+            }
             "session.close" => {
                 let id = required_string(params, "session_id")?;
                 let session = self.attached(params, peer).await?;
@@ -1751,7 +1909,7 @@ impl Shared {
             if !already_live {
                 let frames = match cursor {
                     Some(cursor) if !snapshot_required => view.replay_after(cursor).map(|event| {
-                        let mut event = visible_replay_event(event, can_view_requests);
+                        let mut event = project_event(&visible_replay_event(event, can_view_requests), peer.scoped());
                         event["replayed"] = json!(true);
                         json!({"jsonrpc":"2.0","method":"event","params":event}).to_string().into()
                     }).collect::<Vec<Arc<str>>>(),
@@ -1791,7 +1949,7 @@ impl Shared {
         peer: &Peer,
     ) -> std::result::Result<Arc<LiveSession>, RpcError> {
         let session = self.resolve(params).await?;
-        if peer.canonical && !lock(&session.peers).contains_key(&peer.id) {
+        if peer.canonical && !peer.allow_unattached && !lock(&session.peers).contains_key(&peer.id) {
             return Err(RpcError::new(
                 4001,
                 "not_attached",
@@ -2070,6 +2228,7 @@ impl Shared {
             live_only: active || (peer.canonical && scope == "live"),
             canonical: peer.canonical,
             compact: active && !peer.canonical,
+            scoped_sessions: peer.principal.as_ref().and_then(|p| p.grant.as_ref()).map(|g| g.sessions.clone()),
         };
         // Snapshot the live table so disk reads never hold the gateway-wide session lock.
         let sessions: HashMap<String, Arc<LiveSession>> = self.sessions.lock().await.clone();
@@ -2101,6 +2260,7 @@ impl Shared {
             })
             .map_err(RpcError::internal)?
         {
+            if filter.scoped_sessions.as_ref().is_some_and(|ids| !ids.contains(&summary.id)) { continue; }
             if rows.len() >= filter.limit {
                 break;
             }
@@ -2132,6 +2292,10 @@ impl Shared {
                 .as_ref()
                 .is_some_and(|w| cwd.as_ref().is_none_or(|c| !c.starts_with(w)))
             {
+                continue;
+            }
+            if filter.scoped_sessions.is_some() {
+                rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
                 continue;
             }
             let (history, running) = if let Some(session) = sessions.get(&summary.id) {
@@ -2193,7 +2357,6 @@ impl Shared {
             self.authorize_member_session(&actor, summary, &["view_approvals"]).is_ok()
         })
     }
-
     async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;
@@ -2211,7 +2374,7 @@ impl Shared {
             Vec::new()
         } else {
             view.replay_after(cursor)
-                .map(|event| visible_replay_event(event, can_view_requests))
+                .map(|event| project_event(&visible_replay_event(event, can_view_requests), peer.scoped()))
                 .collect::<Vec<_>>()
         };
         // A later resume can bridge events published beyond this reply's cutoff.
@@ -2426,15 +2589,16 @@ impl Shared {
     }
 
     async fn mutate(&self, params: &Value, peer: &Peer, canonical_method: bool) -> RpcResult {
-        let session = self.attached(params, peer).await?;
         let operation = if canonical_method {
             required_string(params, "operation")?
         } else {
             "rename"
         };
         if operation == "rewind" {
+            let session = self.attached(params, peer).await?;
             return self.rewind_committed(&session, params, peer).await;
         }
+        let session = self.attached(params, peer).await?;
         if !matches!(operation, "rename" | "model") {
             return Err(RpcError::unsupported(format!(
                 "session.mutate operation {operation} is not implemented"
@@ -2651,8 +2815,8 @@ impl Shared {
         #[cfg(feature = "reliquary")]
         let governed_revision = governed_query.as_ref().map(|(_, revision)| *revision);
         let controls = hermes_engine::TurnControls {
-            unattended: admission.unattended,
             restricted,
+            unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
@@ -3189,13 +3353,17 @@ fn read_record(dir: &Path) -> Result<StoredConversation> {
 fn read_history(dir: &Path) -> Result<History> {
     Ok(read_record(dir)?.history)
 }
+fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -> String {
+    receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
+}
+
 fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Vec<Value> {
     let mut messages = Vec::new();
     let receipts: HashMap<usize, &Receipt> = authority.into_iter().flat_map(|a| a.receipts.iter())
         .filter_map(|r| r.turn_index.map(|n| (n,r))).collect();
     for (turn_index, turn) in history.turns.iter().enumerate() {
         let receipt = receipts.get(&turn_index);
-        let turn_id = receipt.map(|r| r.id.clone()).unwrap_or_else(||format!("{sid}-turn-{turn_index}"));
+        let turn_id = transcript_turn_id(sid, turn_index, receipt.copied());
         let first = messages.len();
         messages.push(json!({"role":"user","text":turn.prompt,"content":turn.prompt,"row_id":messages.len()+1,
             "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}));
@@ -3265,7 +3433,12 @@ async fn health(
 }
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {
-        self.tickets.issue_native()
+        self.tickets.issue_owner(&self.profile_id)
+    }
+
+    pub(crate) fn issue_scoped_ticket(&self, grant: SessionGrant) -> Option<String> {
+        if grant.validate().is_err() { return None; }
+        self.tickets.issue_scoped(Principal::scoped(self.profile_id.clone(), grant))
     }
     fn provider(&self) -> Config {
         lock(&self.provider).config.clone()
@@ -3291,7 +3464,7 @@ async fn mint_ticket(
     if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
         return auth::error(StatusCode::FORBIDDEN, "This gateway serves a different profile");
     }
-    shared.tickets.mint(access)
+    shared.tickets.mint(access, &shared.profile_id)
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3299,6 +3472,7 @@ struct WsQuery {
     token: Option<String>,
     ticket: Option<String>,
     native_dial: Option<String>,
+    profile: Option<String>,
 }
 async fn upgrade(
     State(shared): State<Arc<Shared>>,
@@ -3311,6 +3485,9 @@ async fn upgrade(
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
+    if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let offered = headers.get_all(header::SEC_WEBSOCKET_PROTOCOL);
     if offered.iter().any(|value| value.to_str().is_err()) {
         return StatusCode::BAD_REQUEST.into_response();
@@ -3345,7 +3522,7 @@ async fn upgrade(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let ticket = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
-        let Some(ticket) = shared.tickets.redeem(ticket, audience).filter(|ticket| shared.auth.permits_ticket(ticket)) else {
+        let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)).filter(|ticket| shared.auth.permits_ticket(ticket)) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
         Some(ticket)
@@ -3408,10 +3585,13 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
         provider_admin: ticket.is_none_or(auth::Ticket::provider_admin),
         verified_identity: ticket.and_then(auth::Ticket::verified_identity).cloned(),
         member: ticket.and_then(auth::Ticket::member),
+        principal: Some(ticket.and_then(auth::Ticket::principal).unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()))),
+        allow_unattached: false,
     };
     let mut ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
         "skin":{},"change_events":false,"heartbeat":true,"replay_epoch":shared.epoch,"session_authority":canonical,
-        "instance_id":shared.instance_id,"profile_id":shared.profile_id,"authority_epoch":shared.authority_epoch}}});
+        "instance_id":shared.instance_id,"profile_id":shared.profile_id,"authority_epoch":shared.authority_epoch,
+        "actor_id":peer.principal.as_ref().map(|principal| &principal.actor)}}});
     if let Some(identity) = &peer.verified_identity {
         ready["params"]["payload"]["identity"] = json!(identity.identity());
     }
@@ -3731,6 +3911,27 @@ async fn socket_reply(
 
 #[cfg(test)]
 mod socket_tests;
+
+#[cfg(test)]
+mod scoped_projection_tests {
+    use super::*;
+
+    #[test]
+    fn identity_event_is_opaque_for_scoped_readers_at_the_same_sequence() {
+        let identity = json!({"type":"approval.request", "seq":17, "session_id":"s",
+            "replay_epoch":"epoch", "payload":{"tool_name":"ego_identity", "identity_draft":{"text":"private"}}});
+        let projected = project_event(&identity, true);
+        assert_eq!(projected["type"], "event.redacted");
+        assert!(projected["payload"].is_null());
+        assert_eq!(projected["seq"], 17);
+        assert_eq!(projected["replay_epoch"], "epoch");
+        assert_eq!(project_event(&identity, false), identity);
+        let marker_only = json!({"type":"approval.request", "seq":18, "payload":{"identity_draft":"private"}});
+        assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
+        let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
+        assert_eq!(project_event(&ordinary, true), ordinary);
+    }
+}
 
 #[cfg(test)]
 fn install_python_fixture(root: &Path, mut record: hermes_engine::plugins::Installed) {

@@ -20,6 +20,18 @@ Provider configuration starts from the engine's `HERMES_RUST_BASE_URL`, `HERMES_
 
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `HERMES_RUST_GATEWAY_TOKEN` supplies a token without writing it. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
+### Shared profile listener
+
+```sh
+hermes-gateway gateway host --port 8765 --profile /existing/first-home --profile /existing/second-home
+```
+
+The host publishes a loopback listener and one startup result for each requested profile. Each ready profile has its own mounted API base, private control socket, profile lock, provider configuration and ticket store. The CLI uses the process provider defaults. Embedders can supply a separate `GatewayConfig` to each `GatewayHost::start_profile` call and stop one authority with `GatewayHost::stop_profile`. A startup error is reported for its own profile, and other profiles keep serving.
+
+Use `owner::discover(home)` and `OwnerConnection::connect` for the native connection in either mode. `OwnerConnection::api_base_url` includes the profile mount for HTTP clients. Each mounted profile accepts its own local bearer and tickets. Published deployments use the standalone listener.
+
+The private owner can mint a one-use native ticket with `OwnerConnection::mint_scoped`. Supply a `SessionGrant` with an actor, existing session IDs and explicit `Discover`, `Read`, `Submit` or `Control` permissions. `rpc.discover` reports the methods granted to that client. `Read` grants a session subscription. A client can submit or control work with those permissions alone, without subscribing to the transcript or events.
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
@@ -129,6 +141,8 @@ A member roster lists only the scopes that grant Session View. Opening the first
 | `session.title`, `session.mutate` | Rename; canonical `session.mutate` also changes the model at an idle boundary. Canonical edits require revision fences and request IDs. Model changes and the private profile client's `rewind` also require execution generation. Rewind keeps `payload.keep_turns` committed turns and stores its retry receipt with the shortened transcript. Rename and model retries are deduplicated within retained process state. |
 | `shell.exec` | Capture local composer commands from a private native attachment to a locally created session with a frozen local backend. See the supported command forms below. |
 | `session.close` | Detach this socket from an idle session; release its engine lock when its last attachment closes it. It never deletes history. |
+| `session.rewind.preview`, `session.mutate` with `operation: "rewind"` | Review and rewind an idle, owned native conversation. The shortened transcript and rewind receipt commit together. |
+| `rollback.list`, `rollback.diff`, `rollback.restore` | Inspect and recover files in an opted-in session workspace. Restore uses the confirmation from `rollback.diff`. |
 | `provider.get` | Read the active provider's base URL, model, key-presence flag and source (`profile` or `environment`). The key is never returned. |
 | `provider.set` | Replace the active provider with `{base_url, model, api_key?}`. Omitting `api_key` keeps the saved key when the endpoint is unchanged. Requires the local owner or deployment token; password/OAuth sessions get `permission_denied`. Refuses with `provider_busy` while a turn or scheduled work is active. The change applies to new and idle sessions without a restart and is persisted for the next start. |
 | `cron.trigger` | Start a saved job by `job_id` and `request_id`. Retrying the same request ID returns the same run, including its computation and channel delivery status. |
@@ -136,6 +150,14 @@ A member roster lists only the scopes that grant Session View. Opening the first
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
 Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32601`; malformed JSON returns `-32700`; invalid arguments return `-32602`; state/policy refusals include `error.data.reason` and, for stale fences, current revision/generation. Each listener serves its configured profile. Batch JSON-RPC requests are not supported.
+
+### Recovering a conversation or its workspace
+
+On a private native connection, resume the session and pass a `turn_id` from its transcript as `through_turn_id` to `session.rewind.preview`. Use `keep_turns: 0` to preview removing every committed turn. Apply through `session.mutate` with a stable `request_id`, the same selector in `payload`, and the preview's revision, execution generation, and authority epoch as `expected_revision`, `expected_generation`, and `expected_authority_epoch`. Resume again to load the shortened transcript. An exact retry returns the original rewind result.
+
+Set `checkpoints_enabled` in the profile to recover selected workspace files. The agent's foreground `terminal` tool accepts `checkpoint_paths` with up to 32 workspace-relative paths. Checkpointed commands follow the profile's terminal approval mode. Mercury supports creating, editing, and deleting bounded UTF-8 files under existing directories. After a confirmed process exit, use `rollback.list` to find the checkpoint. Pass its `hash` to `rollback.diff`, then send it to `rollback.restore` with `confirm: true` and the returned `confirmation`. Restore checks that the selected files still match their captured contents and records undo data.
+
+### Local composer capture
 
 Stock Ink sends `!command` and `{!command}` through `shell.exec`. The gateway checks the private native attachment, session origin and frozen backend before starting a process. The session’s launch directory supplies the working directory. Commands receive no interactive input and have a 30-second execution deadline. Most use a fresh `/bin/sh` or Windows `cmd.exe`. Supported standalone Git reports use a directly resolved executable, and the Windows `more` reader uses System32’s `more.com`. Ordinary operator environment variables reach the child. Hermes-managed credentials and shell startup hooks are removed. The response carries the native exit code and the final 4,000 characters of stdout and 2,000 characters of stderr after newline normalization and redaction. Capture leaves the session transcript and admission queue untouched.
 

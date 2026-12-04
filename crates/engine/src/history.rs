@@ -112,10 +112,14 @@ impl History {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }
 
-    /// Keep the first `turns` turns. A summary of removed turns goes with them; left in place it
-    /// would apply again once the chat had grown past them.
+    /// Keep the first `turns` turns and discard provider continuation state when history changes.
+    /// A summary of removed turns goes with them so it cannot apply when the chat grows again.
     pub fn rewind(&mut self, turns: usize) {
+        let shortened = turns < self.turns.len();
         self.turns.truncate(turns);
+        if shortened {
+            self.clear_provider_continuations();
+        }
         if self.active_summary().is_none() {
             self.summary = None;
         }
@@ -549,6 +553,31 @@ mod storage_tests {
     }
 
     #[test]
+    fn rewind_clears_provider_continuation_and_keeps_only_a_valid_summary() {
+        let mut retained = running("retained");
+        retained.entries.push(Entry::Assistant {
+            text: "reply".into(),
+            calls: Vec::new(),
+            continuation: Some(ProviderContinuation {
+                route: "test".into(),
+                reasoning_content: "provider state".into(),
+                parts: Vec::new(),
+            }),
+        });
+        let mut history = History {
+            turns: vec![retained, running("removed")],
+            summary: Some(Summary { through: 1, text: "prefix".into(), compressions: 1 }),
+            ..History::default()
+        };
+
+        history.rewind(1);
+        assert_eq!(history.active_summary().unwrap().text, "prefix");
+        assert!(matches!(history.turns[0].entries.last(), Some(Entry::Assistant { continuation: None, .. })));
+        history.rewind(0);
+        assert!(history.summary.is_none());
+    }
+
+    #[test]
     fn loop_discovery_includes_pending_and_armed_sessions_only() {
         let root = tempfile::tempdir().unwrap();
         assert!(Store::session_loop_deadlines(root.path()).unwrap().is_empty());
@@ -774,12 +803,14 @@ mod storage_tests {
 
 /// Atomically replace the destination with an already prepared temporary file.
 #[cfg(not(windows))]
+/// Atomically replace a file, retrying transient sharing errors on Windows.
 pub fn persist_with_retry(file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     file.persist(path)
 }
 
 /// Atomically replace the destination, retrying transient Windows sharing failures.
 #[cfg(windows)]
+/// Atomically replace a file, retrying transient sharing errors on Windows.
 pub fn persist_with_retry(mut file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     // Windows may briefly deny replacing a file held by a reader. Retry the same
     // synced file, keeping the previous version intact on every failure.
