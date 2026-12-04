@@ -6,7 +6,7 @@ use reqwest::Url;
 use serde::{Deserialize,Serialize};
 use std::{fs, io::Write, path::Path};
 
-#[derive(Default,Deserialize,Serialize)]
+#[derive(Default,Deserialize,Serialize,PartialEq)]
 struct Endpoint {url:String,token:Option<String>}
 #[derive(Clone,Default)]
 pub struct Summary{pub url:String,pub has_token:bool,pub environment:bool}
@@ -54,7 +54,15 @@ pub(crate) async fn connect(root:&Path)->Result<Option<Mcp>>{
     let (endpoint,_)=effective(root)?;
     if endpoint.url.trim().is_empty(){return Ok(None)}
     let token=endpoint.token.as_deref().map(crate::secret::unseal).transpose()?;
-    Ok(Some(Mcp::connect(&endpoint.url,token).await?))
+    let url = validated(&endpoint.url)?;
+    // A new credential can select a different principal at the same URL.
+    let owner = crate::prompt_snapshot::identity(&[
+        "profile MCP", url.as_str(), endpoint.token.as_deref().unwrap_or_default(),
+    ]);
+    let server = Mcp::connect(url.as_str(), token).await?;
+    Ok(Some(server.bound(root, owner, move |profile, settings| {
+        settings.connect_profile_mcp() && effective(profile).is_ok_and(|(current, _)| current == endpoint)
+    })))
 }
 pub async fn discover(root:&Path)->Result<Vec<String>>{
     let mut server=connect(root).await?.context("Configure an MCP server first")?;

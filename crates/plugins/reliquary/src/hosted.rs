@@ -3,8 +3,7 @@
 use super::switchboard::general_decision_route;
 use anyhow::{Context, Result};
 use hermes_engine::{
-    Config,
-    inference::{CompletionInference, EmbeddingInference, InferenceTarget, StructuredTool},
+    inference::{CompletionInference, EmbeddingInference, InferenceTarget, ProviderRoute, StructuredTool},
 };
 use reliquary_memory::{
     ConfiguredRuntime, ConfiguredRuntimeError, EmbeddingEndpoint, EmbeddingEndpointError,
@@ -206,7 +205,7 @@ pub(super) struct HostedRuntime {
 
 pub(super) fn from_switchboard(
     home: &Path,
-    chat: &Config,
+    chat: &ProviderRoute,
     config: &HostedSwitchboardConfig,
 ) -> Result<Option<HostedRuntime>> {
     let Some(route) = config.model(ModelSlot::Embedding) else {
@@ -254,7 +253,7 @@ pub(super) fn from_switchboard(
             let target = InferenceTarget::parse(&route.endpoint)
                 .with_context(|| format!("Invalid Hermes selection for {}", slot.object_key()))?;
             let inference = executor
-                .block_on(CompletionInference::open(
+                .block_on(CompletionInference::open_route(
                     home,
                     chat,
                     &target,

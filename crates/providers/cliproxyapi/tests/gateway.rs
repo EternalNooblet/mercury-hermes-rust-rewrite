@@ -261,8 +261,8 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
     };
     let prompt = async |gateway: &RunningGateway, id: &Value| {
         let turn = transcript(gateway, id.as_str().unwrap()).await["turns"].as_array().unwrap().len();
-        submit(gateway, id).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        let admitted = submit(gateway, id).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let history = transcript(gateway, id.as_str().unwrap()).await;
                 let status = &history["turns"][turn]["status"];
@@ -271,7 +271,21 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("turn did not finish")
+        }).await.expect("turn did not finish");
+        let receipt = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                resume(gateway, id).await;
+                let receipt = dispatch(gateway, "prompt.receipt", &json!({
+                    "session_id":id, "admission_id":admitted["admission_id"], "include_result":true,
+                }), true).await.unwrap();
+                if receipt["status"] == "terminal" { break receipt; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("receipt did not finish");
+        assert_eq!(receipt["result"]["route"]["model"], "devin/fixture");
+        assert_eq!(receipt["result"]["route"]["group"], "devin");
+        assert!(!receipt.to_string().contains("fixture-group-"));
+        status
     };
 
     let original = start("fixture-group-before").await;

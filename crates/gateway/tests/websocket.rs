@@ -320,7 +320,7 @@ async fn model(
     }
     if last["role"] == "user" && last["content"] == "Inspect the archived clock check." {
         assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "archive_search"));
-        assert!(!request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "echo_read"));
+        assert!(request["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "echo_read"));
         return send(json!({"tool_calls":[tool("unfiltered_archive", "archive_search", json!({"query":"Amethyst Lantern"}))]}), "tool_calls");
     }
     if last["tool_call_id"] == "unfiltered_archive" {
@@ -343,14 +343,23 @@ async fn model(
         assert!(reply["echo"].to_string().contains("get_current_time"));
         return send(json!({"content":"Recovered the Archive and Echo."}), "stop");
     }
-    if last["content"] == CONTEXT_PROBE {
+    if last["role"] == "user" && last["content"] == "Probe revoked memory access." {
+        return send(json!({"tool_calls":[tool("revoked_memory_query", "memory_query", json!({"query":"Amethyst Lantern"}))]}), "tool_calls");
+    }
+    if last["tool_call_id"] == "revoked_memory_query" {
+        let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["error"], "Tool is unavailable for this turn", "{result}");
+        assert!(!result.to_string().contains(PROJECT_FACT));
+        return send(json!({"content":"Memory access unavailable."}), "stop");
+    }
+    if last["role"] == "user" && last["content"].as_str().is_some_and(|text| text.starts_with(CONTEXT_PROBE)) {
         // Observe at the chat request. Background capture of this turn starts after it commits.
         let has_tool = |name: &str| request["tools"].as_array().unwrap().iter()
             .any(|tool| tool["function"]["name"] == name);
         let report = json!({
             "memory_requests": memory_requests.load(Ordering::Relaxed),
             "included_fact": messages.iter().any(|message| message.to_string().contains(PROJECT_FACT)),
-            "notes_visible": messages[0]["content"].as_str().unwrap().contains(PROFILE_NOTE),
+            "notes_visible": last["content"].as_str().unwrap().contains(PROFILE_NOTE),
             "notes_tool": has_tool("memory"),
             "query_tool": has_tool("memory_query"),
         });
@@ -1335,11 +1344,20 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert_eq!(stored.as_object().unwrap().len(), 1);
     assert!(stored["returned"].as_u64().unwrap() > 0);
 
+    // Pin the native catalog in a separate session, then verify revocation at execution.
+    let revocation = next.ok("session.create", json!({"project_id":project.id,"title":"Memory revocation"})).await;
+    let revocation_id = revocation["session_id"].as_str().unwrap();
+    next.ok("prompt.submit", json!({"session_id":revocation_id,"submission_id":"pin","text":"Pin memory catalog."})).await;
+    assert_eq!(next.event("message.complete").await["payload"]["status"], "complete");
     set_provider("off");
+    next.ok("prompt.submit", json!({"session_id":revocation_id,"submission_id":"revoked","text":"Probe revoked memory access."})).await;
+    assert_eq!(next.event("message.complete").await["payload"]["text"], "Memory access unavailable.");
     next.ok("prompt.submit", json!({"session_id":related_id,"submission_id":"disabled","text":CONTEXT_PROBE})).await;
     let completed = next.event("message.complete").await;
     let report = context_report(&completed);
-    for flag in ["query_tool", "notes_tool", "notes_visible", "included_fact"] {
+    // The advertised catalog stays pinned, while the live memory selection is off.
+    assert_eq!(report["query_tool"], true);
+    for flag in ["notes_tool", "notes_visible", "included_fact"] {
         assert_eq!(report[flag], false, "{flag} while memory is disabled");
     }
     assert!(read_related()["authority"]["receipts"][2]["capture"].is_null());
@@ -2821,14 +2839,18 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     }
     let request = requests.lock().unwrap().last().unwrap().clone();
     let prompt = request["messages"][0]["content"].as_str().unwrap();
+    let turn_prompt = request["messages"][3]["content"].as_str().unwrap();
+    assert!(turn_prompt.starts_with("What is the guidance for Atlas payment?"));
     if fixture_phy.is_some() {
-        for text in [
-            "Respond with practical precision.",
+        assert_eq!(prompt.matches("Respond with practical precision.").count(), 1);
+        assert!(!turn_prompt.contains("Respond with practical precision."));
+        for standing in [
             "Always use metric units.",
             "Meetings use video.",
             "Every Atlas purchase request is reviewed before payment is released.",
         ] {
-            assert_eq!(prompt.matches(text).count(), 1, "expected one {text:?} in {prompt:?}");
+            assert!(!prompt.contains(standing));
+            assert_eq!(turn_prompt.matches(standing).count(), 1, "expected one {standing:?} in {turn_prompt:?}");
         }
         assert!(!prompt.contains("Host fallback sentinel."));
         assert!(prompt.find("Respond with practical precision.").unwrap() < prompt.find("User timezone: UTC.").unwrap());
@@ -2840,11 +2862,11 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
         "Atlas reviews purchase requests before releasing payment.",
     ] {
         assert!(!prompt.contains(absent));
+        assert!(!turn_prompt.contains(absent));
     }
     assert!(prompt.starts_with("You are Hermes, a helpful desktop agent."));
     assert_eq!(request["messages"][1]["content"], "Earlier conversation sentinel.");
     assert_eq!(request["messages"][2]["content"], "Fixture reply");
-    assert_eq!(request["messages"][3]["content"], "What is the guidance for Atlas payment?");
     if let Some(path) = std::env::var_os("MERCURY_EGO_CAPTURE_REQUEST") {
         fs::write(path, serde_json::to_vec_pretty(&request).unwrap()).unwrap();
     }
@@ -2878,6 +2900,39 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     client.request("approval.respond", decision).await.unwrap();
     assert_eq!(client.request("slash.exec", json!({"session_id":sid,"command":"/identity"}))
         .await.unwrap()["output"], draft);
+
+    chat.ok("prompt.submit", json!({
+        "session_id":sid,"submission_id":"ego-replaced-identity","text":"Continue the current conversation.",
+    })).await;
+    let complete = chat.event_with_timeout("message.complete", 65).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    let replaced = requests.lock().unwrap().last().unwrap().clone();
+    let replacement_prompt = replaced["messages"][0]["content"].as_str().unwrap();
+    assert!(replacement_prompt.contains("Host fallback sentinel."));
+    assert!(!replacement_prompt.contains(draft));
+    assert!(!replacement_prompt.contains("Respond with practical precision."));
+    assert_eq!(client.request("session.context.refresh", json!({"session_id":sid}))
+        .await.unwrap()["status"], "refresh_pending");
+    chat.ok("prompt.submit", json!({
+        "session_id":sid,"submission_id":"ego-refresh-identity","text":"Continue after refreshing.",
+    })).await;
+    let complete = chat.event_with_timeout("message.complete", 65).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    let refreshed = requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(refreshed["messages"][0]["content"].as_str().unwrap().matches(draft).count(), 1);
+
+    ProfileSettings::update(&home, json!({"memory_ego_enabled":false}).as_object().unwrap()).unwrap();
+    chat.ok("prompt.submit", json!({
+        "session_id":sid,"submission_id":"ego-revoke-identity","text":"Continue with the local persona.",
+    })).await;
+    let complete = chat.event_with_timeout("message.complete", 65).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    let revoked = requests.lock().unwrap().last().unwrap().clone();
+    let revoked_prompt = revoked["messages"][0]["content"].as_str().unwrap();
+    assert!(revoked_prompt.contains("Host fallback sentinel."));
+    assert!(!revoked_prompt.contains(draft));
+    assert_eq!(revoked["tools"], refreshed["tools"]);
+    ProfileSettings::update(&home, json!({"memory_ego_enabled":true}).as_object().unwrap()).unwrap();
 
     chat.ok("session.resume", json!({"session_id":older_chat.id})).await;
     chat.ok("prompt.submit", json!({

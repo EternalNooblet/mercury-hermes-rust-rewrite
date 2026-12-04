@@ -190,6 +190,13 @@ impl EgoAccess for Access {
         Ok(identity.map(|identity| identity.text))
     }
 
+    fn prompt_identity(&self) -> Result<Option<String>> {
+        if self.memory.persistent_agent {
+            return Ok(None);
+        }
+        self.identity()
+    }
+
     fn prepare_identity(&self, text: String) -> Result<IdentityReview> {
         ensure!(
             !text.trim().is_empty() && text.len() <= 8192,

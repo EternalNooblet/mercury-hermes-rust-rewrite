@@ -5,6 +5,7 @@ use crate::storage::{Enrollment, Topology};
 use anyhow::{Context, Result, ensure};
 use hermes_engine::{
     Config, Turn,
+    inference::ProviderRoute,
     memory_capture::{CaptureBinding, CaptureReceipt, CapturedEchoKind, PendingMemoryCapture},
     native_ego::{EgoAccess, count_context},
     native_memory::MemoryQuery,
@@ -110,6 +111,7 @@ struct HistoricalCaptureOwner {
 struct ManagedPerception {
     decision: Option<Arc<GeneralDecisionCompletion>>,
     phy_worker: Option<PhyPerceptionWorker>,
+    route: Option<ProviderRoute>,
 }
 
 pub(super) struct EmbeddedMemory {
@@ -521,15 +523,21 @@ impl EmbeddedMemory {
             && active.project_owners() == self.projects)
     }
 
+    #[cfg(test)]
     pub(super) fn runtime(
         &self,
         owner: OwnerId,
         instance: &Instance,
         config: &Config,
     ) -> Result<Option<reliquary_memory::ConfiguredRuntime>> {
+        self.runtime_on_route(owner, instance, &ProviderRoute::new(config.clone(), None))
+    }
+
+    pub(super) fn runtime_on_route(&self, owner: OwnerId, instance: &Instance, route: &ProviderRoute)
+        -> Result<Option<reliquary_memory::ConfiguredRuntime>> {
         let switchboard = switchboard_config(&self.home)?;
         let Some(hosted) =
-            super::hosted::from_switchboard(&self.home, config, &switchboard)?
+            super::hosted::from_switchboard(&self.home, route, &switchboard)?
         else {
             return Ok(None);
         };
@@ -756,6 +764,11 @@ impl EmbeddedMemory {
         import_id: &str,
         config: &Config,
     ) -> Result<()> {
+        self.start_import_on_route(owner, instance, import_id, &ProviderRoute::new(config.clone(), None))
+    }
+
+    fn start_import_on_route(&self, owner: OwnerId, instance: &Instance, import_id: &str,
+        route: &ProviderRoute) -> Result<()> {
         let mut jobs = self.jobs.lock().expect("memory jobs lock");
         if jobs.get(&owner).is_some_and(|(_, job)| !job.is_finished()) {
             return Ok(());
@@ -763,7 +776,7 @@ impl EmbeddedMemory {
         if let Some((_, job)) = jobs.remove(&owner) {
             let _ = job.join();
         }
-        if let Some(runtime) = self.runtime(owner, instance, config)? {
+        if let Some(runtime) = self.runtime_on_route(owner, instance, route)? {
             let job = instance.start_processing(
                 owner,
                 &runtime,
@@ -781,9 +794,14 @@ impl EmbeddedMemory {
 
 impl MemoryStore for EmbeddedMemory {
     fn configure_profile_runtime(&self, config: &Config) -> Result<()> {
+        self.configure_profile_route(&ProviderRoute::new(config.clone(), None))
+    }
+
+    fn configure_profile_route(&self, route: &ProviderRoute) -> Result<()> {
         let mut perception = self.perception.lock().expect("Perception runtime lock");
         self.gateway.set_perception_runtime(None)?;
         perception.decision = None;
+        perception.route = None;
         if let Some(mut worker) = perception.phy_worker.take() {
             worker.stop()?;
         }
@@ -798,18 +816,20 @@ impl MemoryStore for EmbeddedMemory {
             .as_ref()
             .filter(|_| settings.memory_ego_enabled);
         if decision.is_none() && ego_authority.is_none() {
+            perception.route = Some(route.clone());
             return Ok(());
         }
         let Some(HostedRuntime {
             runtime,
             embedding,
             decision: bound_decision,
-        }) = super::hosted::from_switchboard(&self.home, config, &switchboard)?
+        }) = super::hosted::from_switchboard(&self.home, route, &switchboard)?
         else {
             ensure!(
                 decision.is_none(),
                 "Configure the Reliquary embedding route before enabling Perception"
             );
+            perception.route = Some(route.clone());
             return Ok(());
         };
         for (&owner, instance) in &self.instances {
@@ -842,22 +862,25 @@ impl MemoryStore for EmbeddedMemory {
         {
             perception.phy_worker = Some(authority.start_phy_perception(self.phy)?);
         }
+        perception.route = Some(route.clone());
         Ok(())
     }
 
     fn refresh_profile_runtime(&self, config: &Config) -> Result<()> {
-        let decision = self
-            .perception
-            .lock()
-            .expect("Perception runtime lock")
-            .decision
-            .clone();
-        let changed = match decision {
+        self.refresh_profile_route(&ProviderRoute::new(config.clone(), None))
+    }
+
+    fn refresh_profile_route(&self, route: &ProviderRoute) -> Result<()> {
+        let perception = self.perception.lock().expect("Perception runtime lock");
+        let route_changed = perception.route.as_ref() != Some(route);
+        let decision = perception.decision.clone();
+        drop(perception);
+        let changed = route_changed || match decision {
             Some(decision) => !decision.is_current(),
             None => general_decision_route(&self.home).is_ok_and(|saved| saved.is_some()),
         };
         if changed {
-            self.configure_profile_runtime(config)?;
+            self.configure_profile_route(route)?;
         }
         Ok(())
     }
@@ -1074,6 +1097,11 @@ impl MemoryStore for EmbeddedMemory {
         receipt: &CaptureReceipt,
         config: &Config,
     ) -> Result<bool> {
+        self.ensure_processing_on_route(binding, session_id, receipt, &ProviderRoute::new(config.clone(), None))
+    }
+
+    fn ensure_processing_on_route(&self, binding: &CaptureBinding, session_id: &str,
+        receipt: &CaptureReceipt, route: &ProviderRoute) -> Result<bool> {
         let _guard = self.source_index.lock().expect("memory source index lock");
         let path = self.source_path(session_id)?;
         if let Some(state) = regular_file(&path)? {
@@ -1092,12 +1120,12 @@ impl MemoryStore for EmbeddedMemory {
             "committed memory and archive receipts differ"
         );
         if status.state == NativeImportState::Completed {
-            if let Some(runtime) = self.runtime(owner, instance, config)? {
+            if let Some(runtime) = self.runtime_on_route(owner, instance, route)? {
                 instance.publish_archive_vectors(owner, &runtime, None)?;
             }
             return Ok(true);
         }
-        self.start_import(owner, instance, &receipt.import_id, config)?;
+        self.start_import_on_route(owner, instance, &receipt.import_id, route)?;
         Ok(false)
     }
 
@@ -1272,15 +1300,22 @@ impl MemoryStore for EmbeddedMemory {
         query: &str,
         config: &Config,
     ) -> Result<Vec<UserArchiveHit>> {
+        self.search_user_archive_on_route(sources, projects, project_id, include_related, query,
+            &ProviderRoute::new(config.clone(), None))
+    }
+
+    fn search_user_archive_on_route(&self, sources: &dyn MemorySources, projects: &[Project],
+        project_id: Option<&str>, include_related: bool, query: &str, route: &ProviderRoute)
+        -> Result<Vec<UserArchiveHit>> {
         ensure!(
-            config.api_key.is_empty() || !query.contains(&config.api_key),
+            route.config.api_key.is_empty() || !query.contains(&route.config.api_key),
             "Invalid Archive query"
         );
         let mut hits = Vec::new();
         for (owner, name) in self.archive_routes(projects, project_id, include_related)? {
             let instance = self.instances.get(&owner).context("Archive owner unavailable")?;
             let runtime = self
-                .runtime(owner, instance, config)?
+                .runtime_on_route(owner, instance, route)?
                 .context("Configure an Archive embedding endpoint first")?;
             let options = reliquary_memory::ArchiveSearchOptions {
                 limit: Some(3),
@@ -1336,7 +1371,7 @@ impl MemoryStore for EmbeddedMemory {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if hermes_engine::memory_capture::contains_inline_data(&excerpt)
-                    || (!config.api_key.is_empty() && excerpt.contains(&config.api_key))
+                    || (!route.config.api_key.is_empty() && excerpt.contains(&route.config.api_key))
                 {
                     continue;
                 }
