@@ -222,7 +222,7 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - run: rustup update stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -237,11 +237,10 @@ jobs:
       - run: cargo install cargo-mutants --locked --version 27.1.0
       - name: Break each changed line and require a test to notice
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SHARD: ${{ matrix.shard }}
         run: |
-          git diff "$(git merge-base "$BASE" "$HEAD_SHA")" "$HEAD_SHA" -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          # Match the line numbers in the PR merge commit checked out above.
+          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
           if [[ ! -s "$RUNNER_TEMP/pr.diff" ]]; then echo "No Rust source changed."; exit 0; fi
           cargo mutants --locked --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle --timeout-multiplier 3 --jobs 2 --shard "$SHARD/4" --output "$RUNNER_TEMP"
       - if: failure()

@@ -24,7 +24,7 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 
 Update this page when a workflow change alters what CI runs, when it runs, or how a contributor diagnoses a failure. The PR change-impact check maps workflow files to this development guide. A new analysis tool revision must be available from its upstream repository before hosted CI can check it out.
 
-Branch protection on `main` requires `Build passed`, both Standards jobs (`Documentation and crate direction`, `Rust source boundaries`) and the Security checks, and requires a pull request to be current with `main`. A pull request whose required checks pass on its latest push is ready to merge. A test that fails without a code change is a bug: fix its cause rather than rerunning it.
+Configure branch protection on `main` to require `Build passed`, both Standards jobs (`Documentation and crate direction`, `Rust source boundaries`) and the Security checks. Enable the setting that requires branches to be up to date before merging. Wait for these checks to pass on the current pull request before merging. A test that fails without a code change is a bug: fix its cause rather than rerunning it.
 
 The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` when compiling packages. Set it to the registered Mercury Desktop OAuth client ID for a build that offers Google gateway sign-in. For a local package, set the same environment variable before compiling. See [Teams gateway setup](../crates/gateway/README.md#teams-member-profiles).
 
