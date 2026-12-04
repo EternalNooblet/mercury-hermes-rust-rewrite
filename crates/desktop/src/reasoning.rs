@@ -157,6 +157,50 @@ mod tests {
     use hermes_engine::{ProviderKind, models::Model};
 
     #[test]
+    fn reasoning_menu_keyboard_wraps_and_applies_the_selected_effort() {
+        use keyboard::key::Named;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "http://127.0.0.1:1/v1".into();
+            app.config.model = "reasoning-model".into();
+            app.models.catalog = vec![Model {
+                id: app.config.model.clone(),
+                supported_parameters: vec!["reasoning_effort".into()],
+                reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                ..Default::default()
+            }];
+            app.reasoning.anchor = Some(Rectangle::default());
+            let press = |app: &mut Hermes, named| {
+                let key = keyboard::Key::Named(named);
+                assert!(keyboard(app, &keyboard::Event::KeyPressed {
+                    key: key.clone(), modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                    text: None, repeat: false,
+                }).is_some());
+            };
+            for (key, index) in [
+                (Named::ArrowUp, 2), (Named::ArrowDown, 0), (Named::ArrowDown, 1),
+                (Named::End, 2), (Named::Home, 0),
+            ] {
+                press(&mut app, key);
+                assert_eq!(app.reasoning.cursor, index, "{key:?}");
+            }
+            press(&mut app, Named::Enter);
+            assert_eq!(effective(&app), "low");
+            press(&mut app, Named::ArrowDown);
+            press(&mut app, Named::Space);
+            assert_eq!(effective(&app), "medium");
+            app.reasoning.cursor = usize::MAX;
+            press(&mut app, Named::ArrowDown);
+            assert_eq!(app.reasoning.cursor, 0);
+            press(&mut app, Named::Tab);
+            assert!(app.reasoning.anchor.is_none());
+        });
+    }
+
+    #[test]
     fn the_menu_uses_catalog_efforts_and_checks_the_current_chat_before_applying() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
