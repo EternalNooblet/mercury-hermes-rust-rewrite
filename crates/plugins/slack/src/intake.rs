@@ -1120,6 +1120,7 @@ fn parse_command(text: &str) -> Option<Command> {
                 input: input.trim().into(),
             }
         }
+        "mute" => Command::Mute { change: hermes_gateway_core::messaging::MuteChange::parse(argument) },
         "voice" => Command::SpokenReplies {
             change: match argument {
                 "off" => SpokenReplyChange::Set(SpokenReplyMode::Off),

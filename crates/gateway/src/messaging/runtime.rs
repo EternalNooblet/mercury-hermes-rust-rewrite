@@ -61,6 +61,14 @@ pub(crate) struct Host {
     stock: BTreeMap<&'static str, StockAdapter>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RouteNotification {
+    NoOutput,
+    MissingRoute,
+    Queued { intent_id: String },
+    Held { intent_id: String },
+}
+
 struct Managed {
     slot: Arc<Slot>,
     stop: CancellationToken,
@@ -272,10 +280,11 @@ impl Ingress {
 
     pub(super) fn model_provider_scope(&self) -> Result<String, GatewayError> {
         let owner = self.slot.owner.upgrade().ok_or(GatewayError::StaleConnection)?;
+        let provider = owner.provider();
         db(store::key("channel-model-provider", &(
-            owner.provider.base_url.trim().trim_end_matches('/'),
-            owner.provider.api_key.trim(),
-            owner.provider.model.as_str(),
+            provider.base_url.trim().trim_end_matches('/'),
+            provider.api_key.trim(),
+            provider.model.as_str(),
         )))
     }
 
@@ -1383,26 +1392,16 @@ impl Host {
         id: &str,
         producer: &impl serde::Serialize,
         text: String,
-    ) -> Result<()> {
+    ) -> Result<RouteNotification> {
         if text.trim().is_empty() {
-            return Ok(());
+            return Ok(RouteNotification::NoOutput);
         }
-        // A route might be deleted or blocked after the producer was configured.
-        // Preserve the intent for any known route, with delivery held by routing policy.
-        let Some(route) = self.store.route(id)? else {
-            return Ok(());
-        };
-        let id = store::key("notification", producer)?;
-        self.store.enqueue(
-            &route,
-            &DeliveryIntent {
-                id,
-                room: route.room.clone(),
-                reply_anchor: None,
-                edit_target: None,
-                body: DeliveryBody::Reply(Message::text(text)),
-            },
-        )
+        let intent_id = store::key("notification", producer)?;
+        Ok(match self.store.enqueue_route_notification(id, &intent_id, text)? {
+            store::RouteNotificationState::Missing => RouteNotification::MissingRoute,
+            store::RouteNotificationState::Queued => RouteNotification::Queued { intent_id },
+            store::RouteNotificationState::Held => RouteNotification::Held { intent_id },
+        })
     }
 }
 

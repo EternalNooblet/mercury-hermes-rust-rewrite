@@ -684,3 +684,22 @@ fn a_chat_left_by_an_interrupted_group_deletion_is_listed_again() {
     assert!(reopened.groups().unwrap().is_empty());
     assert!(reopened.session(&chat.id).unwrap().bot.is_none());
 }
+
+#[test]
+fn a_workspace_moves_up_and_down_and_the_order_persists() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let ids: Vec<_> = ["one", "two", "three"].iter().map(|name| {
+        let path = temporary.path().join(name);
+        fs::create_dir(&path).unwrap();
+        library.add_project(&path).unwrap().id
+    }).collect();
+    let names = |projects: Vec<crate::Project>| projects.into_iter().map(|project| project.name).collect::<Vec<_>>();
+    assert_eq!(names(library.move_project(&ids[2], true).unwrap()), ["one", "three", "two"]);
+    assert_eq!(names(library.move_project(&ids[0], true).unwrap()), ["one", "three", "two"]);
+    assert_eq!(names(library.move_project(&ids[0], false).unwrap()), ["three", "one", "two"]);
+    assert_eq!(names(library.move_project(&ids[1], false).unwrap()), ["three", "one", "two"]);
+    assert_eq!(names(Library::open(&root).unwrap().projects().unwrap()), ["three", "one", "two"]);
+    assert!(library.move_project("project-missing", true).is_err());
+}

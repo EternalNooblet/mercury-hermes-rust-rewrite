@@ -25,6 +25,40 @@ pub struct SessionQuery {
     pub hide_empty: bool,
 }
 
+/// A search hit enriched with its current catalog metadata.
+#[derive(Debug, Serialize)]
+pub struct HistorySearchHit {
+    #[serde(flatten)]
+    pub matched: hermes_engine::history_search::Match,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub archived: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistorySearchPage {
+    pub hits: Vec<HistorySearchHit>,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct UnknownSearchProject;
+
+impl std::fmt::Display for UnknownSearchProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Project is not in this profile")
+    }
+}
+impl std::error::Error for UnknownSearchProject {}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryDeletionSource {
+    pub roster: Option<RosterAudience>,
+    /// A gateway-owned protected source operation that must survive removal of the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<serde_json::Value>,
+}
+
 /// Whether the chat was ever bound to profile memory. One that cannot be read counts as bound.
 fn has_memory_binding(directory: &Path) -> bool {
     match std::fs::read(directory.join("gateway.json")) {
@@ -64,19 +98,31 @@ impl Library {
 
     /// Journal removal before unlinking conversation files. User-created files
     /// in a chat's default workspace are retained outside the session directory.
-    pub fn delete_archived(&self,id:&str)->Result<()>{
+    pub fn delete_archived(&self, id: &str) -> Result<()> {
+        self.delete_archived_with_memory(id, None)
+    }
+
+    pub fn delete_archived_with_memory(&self, id: &str, protected: Option<serde_json::Value>) -> Result<()> {
         let directory=self.session_dir(id)?;
         let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join("session.lock"))?;
         lock.try_lock_exclusive().context("Close the conversation before deleting it")?;
+        let saved = fs::read(directory.join("gateway.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        ensure!(protected.is_some() || saved.as_ref().is_none_or(|saved| saved["governed_memory"].is_null()),
+            "Use the authenticated gateway to delete a conversation with a protected memory source");
         let bound = has_memory_binding(&directory);
+        let roster = self.roster_audience(id)?;
         self.with_catalog(true,|catalog|{
             let record=find_session(catalog,id)?;
             ensure!(record.archived && catalog.active_session.as_deref()!=Some(id),"Only archived, inactive conversations can be deleted here");
             catalog.sessions.retain(|s|s.id!=id);
             catalog.pinned_order.retain(|p|p!=id);
             catalog.pending_deletion.push(id.to_owned());
-            if bound {
+            if bound || protected.is_some() {
                 catalog.pending_memory_deletions.push(id.to_owned());
+                if roster.is_some() || protected.is_some() {
+                    catalog.memory_deletion_sources.insert(id.to_owned(), MemoryDeletionSource { roster, protected });
+                }
             }
             Ok(())
         })?;
@@ -88,10 +134,15 @@ impl Library {
         self.with_catalog(false, |catalog| Ok(catalog.pending_memory_deletions.clone()))
     }
 
+    pub fn memory_deletion_source(&self, id: &str) -> Result<MemoryDeletionSource> {
+        self.with_catalog(false, |catalog| Ok(catalog.memory_deletion_sources.get(id).cloned().unwrap_or_default()))
+    }
+
     pub fn acknowledge_memory_deletion(&self, id: &str) -> Result<()> {
         ensure!(safe_id(id), "Invalid session identity");
         self.with_catalog(true, |catalog| {
             catalog.pending_memory_deletions.retain(|entry| entry != id);
+            catalog.memory_deletion_sources.remove(id);
             Ok(())
         })
     }
@@ -125,25 +176,60 @@ impl Library {
         })
     }
 
+    fn matching_sessions<'a>(&self, catalog: &'a Catalog, query: &SessionQuery) -> Result<Vec<&'a SessionRecord>> {
+        if let Some(id) = &query.project_id { ensure_project(catalog, id)?; }
+        let search = query.search.trim().to_lowercase();
+        Ok(catalog.sessions.iter().filter(|session| {
+            if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
+            if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
+            if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
+            if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
+            if session.bot.is_some() { return false; }
+            if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
+            search.is_empty() || session.title.to_lowercase().contains(&search) || session.id.to_lowercase().contains(&search)
+                || matches!(&session.source, SessionSource::Hermes {session_id,..} if session_id.to_lowercase().contains(&search))
+        }).collect())
+    }
+
     pub fn list_sessions(&self, query: &SessionQuery) -> Result<Vec<SessionSummary>> {
         self.with_catalog(false, |catalog| {
-            if let Some(id) = &query.project_id { ensure_project(catalog, id)?; }
-            let search = query.search.trim().to_lowercase();
             let pin_order: HashMap<_, _> = catalog.pinned_order.iter().enumerate().map(|(index,id)|(id.as_str(),index)).collect();
-            let mut sessions: Vec<_> = catalog.sessions.iter().filter(|session| {
-                if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
-                if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
-                if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
-                if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
-                if session.bot.is_some() { return false; }
-                if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
-                search.is_empty() || session.title.to_lowercase().contains(&search) || session.id.to_lowercase().contains(&search)
-                    || matches!(&session.source, SessionSource::Hermes {session_id,..} if session_id.to_lowercase().contains(&search))
-            }).map(|session| self.summary(session)).collect();
+            let mut sessions: Vec<_> = self.matching_sessions(catalog, query)?.into_iter().map(|session| self.summary(session)).collect();
             sessions.sort_by(|a,b| b.pinned.cmp(&a.pinned)
                 .then_with(|| if a.pinned && b.pinned { pin_order.get(a.id.as_str()).copied().unwrap_or(usize::MAX).cmp(&pin_order.get(b.id.as_str()).copied().unwrap_or(usize::MAX)) } else { std::cmp::Ordering::Equal })
                 .then_with(|| b.recency().cmp(a.recency())).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| a.id.cmp(&b.id)));
             Ok(sessions)
+        })
+    }
+
+    /// Search only catalog-visible sessions while the catalog lock prevents scope changes.
+    pub fn search_history(&self, filter: &SessionQuery, query: &hermes_engine::history_search::Query) -> Result<HistorySearchPage> {
+        self.with_catalog(false, |catalog| {
+            if filter.project_id.as_ref().is_some_and(|id| ensure_project(catalog, id).is_err()) {
+                return Err(UnknownSearchProject.into());
+            }
+            let mut sessions = self.matching_sessions(catalog, filter)?;
+            fn recency(session: &SessionRecord) -> &str {
+                session.last_active.as_deref().unwrap_or(&session.created_at).max(&session.created_at)
+            }
+            sessions.sort_by(|a, b| recency(b).cmp(recency(a)).then_with(|| a.id.cmp(&b.id)));
+            let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            let metadata: HashMap<_, _> = sessions.into_iter().map(|session| (session.id.as_str(), session)).collect();
+            let page = hermes_engine::history_search::search(self.root(), &ids, query)?;
+            let hits = page.hits.into_iter().filter_map(|matched| {
+                let session = metadata.get(matched.session_id.as_str())?;
+                Some(HistorySearchHit { title: session.title.clone(), project_id: session.project_id.clone(), archived: session.archived, matched })
+            }).collect();
+            Ok(HistorySearchPage { hits, next_offset: page.next_offset })
+        })
+    }
+
+    /// Rebuild the derived index for every currently visible catalog session.
+    pub fn rebuild_history_search(&self) -> Result<usize> {
+        self.with_catalog(false, |catalog| {
+            let filter = SessionQuery { archive: ArchiveFilter::All, ..Default::default() };
+            let ids = self.matching_sessions(catalog, &filter)?.into_iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            hermes_engine::history_search::rebuild(self.root(), &ids)
         })
     }
 
@@ -175,6 +261,23 @@ impl Library {
                 _ => {}
             }
             Ok(summary)
+        })
+    }
+
+    /// Moves pinned `id` to just before pinned `before` (to the end when `before` is None), as a
+    /// drag in the sidebar's pinned list drops it (reorderable-list.tsx). Moving onto itself is a
+    /// no-op; a session that is not pinned, or a target that is not, is refused.
+    pub fn move_pinned(&self, id: &str, before: Option<&str>) -> Result<()> {
+        self.with_catalog(true, |catalog| {
+            anyhow::ensure!(catalog.pinned_order.iter().any(|p| p == id), "Only a pinned chat can be reordered");
+            if before == Some(id) { return Ok(()); }
+            if let Some(target) = before {
+                anyhow::ensure!(catalog.pinned_order.iter().any(|p| p == target), "Drop it onto another pinned chat");
+            }
+            catalog.pinned_order.retain(|p| p != id);
+            let at = before.and_then(|target| catalog.pinned_order.iter().position(|p| p == target)).unwrap_or(catalog.pinned_order.len());
+            catalog.pinned_order.insert(at, id.to_owned());
+            Ok(())
         })
     }
 }
@@ -243,6 +346,27 @@ mod tests {
             hermes_engine::conversation_json(&summary.directory).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn a_dragged_pin_lands_before_its_target_and_survives_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|title| {
+            let session = library.create_session(None, Some(title)).unwrap();
+            library.set_pinned(&session.id, true).unwrap();
+            session.id
+        }).collect();
+        let order = |library: &Library| library.list_sessions(&SessionQuery { pinned: Some(true), ..Default::default() }).unwrap()
+            .into_iter().map(|s| s.id).collect::<Vec<_>>();
+        library.move_pinned(&ids[2], Some(&ids[0])).unwrap();
+        assert_eq!(order(&library), [ids[2].clone(), ids[0].clone(), ids[1].clone()]);
+        library.move_pinned(&ids[2], None).unwrap();
+        library.move_pinned(&ids[1], Some(&ids[1])).unwrap();
+        assert_eq!(order(&Library::open(temp.path()).unwrap()), ids);
+        let loose = library.create_session(None, Some("Loose")).unwrap();
+        assert!(library.move_pinned(&loose.id, None).is_err());
+        assert!(library.move_pinned(&ids[0], Some(&loose.id)).is_err());
     }
 
     #[test]

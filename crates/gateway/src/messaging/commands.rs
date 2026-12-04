@@ -60,6 +60,7 @@ pub enum Command {
     History,
     Cpa { args: String, #[serde(default)] private: bool },
     SpokenReplies { change: SpokenReplyChange },
+    Mute { change: super::MuteChange },
     Reset,
     SelectModel { model: String },
     ChannelModel { args: String },
@@ -141,6 +142,12 @@ pub const COMMANDS: &[CommandDescriptor] = &[
         audience: InvocationAudience::Requester,
     },
     CommandDescriptor {
+        name: "mute",
+        arguments: &[CommandArgument { name: "duration", kind: ArgumentKind::Text }],
+        operator: true,
+        audience: InvocationAudience::Requester,
+    },
+    CommandDescriptor {
         name: "reset",
         arguments: &[],
         operator: true,
@@ -198,13 +205,14 @@ pub const COMMANDS: &[CommandDescriptor] = &[
 
 impl Command {
     pub(super) fn uses_scoped_grant(&self) -> bool {
-        matches!(self, Self::Background { .. } | Self::History | Self::SpokenReplies { .. })
+        matches!(self, Self::Background { .. } | Self::History | Self::SpokenReplies { .. } | Self::Mute { .. })
     }
 
     pub(super) fn operator(&self) -> bool {
         matches!(self, Self::SelectModel { .. } | Self::SelectProfileModel { .. }
             | Self::ModelPicker | Self::ChooseProfileModel { .. } | Self::ChannelModel { .. } | Self::SetHome | Self::Reset
-            | Self::Cpa { .. } | Self::SpokenReplies { change: SpokenReplyChange::Toggle | SpokenReplyChange::Set(_) })
+            | Self::Cpa { .. } | Self::SpokenReplies { change: SpokenReplyChange::Toggle | SpokenReplyChange::Set(_) }
+            | Self::Mute { .. })
     }
 
     pub(super) fn uses_profile_model(&self) -> bool {
@@ -243,6 +251,9 @@ pub enum InvocationOutcome {
     History { turns: Vec<HistoryTurn> },
     CpaReport { text: String },
     SpokenReplies { mode: SpokenReplyMode },
+    Muted { until_ms: Option<i64> },
+    Unmuted,
+    MuteUsage,
     Applied,
     PendingResult,
     Busy,
@@ -541,6 +552,7 @@ pub(super) fn execute(
             }
             Command::History => Operation::Output(history::snapshot(scope, &work.route)?),
             Command::SpokenReplies { change } => Operation::SpokenReplies(*change, spoken_default),
+            Command::Mute { change } => Operation::Mute(*change),
             Command::Reset => Operation::Reset,
             Command::SelectModel { model } => Operation::SelectModel(model),
             Command::SetHome => Operation::Home(scope.transport_scope()?),
@@ -597,6 +609,7 @@ enum Operation<'a> {
     SelectModel(&'a str),
     Home(String),
     SpokenReplies(SpokenReplyChange, Option<SpokenReplyMode>),
+    Mute(super::MuteChange),
     Fetch(&'a str),
 }
 
@@ -705,6 +718,7 @@ impl Store {
                     } else { InvocationOutcome::Forbidden }
                 }
                 Operation::SpokenReplies(change, default) => change_spoken_mode(tx, route, change, default)?,
+                Operation::Mute(change) => super::mutes::change(tx, route, change, super::runtime::now())?,
                 Operation::Fetch(action) => claim_result(tx, route, event, action)?,
             };
             record_invocation(tx, route, &event.id, &event.sender.id, outcome)?;

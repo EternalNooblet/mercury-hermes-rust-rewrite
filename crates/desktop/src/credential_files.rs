@@ -36,7 +36,30 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("Missing credential directory.")?;
     let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|error| error.to_string())?;
     temp.write_all(bytes).map_err(|error| error.to_string())?;
+    temp.as_file().sync_all().map_err(|error| error.to_string())?;
     temp.persist(path).map(|_| ()).map_err(|error| error.to_string())
+}
+
+/// Edit the latest settings under the same lock in every window.
+pub(super) fn update_json<T>(path: &Path, edit: impl FnOnce(&mut T)) -> Result<T, String>
+where
+    T: Default + serde::de::DeserializeOwned + serde::Serialize,
+{
+    let dir = path.parent().ok_or("Missing settings directory.")?;
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let _lock = lock(path)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("Saved settings must not be a link.".into());
+    }
+    let mut saved = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => T::default(),
+        Err(error) => return Err(error.to_string()),
+    };
+    edit(&mut saved);
+    let bytes = serde_json::to_vec_pretty(&saved).map_err(|error| error.to_string())?;
+    replace(path, &bytes)?;
+    Ok(saved)
 }
 
 pub(super) fn remove(path: &Path) -> Result<(), String> {
