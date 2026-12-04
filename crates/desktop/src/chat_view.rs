@@ -1352,6 +1352,18 @@ mod remote_settings_tests {
             app.models.catalog[1].context_length = Some(0);
             assert_eq!(app.context_window(), None);
 
+            app.chat.remote_options.reasoning_effort = Some("ultra".into());
+            assert_eq!(reasoning::label(&app), "Ultra→Max");
+            app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::CliProxyApi);
+            assert_eq!(app.composer_config().kind, hermes_engine::ProviderKind::CliProxyApi);
+            assert_eq!(reasoning::label(&app), "Ultra");
+            app.chat.remote_options.reasoning_effort = Some("high".into());
+            assert_eq!(reasoning::label(&app), "High");
+            app.chat.remote_options.reasoning_effort = None;
+            assert_eq!(reasoning::effective(&app), "default");
+            app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::Auto);
+            assert_eq!(reasoning::effective(&app), "medium");
+
             assert!(reasoning::supports(&app));
             app.reasoning.anchor = Some(iced::Rectangle::default());
             let press = |named| {
@@ -1401,6 +1413,12 @@ mod remote_settings_tests {
                 assert_eq!(app.chat.remote_model.as_deref(), Some("remote-model"));
                 assert_eq!(app.composer_config().model, "remote-model", "the composer names the model the gateway runs");
                 assert_eq!(app.composer_config().base_url, app.config.base_url);
+
+                let revision = app.chat.settings_revision;
+                app.running = true;
+                let _ = app.update(Message::Models(models::Action::ResetOptions));
+                assert_eq!(app.chat.settings_revision, revision);
+                app.running = false;
 
                 let changes = || json!({"max_output_tokens":77}).as_object().unwrap().clone();
                 app.chat.submitting = true;
@@ -1480,6 +1498,39 @@ mod remote_settings_tests {
                 let _ = app.sync_selected_settings(None);
                 assert!(app.banner.is_some());
             });
+        });
+    }
+
+    #[test]
+    fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            app.config.kind = hermes_engine::ProviderKind::Auto;
+            app.config.base_url = "http://127.0.0.1:1/v1".into();
+            app.config.api_key.clear();
+            app.connections.config.mode = connections::Mode::Local;
+            app.chat.connection = Some(remote::Connection::new(root, remote::Route::Local, app.config.clone()));
+            app.chat.sid = Some("local-chat".into());
+            app.chat.settings_explicit = false;
+
+            let current = app.config.model.clone();
+            let _ = app.update(Message::Model(current));
+            assert!(!app.chat.settings_explicit);
+            let _ = app.update(Message::Model("draft-model".into()));
+            assert!(app.chat.settings_explicit);
+            assert_eq!(app.chat.settings_revision, 0);
+
+            app.models.catalog = vec![hermes_engine::models::Model {
+                id: "draft-model".into(), supported_parameters: vec!["max_tokens".into()],
+                ..Default::default()
+            }];
+            let _ = app.update(Message::Models(models::Action::MaxOutput("70".into())));
+            assert_eq!(app.chat.settings_revision, 0);
+            let _ = app.update(Message::Models(models::Action::SaveOptions));
+            assert_eq!(app.chat.settings_revision, 1);
+            let _ = app.update(Message::SaveProvider);
+            assert_eq!(app.chat.settings_revision, 2);
         });
     }
 }

@@ -150,3 +150,70 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
         pin(opaque(panel)).x((bounds.x+bounds.width-208.).max(4.)).y(if below {bounds.y+bounds.height+6.} else {(bounds.y-height-8.).max(4.)})
     ].width(Fill).height(Fill).into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_engine::{ProviderKind, models::Model};
+
+    #[test]
+    fn the_menu_uses_catalog_efforts_and_checks_the_current_chat_before_applying() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "http://127.0.0.1:1/v1".into();
+            app.config.model = "reasoning-model".into();
+            app.models.catalog = vec![Model {
+                id: app.config.model.clone(),
+                supported_parameters: vec!["reasoning".into()],
+                reasoning_efforts: vec!["high".into()],
+                ..Default::default()
+            }];
+            assert_eq!(effective(&app), "medium");
+            assert_eq!(levels(&app), [("high", "High")]);
+            assert!(!allows_off(&app));
+            assert!(!fast(&app));
+            let key_before_group = key(&app);
+            app.models.options.provider_group = Some("other".into());
+            assert_ne!(key(&app), key_before_group);
+            app.models.options.provider_group = None;
+            app.run_id += 1;
+            assert_ne!(key(&app), key_before_group);
+            let _ = update(&mut app, Action::Anchor(key_before_group, Some(Rectangle::default())));
+            assert!(app.reasoning.anchor.is_none());
+
+            let _ = update(&mut app, Action::Pick("high"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            app.reasoning.anchor = Some(Rectangle::default());
+            app.running = true;
+            let _ = update(&mut app, Action::Pick("high"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            app.running = false;
+            app.models.catalog[0].supported_parameters.clear();
+            let _ = update(&mut app, Action::Pick("high"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            app.models.catalog[0].supported_parameters.push("reasoning".into());
+            let _ = update(&mut app, Action::Fast);
+            assert!(!app.models.options.fast);
+            let _ = update(&mut app, Action::Toggle);
+            assert!(app.models.options.reasoning_effort.is_none());
+
+            app.models.catalog[0].reasoning_efforts = vec!["none".into(), "medium".into()];
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "none");
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "medium");
+            app.config.kind = ProviderKind::CliProxyApi;
+            assert_eq!(levels(&app), [("default", "Default"), ("medium", "Medium")]);
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "none");
+            let _ = update(&mut app, Action::Toggle);
+            assert_eq!(effective(&app), "default");
+
+            app.models.catalog[0].reasoning_efforts.clear();
+            assert!(allows_off(&app));
+            app.config.model = "route/gpt-6.1-sol".into();
+            assert!(!allows_off(&app));
+        });
+    }
+}
