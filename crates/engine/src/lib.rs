@@ -6,7 +6,7 @@ mod channel_attachments;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod herdr;
 mod history;
-pub use history::persist_with_retry;
+pub mod history_search;
 pub mod db;
 mod file_lock;
 mod mcp;
@@ -17,6 +17,8 @@ mod plugin_worker;
 mod plugin_hooks;
 pub mod connector;
 pub mod skill_catalog;
+pub mod managed_skills;
+mod managed_skill_tool;
 pub mod plugins;
 pub mod mcp_oauth;
 pub mod memory;
@@ -44,6 +46,8 @@ pub mod credentials;
 pub mod secret;
 pub mod transcribe;
 pub mod portal;
+pub mod bot_desktop;
+pub mod free_tier;
 pub mod accounts;
 pub mod references;
 pub mod starmap;
@@ -54,7 +58,7 @@ pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, rea
 pub mod cliproxyapi;
 pub mod fallback;
 pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI};
-pub use history::Store as ConversationWriter;
+pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;
 use provider::Provider;
@@ -89,6 +93,9 @@ pub struct TurnControls {
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
     pub clarify: bool,
     pub channel_tools: bool,
+    /// The caller cannot present a durable operator review. Managed skill
+    /// proposals are deliberately unavailable on these executions.
+    pub unattended: bool,
     /// Receives the mode selected for the turn before the first tool can run.
     pub on_approval_mode: Option<Box<dyn FnOnce(&str) + Send + Sync>>,
     pub channel_policy: ChannelTurnPolicy,
@@ -540,7 +547,7 @@ impl Session {
                     "This skill is unavailable for the channel");
                 let arguments = json!({"name":name, "limit":300});
                 let local = tools::invoke("skill_view", &arguments, &self.tools);
-                let document = skill_catalog::merge(&self.profile_root, "skill_view", &arguments, local)?;
+                let document = merge_skills(&self.profile_root, "skill_view", &arguments, local)?;
                 let text = document["content"].as_str().context("Skill document has no text")?;
                 ensure!(text.len() <= 64 * 1024, "Skill document exceeds the channel turn limit");
                 Ok::<_, anyhow::Error>(text.to_owned())
@@ -601,11 +608,18 @@ impl Session {
                 eprintln!("plugin server unavailable: {error}");
             }
         }
+        let managed_skill_available = input == SessionInput::Native
+            && !self.child
+            && !self.scheduled
+            && !controls.unattended
+            && self.settings.skill_tools;
         let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
         let mut live = PromptSnapshot { system: String::new(), host_system: None, tools: Vec::new(), owners: Default::default() };
         if allow_tools {
             prompt_snapshot::add_tools(&mut live, "stock", tools::tool_specs().into_iter().filter(|spec| {
-                spec["function"]["name"].as_str().is_some_and(|name| self.settings.tool_enabled(name))
+                spec["function"]["name"].as_str().is_some_and(|name| {
+                    self.settings.tool_enabled(name) && (name != "skill_manage" || managed_skill_available)
+                })
             }));
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
@@ -620,7 +634,11 @@ impl Session {
             }
             for server in &mcp {
                 if let Some(owner) = server.owner() && server.current(&self.profile_root, &self.settings) {
-                    prompt_snapshot::add_tools(&mut live, owner, server.model_specs());
+                    prompt_snapshot::add_tools(&mut live, owner, server.model_specs().into_iter().filter(|spec| {
+                        spec["function"]["name"] != "skill_manage"
+                            && (self.processes.is_none()
+                                || !matches!(spec["function"]["name"].as_str(), Some("terminal" | "process_manage")))
+                    }));
                 }
             }
         }
@@ -1028,6 +1046,8 @@ impl Session {
                     } else {
                         (false, json!({"error":"Channel attachment reads are unavailable"}).to_string())
                     }
+                } else if call.name == "skill_manage" && !managed_skill_available {
+                    (false, json!({"error":"Managed skill proposals are available only in attended native turns"}).to_string())
                 } else if call.name == "skill_view"
                     && let Some(scope) = allowed_skills
                     && !serde_json::from_str::<Value>(&call.arguments).ok()
@@ -1180,6 +1200,25 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         Ok(Value::Object(map)) => Value::Object(map),
         _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
     };
+    // This is a native profile tool, never an MCP/plugin name. Its mutations
+    // only create immutable pending reviews; activation remains an operator
+    // action in the gateway.
+    if call.name == "skill_manage" {
+        // Proposing is read-like: Manual mode still confirms it, while Smart
+        // and Off only stage the durable review. Publication is always a
+        // distinct private-operator decision.
+        if settings.needs_approval(&call.name, false, false)
+            && !request_approval(call.clone(), events, settings.approval_timeout).await?
+        {
+            return Ok((false, denial_result()));
+        }
+        if !tool_enabled_now(profile, &call.name) {
+            return Ok((false, unavailable_tool()));
+        }
+        let value = managed_skill_tool::invoke(profile, &args)
+            .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
+        return Ok((true, value));
+    }
     if matches!(call.name.as_str(),"terminal"|"process_manage") && let Some(registry) = processes {
         let request = match processes::Request::parse(&call.name,args) {
             Ok(request) => request,
@@ -1242,7 +1281,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             let mut context = context.with_write_approval(mutates);
             context.configure(&current);
             let local = tools::invoke(&call.name, &args, &context);
-            if matches!(call.name.as_str(),"skills_list"|"skill_view"){skill_catalog::merge(profile,&call.name,&args,local)}else{local}
+            if matches!(call.name.as_str(),"skills_list"|"skill_view"){merge_skills(profile,&call.name,&args,local)}else{local}
         },
     }.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
     if call.name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
@@ -1255,6 +1294,16 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         value["local"]=json!(time); value["timezone"]=json!(zone);
     }
     Ok((true, value))
+}
+
+/// Combine bounded workspace discovery, the existing catalog, and profile-owned
+/// managed skills at the one service boundary used by every engine caller.
+fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) -> Result<Value> {
+    if name == "skill_view" && args["name"].as_str().is_some_and(|id| id.starts_with("managed:")) {
+        return managed_skill_tool::read(profile, args);
+    }
+    let value = skill_catalog::merge(profile, name, args, local)?;
+    managed_skill_tool::merge(profile, name, args, value)
 }
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {

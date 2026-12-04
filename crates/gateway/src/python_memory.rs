@@ -1002,7 +1002,7 @@ impl Shared {
         let mut file = NamedTempFile::new_in(&dir)?;
         serde_json::to_writer(&mut file, fence)?;
         file.as_file().sync_all()?;
-        file.persist(self.python_fence_path(id)?)?;
+        hermes_engine::persist_with_retry(file, &self.python_fence_path(id)?)?;
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())

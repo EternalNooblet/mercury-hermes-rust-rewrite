@@ -77,7 +77,7 @@ pub fn is_available() -> bool {
     }
 }
 
-async fn lock(path: &Path) -> Result<File> {
+pub(crate) async fn lock(path: &Path) -> Result<File> {
     let parent = path.parent().context("Missing OAuth store directory")?;
     std::fs::create_dir_all(parent)?;
     let file = File::options().read(true).write(true).create(true).truncate(false).open(path.with_extension("lock"))?;
@@ -162,7 +162,20 @@ async fn credentials() -> Result<Tokens> {
 async fn credential_tokens(path: &Path) -> Result<(Tokens, bool)> {
     let _guard = lock(path).await?;
     let Some(prev) = read_own(path)? else {
-        return cli_session().map(|tokens| (tokens, false)).context("Sign in with Nous Portal in Provider settings");
+        if let Some(token) = cli_session() { return Ok((token, false)); }
+        drop(_guard);
+        // The free tier is the last rung: any account sign-in above beats it.
+        let (access_token, inference_base_url) = crate::free_tier::FreeTier::local()?.inference().await?
+            .context("Sign in with Nous Portal in Provider settings")?;
+        let token = Tokens {
+            access_token,
+            refresh_token: None,
+            grant: None,
+            inference_base_url,
+            expires_at: Utc::now().timestamp() + 120,
+            scope: SCOPE.into(),
+        };
+        return Ok((token, false));
     };
     if prev.usable() { return Ok((prev, true)); }
     let token = renew_token(prev).await?;
@@ -247,7 +260,9 @@ impl DeviceLogin {
                 let token = decode(&body,None)?;
                 let path = store_path()?;
                 let _guard = lock(&path).await?;
-                return save(&path,&token);
+                save(&path,&token)?;
+                // The account replaces the free tier; the claim marker keeps it from returning.
+                return crate::free_tier::FreeTier::local()?.forget();
             }
             match body["error"].as_str() {
                 Some("authorization_pending") => (),
@@ -265,6 +280,8 @@ pub(crate) async fn resolve(mut config: Config) -> Result<Config> {
     let path = store_path()?;
     let (token, owned) = credential_tokens(&path).await?;
     config.base_url.clone_from(&token.inference_base_url);
+    // The welcome host serves exactly one model, whatever the profile names.
+    if config.base_url == WELCOME { config.model = crate::free_tier::MODEL.into(); }
     if config.model != AUTO_MODEL {
         config.api_key = token.access_token;
         return Ok(config);

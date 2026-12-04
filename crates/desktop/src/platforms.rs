@@ -159,16 +159,25 @@ pub(super) fn rail_rows<'a>(state: &'a State, query: &str, p: super::ui::Palette
     let query = query.trim().to_lowercase();
     CATALOG.iter().filter(|pl| query.is_empty() || pl.name.to_lowercase().contains(&query) || pl.id.contains(&query)).map(|platform| {
         let selected = state.selected.as_deref() == Some(platform.id.as_str());
-        let dot = if state.enabled(&platform.id) { p.accent } else { p.muted };
-        let initial = platform.name.chars().next().unwrap_or('?').to_string();
-        button(row![
-            container(text(initial).size(11).font(super::ui::medium())).width(18).height(18).center_x(18).center_y(18)
-                .style(move |_| super::ui::panel(Color { a: 0.12, ..p.accent }, 9.0, None)),
-            text(platform.name.clone()).size(13).width(Fill), text("●").size(9).color(dot)].spacing(8).align_y(Alignment::Center))
-            .on_press(Message::Platform(Action::Select(platform.id.clone()))).padding([7, 8]).width(Fill)
-            .style(move |_, status| button::Style { background: (selected || status == button::Status::Hovered).then(|| p.card.into()), text_color: p.foreground,
-                border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }).into()
+        let initial = platform.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        let tile = container(text(initial).size(11).font(super::ui::medium()).color(p.muted)).width(20).height(20).center_x(20).center_y(20)
+            .style(move |_| super::ui::panel(p.ink(0.08), 5.0, None));
+        rail_row(tile.into(), &platform.name, state.enabled(&platform.id), selected, Message::Platform(Action::Select(platform.id.clone())), p)
     }).collect()
+}
+
+/// A connection row (page-sidebar-row): 40px, its tile, the name, and a 7px dot that is green
+/// once the connection is on; the open one takes the selection fill and the medium weight.
+pub(super) fn rail_row<'a>(tile: Element<'a, Message>, name: &str, on: bool, selected: bool, message: Message, p: super::ui::Palette) -> Element<'a, Message> {
+    let dark = p.background.r + p.background.g + p.background.b < 1.5;
+    let dot = if on { super::portal_shell::roles::online(dark) } else { p.ink(0.28) };
+    let ink = if selected { p.foreground } else { p.ink(0.78) };
+    button(container(row![tile,
+        text(name.to_owned()).size(13).font(if selected { super::ui::medium() } else { crate::appearance::font() }).color(ink).width(Fill),
+        container(Space::new().width(7).height(7)).style(move |_| super::ui::panel(dot, 4.0, None))].spacing(10).align_y(Alignment::Center)).center_y(Fill))
+        .on_press(message).height(40).padding([0, 10]).width(Fill)
+        .style(move |_, status| button::Style { background: (selected || status == button::Status::Hovered).then(|| p.ink(if selected { 0.06 } else { 0.03 }).into()),
+            text_color: ink, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }).into()
 }
 
 /// The setup form for the selected platform, as the original's platform card.

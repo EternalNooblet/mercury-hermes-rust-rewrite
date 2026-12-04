@@ -6,7 +6,6 @@ pub enum Target {
     Public,
     Admission,
     Profile,
-    ProviderAdministration,
     UnscopedProfile,
     Session,
     SessionCreate,
@@ -128,12 +127,34 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "model.options" => on(Profile, &["view_model_options"]),
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
-        "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "provider.get"
+        | "provider.set"
+        | "catalog.session.move_pin"
+        | "display.install"
+        | "display.lease.acquire"
+        | "display.lease.release"
+        | "display.start"
+        | "display.status"
+        | "display.stop"
+        | "display.thumbnail"
+        | "session.search"
+        | "session.search.rebuild"
+        | "free_tier.status"
+        | "free_tier.provision"
+        | "free_tier.ack_notice"
+        | "free_tier.challenge_result"
+        | "skill.protect"
+        | "skill.review.approve"
+        | "skill.review.get"
+        | "skill.review.list"
+        | "skill.review.reject" => on(UnscopedProfile, &[]),
         "insights.get" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
         "system.battery" => on(Profile, &["view_system_status"]),
-        "commands.catalog" | "command.resolve" => on(Profile, &["discover_commands"]),
+        "commands.catalog" | "command.resolve" | "command.complete" => {
+            on(Profile, &["discover_commands"])
+        }
         "tools.list" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "plugins.list" => on(Profile, &["discover_plugins"]),
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),

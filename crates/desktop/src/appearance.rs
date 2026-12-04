@@ -524,11 +524,14 @@ pub(super) fn palette(dark: bool) -> ui::Palette {
     );
     if dark { portal_dark(skin) } else { portal_light(skin) }
 }
+/// `ink` at `alpha` over `ground`, mixed in sRGB as CSS's color-mix does, and opaque.
+pub(super) fn srgb_mix(ground: Color, ink: Color, alpha: f32) -> Color {
+    Color::from_rgb(ground.r + (ink.r - ground.r) * alpha, ground.g + (ink.g - ground.g) * alpha, ground.b + (ink.b - ground.b) * alpha)
+}
 /// Light portal roles (color.css :not(.dark)): white stage and sidebar over the
 /// #f2f2f2 canvas, brand blue ink, the 80/72/64 text ladder.
 fn portal_light(skin: ui::Palette) -> ui::Palette {
-    
-    let ink = |a: f32| Color { a, ..skin.foreground };
+    let ink = |a: f32| srgb_mix(Color::from_rgb8(250, 250, 250), skin.foreground, a);
     ui::Palette {
         background: Color::from_rgb8(250, 250, 250), sidebar: Color::from_rgb8(254, 254, 254), card: Color::WHITE, accent: super::shell_art::accent().ink(false),
         foreground: skin.foreground, muted: ink(0.72), secondary: ink(0.05), border: ink(0.10),
@@ -538,7 +541,8 @@ fn portal_light(skin: ui::Palette) -> ui::Palette {
 /// with the skin supplying only its foreground (--ui-base).
 fn portal_dark(skin: ui::Palette) -> ui::Palette {
     use super::shell_art::roles;
-    let ink = |a: f32| Color { a, ..skin.foreground };
+    // Opaque: iced blends translucent fills in linear light, where a 5% white reads near 25%.
+    let ink = |a: f32| srgb_mix(roles::STAGE, skin.foreground, a);
     ui::Palette {
         background: roles::STAGE, sidebar: roles::SIDEBAR, card: roles::COMPOSER, accent: super::shell_art::accent().ink(true),
         foreground: skin.foreground, muted: ink(0.6), secondary: ink(0.05), border: ink(0.08),
@@ -745,10 +749,7 @@ fn theme_card(skin: Skin, selected: Skin, dark: bool) -> Element<'static, Messag
                         container(Space::new().height(3)).width(80).style(move |_| {
                             container::Style {
                                 background: Some(
-                                    Color {
-                                        a: 0.2,
-                                        ..p.foreground
-                                    }
+                                    p.ink(0.2)
                                     .into(),
                                 ),
                                 ..Default::default()
@@ -923,8 +924,8 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
                     text(if selected { "Selected" } else { "" }).size(11).color(accent_ink)].padding([6, 8])].spacing(0);
             tile = tile.width(Fill);
             line = line.push(button(tile).padding(0).width(Fill).on_press(Message::PortalArtwork(*artwork)).style(move |_, status| button::Style {
-                background: Some(Color { a: 0.03, ..p.foreground }.into()),
-                border: iced::Border { color: if selected { accent_ink } else if status == button::Status::Hovered { Color { a: 0.2, ..p.foreground } } else { Color { a: 0.06, ..p.foreground } }, width: if selected { 2.0 } else { 1.0 }, radius: 4.0.into() },
+                background: Some(p.ink(0.03).into()),
+                border: iced::Border { color: if selected { accent_ink } else if status == button::Status::Hovered { p.ink(0.2) } else { p.ink(0.06) }, width: if selected { 2.0 } else { 1.0 }, radius: 4.0.into() },
                 ..Default::default() }));
         }
         for _ in group.len()..5 { line = line.push(Space::new().width(Fill)); }

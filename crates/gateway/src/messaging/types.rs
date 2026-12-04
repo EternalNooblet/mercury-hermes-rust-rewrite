@@ -350,6 +350,8 @@ pub enum Disposition {
     Expired,
     Coalesced,
     Historical,
+    /// The chat was muted with `/mute` when the message arrived.
+    Muted,
     Forbidden,
     Unsupported,
     Invalid,
