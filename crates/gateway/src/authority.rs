@@ -38,6 +38,8 @@ pub(super) struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original_text_digest: Option<[u8; 32]>,
     pub(super) attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rewound_attachments_digest: Option<[u8; 32]>,
     pub(super) model: String,
     pub(super) options: GenerationOptions,
     sequence: u64,
@@ -85,15 +87,37 @@ impl Receipt {
             Some(original) => ring::digest::digest(&ring::digest::SHA256, candidate.text.as_bytes()).as_ref() == original,
             None => self.text == candidate.text,
         };
-        text_matches && self.attachments == candidate.attachments && self.unattended == candidate.unattended
+        let attachments_match = match self.rewound_attachments_digest {
+            Some(original) => serde_json::to_vec(&candidate.attachments).is_ok_and(|bytes| {
+                ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref() == original
+            }),
+            None => self.attachments == candidate.attachments,
+        };
+        text_matches && attachments_match && self.unattended == candidate.unattended
     }
 
-    pub(super) fn replace_queued_text(&mut self, text: &str) {
+    fn remember_original_text(&mut self) {
         if self.input_id.is_some() && self.original_text_digest.is_none() {
             let digest = ring::digest::digest(&ring::digest::SHA256, self.text.as_bytes());
             self.original_text_digest = Some(digest.as_ref().try_into().expect("SHA-256 digest has 32 bytes"));
         }
+    }
+
+    pub(super) fn replace_queued_text(&mut self, text: &str) {
+        self.remember_original_text();
         self.text = text.to_owned();
+    }
+
+    pub(super) fn redact_rewound_payload(&mut self) -> Result<()> {
+        self.remember_original_text();
+        if self.input_id.is_some() {
+            let bytes = serde_json::to_vec(&self.attachments)?;
+            let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+            self.rewound_attachments_digest = Some(digest.as_ref().try_into().expect("SHA-256 digest has 32 bytes"));
+        }
+        self.text.clear();
+        self.attachments.clear();
+        Ok(())
     }
 
     pub(super) fn value(&self, profile: &str, sid: &str, authority_epoch: u64, include_result: bool) -> Value {
@@ -211,6 +235,7 @@ impl Authority {
                 text: entry.text,
                 original_text_digest: None,
                 attachments: entry.attachments,
+                rewound_attachments_digest: None,
                 options: settings.generation_options.clone(),
                 model: settings.model.clone().unwrap_or_default(),
                 generation: if turn_index.is_some() {
@@ -555,6 +580,7 @@ impl Shared {
         authority.generation += 1;
         authority.receipts.push_back(Receipt {
             id: new_id(), input_id: Some(source), text: turn.prompt.clone(), original_text_digest: None, attachments: turn.attachments.clone(),
+            rewound_attachments_digest: None,
             model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
@@ -642,6 +668,7 @@ impl Shared {
             text,
             original_text_digest: None,
             attachments,
+            rewound_attachments_digest: None,
             options,
             model: config.model.clone(),
             sequence: 0,
@@ -755,6 +782,7 @@ impl Shared {
                 child.input_id = Some(format!("group-child:{}:{}", candidate.id, next.receipts.len()));
                 child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
                 child.original_text_digest = None;
+                child.rewound_attachments_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
                 child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
@@ -984,6 +1012,7 @@ impl Shared {
                     child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
                     child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
                     child.original_text_digest = None;
+                    child.rewound_attachments_digest = None;
                     child.attachments.clear();
                     child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
                     children.push(child);
@@ -1136,6 +1165,13 @@ mod publication_tests {
         changed = original.clone();
         changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
         assert!(!recovered.matches_submission(&changed));
+        let mut rewound = recovered;
+        rewound.attachments = changed.attachments.clone();
+        rewound.redact_rewound_payload().unwrap();
+        assert!(rewound.text.is_empty() && rewound.attachments.is_empty());
+        let rewound: Receipt = serde_json::from_value(serde_json::to_value(rewound).unwrap()).unwrap();
+        assert!(rewound.matches_submission(&changed));
+        assert!(!rewound.matches_submission(&original));
     }
     #[tokio::test]
     async fn selected_model_admission_is_fenced_and_retryable() {

@@ -34,6 +34,7 @@ mod teams;
 mod rest;
 mod roster_sessions;
 mod shell_exec;
+mod workspace_recovery;
 mod upload;
 mod webhooks;
 mod terminal;
@@ -89,7 +90,7 @@ use tokio::{
 use uuid::Uuid;
 
 const PROTOCOL: &str = "hermes-gateway-v1";
-const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1"];
+const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1"];
 const TICKET_PREFIX: &str = "hermes-gateway-ticket.";
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 64;
@@ -119,6 +120,7 @@ pub const METHODS: &[&str] = &[
     "session.close",
     "session.title",
     "session.mutate",
+    "session.rewind.preview",
     "cron.chat",
     "cron.trigger",
     "prompt.submit",
@@ -846,6 +848,22 @@ struct LiveSession {
     peers: StdMutex<HashMap<String, Peer>>,
 }
 
+fn operator_conversation(summary: &SessionSummary, settings: &Settings) -> bool {
+    matches!(summary.source, hermes_library::SessionSource::Native)
+        && !summary.archived
+        && summary.bot.is_none()
+        && settings.channel_route.is_none()
+        && matches!(settings.source.as_str(), "" | "rust" | "native" | "cli" | "tui" | "gui" | "acp" | "tool" | "oneshot")
+}
+
+fn require_recovery_owner(peer: &Peer) -> Result<(), RpcError> {
+    if peer.canonical && peer.local_native {
+        Ok(())
+    } else {
+        Err(RpcError::new(4403, "permission_denied", "Session recovery needs the private native profile client"))
+    }
+}
+
 impl LiveSession {
     // Read the saved fallback before taking session locks.
     fn configured_approval_mode(&self) -> String {
@@ -1191,6 +1209,9 @@ impl Shared {
                 )
             })?;
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
+        if operator_conversation(&summary, &settings) {
+            engine.allow_terminal_checkpoints(id);
+        }
         if !settings.is_telegram_session() {
             engine.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
@@ -1201,6 +1222,8 @@ impl Shared {
         let history = engine.history().clone();
         let writer = engine.writer();
         let authority = Authority::recover(&writer, &dir, &settings, history.turns.len()).map_err(RpcError::internal)?;
+        let process_epoch = authority.source_rewinds.iter().rev().find_map(|rewind| rewind.process_epoch()).unwrap_or(0);
+        engine.set_process_rewind_epoch(process_epoch);
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
         if let Some(model) = &settings.model {
             config.model.clone_from(model);
@@ -1795,6 +1818,11 @@ impl Shared {
             },
             "session.title" | "session.mutate" => {
                 self.mutate(params, peer, method == "session.mutate").await
+            }
+            "session.rewind.preview" => {
+                require_recovery_owner(peer)?;
+                let session = self.attached(params, peer).await?;
+                self.rewind_preview(&session, params, peer).await
             }
             "session.close" => {
                 let id = required_string(params, "session_id")?;
@@ -2553,15 +2581,16 @@ impl Shared {
     }
 
     async fn mutate(&self, params: &Value, peer: &Peer, canonical_method: bool) -> RpcResult {
-        let session = self.attached(params, peer).await?;
         let operation = if canonical_method {
             required_string(params, "operation")?
         } else {
             "rename"
         };
         if operation == "rewind" {
+            let session = self.attached(params, peer).await?;
             return self.rewind_committed(&session, params, peer).await;
         }
+        let session = self.attached(params, peer).await?;
         if !matches!(operation, "rename" | "model") {
             return Err(RpcError::unsupported(format!(
                 "session.mutate operation {operation} is not implemented"
@@ -3291,13 +3320,17 @@ fn read_record(dir: &Path) -> Result<StoredConversation> {
 fn read_history(dir: &Path) -> Result<History> {
     Ok(read_record(dir)?.history)
 }
+fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -> String {
+    receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
+}
+
 fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Vec<Value> {
     let mut messages = Vec::new();
     let receipts: HashMap<usize, &Receipt> = authority.into_iter().flat_map(|a| a.receipts.iter())
         .filter_map(|r| r.turn_index.map(|n| (n,r))).collect();
     for (turn_index, turn) in history.turns.iter().enumerate() {
         let receipt = receipts.get(&turn_index);
-        let turn_id = receipt.map(|r| r.id.clone()).unwrap_or_else(||format!("{sid}-turn-{turn_index}"));
+        let turn_id = transcript_turn_id(sid, turn_index, receipt.copied());
         let first = messages.len();
         messages.push(json!({"role":"user","text":turn.prompt,"content":turn.prompt,"row_id":messages.len()+1,
             "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}));

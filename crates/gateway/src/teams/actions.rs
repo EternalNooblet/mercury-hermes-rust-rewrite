@@ -92,6 +92,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.archive" => on(Session, &["archive_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
+        "session.rewind.preview" => on(UnscopedProfile, &[]),
         "profiles.describe" | "profiles.list" => on(Profile, &["view_profile"]),
         "profiles.create" => on(Profile, &["create_profile"]),
         "projects.for_cwd" => on(ProjectPath, &["view_project"]),

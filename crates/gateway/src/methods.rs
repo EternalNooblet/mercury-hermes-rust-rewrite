@@ -632,48 +632,7 @@ impl Shared {
             }
             "cron.manage" => self.manage_cron(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
-                let session = self.attached(params, peer).await?;
-                // A newly admitted turn cannot run tools while the restore is writing the workspace.
-                let idle_engine = if method == "rollback.restore" {
-                    let engine = session.engine.clone().try_lock_owned().map_err(|_| {
-                        RpcError::new(4001, "session_busy", "Wait for the current response")
-                    })?;
-                    {
-                        let view = lock(&session.view);
-                        if view.running {
-                            return Err(RpcError::fenced("session_busy", "Finish the active turn before restoring a checkpoint", &view));
-                        }
-                    }
-                    Some(engine)
-                } else {
-                    None
-                };
-                let workspace = lock(&session.settings).cwd.clone();
-                let (method, hash) = (method.to_owned(), optional_string(params, "hash")?.map(str::to_owned));
-                let whole = params["file_path"].is_null();
-                blocking(move || {
-                    let _session = session;
-                    let _engine = idle_engine;
-                    let settings = ProfileSettings::load(library.root())?;
-                    if !settings.checkpoints_enabled {
-                        return Ok(json!({"enabled":false,"checkpoints":[],"success":false,"reason":"Checkpoints are off for this profile"}));
-                    }
-                    let store = hermes_engine::checkpoint::Store::open(library.root(), settings.checkpoint_max_snapshots)?;
-                    // Only this conversation's folder: another chat's files are not its to change.
-                    let own: Vec<_> = store.list()?.into_iter().filter(|item| workspace.as_ref().is_some_and(|folder| item.workspace == *folder)).collect();
-                    if method == "rollback.list" {
-                        return Ok(json!({"enabled":true,"checkpoints":own.iter().map(|item| json!({"hash":item.id,"timestamp":item.created_at,"message":item.label})).collect::<Vec<_>>()}));
-                    }
-                    let hash = hash.context("hash is required")?;
-                    ensure!(own.iter().any(|item| item.id == hash), "No such checkpoint in this conversation");
-                    let plan = store.prepare_restore(&hash)?;
-                    if method == "rollback.diff" {
-                        return Ok(json!({"stat":plan.description,"diff":plan.preview}));
-                    }
-                    ensure!(whole, "Checkpoints hold one file each; restore it without file_path");
-                    let restored = store.restore(&plan, true)?;
-                    Ok(json!({"success":true,"restored_to":restored.id,"file":restored.path,"restored_files":[restored.path]}))
-                }).await
+                self.workspace_recovery(method, params, peer).await
             }
             "complete.path" => {
                 let word = optional_string(params, "word")?.unwrap_or_default().to_owned();
