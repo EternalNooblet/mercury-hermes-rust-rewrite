@@ -258,7 +258,7 @@ impl Shared {
         peer: &Peer,
     ) -> Result<CommandCatalog, RpcError> {
         let mut catalog = CommandCatalog::default();
-        if !peer.canonical {
+        if !peer.canonical || peer.member.is_some() {
             return Ok(catalog);
         }
         let selected = optional_string(params, "session_id")?;
@@ -591,13 +591,14 @@ mod tests {
     }
 
     fn local_peer() -> Peer {
-        let (tx, _rx) = tokio::sync::mpsc::channel(32);
         Peer {
             id: crate::new_id(),
-            tx,
+            events: std::sync::Arc::default(),
             stop: crate::CancellationToken::new(),
             canonical: true,
             local_native: true,
+            verified_identity: None, member: None,
+            provider_admin: true,
         }
     }
 
@@ -695,16 +696,10 @@ def register(host):
 "#,
         )
         .unwrap();
-        fs::write(
-            home.path().join("plugins/installed.json"),
-            json!([{
-                "name":"fixture-command", "title":"Fixture Command", "version":"0.0.1",
-                "description":"", "sha":"fixture", "enabled":true,
-                "servers":["python"], "skills":[]
-            }])
-            .to_string(),
-        )
-        .unwrap();
+        crate::install_python_fixture(home.path(), hermes_engine::plugins::Installed {
+            name: "fixture-command".into(), title: "Fixture Command".into(), version: "0.0.1".into(),
+            enabled: true, servers: vec!["python".into()], ..Default::default()
+        });
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let model_address = listener.local_addr().unwrap();

@@ -1,0 +1,32 @@
+# Run Mercury's architecture checks
+
+Start with the [dependency rules](../../docs/architecture.md#dependency-direction) and the [maintainer map](../../docs/maintainer-map.md) when changing an architectural seam.
+
+## Crate direction
+
+From the repo root, run:
+
+```sh
+python -B scripts/check_crate_boundaries.py
+python -B scripts/test_standards.py
+```
+
+The check reads Cargo metadata without building or downloading dependencies. It checks production and build edges across declared targets and features. Tests may depend on fixtures at other boundaries. A crate split passes when the production dependency paths respect the same roles. A report includes the shortest forbidden path, including any intervening crate.
+
+## Rust source boundaries
+
+[Policy](policy.json) composes the shared adoption rules with [Mercury's source rules](semantic.json). File ownership follows the source roots. The gateway assembly includes the CLI, bundled registration and its integration tests. The gateway core contains the profile owner and shared messaging behavior. Stock adapters, the Reliquary adapter and shared Telegram transport have distinct responsibilities. The CLIProxyAPI provider and its launchers have separate ownership areas. The launcher crate assembles gateway and desktop binaries with the provider. Stock messaging adapters stay independent of both. New shared support files under `crates/` are covered when they are outside the named roles.
+
+The source rules protect the foundation, restrict stock adapter imports and resolved calls into profile ownership and assembly code, and check cycles between declared areas. The owner rule also applies to calls through fully qualified Rust paths. Runtime lifecycle and persistence are covered by [behavioral tests](../../docs/verification.md). Each stock provider remains independent of other concrete providers through the Cargo check.
+
+Build the exact source revisions specified in the [Standards workflow](../../.github/workflows/standards.yml). The workflow checks out the tools beside Mercury and builds Lexicon and Arcana with Rust and Pitlord with Go. The Lexicon–Arcana pin supplies the Tree-sitter Rust adapter, Cargo workspace import resolution, and support for indexed snapshots.
+
+Run from the repo root with the pinned binaries on `PATH`. Set `LEXICON_ADAPTERS` to the absolute `lexicon/adapters` directory of the pinned tool checkout.
+
+```sh
+python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS"
+```
+
+In PowerShell use `$env:LEXICON_ADAPTERS` in that invocation. Pass `--lexicon`, `--arcana`, and `--pitlord` to use explicit executable paths.
+
+The wrapper validates policy, initializes or refreshes Rust facts, checks the current synchronized snapshot and graph evidence, and runs Pitlord. The tool stage bound is 120 seconds with a 300-second overall bound, and Pitlord graph requests have a 90-second deadline. Failures are reported by stage. Fix a missing executable, policy error, incomplete graph or timeout before relying on the result. State stays in ignored `.lexicon/` and `.arcana/` directories. The policy runs without a baseline.

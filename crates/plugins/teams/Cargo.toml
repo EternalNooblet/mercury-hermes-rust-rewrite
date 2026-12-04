@@ -1,0 +1,10 @@
+[package]
+name = "hermes-teams-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+reliquary-governance.workspace = true
+tempfile = "3"

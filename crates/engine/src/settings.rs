@@ -131,6 +131,8 @@ pub struct ProfileSettings {
     pub auto_archive: bool,
     pub auto_archive_days: u32,
     pub keep_awake: bool,
+    /// Refresh the plugin catalog at launch and daily, and move installed plugins to its newest pins.
+    pub plugin_auto_update: bool,
     /// Which defaults the saved file was written with. Not a user setting.
     pub settings_version: u32,
 }
@@ -149,7 +151,7 @@ impl Default for ProfileSettings {
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
-        auto_archive:false,auto_archive_days:3,keep_awake:false }}
+        auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true }}
 }
 impl ProfileSettings {
     pub fn load(root:&Path)->Result<Self>{

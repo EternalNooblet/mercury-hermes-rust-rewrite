@@ -23,7 +23,7 @@ try {
     $null = New-Item -ItemType Directory -Path $Destination -Force
     # hermes-python-host embeds this exact CPython; it ships in python\ with its DLLs beside the host.
     if (!$env:PYO3_PYTHON) { $env:PYO3_PYTHON = & (Join-Path $PSScriptRoot "python-runtime.ps1") }
-    cargo build --locked --release -p hermes-cliproxyapi-plugin --features embedded-herdr --bin hermes-cliproxyapi-desktop
+    cargo build --locked --release -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
     cargo build --locked --release -p hermes-python-host
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }

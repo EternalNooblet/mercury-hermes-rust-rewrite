@@ -35,7 +35,8 @@ fn levels(app:&Hermes)->Vec<(&'static str, &'static str)> {
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
     levels
 }
-fn key(app:&Hermes)->String{format!("{}\n{}\n{}",app.config.base_url,app.config.model,app.models.options.provider_group.as_deref().unwrap_or_default())}
+/// Which model the open menu belongs to: a pick made for another model or group is dropped.
+pub(super) fn key(app:&Hermes)->String{format!("{}\n{}\n{}",app.config.base_url,app.config.model,app.models.options.provider_group.as_deref().unwrap_or_default())}
 struct FindTrigger(Option<Rectangle>);
 impl Operation<Option<Rectangle>> for FindTrigger{
     fn traverse(&mut self,f:&mut dyn FnMut(&mut dyn Operation<Option<Rectangle>>)){f(self)}

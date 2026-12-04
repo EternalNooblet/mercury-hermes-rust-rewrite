@@ -92,6 +92,22 @@ impl History {
     }
 
     /// The summary, unless the chat was rewound to before the turns it covers.
+    /// The parts of a transcript permitted as input to a restricted text turn.
+    pub fn restrict_to_text(&mut self) {
+        self.summary = None;
+        self.clear_provider_continuations();
+        for turn in &mut self.turns {
+            turn.context.clear();
+            turn.attachments.clear();
+            turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. }));
+            for entry in &mut turn.entries {
+                if let Entry::Assistant { calls, .. } = entry {
+                    calls.clear();
+                }
+            }
+        }
+    }
+
     pub fn active_summary(&self) -> Option<&Summary> {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }
@@ -323,6 +339,22 @@ struct NativeRecord {
     authority: Option<Value>,
 }
 
+/// Caller holds the conversation lock. Retire files only after verifying the moved copy.
+fn migrate_legacy(db: &mut rusqlite::Connection, id: &str, dir: &Path) -> Result<Option<NativeRecord>> {
+    let record = load_record(db, id)?;
+    if record.is_some() { return Ok(record); }
+    let Some(legacy) = read_legacy(dir)? else { return Ok(None) };
+    ensure!(legacy.history.version == 1, "Unsupported conversation format {}", legacy.history.version);
+    let change = db::writing(db)?;
+    write_changes(&change, id, None, &legacy)?;
+    change.commit().context("Could not move the conversation into the chat database")?;
+    let moved = load_record(db, id)?;
+    ensure!(moved.as_ref() == Some(&legacy), "The conversation did not move into the chat database intact; its file was kept");
+    db::retire(&dir.join(LEGACY));
+    db::retire(&dir.join(LEGACY_CHECKPOINT));
+    Ok(moved)
+}
+
 /// Gateway participants coordinate through one handle so a streaming save cannot replace a newly
 /// admitted prompt.
 pub struct Store {
@@ -357,18 +389,7 @@ impl Store {
         crate::file_lock::exclusive(&lock).context("This conversation is already open in another window or cannot be locked")?;
         let (root, id) = db::place(dir);
         let mut db = db::open(&root)?;
-        let mut record = load_record(&mut db, &id)?;
-        if record.is_none() && let Some(legacy) = read_legacy(dir)? {
-            ensure!(legacy.history.version == 1, "Unsupported conversation format {}", legacy.history.version);
-            let change = db::writing(&mut db)?;
-            write_changes(&change, &id, None, &legacy)?;
-            change.commit().context("Could not move the conversation into the chat database")?;
-            let moved = load_record(&mut db, &id)?;
-            ensure!(moved.as_ref() == Some(&legacy), "The conversation did not move into the chat database intact; its file was kept");
-            db::retire(&dir.join(LEGACY));
-            db::retire(&dir.join(LEGACY_CHECKPOINT));
-            record = moved;
-        }
+        let record = migrate_legacy(&mut db, &id, dir)?;
         let mut history = record.as_ref().map(|record| record.history.clone()).unwrap_or_default();
         if history.version != 1 { bail!("Unsupported conversation format {}", history.version); }
         let mut recovered = false;
@@ -450,10 +471,29 @@ mod storage_tests {
     }
 
     fn rows_written(store: &Store, save: impl FnOnce()) -> u64 {
-        let count = || store.saved.lock().unwrap().db.total_changes();
-        let before = count();
+        // Count only canonical rows: derived FTS tables and their shadow writes are
+        // intentionally excluded from the incremental transcript-write invariant.
+        {
+            let saved = store.saved.lock().unwrap();
+            saved.db.execute_batch("CREATE TEMP TABLE write_audit (event INTEGER);").unwrap();
+            for table in ["conversations", "turns", "receipts"] {
+                for action in ["INSERT", "UPDATE", "DELETE"] {
+                    saved.db.execute_batch(&format!(
+                        "CREATE TEMP TRIGGER audit_{table}_{action} AFTER {action} ON main.{table} BEGIN INSERT INTO write_audit VALUES (1); END;"
+                    )).unwrap();
+                }
+            }
+        }
         save();
-        count() - before
+        let saved = store.saved.lock().unwrap();
+        let count: i64 = saved.db.query_row("SELECT count(*) FROM write_audit", [], |row| row.get(0)).unwrap();
+        for table in ["conversations", "turns", "receipts"] {
+            for action in ["INSERT", "UPDATE", "DELETE"] {
+                saved.db.execute_batch(&format!("DROP TRIGGER audit_{table}_{action};")).unwrap();
+            }
+        }
+        saved.db.execute_batch("DROP TABLE write_audit;").unwrap();
+        u64::try_from(count).unwrap()
     }
 
     #[test]
@@ -679,13 +719,15 @@ mod storage_tests {
     }
 }
 
+/// Atomically replace the destination with an already prepared temporary file.
 #[cfg(not(windows))]
-pub(crate) fn persist_with_retry(file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
+pub fn persist_with_retry(file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     file.persist(path)
 }
 
+/// Atomically replace the destination, retrying transient Windows sharing failures.
 #[cfg(windows)]
-pub(crate) fn persist_with_retry(mut file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
+pub fn persist_with_retry(mut file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     // Windows may briefly deny replacing a file held by a reader. Retry the same
     // synced file, keeping the previous version intact on every failure.
     for delay_ms in [5, 10, 20, 40, 80, 160] {
@@ -735,4 +777,31 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(denied.file.path()).unwrap(), b"next");
     }
+}
+
+/// Migrate eligible legacy transcripts through the existing locked open path. Unreadable
+/// or busy legacy files do not hide matches in other conversations.
+pub(crate) fn migrate_search_legacy(root: &Path, ids: &[String]) -> Result<()> {
+    let sessions = root.join("sessions");
+    if !fs::symlink_metadata(&sessions).is_ok_and(|m| m.file_type().is_dir()) { return Ok(()); }
+    for id in ids {
+        let dir = sessions.join(id);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) { continue; }
+        let regular_or_absent = |name: &str| match fs::symlink_metadata(dir.join(name)) {
+            Ok(metadata) => metadata.file_type().is_file(),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !fs::symlink_metadata(dir.join(LEGACY)).is_ok_and(|m| m.file_type().is_file())
+            || !regular_or_absent(LEGACY_CHECKPOINT) || !regular_or_absent("session.lock") { continue; }
+        let Ok(lock) = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("session.lock")) else { continue };
+        if lock.try_lock().is_err() { continue; }
+        // Recheck after taking the lock, before reading the legacy files.
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir())
+            || !fs::symlink_metadata(dir.join(LEGACY)).is_ok_and(|m| m.file_type().is_file())
+            || !regular_or_absent(LEGACY_CHECKPOINT) || !regular_or_absent("session.lock") { continue; }
+        let Ok(mut connection) = db::open(root) else { continue };
+        let (_, key) = db::place(&dir);
+        let _ = migrate_legacy(&mut connection, &key, &dir);
+    }
+    Ok(())
 }

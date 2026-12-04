@@ -106,7 +106,7 @@ impl Shared {
                 "Select a smaller set of skills for consolidation",
             ));
         }
-        let config = self.provider.clone();
+        let config = self.provider();
         if config.contains_credential(&input) {
             return Err(RpcError::invalid(
                 "The selected skill material contains a provider credential",

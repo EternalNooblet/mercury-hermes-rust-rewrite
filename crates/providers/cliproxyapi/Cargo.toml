@@ -1,0 +1,32 @@
+[package]
+name = "hermes-cliproxyapi-plugin"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+hermes-engine = { path = "../../engine" }
+tokio.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+fs2 = "0.4"
+futures-util = "0.3"
+glob = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tempfile = "3"
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["multipart", "ws"] }
+async-channel.workspace = true
+hermes-gateway = { path = "../../gateway" }
+hermes-gateway-core = { path = "../../gateway/core", features = ["test-support", "voice-codec"] }
+hermes-discord-plugin = { path = "../../plugins/discord", features = ["test-support"] }
+hermes-slack-plugin = { path = "../../plugins/slack" }
+hermes-telegram = { path = "../../telegram" }
+hermes-telegram-plugin = { path = "../../plugins/telegram" }
+hermes-whatsapp-plugin = { path = "../../plugins/whatsapp", features = ["test-support"] }
+url = "2"
