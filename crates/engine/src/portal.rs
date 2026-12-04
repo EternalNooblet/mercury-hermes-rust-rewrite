@@ -324,7 +324,7 @@ mod cloud_tests {
     use super::*;
     use serde_json::json;
     /// Network: list Portal models that can output images. `cargo test -- --ignored live_image_models`
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "needs a Nous Portal sign-in on this machine"]
     async fn live_image_models() {
         let token = credentials().await.unwrap();
         let body: Value = client().unwrap().get(format!("{}/models", token.inference_base_url)).bearer_auth(&token.access_token).send().await.unwrap().json().await.unwrap();
@@ -337,7 +337,7 @@ mod cloud_tests {
         }
     }
     /// Network, with this machine's real sign-in: `cargo test -- --ignored live_cloud`
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "needs a Nous Portal sign-in on this machine"]
     async fn live_cloud_discovery() {
         match cloud_agents(None).await {
             Ok(CloudDiscovery::Agents { agents, .. }) => {

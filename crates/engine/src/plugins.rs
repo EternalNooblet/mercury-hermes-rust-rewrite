@@ -1363,7 +1363,7 @@ def register(ctx):
     }
 
     /// Network (PyPI): `cargo test -- --ignored python_dependencies_install`
-    #[test] #[ignore]
+    #[test] #[ignore = "installs a package from PyPI"]
     fn python_dependencies_install_into_the_plugin_data_folder() {
         let host = python_host().expect("build hermes-python-host first");
         let data = tempfile::tempdir().unwrap();
@@ -1374,7 +1374,7 @@ def register(ctx):
 
     /// A plugin that imports Hermes internals falls back to the installed Hermes Python agent.
     /// Needs that agent on this machine: `cargo test -- --ignored python_plugin`
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "needs the Hermes Python agent installed on this machine"]
     async fn a_python_plugin_that_imports_hermes_runs_through_the_installed_hermes() {
         assert!(python_hermes().is_some(), "no Hermes Python agent found");
         let root = tempfile::tempdir().unwrap();
@@ -1403,7 +1403,7 @@ def register(ctx):
         live[0].close().await;
     }
     /// Network: installs the real catalog entry at its pin. `cargo test -- --ignored live_install`
-    #[test] #[ignore]
+    #[test] #[ignore = "clones a real catalog plugin from GitHub"]
     fn live_install_of_a_catalog_agent_plugin() {
         let root = tempfile::tempdir().unwrap();
         let entry = CatalogEntry { name: "aave-mcp".into(), title: "Aave".into(), repo: "https://github.com/aave/skills".into(), sha: "7132f6e952f9100f16577c33774a1e63948f7fab".into(), subdir: "plugins/mcp".into() };

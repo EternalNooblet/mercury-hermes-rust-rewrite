@@ -965,8 +965,9 @@ impl PortableGateway {
             .kill_on_drop(true)
             .spawn().unwrap();
         let mut line = String::new();
-        timeout(Duration::from_secs(10), BufReader::new(process.stdout.take().unwrap()).read_line(&mut line))
-            .await.unwrap().unwrap();
+        // A cold gateway start on a loaded runner can pass 10 s; the endpoint line is all we wait for.
+        timeout(Duration::from_secs(60), BufReader::new(process.stdout.take().unwrap()).read_line(&mut line))
+            .await.expect("gateway printed its endpoint").unwrap();
         Self { process, endpoint: serde_json::from_str(&line).unwrap(), home: home.to_owned() }
     }
 

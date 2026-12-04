@@ -537,7 +537,7 @@ mod tests {
     }
 
     /// Network: each device-code provider issues a user code. `cargo test -- --ignored live_begin`
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "starts real device logins with OpenAI, xAI and MiniMax"]
     async fn live_begin_each_device_login() {
         for id in ["openai-codex", "xai-oauth", "minimax-oauth"] {
             match begin(id).await { Ok(l) => eprintln!("{id}: {} code={}", l.verification_url, l.user_code.len()), Err(e) => eprintln!("{id}: ERROR {e:#}") }

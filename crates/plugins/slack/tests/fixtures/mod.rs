@@ -570,8 +570,12 @@ pub fn event(
     })
 }
 
+/// How long a fixture waits for the gateway: a restart and thread replay on a loaded CI runner
+/// has run past 15 s, while a healthy local run settles in well under a second.
+const SETTLE: Duration = Duration::from_secs(60);
+
 pub async fn until(mut ready: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(15), async {
+    timeout(SETTLE, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -581,7 +585,7 @@ pub async fn until(mut ready: impl FnMut() -> bool) {
 }
 
 pub async fn state(gateway: &RunningGateway, ready: impl Fn(&Value) -> bool) -> Value {
-    let result = timeout(Duration::from_secs(15), async {
+    let result = timeout(SETTLE, async {
         loop {
             let value = gateway.messaging_status().await.unwrap();
             if ready(&value) {
