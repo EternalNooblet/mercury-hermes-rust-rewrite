@@ -1285,6 +1285,10 @@ mod remote_settings_tests {
             app.composer = text_editor::Content::with_text("a later edit");
             let _ = app.gateway_update(snapshot());
             assert_eq!(app.composer.text().trim(), "a later edit", "later snapshots leave the editor alone");
+            app.composer = text_editor::Content::new();
+            std::fs::write(chat.directory.join("draft.txt"), "stale draft").unwrap();
+            let _ = app.gateway_update(snapshot());
+            assert_eq!(app.composer.text().trim(), "", "an editor emptied after loading stays empty");
 
             app.open_gateway_chat(chat.clone());
             app.composer = text_editor::Content::new();
