@@ -986,13 +986,16 @@ impl Hermes {
                 let p = &frame["payload"];
                 match frame["type"].as_str().unwrap_or_default() {
                     "message.complete" => {
-                        if let Some(status) = remote::terminal_status(p) {
-                            self.chat.terminal_status = Some((
-                                frame["execution_generation"]
-                                    .as_u64()
-                                    .unwrap_or(self.chat.generation),
-                                status.clone(),
-                            ));
+                        let generation = frame["execution_generation"].as_u64().unwrap_or(self.chat.generation);
+                        if generation >= self.chat.generation
+                            && let Some(status) = remote::terminal_status(p)
+                        {
+                            if self.chat.terminal_status.as_ref().is_none_or(|(cached, _)| generation >= *cached) {
+                                self.chat.terminal_status = Some((generation, status.clone()));
+                            }
+                            if generation != self.chat.generation {
+                                return Task::none();
+                            }
                             if let Some(turn) = self.history.turns.last_mut() {
                                 turn.status = status.clone();
                             }
@@ -1149,6 +1152,45 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
 mod transcript_resend_tests {
     use super::*;
     use iced::futures::StreamExt;
+
+    #[test]
+    fn a_late_completion_cannot_settle_the_next_turn() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.chat.generation = 7;
+            app.running = true;
+            app.history.turns.push(hermes_engine::Turn {
+                prompt: "next prompt".into(),
+                context: String::new(),
+                model: "fixture".into(),
+                attachments: vec![],
+                entries: vec![],
+                status: hermes_engine::Status::Running,
+            });
+            let verdict = |generation, status, text| remote::Update::Event(json!({
+                "type": "message.complete",
+                "execution_generation": generation,
+                "payload": { "status": status, "text": text, "error": text },
+            }));
+            let _ = app.gateway_update(verdict(json!(6), "error", "old turn failed"));
+            assert_eq!(app.history.turns[0].status, hermes_engine::Status::Running);
+            assert!(app.chat.terminal_status.is_none());
+
+            let _ = app.gateway_update(verdict(json!(8), "complete", "a newer reply"));
+            assert_eq!(app.history.turns[0].status, hermes_engine::Status::Running);
+            assert_eq!(app.chat.terminal_status, Some((8, hermes_engine::Status::Complete)));
+
+            let _ = app.gateway_update(verdict(json!(7), "complete", "HTTP 200 OK"));
+            assert_eq!(app.history.turns[0].status, hermes_engine::Status::Complete);
+            assert_eq!(app.chat.terminal_status, Some((8, hermes_engine::Status::Complete)));
+
+            // Older gateways may omit the execution generation on a terminal frame.
+            app.chat.generation = 9;
+            let _ = app.gateway_update(verdict(Value::Null, "interrupted", ""));
+            assert_eq!(app.history.turns[0].status, hermes_engine::Status::Interrupted);
+            assert_eq!(app.chat.terminal_status, Some((9, hermes_engine::Status::Interrupted)));
+        });
+    }
 
     #[test]
     fn resends_the_original_prompt_and_preserves_the_composer() {
