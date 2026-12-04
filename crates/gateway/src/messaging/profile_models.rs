@@ -66,18 +66,20 @@ pub(in crate::messaging) async fn apply_profile_model(
     work: &PendingInput,
     command: &Command,
 ) -> Result<(), GatewayError> {
-    let discover = scope.checked(true, |state| {
+    let discover = scope.checked_admission(|state| {
         Ok(model_operator(scope, state, work)?
             && state.policy.turn_policy(&work.event.room).model.is_none())
     })?;
     let provider = owner.provider();
     let mut catalog = if discover {
-        tokio::time::timeout(
-            CATALOG_TIMEOUT,
-            crate::methods::model_choices(provider.clone()),
-        )
-        .await
-        .map_or_else(|_| Vec::new(), |(models, _)| models)
+        tokio::select! {
+            biased;
+            _ = owner.admission_paused.cancelled() => return Ok(()),
+            result = tokio::time::timeout(
+                CATALOG_TIMEOUT,
+                crate::methods::model_choices(provider.clone()),
+            ) => result.map_or_else(|_| Vec::new(), |(models, _)| models),
+        }
     } else {
         Vec::new()
     };
@@ -88,7 +90,7 @@ pub(in crate::messaging) async fn apply_profile_model(
     }
     let mut seen = BTreeSet::new();
     catalog.retain(|model| valid_model(model) && seen.insert(model.clone()));
-    scope.checked(true, move |state| {
+    scope.checked_admission(move |state| {
         let access = if model_operator(scope, state, work)? {
             let models = match state.policy.turn_policy(&work.event.room).model {
                 Some(model) if valid_model(&model) => vec![model],

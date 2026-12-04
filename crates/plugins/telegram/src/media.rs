@@ -95,7 +95,7 @@ pub(super) async fn stage(
     let event = incoming.event.id.clone();
     let serialized = serde_json::to_string(&incoming.files).map_err(|_| GatewayError::Invalid)?;
     let (matches, expires_ms) = hermes_gateway_core::messaging::runtime::blocking(move || {
-        scope.checked(true, |_| db(scope.storage().write(|tx| {
+        scope.checked_admission(|_| db(scope.storage().write(|tx| {
             let time = now();
             tx.execute("DELETE FROM messaging_telegram_media WHERE connection=?1 AND expires<?2",
                 params![scope.connection_name(),time.saturating_sub(24 * 60 * 60 * 1_000)])?;
@@ -149,7 +149,7 @@ fn stage_album(
     let InboundBody::Message(message) = &event.body else {
         return Err(GatewayError::Invalid);
     };
-    ingress.checked(true, |state| {
+    ingress.checked_admission(|state| {
         if !ingress.authorize_sender(&state.policy, &event.room, &event.sender)? {
             return Ok(AlbumPart::Individual);
         }
@@ -207,7 +207,7 @@ fn stage_album(
 }
 
 fn close_album(ingress: &Ingress, id: &str) -> Result<Option<Vec<(String, String)>>, GatewayError> {
-    ingress.checked(true, |_| db(ingress.storage().write(|tx| {
+    ingress.checked_admission(|_| db(ingress.storage().write(|tx| {
         let connection = ingress.connection_name();
         let album = tx.query_row(
             "SELECT album,close_after,sealed FROM messaging_telegram_albums WHERE connection=?1 AND leader=?2",

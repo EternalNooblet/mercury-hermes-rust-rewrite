@@ -85,7 +85,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 if !scope.capabilities().text_intake
                     || state.policy.room_policy(&window.room).is_none()
                 {
@@ -129,7 +129,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let id = scope.scoped_transport_key("repair-window", &window)?;
                 let progress =
                     db(scope.store.repair(&scope.connection, &id))?.ok_or(GatewayError::Invalid)?;
@@ -172,7 +172,7 @@ impl Ingress {
         }
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let id = scope.scoped_transport_key("repair-window", &id)?;
                 if let Some(result) = db(scope.store.repair_result(&scope.connection, &id))? {
                     if result.gap != advance.is_none()

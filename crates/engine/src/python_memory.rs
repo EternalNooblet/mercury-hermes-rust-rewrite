@@ -274,6 +274,7 @@ impl TurnMemory {
         let Some(settings) = self.tools_enabled(profile) else {
             return Ok(unavailable());
         };
+        let _effect = crate::hosted_effects::enter()?;
         let Ok(result) = Self::request(
             &self.provider,
             "handle_tool_call",

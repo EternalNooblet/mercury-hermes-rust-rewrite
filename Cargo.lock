@@ -3459,6 +3459,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "chrono",
+ "fs2",
  "futures-util",
  "hermes-engine",
  "hermes-library",
