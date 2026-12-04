@@ -477,6 +477,8 @@ mod tests {
             provider_admin: false,
             verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
             member: Some(actor),
+            principal: None,
+            allow_unattached: false,
         };
         let owner = Peer {
             id: new_id(),
@@ -487,6 +489,8 @@ mod tests {
             provider_admin: true,
             verified_identity: None,
             member: None,
+            principal: None,
+            allow_unattached: false,
         };
         let status = shared
             .dispatch("teams.status", &json!({}), &owner)

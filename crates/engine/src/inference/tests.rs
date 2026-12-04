@@ -202,7 +202,7 @@ async fn saved_completion_becomes_stale_after_cliproxyapi_billing_key_rotation()
     };
     let saved = endpoints.save(None, "CLIProxyAPI", &config).unwrap();
     let target = InferenceTarget::Endpoint(saved.id.clone());
-    let resolved = target.config(profile.path(), None, None).unwrap();
+    let resolved = target.resolve(profile.path(), None, None).unwrap().config;
     let completion = CompletionInference(
         TaskProvider::open(resolved, Default::default()).await.unwrap(),
     );
@@ -344,8 +344,8 @@ async fn a_saved_go_endpoint_route_drives_structured_inference() {
         api_key: String::new(),
     };
     let target = InferenceTarget::Endpoint(saved.id.clone());
-    let completion = CompletionInference::with_options(
-        profile.path(), &chat, &target, None, GenerationOptions::default(),
+    let completion = CompletionInference::with_route_options(
+        profile.path(), &crate::inference::ProviderRoute::new(chat, None), &target, None, GenerationOptions::default(),
     )
     .await
     .unwrap();
@@ -360,4 +360,59 @@ async fn a_saved_go_endpoint_route_drives_structured_inference() {
     assert!(headers["x-opencode-session"].to_str().unwrap().starts_with("ses_"));
     assert_eq!(body["model"], "claude-sonnet-5-5");
     server.abort();
+}
+
+#[tokio::test]
+async fn explicit_group_is_bound_to_completion_and_embedding_routes() {
+    use crate::cliproxyapi::{BillingGateway, CliproxyApiOptions, GroupOverride};
+    use std::sync::Arc;
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = CliproxyApiOptions::default();
+    settings.billing = Some(BillingGateway { base_url: "http://127.0.0.1:9001".into(), api_key: "global-key".into() });
+    settings.groups.insert("team".into(), GroupOverride { billing_api_key: "team-key".into(), ..Default::default() });
+    let config = Config { kind: crate::ProviderKind::CliProxyApi, base_url: "http://127.0.0.1:9000".into(), model: "model-a".into(), api_key: "source-key".into(), cliproxyapi: Some(Arc::new(settings)) };
+    EndpointStore::open(&home.path().join("providers")).unwrap().save(Some("proxy"), "Proxy", &config).unwrap();
+    let target = InferenceTarget::parse("endpoint:proxy:team").unwrap();
+    assert_eq!(target.key(), "endpoint:proxy:team");
+    let route = target.resolve(home.path(), None, Some("model-b")).unwrap();
+    assert_eq!(route.endpoint_id.as_deref(), Some("proxy"));
+    assert_eq!(route.group.as_deref(), Some("team"));
+    assert_eq!(route.config.model, "model-b");
+    let embedding = EmbeddingInference::open(home.path(), &target, Some("model-b"), 3).await.unwrap();
+    assert_eq!(embedding.task.provider.options().provider_group.as_deref(), Some("team"));
+    assert!(!embedding.route().provider.contains("team-key"));
+    let ungrouped = EmbeddingInference::open(home.path(), &InferenceTarget::parse("endpoint:proxy").unwrap(), Some("model-b"), 3).await.unwrap();
+    assert_ne!(embedding.route().provider, ungrouped.route().provider);
+}
+
+#[test]
+fn catalog_route_can_be_resolved_before_model_selection() {
+    let home = tempfile::tempdir().unwrap();
+    let route = ProviderRoute::new(Config {
+        kind: crate::ProviderKind::CliProxyApi,
+        base_url: "http://127.0.0.1:9000".into(),
+        model: String::new(),
+        api_key: "source-key".into(),
+        cliproxyapi: None,
+    }, Some("team".into()));
+    let selected = InferenceTarget::Chat.resolve_catalog(home.path(), Some(&route)).unwrap();
+    assert_eq!(selected.group.as_deref(), Some("team"));
+    assert!(selected.config.model.is_empty());
+    assert!(InferenceTarget::Chat.resolve(home.path(), Some(&route), None).is_err());
+    assert_eq!(InferenceTarget::Chat.resolve(home.path(), Some(&route), Some("model"))
+        .unwrap().config.model, "model");
+}
+
+#[test]
+fn effective_identity_distinguishes_destinations_without_leaking_route_data() {
+    let config = Config { base_url: "http://127.0.0.1:9000/private/v1".into(), model: "model".into(), api_key: "secret".into(), ..Default::default() };
+    let first = Provider::new_with_options(config.clone(), Default::default()).unwrap();
+    let mut other = config;
+    other.base_url = "http://127.0.0.1:9001/private/v1".into();
+    let second = Provider::new_with_options(other, Default::default()).unwrap();
+    let first = effective_identity(&first);
+    let second = effective_identity(&second);
+    assert_ne!(first.provider, second.provider);
+    assert!(!first.provider.contains("secret"));
+    assert_eq!(first.model, "model");
 }

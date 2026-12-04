@@ -27,6 +27,8 @@ OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace
 
 ## Respond to a tool approval
 
+Choose **Manual**, **Smart**, or **Off** in **Settings → Safety → Approval mode** to set the local profile’s tool approval policy.
+
 When a turn reaches a tool requiring approval, Hermes shows **Approval required** in the transcript. Read the tool name and arguments, then choose **Allow once** or **Deny**. If the connection drops while the card is open, reopen the same chat to recover its pending request. Use [the recovery guide](local-runtime.md#recover-a-chat-without-resending) if the active outcome is uncertain after a restart.
 
 ![The pending approval card showing tool details with Deny and Allow once buttons](../assets/docs/tool-approval.png)
@@ -44,3 +46,11 @@ When a turn reaches a tool requiring approval, Hermes shows **Approval required*
 Open **Settings → Keyboard Shortcuts** to view or customize the available bindings. A keyboard layout or an existing custom binding can change what the app displays.
 
 ![The Keyboard Shortcuts settings page with bindings grouped by task](../assets/docs/keyboard-shortcuts.png)
+
+## KDE Plasma on Wayland
+
+Right-click the composer to paste, or select text and right-click to copy or cut. Opening the menu keeps the composer’s selection.
+
+On Plasma Wayland the composer uses direct keyboard input when no input method is configured. Set `HERMES_WAYLAND_IME=1` before launching Mercury to enable native composition, or `HERMES_WAYLAND_IME=0` to use direct input if Backspace or symbols stop working.
+
+On a Plasma Wayland desktop with a primary NVIDIA GPU using the proprietary driver, Mercury selects its software renderer to avoid the GPU swapchain. Set `ICED_BACKEND=wgpu` before launch to try hardware rendering. You can also explicitly select `ICED_BACKEND=tiny-skia`.

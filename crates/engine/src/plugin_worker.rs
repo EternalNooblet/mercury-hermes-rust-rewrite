@@ -1,5 +1,5 @@
 //! Private stdio transport for an embedded Python plugin.
-use crate::{Config, mcp::Stdio, plugin_inference, plugins::PluginAdmission};
+use crate::{inference::ProviderRoute, mcp::Stdio, plugin_inference, plugins::PluginAdmission};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, time::Duration};
@@ -20,7 +20,15 @@ const ABANDONED_CHECK: Duration = Duration::from_millis(250);
 const MAX_REQUESTS: usize = 32;
 const MAX_SERVICES: usize = 4;
 
-tokio::task_local! { pub(crate) static CHAT_ROUTE: crate::inference::ChatRoute; }
+tokio::task_local! { static CHAT_ROUTE: std::sync::Mutex<ProviderRoute>; }
+
+pub(crate) async fn scope_route<F: std::future::Future>(route: ProviderRoute, future: F) -> F::Output {
+    CHAT_ROUTE.scope(std::sync::Mutex::new(route), future).await
+}
+
+pub(crate) fn update_route(route: ProviderRoute) {
+    let _ = CHAT_ROUTE.try_with(|current| *current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = route);
+}
 
 #[derive(Clone)]
 pub(crate) struct Worker {
@@ -52,20 +60,36 @@ impl WorkerAdmission {
 
 struct Request {
     method: String,
-    chat: Option<crate::inference::ChatRoute>,
+    chat: Option<ProviderRoute>,
+    hosted_lease: Option<std::sync::Arc<crate::hosted_effects::Lease>>,
     params: Value,
     reply: oneshot::Sender<Result<Value>>,
     unloading: bool,
 }
 
+/// The worker owns this guard after accepting an effect for dispatch. Dropping the
+/// exchange before a valid reply leaves the effect uncertain even on worker exit.
+struct HostedReply(Option<std::sync::Arc<crate::hosted_effects::Lease>>);
+
+impl Drop for HostedReply {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.0 {
+            lease.mark_unconfirmed();
+        }
+    }
+}
+
 struct Pending {
     tool: bool,
-    chat: Option<crate::inference::ChatRoute>,
+    chat: Option<ProviderRoute>,
+    hosted_lease: Option<std::sync::Arc<crate::hosted_effects::Lease>>,
     /// When the host started on it. Tools start at once; other requests run one at a time in
     /// order, and those waiting must not use up their own time.
     since: Option<Instant>,
     /// Whether the plugin was told that nobody waits for this any more.
     cancelled: bool,
+    // Mark the ledger before closing the reply channel and waking the caller.
+    hosted_reply: HostedReply,
     reply: oneshot::Sender<Result<Value>>,
 }
 
@@ -92,7 +116,7 @@ fn stuck(pending: &mut BTreeMap<u64, Pending>, now: Instant) -> bool {
 }
 
 impl Worker {
-    pub(crate) fn start(spec: Stdio, root: PathBuf, config: Option<Config>, admission: Option<WorkerAdmission>) -> Result<Self> {
+    pub(crate) fn start(spec: Stdio, root: PathBuf, config: Option<ProviderRoute>, admission: Option<WorkerAdmission>) -> Result<Self> {
         if let Some(admission) = &admission {
             admission.check()?;
         }
@@ -171,7 +195,15 @@ impl Worker {
 
     async fn send_request(&self, method: &str, params: Value, unloading: bool) -> Result<Value> {
         let (reply, response) = oneshot::channel();
-        let request = Request { method: method.into(), chat: CHAT_ROUTE.try_with(Clone::clone).ok(), params, reply, unloading };
+        let chat = CHAT_ROUTE.try_with(|route| route.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).ok();
+        let request = Request {
+            method: method.into(),
+            chat,
+            hosted_lease: crate::hosted_effects::current_lease(),
+            params,
+            reply,
+            unloading,
+        };
         // The exchange bounds the running callback and drops every reply when it stops.
         self.requests.send(request).await.map_err(|_| anyhow::anyhow!("Python host exited"))?;
         response.await.context("Python host exited before replying")?
@@ -183,7 +215,7 @@ async fn exchange(
     output: impl AsyncRead + Unpin,
     mut inbox: mpsc::Receiver<Request>,
     root: PathBuf,
-    config: Option<Config>,
+    config: Option<ProviderRoute>,
     stop: &CancellationToken,
     admission: Option<WorkerAdmission>,
 ) -> Result<()> {
@@ -236,8 +268,19 @@ async fn exchange(
                     Ok(bytes) => bytes,
                     Err(error) => { let _ = request.reply.send(Err(error)); continue; }
                 };
+                if let Some(lease) = &request.hosted_lease && let Err(error) = lease.check() {
+                    let _ = request.reply.send(Err(error));
+                    continue;
+                }
                 let tool = request.method == "tools/call";
-                pending.insert(next_id, Pending { tool, chat:request.chat, since: tool.then(Instant::now), cancelled: false, reply: request.reply });
+                let effect = tool
+                    || request.method == "hermes/hook"
+                    || (request.method == "hermes/memory.call" && frame["params"]["method"] == "handle_tool_call");
+                let hosted_reply = HostedReply(if effect { request.hosted_lease.clone() } else { None });
+                pending.insert(next_id, Pending {
+                    tool, chat:request.chat, hosted_lease: request.hosted_lease,
+                    since:tool.then(Instant::now), cancelled:false, hosted_reply, reply:request.reply,
+                });
                 write(&mut input, &bytes, stop).await?;
             }
             message = receive(&mut output, &mut bytes) => {
@@ -250,32 +293,33 @@ async fn exchange(
                     }
                     let profile = root.clone();
                     let service_admission = admission.clone();
-                    let chat = match message["params"].get("parent").filter(|id| !id.is_null()) {
+                    let (chat, hosted_lease) = match message["params"].get("parent").filter(|id| !id.is_null()) {
                         Some(parent) => {
                             let Some(request) = parent.as_u64().and_then(|id| pending.get(&id)).filter(|request| !request.reply.is_closed()) else {
                                 send(&mut input, service_response(&id, Err(anyhow::anyhow!("Plugin caller has ended"))), stop).await?;
                                 continue;
                             };
-                            request.chat.clone().or_else(|| config.clone().map(|config| crate::inference::ChatRoute {
-                                config,
-                                ..Default::default()
-                            }))
+                            (request.chat.clone().or_else(|| config.clone()), request.hosted_lease.clone())
                         }
-                        None => config.clone().map(|config| crate::inference::ChatRoute {
-                            config,
-                            ..Default::default()
-                        }),
+                        None => (config.clone(), None),
                     };
                     services.spawn(async move {
                         let response = async {
                             if let Some(admission) = service_admission {
                                 admission.verify().await?;
                             }
+                            if let Some(lease) = hosted_lease {
+                                lease.check()?;
+                            }
                             plugin_inference::serve(&profile, chat.as_ref(), &message["params"]).await
                         }.await;
                         service_response(&id, response)
                     });
-                } else if let Some(Pending { reply, .. }) = message["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                } else if let Some(Pending { reply, mut hosted_reply, .. }) = message["id"].as_u64().and_then(|id| pending.remove(&id)) {
+                    if crate::mcp::acknowledges_effect(&message) {
+                        hosted_reply.0 = None;
+                    }
+                    drop(hosted_reply);
                     let result = if let Some(error) = message.get("error") {
                         Err(anyhow::anyhow!("{}", error["message"].as_str().unwrap_or("Plugin request failed")))
                     } else {
@@ -381,6 +425,7 @@ mod tests {
         requests.send(Request {
             method: "tools/list".into(),
             chat: None,
+            hosted_lease: None,
             params: json!({}),
             reply,
             unloading: false,
@@ -422,7 +467,7 @@ mod tests {
         let default = config("profile-default");
         let exchange = tokio::spawn(async move {
             let _exit = exit;
-            exchange(engine_input,engine_output,inbox,directory,Some(default),&stop,None).await.unwrap();
+            exchange(engine_input,engine_output,inbox,directory,Some(ProviderRoute::new(default, None)),&stop,None).await.unwrap();
         });
         let host = tokio::spawn(async move {
             let mut lines = BufReader::new(plugin_input).lines();
@@ -441,11 +486,10 @@ mod tests {
                 plugin_output.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
             }
         });
-        let route = |model: &str| crate::inference::ChatRoute { config: config(model), ..Default::default() };
         let (one,two) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
-                CHAT_ROUTE.scope(route("chat-one"),worker.request("tools/call",json!({}))),
-                CHAT_ROUTE.scope(route("chat-two"),worker.request("tools/call",json!({}))),
+                scope_route(ProviderRoute::new(config("chat-one"), None),worker.request("tools/call",json!({}))),
+                scope_route(ProviderRoute::new(config("chat-two"), None),worker.request("tools/call",json!({}))),
             )
         }).await.expect("both nested service calls must complete");
         assert_eq!(one.unwrap(),"chat-one");
@@ -470,7 +514,7 @@ mod tests {
             let requests = requests.clone();
             async move {
                 let (reply, response) = oneshot::channel();
-                requests.send(Request { method: "hooks/run".into(), chat:None, params, reply, unloading: false }).await.unwrap();
+                requests.send(Request { method: "hooks/run".into(), chat:None, hosted_lease:None, params, reply, unloading: false }).await.unwrap();
                 response.await.unwrap()
             }
         };
@@ -489,6 +533,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::Config;
     use fs2::FileExt;
     use std::{fs::OpenOptions, thread};
 
@@ -497,11 +542,11 @@ mod tests {
         let now = Instant::now();
         let mut pending = BTreeMap::new();
         let (reply, tool_caller) = oneshot::channel();
-        pending.insert(1, Pending { tool: true, chat:None, since: Some(now), cancelled: false, reply });
+        pending.insert(1, Pending { tool: true, chat:None, hosted_lease:None, since: Some(now), cancelled: false, hosted_reply:HostedReply(None), reply });
         let (reply, _first) = oneshot::channel();
-        pending.insert(2, Pending { tool: false, chat:None, since: None, cancelled: false, reply });
+        pending.insert(2, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, hosted_reply:HostedReply(None), reply });
         let (reply, _second) = oneshot::channel();
-        pending.insert(3, Pending { tool: false, chat:None, since: None, cancelled: false, reply });
+        pending.insert(3, Pending { tool: false, chat:None, hosted_lease:None, since: None, cancelled: false, hosted_reply:HostedReply(None), reply });
         assert!(!stuck(&mut pending, now));
         // The second ordinary request has not started, so only the first one's time counts.
         pending.remove(&2);

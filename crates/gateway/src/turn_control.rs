@@ -1,6 +1,42 @@
 use super::*;
 
 impl Shared {
+    pub(super) async fn control_http_run(
+        &self,
+        session_id: &str,
+        admission_id: &str,
+        prompt_id: &str,
+        generation: u64,
+        response: &messaging::Response,
+    ) -> RpcResult {
+        if !matches!(
+            response,
+            messaging::Response::Approve
+                | messaging::Response::Deny
+                | messaging::Response::Clarify(_)
+        ) {
+            return Err(RpcError::invalid(
+                "Only the offered once and deny choices are supported",
+            ));
+        }
+        let session = self.session(session_id).await?;
+        let _settlement = self.admitted_operations.token();
+        let mut view = lock(&session.view);
+        if !view.authority.receipts.iter().any(|receipt| receipt.id == admission_id) {
+            return Err(RpcError::new(4004, "not_found", "Admission is not retained"));
+        }
+        // The queued successor can become active as soon as this lock is released.
+        Self::check_generation(&view, generation)?;
+        if view.current_admission.as_deref() != Some(admission_id) {
+            return Err(RpcError::fenced(
+                "stale_generation",
+                "This control belongs to a different turn",
+                &view,
+            ));
+        }
+        self.answer_prompt_locked(&session, session_id, &mut view, prompt_id, response, || Ok(()))
+    }
+
     pub(super) async fn native_turn_control(
         &self,
         method: &str,
@@ -14,8 +50,8 @@ impl Shared {
         }
         let session = self.attached(params, peer).await?;
         if method == "prompt.replace_queued" {
-            return self.replace_queued(
-                &session,
+            return self.replace_queued_scoped(
+                &session, Some(peer),
                 required_string(params, "admission_id")?,
                 required_string(params, "text")?,
             );
@@ -24,14 +60,16 @@ impl Shared {
             .as_u64()
             .ok_or_else(|| RpcError::invalid("execution_generation is required"))?;
         match method {
-            "clarify.respond" => self.answer_prompt(
+            "clarify.respond" => self.answer_prompt_checked(
                 &session,
                 required_string(params, "request_id")?,
                 generation,
                 &messaging::Response::Clarify(required_string(params, "answer")?.into()),
+                Some(peer),
+                || Ok(()),
             ),
-            "session.steer" | "session.redirect" => self.correct_turn(
-                &session,
+            "session.steer" | "session.redirect" => self.correct_turn_scoped(
+                &session, Some(peer),
                 generation,
                 required_string(params, "text")?,
                 method == "session.redirect",
@@ -86,13 +124,24 @@ impl Shared {
         redirect: bool,
         id: Option<&str>,
     ) -> RpcResult {
+        self.correct_turn_scoped(session, None, generation, text, redirect, id)
+    }
+
+    fn correct_turn_scoped(
+        &self, session: &LiveSession, peer: Option<&Peer>, generation: u64,
+        text: &str, redirect: bool, id: Option<&str>,
+    ) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid(
                 "Enter a correction within the prompt limit",
             ));
         }
         let mut view = lock(&session.view);
+        if let Some(peer) = peer { peer.check_native_route(&view)?; }
         Self::check_generation(&view, generation)?;
+        if view.authority.route.peer.is_some() {
+            return Err(RpcError::new(4001, "stale_route", "Chat corrections require the native route"));
+        }
         let result = json!({"status":"accepted","execution_generation":generation});
         let receipt = if let Some(id) = id {
             if id.is_empty() || id.len() > 256 {
@@ -147,6 +196,12 @@ impl Shared {
         admission: &str,
         text: &str,
     ) -> RpcResult {
+        self.replace_queued_scoped(session, None, admission, text)
+    }
+
+    fn replace_queued_scoped(
+        &self, session: &LiveSession, peer: Option<&Peer>, admission: &str, text: &str,
+    ) -> RpcResult {
         if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid(
                 "Enter replacement text within the prompt limit",
@@ -155,12 +210,23 @@ impl Shared {
         let sid = lock(&session.summary).id.clone();
         let result = {
             let mut view = lock(&session.view);
+            if let Some(peer) = peer { peer.check_native_route(&view)?; }
             let mut next = view.authority.clone();
             let receipt = next
                 .receipts
                 .iter_mut()
                 .find(|receipt| receipt.id == admission)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if receipt.peer_admission.is_some() {
+                return Err(RpcError::new(4001, "stale_route", "Peer request text is fixed by its admission"));
+            }
+            if receipt.loop_occurrence.is_some() {
+                return Err(RpcError::new(
+                    4001,
+                    "loop_managed",
+                    "Replace the loop definition to change a scheduled wakeup",
+                ));
+            }
             if !matches!(receipt.status.as_str(), "queued" | "parked") || receipt.group.is_some() {
                 return Err(RpcError::fenced(
                     "already_claimed",
@@ -180,49 +246,71 @@ impl Shared {
         Ok(result)
     }
 
-    pub(super) fn answer_prompt(
-        &self,
-        session: &LiveSession,
-        request: &str,
-        generation: u64,
-        response: &messaging::Response,
-    ) -> RpcResult {
-        self.answer_prompt_checked(session, request, generation, response, || Ok(()))
-    }
-
     pub(super) fn answer_prompt_checked(
         &self,
         session: &LiveSession,
         request: &str,
         generation: u64,
         response: &messaging::Response,
+        peer: Option<&Peer>,
         before: impl FnOnce() -> Result<(), RpcError>,
     ) -> RpcResult {
-        let settled = {
-            let mut view = lock(&session.view);
-            Self::check_generation(&view, generation)?;
-            let now = chrono::Utc::now().timestamp_millis();
-            let live = match response {
-                messaging::Response::Clarify(answer) => {
-                    if answer.trim().is_empty() || answer.len() > MAX_PROMPT_BYTES {
-                        return Err(RpcError::invalid("Enter a clarification answer within the prompt limit"));
-                    }
-                    view.clarifications.get(request).is_some_and(|ask| !ask.answer.is_closed() && ask.expires_ms > now)
+        let id = lock(&session.summary).id.clone();
+        let mut view = lock(&session.view);
+        if let Some(peer) = peer {
+            peer.check_native_route(&view)?;
+        }
+        Self::check_generation(&view, generation)?;
+        self.answer_prompt_locked(session, &id, &mut view, request, response, before)
+    }
+
+    fn answer_prompt_locked(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        view: &mut View,
+        request: &str,
+        response: &messaging::Response,
+        before: impl FnOnce() -> Result<(), RpcError>,
+    ) -> RpcResult {
+        let live = match response {
+            messaging::Response::Clarify(answer) => {
+                if answer.trim().is_empty() || answer.len() > MAX_PROMPT_BYTES {
+                    return Err(RpcError::invalid(
+                        "Enter a clarification answer within the prompt limit",
+                    ));
                 }
-                _ => view.approvals.get(request).is_some_and(Approval::tool_is_live),
-            };
-            if !live {
-                return Err(RpcError::new(4001, "prompt_stale", "This prompt is no longer waiting"));
+                let now = chrono::Utc::now().timestamp_millis();
+                view.clarifications
+                    .get(request)
+                    .is_some_and(|ask| !ask.answer.is_closed() && ask.expires_ms > now)
             }
-            before()?;
-            match response {
-                messaging::Response::Clarify(answer) => {
-                    view.clarifications
-                        .remove(request)
-                        .is_some_and(|ask| ask.answer.try_send(answer.clone()).is_ok())
+            _ => view.approvals.get(request).is_some_and(Approval::tool_is_live),
+        };
+        if !live {
+            return Err(RpcError::new(
+                4001,
+                "prompt_stale",
+                "This prompt is no longer waiting",
+            ));
+        }
+        before()?;
+        let settled = match response {
+            messaging::Response::Clarify(answer) => {
+                let settled = view.clarifications
+                    .remove(request)
+                    .is_some_and(|ask| ask.answer.try_send(answer.clone()).is_ok());
+                if settled {
+                    self.emit_locked(
+                        session, id, view, "clarify.settled",
+                        json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
+                    );
                 }
-                _ => Self::answer_approval(&mut view, request, !matches!(response, messaging::Response::Deny)),
+                settled
             }
+            _ => self.answer_tool_approval(
+                session, id, view, request, !matches!(response, messaging::Response::Deny),
+            ),
         };
         if !settled {
             return Err(RpcError::new(
@@ -231,26 +319,29 @@ impl Shared {
                 "This prompt is no longer waiting",
             ));
         }
-        let event = if matches!(response, messaging::Response::Clarify(_)) {
-            "clarify.settled"
-        } else {
-            "approval.settled"
-        };
-        self.emit(
-            session,
-            event,
-            json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
-        );
         Ok(json!({"status":"resolved"}))
     }
 
-    pub(super) fn answer_approval(view: &mut View, request: &str, approve: bool) -> bool {
+    pub(super) fn answer_tool_approval(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        view: &mut View,
+        request: &str,
+        approve: bool,
+    ) -> bool {
         if view.approvals.get(request).is_some_and(Approval::tool_is_live)
             && let Some(Approval { action: ApprovalAction::Tool(answer), timeout, .. }) =
                 view.approvals.remove(request)
         {
             timeout.cancel();
-            return answer.try_send(approve).is_ok();
+            if answer.try_send(approve).is_ok() {
+                self.emit_locked(
+                    session, id, view, "approval.settled",
+                    json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
+                );
+                return true;
+            }
         }
         false
     }

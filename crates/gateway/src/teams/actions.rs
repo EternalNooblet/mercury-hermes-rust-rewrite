@@ -6,6 +6,7 @@ pub enum Target {
     Public,
     Admission,
     Profile,
+    ProviderAdministration,
     UnscopedProfile,
     Session,
     SessionCreate,
@@ -91,6 +92,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.archive" => on(Session, &["archive_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
+        "session.rewind.preview" => on(UnscopedProfile, &[]),
+        "session.context.refresh" => on(UnscopedProfile, &[]),
         "profiles.describe" | "profiles.list" => on(Profile, &["view_profile"]),
         "profiles.create" => on(Profile, &["create_profile"]),
         "projects.for_cwd" => on(ProjectPath, &["view_project"]),
@@ -126,9 +129,13 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "model.options" => on(Profile, &["view_model_options"]),
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
-        "provider.get"
-        | "provider.usage"
-        | "provider.set"
+        "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "provider.usage" => on(Profile, &["view_model_options"]),
+        "session.route"
+        | "session.handoff"
+        | "room.handoff"
+        | "peer.submit"
+        | "peer.result"
         | "catalog.session.move_pin"
         | "display.install"
         | "display.lease.acquire"
@@ -143,6 +150,14 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "free_tier.provision"
         | "free_tier.ack_notice"
         | "free_tier.challenge_result"
+        | "skill.curator.configure"
+        | "skill.curator.consolidate"
+        | "skill.curator.pause"
+        | "skill.curator.pin"
+        | "skill.curator.restore"
+        | "skill.curator.resume"
+        | "skill.curator.status"
+        | "skill.learning.graph"
         | "skill.protect"
         | "skill.review.approve"
         | "skill.review.get"

@@ -565,7 +565,7 @@ async fn read_catalog_response(
         if !response.status().is_success() {
             // Use the same entitlement mapping as inference so Discover models reports an
             // uncovered key or plan verbatim instead of a generic credential hint.
-            return Err(CatalogFailure(crate::provider::http_error(kind, response).await).into());
+            return Err(CatalogFailure(crate::provider::http_error(response, true, kind).await).into());
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response

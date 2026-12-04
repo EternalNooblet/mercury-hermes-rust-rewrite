@@ -29,6 +29,8 @@ class Provider(MemoryProvider):
         return [{"name":"remember_fixture","description":"Local memory fixture","parameters":{"type":"object"}}]
     def handle_tool_call(self, tool_name, args, **kwargs):
         return '{"answer":"committed fixture knowledge"}'
+    def system_prompt_block(self):
+        return "fixture provider context"
     def prefetch(self, query, **kwargs):
         return "fixture memory loaded" if self.path.exists() else ""
     def sync_turn(self, user_content, assistant_content, *, session_id, messages, **kwargs):
@@ -59,13 +61,12 @@ async fn reply(
 ) -> impl IntoResponse {
     lock(&fixture.requests).push(request.clone());
     let latest = request["messages"].as_array().unwrap().last().unwrap();
-    // Recall follows the prompt in the same message.
-    let prompt = latest["content"].as_str().unwrap_or_default().split("\n\n[Recalled memory").next().unwrap_or_default();
+    let prompt = latest["content"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
     if prompt == "Pause until the provider changes." {
         fixture.waiting.notify_one();
         fixture.release.notified().await;
     }
-    let (delta, finish) = if prompt == "Use the memory tool." {
+    let (delta, finish) = if latest["role"] == "user" && prompt == "Use the memory tool." {
         (
             json!({"tool_calls":[{"index":0,"id":"check-memory","type":"function","function":{
                 "name":"remember_fixture","arguments":"{}"
@@ -95,6 +96,8 @@ fn peer() -> (Peer, Arc<socket_events::SocketEvents>) {
             local_native: true,
             verified_identity: None, member: None,
             provider_admin: true,
+            principal: None,
+            allow_unattached: false,
         },
         events,
     )
@@ -276,6 +279,7 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     fixture.release.notify_one();
     completed(&events).await;
 
+    let stale_start = lock(&fixture.requests).len();
     send_prompt(&gateway.shared, &owner, &first, "Use the memory tool.").await;
     completed(&events).await;
     let delivered = wait_for_handoffs(home.path(), 2).await;
@@ -283,11 +287,60 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     assert_eq!(delivered[1]["user"], "Use the memory tool.");
     assert!(!delivered[1].to_string().contains("A first fact"));
     assert!(!delivered[1].to_string().contains("Pause until"));
-    assert!(
-        lock(&fixture.requests)
-            .iter()
-            .any(|body| body.to_string().contains("committed fixture knowledge"))
-    );
+    {
+        let requests = lock(&fixture.requests);
+        let stale = &requests[stale_start..];
+        assert_eq!(stale.len(), 2, "the mock called the cached tool");
+        assert_eq!(stale[0]["messages"][0], requests[0]["messages"][0]);
+        assert_eq!(stale[0]["tools"], requests[0]["tools"]);
+        assert!(stale[0]["tools"].as_array().unwrap().iter().any(|tool| {
+            tool["function"]["name"] == "remember_fixture"
+        }));
+        let last = stale[1]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "tool");
+        assert_eq!(last["tool_call_id"], "check-memory");
+        assert_eq!(
+            serde_json::from_str::<Value>(last["content"].as_str().unwrap()).unwrap()["error"],
+            "Tool is unavailable for this turn"
+        );
+    }
+
+    let refresh = call(
+        &gateway.shared,
+        &owner,
+        "session.context.refresh",
+        json!({"session_id":first}),
+    )
+    .await;
+    assert_eq!(refresh["status"], "refresh_pending");
+    let refreshed_start = lock(&fixture.requests).len();
+    send_prompt(&gateway.shared, &owner, &first, "Use the memory tool.").await;
+    completed(&events).await;
+    let delivered = wait_for_handoffs(home.path(), 3).await;
+    assert_eq!(delivered[2]["session"], first);
+    assert!(!delivered[2].to_string().contains("A first fact"));
+    assert!(!delivered[2].to_string().contains("committed fixture knowledge"));
+    {
+        let requests = lock(&fixture.requests);
+        let refreshed = &requests[refreshed_start..];
+        assert_eq!(refreshed.len(), 2);
+        let messages = refreshed[0]["messages"].as_array().unwrap();
+        assert!(messages[..messages.len() - 1].iter().all(|message| {
+            !message.to_string().contains("fixture provider context")
+                && !message.to_string().contains("fixture memory loaded")
+        }));
+        let user = messages.last().unwrap();
+        assert_eq!(user["role"], "user");
+        let user = user["content"].as_str().unwrap();
+        assert!(user.contains("fixture provider context"));
+        assert!(user.contains("fixture memory loaded"));
+        let followup = refreshed[1]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(followup["role"], "tool");
+        assert_eq!(
+            serde_json::from_str::<Value>(followup["content"].as_str().unwrap()).unwrap()["answer"],
+            "committed fixture knowledge"
+        );
+    }
 
     call(
         &gateway.shared,
@@ -327,9 +380,9 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     let other = create(&gateway.shared, &owner).await;
     send_prompt(&gateway.shared, &owner, &other, "Use the memory tool.").await;
     completed(&events).await;
-    let delivered = wait_for_handoffs(home.path(), 3).await;
-    assert_eq!(delivered.len(), 3);
-    assert_eq!(delivered[2]["session"], other);
+    let delivered = wait_for_handoffs(home.path(), 4).await;
+    assert_eq!(delivered.len(), 4);
+    assert_eq!(delivered[3]["session"], other);
     assert!(
         lock(&fixture.requests)
             .iter()

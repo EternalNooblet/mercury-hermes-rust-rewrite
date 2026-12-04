@@ -60,7 +60,8 @@ impl Shared {
             .map_err(RpcError::internal)?;
         let id = new_id();
         let timeout = CancellationToken::new();
-        let payload = {
+        let session_id = lock(&session.summary).id.clone();
+        {
             let mut view = lock(&session.view);
             if view.running || !view.approvals.is_empty() {
                 return Err(RpcError::new(
@@ -97,9 +98,10 @@ impl Shared {
                     },
                 },
             );
-            payload
-        };
-        self.emit(&session, "approval.request", payload);
+            self.emit_scoped_locked(
+                &session, &session_id, &mut view, "approval.request", payload, EventScope::Session,
+            );
+        }
         let shared = self.clone();
         let disconnect = peer.stop.clone();
         self.gateway_tasks.spawn(async move {
@@ -109,11 +111,15 @@ impl Shared {
                 _ = shared.shutdown.cancelled() => {},
                 _ = tokio::time::sleep(Duration::from_secs(300)) => {},
             }
-            if lock(&session.view).approvals.remove(&id).is_some() {
-                shared.emit(
+            let mut view = lock(&session.view);
+            if view.approvals.remove(&id).is_some() {
+                shared.emit_scoped_locked(
                     &session,
+                    &session_id,
+                    &mut view,
                     "approval.settled",
                     json!({"prompt_id":id,"request_id":id,"status":"expired"}),
+                    EventScope::Session,
                 );
             }
         });
@@ -156,7 +162,7 @@ mod tests {
             cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
-        let peer = Peer { id: "desktop".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let peer = Peer { id: "desktop".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false };
         let created = gateway.shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = gateway.shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));
@@ -189,7 +195,7 @@ mod tests {
             expires_ms: chrono::Utc::now().timestamp_millis() + 300_000, timeout: CancellationToken::new(),
             action: ApprovalAction::Tool(answer),
         });
-        let legacy = Peer { id: "legacy".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: false, local_native: false, provider_admin: false, verified_identity: None, member: None };
+        let legacy = Peer { id: "legacy".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: false, local_native: false, provider_admin: false, verified_identity: None, member: None, principal: None, allow_unattached: false };
         legacy.subscribe(&session, &sid);
         assert_eq!(gateway.shared.snapshot(&session, &legacy, false)["pending_approval"]["prompt_id"], "1-tool");
         let reply = gateway.shared.respond(&json!({"session_id":sid,"choice":"once"}), &legacy)

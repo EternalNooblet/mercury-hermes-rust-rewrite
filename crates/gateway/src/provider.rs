@@ -344,6 +344,8 @@ mod tests {
             provider_admin: false,
             verified_identity: None,
             member: None,
+            principal: None,
+            allow_unattached: false,
         };
 
         let read = gateway
@@ -704,6 +706,8 @@ mod tests {
             provider_admin: true,
             verified_identity: None,
             member: None,
+            principal: None,
+            allow_unattached: false,
         };
         let rpc_busy = gateway
             .shared

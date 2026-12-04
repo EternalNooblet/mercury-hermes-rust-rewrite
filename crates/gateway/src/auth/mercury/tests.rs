@@ -718,6 +718,8 @@ async fn exercise_admitted_member(disable_teams: bool) {
         provider_admin: true,
         verified_identity: None,
         member: None,
+        principal: None,
+        allow_unattached: false,
     };
     let initialized = gateway
         .shared
@@ -781,6 +783,12 @@ async fn exercise_admitted_member(disable_teams: bool) {
     let rows = ok(member_request("/api/sessions").send().await.unwrap()).await;
     assert_eq!(rows["total"], 1);
     assert_eq!(rows["sessions"][0]["id"], general.id);
+    let run = member_request(&format!("/api/sessions/{}/runs/unknown", general.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run.status(), StatusCode::FORBIDDEN);
+    assert_eq!(run.json::<Value>().await.unwrap()["error"]["data"]["reason"], "permission_denied");
     assert_eq!(
         member_request(&format!("/api/sessions/{}/messages", private.id))
             .send()

@@ -3,7 +3,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::post,
 };
 use futures_util::{Stream, stream};
@@ -12,7 +12,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -90,7 +90,7 @@ async fn structured_plugin_call_sets_the_reasoning_model_completion_limit() {
     let (base, server) = serve(router).await;
     let config = Config { model:"o3-mini".into(), ..config(format!("{base}/v1")) };
     let home = tempfile::tempdir().unwrap();
-    let route = crate::inference::ChatRoute { config, ..Default::default() };
+    let route = crate::inference::ProviderRoute::new(config, None);
     let response = crate::plugin_inference::serve(home.path(), Some(&route), &json!({
         "operation":"acomplete_structured","kwargs":{"instructions":"Return JSON","input":[{"type":"text","text":"check"}],
         "max_tokens":125,"schema_name":"fixture","json_schema":{"type":"object"}}
@@ -1024,7 +1024,7 @@ async fn a_managed_sign_in_is_renewed_before_every_model_request() {
     let counter = renewals.clone();
     let renew: Renew = Arc::new(move || {
         let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
-        Box::pin(async move { Ok(format!("token-{n}")) })
+        Box::pin(async move { Ok(RequestCredential::borrowed(format!("token-{n}"))) })
     });
     let provider = Provider::new(config(format!("{base}/v1"))).unwrap().with_renewal(Some(renew));
     for _ in 0..2 {
@@ -1032,6 +1032,361 @@ async fn a_managed_sign_in_is_renewed_before_every_model_request() {
     }
     assert_eq!(*seen.lock().unwrap(), ["Bearer token-1", "Bearer token-2"]);
     server.abort();
+}
+
+const OLD_KEY: &str = "fixture-rejected-oauth-access";
+const NEW_KEY: &str = "fixture-renewed-oauth-access";
+
+fn managed_fixture(refreshes: Arc<AtomicUsize>) -> Renew {
+    Arc::new(move || {
+        let refreshes = refreshes.clone();
+        Box::pin(async move {
+            Ok(RequestCredential::managed(OLD_KEY.into(), "fixture-grant".into(), move |failed| {
+                Box::pin(async move {
+                    assert_eq!(failed, OLD_KEY);
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(NEW_KEY.into()))
+                })
+            }))
+        })
+    })
+}
+
+#[tokio::test]
+async fn managed_portal_catalog_retries_authentication_with_the_same_grant() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/v1/models", axum::routing::get(move |headers: HeaderMap| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if headers["authorization"] == format!("Bearer {OLD_KEY}") {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            Json(json!({"data":[{"id":"fixture-model"}]})).into_response()
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let client = Client::new();
+    let catalog = format!("{base}/v1/models");
+    let request = |key: &str| client.get(&catalog).bearer_auth(key);
+    let result = Provider::portal_catalog_request(RequestCredential::borrowed(OLD_KEY.into()), request).await;
+    assert!(result.unwrap_err().to_string().contains("401"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let credential = managed_fixture(refreshes.clone())().await.unwrap();
+    let (response, key) = Provider::portal_catalog_request(credential, request).await.unwrap();
+    assert_eq!(key, NEW_KEY);
+    assert_eq!(response.json::<Value>().await.unwrap()["data"][0]["id"], "fixture-model");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn auth_recovery_preserves_chat_and_rebinds_continuation_to_the_sent_credential() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let router = Router::new().route("/v1/chat/completions", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let observed = observed.clone();
+        async move {
+            let authorization = headers["authorization"].to_str().unwrap().to_owned();
+            observed.lock().unwrap().push((authorization.clone(), body));
+            if authorization == format!("Bearer {OLD_KEY}") {
+                return (StatusCode::FORBIDDEN, [("www-authenticate", "Bearer error=\"invalid_token\"")]).into_response();
+            }
+            sse(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"new-only\",\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ))
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let provider = Provider::new(Config { api_key: OLD_KEY.into(), ..config(format!("{base}/v1")) })
+        .unwrap().with_renewal(Some(managed_fixture(refreshes.clone())));
+    let old_scope = provider.continuation_route().unwrap();
+    let call = json!({"id":"c1","type":"function","function":{"name":"compare","arguments":"{}"}});
+    let messages = vec![
+        json!({"role":"assistant","content":"previous","reasoning_content":"old-only","tool_calls":[call]}),
+        json!({"role":"tool","tool_call_id":"c1","content":"committed result"}),
+    ];
+    let mut text = String::new();
+    let output = provider.stream_with_replay(messages, &[], Some(&old_scope), |delta| {
+        text.push_str(delta);
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(text, "answer");
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(output.replay_route, provider.continuation_route());
+    let continuation = output.continuation.unwrap();
+    assert_ne!(continuation.route, old_scope);
+    assert_eq!(continuation.reasoning_content, "new-only");
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].0, format!("Bearer {OLD_KEY}"));
+    assert_eq!(requests[1].0, format!("Bearer {NEW_KEY}"));
+    assert_eq!(requests[0].1["messages"][0]["reasoning_content"], "old-only");
+    assert!(requests[1].1["messages"][0].get("reasoning_content").is_none());
+    assert_eq!(requests[1].1["messages"][0]["tool_calls"][0]["id"], "c1");
+    assert_eq!(requests[1].1["messages"][1]["content"], "committed result");
+    server.abort();
+}
+
+#[tokio::test]
+async fn routine_renewal_strips_replay_prepared_for_the_previous_key() {
+    let router = Router::new().route("/v1/chat/completions", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+        assert_eq!(headers["authorization"], format!("Bearer {NEW_KEY}"));
+        assert_eq!(body["messages"][0]["content"], "transcript");
+        assert!(body["messages"][0].get("reasoning_content").is_none());
+        sse(OPENAI_TEXT)
+    }));
+    let (base, server) = serve(router).await;
+    let renew: Renew = Arc::new(|| Box::pin(async { Ok(RequestCredential::borrowed(NEW_KEY.into())) }));
+    let provider = Provider::new(Config { api_key: OLD_KEY.into(), ..config(format!("{base}/v1")) })
+        .unwrap().with_renewal(Some(renew));
+    let scope = provider.continuation_route().unwrap();
+    let messages = vec![json!({"role":"assistant","content":"transcript","reasoning_content":"prior private state"})];
+    provider.stream_with_replay(messages, &[], Some(&scope), |_| Ok(())).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn only_the_failed_managed_credential_is_recovered_and_errors_stay_redacted() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async { (StatusCode::UNAUTHORIZED, Json(json!({"error":{"message":format!("{OLD_KEY} {NEW_KEY}")}}))) }
+    }));
+    let (base, server) = serve(router).await;
+    let config = Config { api_key: OLD_KEY.into(), ..config(format!("{base}/v1")) };
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let explicit = Provider::new(config.clone()).unwrap();
+    let managed = Provider::new(config).unwrap().with_renewal(Some(managed_fixture(refreshes.clone())));
+    for (provider, count) in [(explicit, 1), (managed, 3)] {
+        let error = provider.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+        assert!(can_fallback(&error));
+        assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Authentication);
+        assert_eq!(failed_cooldown_identity(&error), Some(provider.cooldown_identity()));
+        assert!(!error.to_string().contains(OLD_KEY));
+        if count == 3 { assert!(!error.to_string().contains(NEW_KEY)); }
+        assert_eq!(attempts.load(Ordering::SeqCst), count);
+    }
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn transient_retry_is_bounded_and_never_reopens_a_stream_after_model_output() {
+    for output in [
+        "",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"partial\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"partial\"}]}}]}\n\n",
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let router = Router::new().route("/v1/chat/completions", post(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                ([("content-type", "text/event-stream")], format!("{output}data: {{\"error\":{{\"type\":\"server_error\",\"message\":\"try again\"}}}}\n\n"))
+            }
+        }));
+        let (base, server) = serve(router).await;
+        let error = Provider::new(config(format!("{base}/v1"))).unwrap()
+            .stream(user_messages(), |_| panic!("unexpected visible output")).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Transient);
+        assert_eq!(can_fallback(&error), output.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), if output.is_empty() { 2 } else { 1 });
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_and_long_service_retry_after_preserve_the_route_cooldown() {
+    for (status, kind) in [
+        (StatusCode::TOO_MANY_REQUESTS, FailureKind::RateLimit),
+        (StatusCode::PAYMENT_REQUIRED, FailureKind::Quota),
+        (StatusCode::SERVICE_UNAVAILABLE, FailureKind::Transient),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let (base, server) = serve(Router::new().route("/v1/chat/completions", post(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async move { (status, [("retry-after", "30")]) }
+        }))).await;
+        let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+        let started = Instant::now();
+        let error = provider.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, kind);
+        assert!(can_fallback(&error));
+        assert!(retry_until(&error).unwrap() >= started + Duration::from_secs(30));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_managed_grant_stays_in_cooldown_when_its_access_key_rotates() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/v1/chat/completions", post(move |headers: HeaderMap| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if headers["authorization"] == format!("Bearer {OLD_KEY}") {
+                return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")]).into_response();
+            }
+            sse(OPENAI_TEXT)
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let base_config = Config { model:"cooldown-fixture".into(), ..config(format!("{base}/v1")) };
+    let make = |key: &'static str, grant: &'static str| {
+        let renew: Renew = Arc::new(move || Box::pin(async move {
+            Ok(RequestCredential::managed(key.into(), grant.into(), |_| Box::pin(async {
+                panic!("quota must not rotate credentials")
+            })))
+        }));
+        Provider::new(Config { api_key: key.into(), ..base_config.clone() }).unwrap().with_renewal(Some(renew))
+    };
+    let first = make(OLD_KEY, "same-grant");
+    let error = first.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert!(retry_until(&error).is_some());
+    let rotated = make(NEW_KEY, "same-grant");
+    assert_ne!(first.route_identity(), rotated.route_identity());
+    let error = rotated.stream(user_messages(), |_| Ok(())).await.unwrap_err();
+    assert_eq!(rotated.cooldown_identity(), first.cooldown_identity());
+    assert!(retry_until(&error).is_some());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    make(NEW_KEY, "different-grant").stream(user_messages(), |_| Ok(())).await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelling_the_request_discards_a_pending_transient_retry() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let first = Arc::new(tokio::sync::Notify::new());
+    let reported = first.clone();
+    let router = Router::new().route("/v1/chat/completions", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        reported.notify_one();
+        async { StatusCode::SERVICE_UNAVAILABLE }
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+    {
+        let request = provider.stream(user_messages(), |_| Ok(()));
+        tokio::pin!(request);
+        tokio::select! {
+            _ = first.notified() => {},
+            _ = &mut request => panic!("finished before first attempt was observed"),
+        }
+    }
+    tokio::time::sleep(TRANSIENT_RETRY_DELAY * 2).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn embedding_transport_retries_but_preserves_declared_model_and_endpoint_binding() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/v1/embeddings", post(move |Json(body): Json<Value>| {
+        let n = observed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert_eq!(body["model"], "fixture-model");
+            assert!(body.get("messages").is_none());
+            if n == 0 {
+                return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "0.15")]).into_response();
+            }
+            Json(json!({"model":if n == 1 { "fixture-model" } else { "different-model" },
+                "data":[{"index":0,"embedding":[1.0,2.0]}]})).into_response()
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let endpoint = provider.embedding_url().unwrap();
+    let input = ["sample".to_owned()];
+    let started = Instant::now();
+    assert_eq!(provider.embed(&endpoint, 2, &input, 4096).await.unwrap(), [vec![1.0, 2.0]]);
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert!(provider.embed(&endpoint, 2, &input, 4096).await.unwrap_err().to_string().contains("differs"));
+    let mut wrong = endpoint;
+    wrong.set_path("/different/embeddings");
+    assert!(provider.embed(&wrong, 2, &input, 4096).await.is_err());
+    assert!(provider.embed(provider.endpoint(), 2, &input, 4096).await.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn structured_tool_recovery_reuses_the_result_without_running_the_tool_again() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/responses", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let n = observed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let input = body["input"].as_array().unwrap();
+            match n {
+                0 => {
+                    assert_eq!(headers["authorization"], format!("Bearer {OLD_KEY}"));
+                    assert_eq!(input.len(), 1);
+                    sse(concat!(
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"old-scope\"}}\n\n",
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"old-provider-id\",\"call_id\":\"measure-1\",\"name\":\"measure\",\"arguments\":\"{}\"}}\n\n",
+                        "data: {\"type\":\"response.completed\"}\n\n",
+                    ))
+                }
+                1 => {
+                    assert_eq!(headers["authorization"], format!("Bearer {OLD_KEY}"));
+                    assert_eq!(input[1]["encrypted_content"], "old-scope");
+                    assert_eq!(input[2]["id"], "old-provider-id");
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+                2 => {
+                    assert_eq!(headers["authorization"], format!("Bearer {NEW_KEY}"));
+                    assert_eq!(input.len(), 3);
+                    assert!(input[1].get("id").is_none());
+                    assert_eq!(input[1]["call_id"], "measure-1");
+                    assert_eq!(input[2], json!({"type":"function_call_output","call_id":"measure-1","output":"{\"size\":7}"}));
+                    sse(concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"ok\\\":true}\"}\n\n",
+                        "data: {\"type\":\"response.completed\"}\n\n",
+                    ))
+                }
+                _ => panic!("unexpected structured request retry"),
+            }
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let mut provider = Provider::new(Config { api_key: OLD_KEY.into(), ..config(&base) }).unwrap()
+        .with_renewal(Some(managed_fixture(refreshes.clone())));
+    provider.protocol = Protocol::Responses;
+    provider.endpoint = format!("{base}/responses").parse().unwrap();
+    let schema = json!({"type":"object"});
+    let mut effects = 0;
+    let reply = provider.complete_json_with_tool(
+        "system", "input", "result", &schema,
+        crate::inference::StructuredTool { name:"measure", schema:&schema, max_results:1, max_input_bytes:4096 },
+        &mut |_| { effects += 1; Ok(json!({"size":7})) },
+    ).await.unwrap();
+    assert_eq!(reply, json!({"ok":true}));
+    assert_eq!(effects, 1);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[test]
+fn classified_rejections_do_not_retry_and_context_overflow_stays_distinct() {
+    let status = Some(StatusCode::BAD_REQUEST);
+    assert_eq!(classify_failure(status, &json!({"code":"context_length_exceeded"}), "", true), FailureKind::Overflow);
+    assert_eq!(classify_failure(status, &json!({"code":"invalid_request_error"}), "", true), FailureKind::Rejection);
+    assert_eq!(classify_failure(status, &json!({"code":"invalid_token"}), "", false), FailureKind::Rejection);
+    assert_eq!(classify_failure(status, &json!({"code":"invalid_token"}), "", true), FailureKind::Authentication);
+    assert_eq!(classify_failure(None, &Value::Null, "", true), FailureKind::Permanent);
 }
 
 #[test]

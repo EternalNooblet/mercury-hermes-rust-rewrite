@@ -3265,7 +3265,11 @@ dependencies = [
  "anyhow",
  "hermes-cliproxyapi-plugin",
  "hermes-desktop",
+ "hermes-engine",
  "hermes-gateway",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3459,6 +3463,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "chrono",
+ "fs2",
  "futures-util",
  "hermes-engine",
  "hermes-library",
@@ -3482,6 +3487,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
+ "tower",
  "uuid",
  "webpki-roots 0.26.11",
  "windows-sys 0.61.2",

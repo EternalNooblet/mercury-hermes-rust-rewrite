@@ -1069,7 +1069,8 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 127);
+        assert_eq!(methods.len(), 142);
+        assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
@@ -1077,6 +1078,15 @@ mod tests {
                 _ => json!({}),
             };
             assert!(actions::classify(method, &params).is_ok(), "{method}");
+        }
+        for method in [
+            "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list",
+            "skill.review.reject",
+        ] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+            );
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1186,6 +1196,8 @@ mod tests {
             provider_admin: false,
             verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
             member: Some(actor),
+            principal: None,
+            allow_unattached: false,
         };
         let created = shared
             .dispatch("session.create", &json!({"title":"Governed chat"}), &peer)

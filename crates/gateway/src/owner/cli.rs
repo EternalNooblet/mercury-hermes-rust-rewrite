@@ -1,9 +1,9 @@
-mod skills;
 mod client;
+mod skills;
 mod telegram;
 
 use super::{discover, serve_control, transport};
-use crate::{Gateway, GatewayConfig, TlsConfig};
+use crate::{Gateway, GatewayConfig, GatewayHost, TlsConfig};
 use anyhow::{Context, Result, bail, ensure};
 use hermes_engine::{Config, Session};
 use std::{
@@ -11,6 +11,7 @@ use std::{
     io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Handle shared command-line roles before starting the desktop or gateway.
@@ -34,24 +35,36 @@ pub async fn serve(
     let mut tls_key = None;
     let mut root = None;
     let mut ephemeral = false;
+    let mut hosted_rooms = false;
+    let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
-    if args.peek().is_some_and(|argument| argument == "skills") {
-        args.next();
-        return skills::run(args).await;
-    }
     if args.peek().is_some_and(|argument| argument == "client") {
         args.next();
         return client::run(args).await;
+    }
+    if args.peek().is_some_and(|argument| argument == "skills") {
+        args.next();
+        return skills::run(args).await;
     }
     if args.peek().is_some_and(|argument| argument == "telegram") {
         args.next();
         return telegram::run(args).await;
     }
+    if args.peek().is_some_and(|argument| argument == "host") {
+        args.next();
+        return serve_host(args, configure_stock_plugins).await;
+    }
+    if args.peek().is_some_and(|argument| matches!(argument.as_str(), "status" | "drain")) {
+        let command = args.next().expect("matched a command");
+        return control(&command, args).await;
+    }
     if args.peek().is_some_and(|argument| argument == "run") { args.next(); }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
+            "--hosted-rooms" => hosted_rooms = true,
+            "--bound-provider-env" => bound_provider = true,
             "--port" => {
                 port = args
                     .next()
@@ -89,7 +102,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
                 );
                 return Ok(());
             }
@@ -121,7 +134,9 @@ pub async fn serve(
     if discover(&root).await?.is_some() {
         return Ok(());
     }
-    let mut config = GatewayConfig::new(&root, Config::from_profile_env(Some(&root)));
+    let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
+    let mut config = GatewayConfig::new(&root, provider);
+    config.hosted_rooms = hosted_rooms;
     configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;
@@ -151,14 +166,107 @@ pub async fn serve(
 
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
+    let shutdown = shared.shutdown.clone();
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
         result = service => result,
         _ = ctrl.cancelled() => Ok(()),
+        _ = shutdown.cancelled() => Ok(()),
         result = shutdown_signal() => result,
     };
     gateway.shutdown().await?;
     cause
+}
+
+async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let drain = command == "drain";
+    let mut root = None;
+    let mut grace = crate::drain::DEFAULT_GRACE;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--data-dir" => root = Some(PathBuf::from(args.next().context("--data-dir requires a path")?)),
+            "--grace-seconds" if drain => {
+                let seconds = args.next().context("--grace-seconds requires a duration")?
+                    .parse().context("Invalid grace period")?;
+                grace = Duration::from_secs(seconds);
+                crate::drain::validate_grace(grace)?;
+            }
+            "--help" | "-h" => {
+                let options = if drain { " [--grace-seconds 0-60]" } else { "" };
+                println!("hermes-gateway gateway {command} [--data-dir PATH]{options}");
+                return Ok(());
+            }
+            _ => bail!("Unknown {command} option {arg}. Use --help"),
+        }
+    }
+    let root = match root { Some(root) => root, None => Session::default_dir()? };
+    let owner = discover(&root).await?.context("No gateway owns this profile")?;
+    if drain {
+        owner.drain(grace).await?;
+        println!("Gateway stopped and released the profile");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&owner.readiness().await?)?);
+    }
+    Ok(())
+}
+
+async fn serve_host(
+    mut args: impl Iterator<Item = String>,
+    configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
+) -> Result<()> {
+    use serde_json::json;
+
+    let mut port = 8765;
+    let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut homes = Vec::new();
+    let mut hosted_rooms = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--host" => {
+                host = args.next().context("--host requires an address")?.parse()?;
+            }
+            "--port" => {
+                port = args.next().context("--port requires a number")?.parse()?;
+            }
+            "--profile" => homes.push(PathBuf::from(
+                args.next().context("--profile requires a profile home")?,
+            )),
+            "--hosted-rooms" => hosted_rooms = true,
+            "--help" | "-h" => {
+                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
+                return Ok(());
+            }
+            _ => bail!("Unknown host option {arg}. Use --help"),
+        }
+    }
+    ensure!(!homes.is_empty(), "Supply at least one --profile home");
+    let gateway = GatewayHost::bind((host, port).into()).await?;
+    let mut plugins = GatewayConfig::new(&homes[0], Config::from_env());
+    configure_stock_plugins(&mut plugins);
+    let mut profiles = Vec::new();
+    let mut served = 0;
+    for home in homes {
+        let mut config = GatewayConfig::new(&home, Config::from_env());
+        config.hosted_rooms = hosted_rooms;
+        config.stock_adapters.clone_from(&plugins.stock_adapters);
+        config.teams_plugin = plugins.teams_plugin.clone();
+        profiles.push(match gateway.start_profile(config).await {
+            Ok(owner) => {
+                served += 1;
+                json!({"home":home,"state":"ready","api_base_url":owner.api_base_url(),
+                    "instance_id":owner.instance_id()})
+            }
+            Err(error) => json!({"home":home,"state":"error","message":error.to_string()}),
+        });
+    }
+    println!("{}", json!({"implementation":"hermes-rust","http_url":format!("http://{}", gateway.address()),"profiles":profiles}));
+    if served == 0 {
+        gateway.shutdown().await?;
+        bail!("Could not start any requested profile");
+    }
+    let signal = shutdown_signal().await;
+    gateway.shutdown().await?;
+    signal
 }
 
 async fn shutdown_signal() -> Result<()> {

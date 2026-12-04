@@ -74,7 +74,7 @@ fn fence(path: &Path) -> &'static str {
     }
 }
 
-fn expand_file(r: &Reference, workspace: &Path) -> Result<String, String> {
+fn expand_file(r: &Reference, workspace: &Path, allow_placeholder: bool) -> Result<String, String> {
     let (target, start, end) = file_value(&r.value);
     let path = resolve(workspace, &target)?;
     if !path.is_file() { return Err("path is not a file".into()); }
@@ -83,8 +83,14 @@ fn expand_file(r: &Reference, workspace: &Path) -> Result<String, String> {
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let mut head = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(&file, 8192), &mut head).map_err(|e| e.to_string())?;
-    if head.contains(&0) { return Ok(format!("📄 {} (binary file, {size} bytes — not inlined; use the file tools)", r.raw)); }
-    if size > MAX_FILE_BYTES && start.is_none() { return Ok(format!("📄 {} (~{} tokens — too large to inline; read it with the file tools)", r.raw, size / 4)); }
+    if head.contains(&0) {
+        if !allow_placeholder { return Err("select text from the file instead of a binary source".into()); }
+        return Ok(format!("📄 {} (binary file, {size} bytes — not inlined; use the file tools)", r.raw));
+    }
+    if size > MAX_FILE_BYTES && start.is_none() {
+        if !allow_placeholder { return Err("select a line range within this file".into()); }
+        return Ok(format!("📄 {} (~{} tokens — too large to inline; read it with the file tools)", r.raw, size / 4));
+    }
     let body = match start {
         // A range reads only up to its last line, and inlines at most the size limit.
         Some(a) => {
@@ -290,13 +296,12 @@ fn html_text(html: &str) -> String {
 }
 
 /// The context block appended to the prompt for the model, or "" when it has no references.
-pub async fn expand(prompt: &str, workspace: &Path) -> String {
+async fn expand_references(prompt: &str, workspace: &Path, allow_file_placeholders: bool) -> (Vec<String>, Vec<String>) {
     let refs = parse(prompt);
-    if refs.is_empty() { return String::new(); }
     let (mut blocks, mut warnings) = (vec![], vec![]);
     for r in &refs {
         let result = match r.kind.as_str() {
-            "file" => expand_file(r, workspace),
+            "file" => expand_file(r, workspace, allow_file_placeholders),
             "folder" => expand_folder(r, workspace),
             "diff" | "staged" | "git" => expand_git(r, workspace),
             "url" => expand_url(r).await,
@@ -304,6 +309,24 @@ pub async fn expand(prompt: &str, workspace: &Path) -> String {
         };
         match result { Ok(block) => blocks.push(block), Err(e) => warnings.push(format!("{}: {e}", r.raw)) }
     }
+    (blocks, warnings)
+}
+
+/// Resolve the source references of an explicit drafting request as one selection.
+pub async fn expand_selected(prompt: &str, workspace: &Path) -> Result<String, String> {
+    if PATTERN.captures_iter(prompt).take(MAX_REFS + 1).count() > MAX_REFS {
+        return Err(format!("Select at most {MAX_REFS} sources for one draft"));
+    }
+    let (blocks, warnings) = expand_references(prompt, workspace, false).await;
+    if warnings.is_empty() {
+        Ok(blocks.join("\n\n"))
+    } else {
+        Err(warnings.join("\n"))
+    }
+}
+
+pub async fn expand(prompt: &str, workspace: &Path) -> String {
+    let (blocks, warnings) = expand_references(prompt, workspace, true).await;
     let mut out = String::new();
     if !warnings.is_empty() { let _ = write!(out, "\n\n--- Context Warnings ---\n{}", warnings.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n")); }
     if !blocks.is_empty() { let _ = write!(out, "\n\n--- Attached Context ---\n\n{}", blocks.join("\n\n")); }
@@ -321,8 +344,8 @@ mod tests {
         while big.len() < 2 * MAX_FILE_BYTES as usize { big.push_str("filler line\n"); }
         std::fs::write(dir.path().join("app.log"), &big).unwrap();
         let reference = |value: &str| Reference { raw: format!("@file:{value}"), kind: "file".into(), value: value.into() };
-        assert!(expand_file(&reference("app.log"), dir.path()).unwrap().contains("too large to inline"));
-        let lines = expand_file(&reference("app.log:1-2"), dir.path()).unwrap();
+        assert!(expand_file(&reference("app.log"), dir.path(), true).unwrap().contains("too large to inline"));
+        let lines = expand_file(&reference("app.log:1-2"), dir.path(), true).unwrap();
         assert!(lines.contains("    1 first line\n    2 second line"), "{lines}");
         assert!(!lines.contains("filler"));
         let mut huge = vec![b'x'; 3 * MAX_FILE_BYTES as usize];

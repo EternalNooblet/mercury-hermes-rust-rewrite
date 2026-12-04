@@ -6,7 +6,7 @@ mod transport;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod transport;
-use crate::{Shared, client::GatewayClient};
+use crate::{SessionGrant, Shared, client::GatewayClient};
 use anyhow::{Context, Result, bail, ensure};
 pub use cli::{dispatch_role, serve};
 use hermes_engine::Config;
@@ -89,11 +89,33 @@ pub(super) fn advance_authority_epoch(root: &Path) -> Result<u64> {
 #[derive(Debug, Clone)]
 pub struct OwnerConnection {
     pub origin: String,
+    mount: String,
     profile: String,
     control_home: PathBuf,
     instance: String,
     authority_epoch: u64,
     native: bool,
+}
+
+/// A one-use native credential for a delegated session actor.
+pub struct ScopedSessionTicket {
+    api_base_url: String,
+    ticket: String,
+}
+
+impl ScopedSessionTicket {
+    pub fn api_base_url(&self) -> &str {
+        &self.api_base_url
+    }
+
+    pub fn ticket(&self) -> &str {
+        &self.ticket
+    }
+
+    pub async fn connect(self, client: &GatewayClient) -> Result<()> {
+        client.connect_scoped_grant(&self.api_base_url, &self.ticket).await?;
+        Ok(())
+    }
 }
 
 impl OwnerConnection {
@@ -104,6 +126,11 @@ impl OwnerConnection {
         &self.instance
     }
 
+    /// The profile's API base, including its mount when it shares a listener.
+    pub fn api_base_url(&self) -> String {
+        format!("{}{}", self.origin, self.mount)
+    }
+
     async fn request(&self, verb: &str, params: Value) -> Result<Value> {
         query(&self.control_home, verb, params)
             .await?
@@ -112,10 +139,8 @@ impl OwnerConnection {
     fn identity(&self) -> Value {
         json!({"profile_id":self.profile, "instance_id":self.instance})
     }
-    pub async fn connect(&self, client: &GatewayClient) -> Result<()> {
-        let mut params = self.identity();
-        params["purpose"] = json!("interactive");
-        let grant = self.request("session-ticket", params).await?;
+    async fn ticket(&self, verb: &str, params: Value) -> Result<String> {
+        let grant = self.request(verb, params).await?;
         ensure!(
             grant["instance_id"] == self.instance
                 && grant["profile_id"] == self.profile
@@ -127,8 +152,60 @@ impl OwnerConnection {
             .as_str()
             .filter(|t| !t.is_empty() && t.len() <= 256)
             .context("Missing gateway ticket")?;
-        client.connect_local_grant(&self.origin, ticket).await?;
+        Ok(ticket.to_owned())
+    }
+
+    pub async fn connect(&self, client: &GatewayClient) -> Result<()> {
+        let mut params = self.identity();
+        params["purpose"] = json!("interactive");
+        let ticket = self.ticket("session-ticket", params).await?;
+        client.connect_local_grant(&self.api_base_url(), &ticket).await?;
         Ok(())
+    }
+
+    /// Issue a native ticket carrying only the listed operations and sessions.
+    pub async fn mint_scoped(&self, grant: SessionGrant) -> Result<ScopedSessionTicket> {
+        ensure!(self.native, "The local owner does not issue scoped session tickets");
+        grant.validate()?;
+        let mut params = self.identity();
+        params["grant"] = serde_json::to_value(grant)?;
+        let ticket = self.ticket("rust.scoped-session-ticket", params).await?;
+        Ok(ScopedSessionTicket { api_base_url: self.api_base_url(), ticket })
+    }
+
+    /// Issue a scoped ticket for one currently native session route.
+    pub async fn mint_scoped_at_route(&self, grant: SessionGrant, expected_route_generation: u64) -> Result<ScopedSessionTicket> {
+        ensure!(self.native, "The local owner does not issue scoped session tickets");
+        grant.validate()?;
+        ensure!(grant.sessions.len() == 1 && expected_route_generation > 0, "A native route ticket requires one session and a positive generation");
+        let mut params = self.identity();
+        params["grant"] = serde_json::to_value(grant)?;
+        params["expected_route_generation"] = json!(expected_route_generation);
+        let ticket = self.ticket("rust.scoped-session-ticket", params).await?;
+        Ok(ScopedSessionTicket { api_base_url: self.api_base_url(), ticket })
+    }
+
+    /// Issue a one-use ticket bound to the current generation of a peer route.
+    pub async fn mint_peer(&self, session_id: &str, generation: u64) -> Result<ScopedSessionTicket> {
+        self.mint_peer_route("rust.peer-session-ticket", session_id, generation).await
+    }
+
+    /// Issue a one-use ticket for the unexpired generation of a hosted room.
+    pub async fn mint_hosted_room(&self, session_id: &str, generation: u64) -> Result<ScopedSessionTicket> {
+        self.mint_peer_route("rust.hosted-room-ticket", session_id, generation).await
+    }
+
+    async fn mint_peer_route(&self, verb: &str, session_id: &str, generation: u64) -> Result<ScopedSessionTicket> {
+        ensure!(self.native, "The local owner does not issue peer session tickets");
+        let mut params = self.identity();
+        params["session_id"] = json!(session_id);
+        params["generation"] = json!(generation);
+        let ticket = self.ticket(verb, params).await?;
+        Ok(ScopedSessionTicket { api_base_url: self.api_base_url(), ticket })
+    }
+
+    pub async fn connect_scoped(&self, client: &GatewayClient, grant: SessionGrant) -> Result<()> {
+        self.mint_scoped(grant).await?.connect(client).await
     }
     pub async fn local_token(&self) -> Result<String> {
         ensure!(
@@ -143,12 +220,13 @@ impl OwnerConnection {
     }
     pub async fn terminal_ticket(&self) -> Result<(String, String)> {
         let token = self.local_token().await?;
+        let api_base = self.api_base_url();
         let response = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(CONTROL_TIMEOUT)
             .build()?
-            .post(format!("{}/api/webapp/socket-ticket", self.origin))
+            .post(format!("{api_base}/api/webapp/socket-ticket"))
             .query(&[("socket", "host-terminal")])
             .bearer_auth(token)
             .send()
@@ -156,7 +234,7 @@ impl OwnerConnection {
             .error_for_status()?;
         let body: Value = response.json().await?;
         Ok((
-            self.origin.clone(),
+            api_base,
             body["ticket"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -174,8 +252,43 @@ impl OwnerConnection {
         let refused = self.request("rust.stop", self.identity()).await.err();
         self.wait_stopped(refused).await
     }
+
+    /// Read the readiness snapshot through the private profile control socket.
+    pub async fn readiness(&self) -> Result<Value> {
+        ensure!(self.native, "Inspect the stock gateway with its own service controls");
+        self.request("rust.readiness", self.identity()).await
+    }
+
+    /// Fence admission and return the remaining grace of this owner's drain.
+    pub async fn begin_drain(&self, grace: Duration) -> Result<Duration> {
+        ensure!(self.native, "Manage the stock gateway with its own service controls");
+        crate::drain::validate_grace(grace)?;
+        let mut params = self.identity();
+        params["grace_ms"] = json!(u64::try_from(grace.as_millis())?);
+        let reply = self.request("rust.drain", params).await?;
+        let remaining_ms = reply["remaining_ms"].as_u64().context("Missing drain deadline")?;
+        let remaining = Duration::from_millis(remaining_ms);
+        crate::drain::validate_grace(remaining)?;
+        Ok(remaining)
+    }
+
+    /// Wait for the draining instance to settle and release its profile lock.
+    pub async fn drain(&self, grace: Duration) -> Result<()> {
+        ensure!(self.native, "Manage the stock gateway with its own service controls");
+        crate::drain::validate_grace(grace)?;
+        match self.begin_drain(grace).await {
+            Ok(remaining) => self.wait_for_release(Instant::now() + remaining + Duration::from_secs(8), None).await,
+            // An earlier request can finish the drain while a retry connects.
+            Err(error) => self.wait_stopped(Some(error)).await,
+        }
+    }
+
     async fn wait_stopped(&self, refused: Option<anyhow::Error>) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(if refused.is_some() { 2 } else { 8 });
+        self.wait_for_release(deadline, refused).await
+    }
+
+    async fn wait_for_release(&self, deadline: Instant, refused: Option<anyhow::Error>) -> Result<()> {
         loop {
             // A draining owner can close a control connection without answering it (on Unix
             // the listener's backlog is dropped), which means it is not gone yet.
@@ -309,6 +422,11 @@ async fn resolve(home: &Path, selected: &str, parent: bool) -> Result<Option<Own
     let origin = crate::client::local_origin(origin)?
         .origin()
         .ascii_serialization();
+    let mount = match endpoint.get("api_mount") {
+        Some(value) => value.as_str().context("Invalid local profile mount")?,
+        None => "",
+    };
+    ensure!(crate::host::valid_mount(mount), "Invalid local profile mount");
     let instance = endpoint["instance_id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -318,6 +436,7 @@ async fn resolve(home: &Path, selected: &str, parent: bool) -> Result<Option<Own
         .context("Missing owner authority epoch")?;
     Ok(Some(OwnerConnection {
         origin,
+        mount: mount.into(),
         profile: profile.into(),
         control_home: home.into(),
         instance,
@@ -389,6 +508,7 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
     let mut command = Command::new(exe);
     command
         .args(["gateway","run"])
+        .arg("--bound-provider-env")
         .args(["--port", "0", "--ephemeral-token", "--data-dir"])
         .arg(root)
         .env("HERMES_RUST_DATA_DIR", root)
@@ -438,6 +558,15 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
     }
 }
 
+pub(super) fn hosted_control(
+    home: PathBuf,
+    shared: Arc<Shared>,
+) -> Result<impl Future<Output = Result<()>> + Send + 'static> {
+    let listener = transport::Listener::bind(&home)?;
+    let stop = shared.shutdown.clone();
+    Ok(async move { serve_control(listener, &home, shared, stop).await })
+}
+
 async fn serve_control(
     mut listener: transport::Listener,
     home: &Path,
@@ -454,8 +583,11 @@ async fn serve_control(
             let _ = timeout(CONTROL_TIMEOUT, async {
                 let mut stream = stream;
                 let req = read_line(&mut stream, 64 * 1024).await?;
+                // An idle drain can finish immediately. Let its control reply leave
+                // the socket before the owner releases the profile.
+                let _ack = (req["verb"] == "rust.drain").then(|| shared.admitted_operations.token());
                 let (reply, stopping) = control_reply(&req, &profile, &shared).await;
-                // A lost reply must still complete an acknowledged drain.
+                // A lost reply must still complete an immediate stop.
                 let _stop_when_done = stopping.then(|| stop.clone().drop_guard());
                 send_line(&mut stream, &reply).await?;
                 Result::<()>::Ok(())
@@ -465,7 +597,7 @@ async fn serve_control(
     }
 }
 
-async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool) {
+async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value, bool) {
     let id = &req["id"];
     let instance = &shared.instance_id;
     let params = &req["params"];
@@ -479,10 +611,18 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
             "invalid control envelope"
         );
         let origin = format!("{}://{}", if shared.tls { "https" } else { "http" }, shared.address);
+        let profile_mount = &shared.mount;
+        let readiness = shared.readiness_snapshot();
+        let state = readiness.state;
+        let accepting_work = state != crate::readiness::State::Draining;
+        let ticket_reply = |ticket: String| {
+            json!({"ticket":ticket,"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,
+                "runtime_protocol":1,"expires_in_seconds":crate::TICKET_TTL.as_secs()})
+        };
         match req["verb"].as_str() {
             Some("identify") => Ok(
-                json!({"runtime_protocol":1,"state":"ready","instance_id":instance,"authority_epoch":shared.authority_epoch,"api_origin":origin,
-                "pid":std::process::id(),"hermes_home":home,"multiplex":false,"served_profiles":[{"home":home,"profile_id":home}],
+                json!({"runtime_protocol":1,"state":state,"accepting_work":accepting_work,"instance_id":instance,"authority_epoch":shared.authority_epoch,"api_origin":origin,
+                "pid":std::process::id(),"hermes_home":home,"multiplex":!profile_mount.is_empty(),"served_profiles":[{"home":home,"profile_id":home}],
                 "supervisor":SUPERVISOR,"capabilities":crate::RUNTIME_CAPABILITIES}),
             ),
             Some("resolve-profile") => {
@@ -491,17 +631,22 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                 let same = same_profile(wanted, home);
                 if !same {
                     return Ok(
-                        json!({"resolve_protocol":1,"attachable":false,"state":"not_served","message":"standalone owner serves another profile","endpoint":null}),
+                        json!({"resolve_protocol":1,"attachable":false,"state":"not_served","message":"this owner serves another profile","endpoint":null}),
                     );
                 }
+                let message = match state {
+                    crate::readiness::State::Ready => "Gateway is ready",
+                    crate::readiness::State::Draining => "Gateway is draining existing work",
+                    crate::readiness::State::Degraded => "Gateway readiness is degraded; check private status",
+                };
                 Ok(
-                    json!({"resolve_protocol":1,"state":"ready","attachable":true,"update_fenced":false,"control":"self","message":"gateway ready",
+                    json!({"resolve_protocol":1,"state":state,"accepting_work":accepting_work,"attachable":true,"update_fenced":false,"control":"self","message":message,
                     "endpoint":{"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,"runtime_protocol":1,"api_origin":origin,
-                    "ws_url":format!("{}://{}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
+                    "api_mount":profile_mount,"ws_url":format!("{}://{}{profile_mount}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
                     "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"hermes-rust","supervisor":SUPERVISOR,"control_home":null}}),
                 )
             }
-            Some(verb @ ("session-ticket" | "rust.local-token" | "rust.stop")) => {
+            Some(verb @ ("session-ticket" | "rust.scoped-session-ticket" | "rust.peer-session-ticket" | "rust.hosted-room-ticket" | "rust.local-token" | "rust.stop" | "rust.drain" | "rust.readiness")) => {
                 ensure!(
                     params["profile_id"] == home && params["instance_id"] == instance.as_str(),
                     "owner_identity_mismatch"
@@ -518,13 +663,66 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                         );
                         ensure!(!shared.shutdown.is_cancelled(), "owner_draining");
                         let ticket = shared.issue_ticket().context("too_many_tickets")?;
-                        Ok(
-                            json!({"ticket":ticket,"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,
-                                "runtime_protocol":1,"expires_in_seconds":crate::TICKET_TTL.as_secs()}),
-                        )
+                        Ok(ticket_reply(ticket))
+                    }
+                    "rust.scoped-session-ticket" => {
+                        ensure!(
+                            params.as_object().is_some_and(|params| params.keys().all(|key| {
+                                matches!(key.as_str(), "profile_id" | "instance_id" | "grant" | "expected_route_generation")
+                            })),
+                            "invalid scoped ticket parameters"
+                        );
+                        let _operation = shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
+                        let grant: SessionGrant = serde_json::from_value(params["grant"].clone())
+                            .context("invalid session grant")?;
+                        grant.validate()?;
+                        for id in &grant.sessions {
+                            shared.library.session(id)
+                                .map_err(|_| anyhow::anyhow!("A granted session is unavailable in this profile"))?;
+                        }
+                        let principal = match params.get("expected_route_generation") {
+                            None => crate::permissions::Principal::scoped(shared.profile_id.clone(), grant),
+                            Some(value) => {
+                                let generation = value.as_u64().filter(|n| *n > 0).context("invalid route generation")?;
+                                ensure!(grant.sessions.len() == 1, "A route-scoped ticket requires one session");
+                                let id = grant.sessions.iter().next().expect("one session");
+                                let session = shared.session(id).await.map_err(|error| anyhow::Error::msg(error.message))?;
+                                let view = super::lock(&session.view);
+                                ensure!(view.authority.route.is_native() && view.authority.route.generation == generation,
+                                    "stale_route: the native route generation changed");
+                                crate::permissions::Principal::scoped_at_route(shared.profile_id.clone(), grant, generation)
+                            }
+                        };
+                        let ticket = shared.tickets.issue_scoped(principal)
+                            .context("too_many_tickets")?;
+                        Ok(ticket_reply(ticket))
+                    }
+                    "rust.peer-session-ticket" | "rust.hosted-room-ticket" => {
+                        ensure!(params.as_object().is_some_and(|params| params.len() == 4 && params.keys().all(|key| {
+                            matches!(key.as_str(), "profile_id" | "instance_id" | "session_id" | "generation")
+                        })), "invalid peer ticket parameters");
+                        let session_id = params["session_id"].as_str()
+                            .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+                            .context("invalid peer session")?;
+                        let generation = params["generation"].as_u64().context("invalid peer generation")?;
+                        let _operation = shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
+                        let route = shared.peer_route_grant(session_id, generation, verb == "rust.hosted-room-ticket").await?;
+                        let ticket = shared.tickets.issue_scoped(crate::permissions::Principal::peer(shared.profile_id.clone(), route))
+                            .context("too_many_tickets")?;
+                        Ok(ticket_reply(ticket))
                     }
                     "rust.local-token" => Ok(json!({"token":shared.token})),
+                    "rust.readiness" => Ok(json!({"state":state,"accepting_work":accepting_work,"reasons":readiness.reasons})),
+                    "rust.drain" => {
+                        ensure!(params.as_object().is_some_and(|params| params.keys().all(|key| {
+                            matches!(key.as_str(), "profile_id" | "instance_id" | "grace_ms")
+                        })), "invalid drain parameters");
+                        let grace_ms = params["grace_ms"].as_u64().context("Provide a grace period in milliseconds")?;
+                        let remaining = shared.start_drain(Duration::from_millis(grace_ms))?;
+                        Ok(json!({"state":"draining","remaining_ms":u64::try_from(remaining.as_millis())?}))
+                    }
                     _ => {
+                        shared.fence_admission();
                         stop = true;
                         Ok(json!({"stopping":true}))
                     }
@@ -534,13 +732,13 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                 ensure!(params["profile_id"] == home && params["instance_id"] == instance.as_str(), "owner_identity_mismatch");
                 let configuration = params["configuration"].as_str().context("Missing provider configuration")?;
                 ensure!(configuration.len() == 64 && configuration.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid provider configuration");
-                ensure!(!shared.shutdown.is_cancelled(), "owner_draining");
+                ensure!(shared.is_accepting_work(), "owner_draining");
                 if configuration == provider_identity(&shared.provider(), instance) {
                     return Ok(json!({"configured":true}));
                 }
                 let sessions = shared.sessions.lock().await;
                 let _admissions = super::lock(&shared.admissions);
-                ensure!(!shared.shutdown.is_cancelled(), "owner_draining");
+                ensure!(shared.is_accepting_work(), "owner_draining");
                 ensure!(shared.scheduler.gateway_claims()?.is_empty(), "Wait for scheduled gateway work to finish before changing providers");
                 ensure!(sessions.values().all(|session| {
                     let view = super::lock(&session.view);
@@ -560,6 +758,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Shared) -> (Value, bool
                 }
                 // Fence new admissions before acknowledging the restart. The
                 // selected endpoint can never be applied to an old queued turn.
+                shared.admission_paused.cancel();
                 shared.shutdown.cancel();
                 stop = true;
                 Ok(json!({"stopping":true}))
@@ -590,7 +789,7 @@ mod tests {
         let root = directory.path();
         let held = try_profile_lock(root).unwrap().unwrap();
         let owner = OwnerConnection {
-            origin: String::new(), profile: profile_id(root).unwrap(), control_home: root.into(),
+            origin: String::new(), mount: String::new(), profile: profile_id(root).unwrap(), control_home: root.into(),
             instance: "draining".into(), authority_epoch: 1, native: true,
         };
         let mut stopped = Box::pin(owner.wait_stopped(None));
@@ -657,7 +856,7 @@ mod tests {
         super::super::lock(&session.view).running = false;
         let (ready, stopping) = control_reply(&request(&changed), &home, &gateway.shared).await;
         assert_eq!(ready["result"]["stopping"], true); assert!(stopping);
-        let peer = crate::Peer { id: "late-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let peer = crate::Peer { id: "late-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false };
         peer.subscribe(&session, &summary.id);
         let late = gateway.shared.submit(&json!({"session_id":summary.id,"text":"late","submission_id":"late"}), &peer).await;
         assert!(late.is_err());

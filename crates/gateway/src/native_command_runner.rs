@@ -1,5 +1,5 @@
 //! Native slash commands call the same gateway owners as RPC clients.
-use super::native_commands::Action;
+use super::native_commands::{Action, parse_loop_command};
 use super::{LiveSession, Peer, RpcError, RpcResult, Shared, lock, new_id, optional_string};
 use hermes_engine::settings::ProfileSettings;
 use serde_json::{Value, json};
@@ -76,6 +76,28 @@ impl Shared {
         session: Option<Arc<LiveSession>>,
     ) -> RpcResult {
         let args = args.trim();
+        if action == Action::Loop {
+            let command = parse_loop_command(args).map_err(RpcError::invalid)?;
+            let session =
+                session.ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
+            let result = self
+                .control_session_loop(session, command, optional_string(params, "request_id")?)
+                .await?;
+            return Ok(reply(action, args, result));
+        }
+        if matches!(action, Action::Learn | Action::Refine) {
+            let session =
+                session.ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
+            let result = self
+                .draft_skill(
+                    &session,
+                    action == Action::Learn,
+                    args,
+                    optional_string(params, "request_id")?,
+                )
+                .await?;
+            return Ok(reply(action, args, result));
+        }
         let sid = session.as_ref().map(|s| lock(&s.summary).id.clone());
         let chat = || {
             sid.as_ref()

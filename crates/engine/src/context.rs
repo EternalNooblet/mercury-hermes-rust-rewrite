@@ -7,6 +7,7 @@
 use crate::{
     Config, Entry, History, Status, Turn,
     history::Summary,
+    inference::{self, ModelIdentity, ProviderRoute},
     models, privacy,
     provider::Provider,
 };
@@ -149,6 +150,9 @@ pub(crate) fn ego_budget(provider: &Provider, used: usize) -> usize {
 }
 
 pub(crate) fn is_overflow(error: &anyhow::Error) -> bool {
+    if let Some(classified) = crate::provider::is_overflow(error) {
+        return classified;
+    }
     let text = format!("{error:#}").to_ascii_lowercase();
     ["context length", "context_length", "context window", "context_window", "maximum context", "prompt is too long", "too many tokens", "input is too long", "input token count"]
         .iter()
@@ -209,32 +213,83 @@ pub async fn compress_history_with_options(
     if options.session_id.is_empty() {
         options.session_id = crate::opencode_conversation_session(profile, session);
     }
-    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, options)?
-        .with_model_route().await?;
+    let native = options.native_route();
+    let route = ProviderRoute {
+        config,
+        group: options.provider_group.take(),
+        native,
+        session_id: options.session_id,
+        ..Default::default()
+    };
+    let provider = open_utility_route(route).await?;
     let budget = turn_tokens(&history.turns[latest]).max(1_000);
     compress(history, latest, &provider, budget, settings.redact_secrets, session).await
 }
 
 /// One answer without tools, history or a saved conversation.
 pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<String> {
-    let profile = crate::Session::default_dir().ok();
-    let options = saved_native_options(&config, profile.as_deref());
-    oneshot_with_options(config, options, instructions, input).await
+    oneshot_with_group(config, instructions, input, None).await
 }
 
-/// One answer on the selected native route, used by gateway callers that have a saved route.
+/// One answer on the chosen provider group, without tools or conversation writes.
+pub async fn oneshot_with_group(config: Config, instructions: &str, input: &str, provider_group: Option<String>) -> Result<String> {
+    let mut route = ProviderRoute::new(config, provider_group);
+    let saved = saved_native_options(&route.config, crate::Session::default_dir().ok().as_deref());
+    route.native = saved.native_route();
+    oneshot_on_route(route, instructions, input)
+        .await
+        .map(|(text, _)| text)
+}
+
+/// One tool-free answer on an explicit model route, optionally bounded by response bytes.
 pub async fn oneshot_with_options(
-    config: Config, options: crate::models::GenerationOptions, instructions: &str, input: &str,
+    config: Config,
+    instructions: &str,
+    input: &str,
+    mut options: models::GenerationOptions,
+    response_byte_limit: Option<usize>,
 ) -> Result<String> {
-    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, options)?
-        .with_model_route().await?;
+    if options.api_protocol.is_none() {
+        let saved = saved_native_options(&config, crate::Session::default_dir().ok().as_deref());
+        options.fill_native_route(&saved.native_route());
+    }
+    let resolved = Provider::resolve_config(config.clone()).await?;
+    let provider = Provider::new_with_options(resolved, options)?
+        .with_model_route().await?
+        .renewing(&config);
+    collect_oneshot(&provider, instructions, input, response_byte_limit).await
+}
+
+pub async fn oneshot_on_route(route: ProviderRoute, instructions: &str, input: &str) -> Result<(String, ModelIdentity)> {
+    let provider = open_utility_route(route).await?;
+    let text = collect_oneshot(&provider, instructions, input, None).await?;
+    Ok((text, inference::effective_identity(&provider)))
+}
+
+async fn collect_oneshot(
+    provider: &Provider, instructions: &str, input: &str, response_byte_limit: Option<usize>,
+) -> Result<String> {
     let messages = vec![json!({"role":"system","content":instructions}), json!({"role":"user","content":input})];
     let mut text = String::new();
     provider.stream_with_evidence(messages, &[], |delta| {
+        if let Some(limit) = response_byte_limit {
+            anyhow::ensure!(delta.len() <= limit.saturating_sub(text.len()), "Model response exceeds the byte limit");
+        }
         text.push_str(delta);
         Ok(())
     }).await?;
     Ok(text)
+}
+
+async fn open_utility_route(route: ProviderRoute) -> Result<Provider> {
+    let resolved = Provider::resolve_config(route.config.clone()).await?;
+    let mut options = models::GenerationOptions { provider_group: route.group, ..Default::default() };
+    options.fill_native_route(&route.native);
+    options.session_id = route.session_id;
+    Ok(Provider::new_with_options(resolved, options)?
+        .with_model_route().await?
+        .override_wire(route.wire)?
+        .renewing(&route.config))
 }
 
 /// `text` in pieces of at most `room` bytes, cut on character boundaries.
@@ -603,11 +658,11 @@ mod tests {
             api_key: "go-fixture-key".into(),
         };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let text = oneshot_with_options(config, crate::models::GenerationOptions {
+        let text = oneshot_with_options(config, "Answer briefly.", "hello", crate::models::GenerationOptions {
             api_protocol: Some("responses".into()),
             session_id: "ses_fixture".into(),
             ..Default::default()
-        }, "Answer briefly.", "hello").await.unwrap();
+        }, None).await.unwrap();
         assert_eq!(text, "answer");
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);

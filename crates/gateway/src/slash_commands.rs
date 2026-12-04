@@ -599,6 +599,8 @@ mod tests {
             local_native: true,
             verified_identity: None, member: None,
             provider_admin: true,
+            principal: None,
+            allow_unattached: false,
         }
     }
 
@@ -628,6 +630,31 @@ mod tests {
         assert_eq!(canonical_word("  /My_Command "), "my-command");
         assert!(is_reserved("/Codex_Runtime"));
         assert!(!is_reserved("/my_plugin"));
+    }
+
+    #[test]
+    fn loop_catalog_entry_is_attached_chat_and_accepts_optional_arguments() {
+        let definition = DEFINITIONS
+            .iter()
+            .find(|definition| definition.action == Action::Loop)
+            .unwrap();
+        let mut catalog = CommandCatalog::default();
+        catalog.insert(
+            definition.path,
+            definition.aliases,
+            CommandDescription::builtin(definition),
+        );
+        let resolved = catalog.resolve("/loop").unwrap();
+        assert_eq!(resolved["canonical"], "/loop");
+        assert_eq!(resolved["argument_mode"], "optional");
+        assert_eq!(resolved["scope"], "chat");
+        assert_eq!(resolved["busy_policy"], "allow");
+        assert!(
+            resolved["args_hint"]
+                .as_str()
+                .unwrap()
+                .contains("--forever")
+        );
     }
 
     #[test]

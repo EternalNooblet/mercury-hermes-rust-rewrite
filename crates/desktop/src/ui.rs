@@ -1006,7 +1006,7 @@ impl Hermes {
             controls = controls.push(tooltip(action, text(if show_stop { "Stop" } else if self.running { "Queue message" } else { "Send" }).size(11), tooltip::Position::Top));
         }
         let has_selection = self.composer.selection().is_some();
-        let editor = mouse_area(editor).on_right_press(Message::ComposerMenu);
+        let editor = mouse_area(crate::wayland::composer_input(editor)).on_right_press(Message::ComposerMenu);
         let surface: Element<'_, Message> = if self.artwork.is_some() {
             self.portal_composer(editor.into(), has_payload, show_stop)
         } else {
@@ -1056,7 +1056,8 @@ impl Hermes {
             if has_text { menu = menu.push(menu_action("select-all", "Select all", Message::ComposerSelectAll, p)); }
             dock = dock.push(container(menu).padding(5).width(Fill).style(move |_| panel(p.background, 5.0, Some(p.border))));
         }
-        dock = dock.push(surface);
+        // Keep the editor at a stable tree position as menus, suggestions and queued turns change.
+        let dock = column![dock, surface].spacing(6);
         container(dock).padding(Padding { top: 8.0, right: 16.0, bottom: 10.0, left: 16.0 }).width(Fill).into()
     }
 
@@ -1290,6 +1291,39 @@ pub(super) fn cached_svg(source: String) -> iced::widget::svg::Handle {
     let handle = iced::widget::svg::Handle::from_memory(source.clone().into_bytes());
     cache.insert(source, handle.clone());
     handle
+}
+
+#[cfg(test)]
+mod composer_focus_tests {
+    use super::*;
+    use iced::advanced::{
+        text::highlighter::PlainText,
+        widget::{Tree, operation::Focusable, tree::Tag},
+    };
+
+    type EditorState = text_editor::State<PlainText>;
+
+    fn editor_state(tree: &mut Tree) -> Option<&mut EditorState> {
+        if tree.tag == Tag::of::<EditorState>() {
+            return Some(tree.state.downcast_mut::<EditorState>());
+        }
+        tree.children.iter_mut().find_map(editor_state)
+    }
+
+    #[test]
+    fn opening_and_closing_the_composer_menu_keeps_keyboard_focus() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let mut tree = Tree::new(app.composer_view().as_widget());
+            editor_state(&mut tree).unwrap().focus();
+            for menu_open in [true, false] {
+                let _ = app.update(Message::ComposerMenu);
+                assert_eq!(app.composer_menu, menu_open);
+                tree.diff(app.composer_view().as_widget());
+                assert!(editor_state(&mut tree).unwrap().is_focused());
+            }
+        });
+    }
 }
 
 /// A user prompt: a full-width card in the classic shell; in portal, a right-aligned bubble

@@ -4,16 +4,20 @@ use crate::{
     Config, Event, ToolCall, context, provider::Provider, request_approval,
     settings::ProfileSettings,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use async_channel::Sender;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{ops::Range, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 pub trait EgoAccess: Send + Sync {
     fn context(&self, query: &str, budget: usize) -> Result<EgoPackage>;
     fn pin(&self, request: PinRequest) -> Result<Value>;
     fn identity(&self) -> Result<Option<String>>;
+    /// The Identity this memory mount authorizes for model requests.
+    fn prompt_identity(&self) -> Result<Option<String>> {
+        self.identity()
+    }
     fn prepare_identity(&self, text: String) -> Result<IdentityReview>;
 }
 
@@ -104,6 +108,7 @@ pub(crate) async fn invoke(
     call: &ToolCall,
     config: &Config,
     settings: &ProfileSettings,
+    profile: &Path,
     events: &Sender<Event>,
 ) -> Result<(bool, String)> {
     fn failed(error: &str) -> (bool, String) {
@@ -139,7 +144,11 @@ pub(crate) async fn invoke(
     {
         return Ok(failed("Pin action denied or approval expired"));
     }
-    match tokio::task::spawn_blocking(move || ego.pin(request)).await {
+    if !ProfileSettings::load(profile).is_ok_and(|settings| enabled(&settings) && settings.memory_tool) {
+        return Ok(failed("Pin tool is unavailable"));
+    }
+    let _effect = crate::hosted_effects::enter()?;
+    match crate::hosted_effects::blocking(move || ego.pin(request)).await {
         Ok(Ok(content)) => Ok((true, content.to_string())),
         _ => Ok(failed(
             "Pin action unavailable or its revision changed. Look up the current Pin before retrying.",
@@ -153,32 +162,47 @@ pub fn count_context(text: &str) -> usize {
     text.len()
 }
 
-pub(crate) struct PersonaSlot(pub Range<usize>);
+pub(crate) fn enabled(settings: &ProfileSettings) -> bool {
+    settings.memory_ego_enabled
+        && settings.memory_provider.resolve(true) == crate::settings::MemoryProvider::Reliquary
+}
 
-pub(crate) async fn apply(
+pub(crate) async fn approved_identity(
+    ego: &Arc<dyn EgoAccess>,
+    profile: &Path,
+    config: &Config,
+) -> Option<String> {
+    let permitted = || ProfileSettings::load(profile).is_ok_and(|settings| {
+        enabled(&settings) && !settings.memory_persistent_agent
+    });
+    if !permitted() {
+        return None;
+    }
+    let ego = Arc::clone(ego);
+    let identity = tokio::task::spawn_blocking(move || ego.prompt_identity()).await.ok()?.ok()??;
+    if !permitted() || identity.trim().is_empty() || identity.len() > 8192
+        || config.contains_credential(&identity) || crate::memory_capture::contains_inline_data(&identity)
+    {
+        return None;
+    }
+    Some(identity)
+}
+
+pub(crate) async fn context_for_turn(
     ego: &Arc<dyn EgoAccess>,
     query: &str,
     provider: &Provider,
     profile: &Path,
-    messages: &mut [Value],
+    messages: &[Value],
     tools: &[Value],
-    host_prompt: &str,
-    slot: &PersonaSlot,
-) {
-    if let Some(system) = messages.first_mut() {
-        system["content"] = json!(host_prompt);
-    }
-
-    if !ProfileSettings::load(profile).is_ok_and(|settings| {
-        settings.memory_ego_enabled
-            && settings.memory_provider.resolve(true) == crate::settings::MemoryProvider::Reliquary
-    }) {
-        return;
+) -> Option<EgoPackage> {
+    if !ProfileSettings::load(profile).is_ok_and(|settings| enabled(&settings)) {
+        return None;
     }
     let remaining = context::ego_budget(provider, context::estimate(messages, tools));
     let budget = remaining.saturating_sub(4);
     if budget == 0 {
-        return;
+        return None;
     }
     let query = if query.len() <= 8192
         && !crate::memory_capture::contains_inline_data(query)
@@ -190,30 +214,8 @@ pub(crate) async fn apply(
         String::new()
     };
     let ego = ego.clone();
-    let result = tokio::task::spawn_blocking(move || ego.context(&query, budget)).await;
-    if let Ok(Ok(package)) = result
-        && let Ok(prompt) = assemble(host_prompt, slot, package, budget)
-        && let Some(system) = messages.first_mut()
-    {
-        system["content"] = json!(prompt);
-    }
-}
-
-fn assemble(host: &str, slot: &PersonaSlot, package: EgoPackage, budget: usize) -> Result<String> {
+    let package = tokio::task::spawn_blocking(move || ego.context(&query, budget)).await.ok()?.ok()?;
     let cost = package.identity.as_deref().map_or(0, count_context)
         + count_context(&package.standing_context);
-    ensure!(cost <= budget, "Ego context exceeds the reserved budget");
-    let mut rendered = host.to_owned();
-    if let Some(identity) = package.identity {
-        ensure!(
-            rendered.get(slot.0.clone()).is_some(),
-            "Missing host persona slot"
-        );
-        rendered.replace_range(slot.0.clone(), &format!("\n\n{identity}"));
-    }
-    if !package.standing_context.is_empty() {
-        rendered.push_str("\n\n");
-        rendered.push_str(&package.standing_context);
-    }
-    Ok(rendered)
+    (cost <= budget && ProfileSettings::load(profile).is_ok_and(|settings| enabled(&settings))).then_some(package)
 }

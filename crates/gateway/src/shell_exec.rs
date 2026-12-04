@@ -56,10 +56,6 @@ pub(super) async fn exec(shared: &Shared, params: &Value, peer: &Peer) -> RpcRes
     let object = params
         .as_object()
         .ok_or_else(|| refusal("invalid_params"))?;
-    let profile = params["profile"].as_str().unwrap_or_default();
-    if !profile.is_empty() && profile != shared.profile_name {
-        return Err(refusal("profile_mismatch"));
-    }
     let mut fields = Vec::new();
     for name in ["session_id", "command", "profile"] {
         if let Some(value) = object.get(name) {

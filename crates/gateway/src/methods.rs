@@ -42,6 +42,7 @@ pub(super) const METHODS: &[&str] = &[
     "rollback.restore",
     "session.archive",
     "session.compress",
+    "session.context.refresh",
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
@@ -50,6 +51,14 @@ pub(super) const METHODS: &[&str] = &[
     "session.usage",
     "setup.runtime_check",
     "setup.status",
+    "skill.curator.configure",
+    "skill.curator.consolidate",
+    "skill.curator.pause",
+    "skill.curator.pin",
+    "skill.curator.restore",
+    "skill.curator.resume",
+    "skill.curator.status",
+    "skill.learning.graph",
     "skill.protect",
     "skill.review.approve",
     "skill.review.get",
@@ -65,11 +74,22 @@ pub(super) const METHODS: &[&str] = &[
 const PRIVATE: &[&str] = &[
     "session.search.rebuild",
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
-    "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "session.archive", "session.context.refresh", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
+    "skill.curator.configure", "skill.curator.consolidate", "skill.curator.pause", "skill.curator.pin", "skill.curator.restore",
+    "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
 ];
+
+fn require_idle_context(view: &View) -> std::result::Result<(), RpcError> {
+    if view.running || view.authority.receipts.iter().any(|receipt| receipt.status != "terminal") {
+        return Err(RpcError::fenced(
+            "session_busy", "Finish or settle outstanding turns before changing the session context", view,
+        ));
+    }
+    Ok(())
+}
 
 /// Languages with a translation in the desktop app.
 const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
@@ -370,6 +390,7 @@ impl Shared {
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
             "session.compress" => self.compress_session(params, peer).await,
+            "session.context.refresh" => self.refresh_session_context(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
                 let session = self.resolve(params).await?;
                 let config = lock(&session.config).clone();
@@ -404,7 +425,10 @@ impl Shared {
                     "context_used":used,"context_max":window,"context_percent":percent,"estimated_total":used,"context_estimated":true,"context_source":"estimate","model":model}))
             }
             "profiles.list" => {
-                let profiles = blocking(move || library.registry()?.profiles()).await?;
+                let hosted = !self.mount.is_empty();
+                let profiles = blocking(move || {
+                    if hosted { Ok(vec![library.current_profile()]) } else { library.registry()?.profiles() }
+                }).await?;
                 Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot && (peer.member.is_none() || p.name == self.profile_name)).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
             }
             "profiles.create" => {
@@ -419,15 +443,26 @@ impl Shared {
                 Ok(json!({"ok":true,"name":profile.name,"path":profile.path,"soul_written":wrote,"model_set":false,"mirrored":{},"warnings":[]}))
             }
             "profiles.describe" => {
-                let name = optional_string(params, "name")?.unwrap_or(&self.profile_name).to_owned();
+                let requested = optional_string(params, "name")?;
+                let hosted = !self.mount.is_empty();
+                if hosted && requested.is_some_and(|name| name != self.profile_name && name != self.profile_id && name != "current") {
+                    return Err(RpcError::new(4403, "permission_denied", "This authority describes its own profile"));
+                }
+                let name = if hosted { self.profile_name.clone() } else { requested.unwrap_or(&self.profile_name).to_owned() };
                 blocking(move || {
-                    let library = library.registry()?;
-                    let home = library.profile_path(&name)?;
-                    ensure!(home.is_dir(), "No such profile");
-                    let profile = library.profiles()?.into_iter().find(|p| p.name == name);
+                    let (home, model, soul) = if hosted {
+                        let profile = library.current_profile();
+                        (profile.path, profile.model, library.profile_soul("default")?)
+                    } else {
+                        let library = library.registry()?;
+                        let home = library.profile_path(&name)?;
+                        ensure!(home.is_dir(), "No such profile");
+                        let model = library.profiles()?.into_iter().find(|p| p.name == name).map(|p| p.model).unwrap_or_default();
+                        (home, model, library.profile_soul(&name)?)
+                    };
                     let skills = skill_catalog::status(&home)?;
                     let settings = ProfileSettings::load(&home)?;
-                    Ok(json!({"name":name,"soul":library.profile_soul(&name)?,"model":{"default":profile.map(|p| p.model).unwrap_or_default()},
+                    Ok(json!({"name":name,"soul":soul,"model":{"default":model},
                         "skills":skills.installed.iter().map(|id| json!({"name":id,"enabled":!skills.disabled.contains(id)})).collect::<Vec<_>>(),
                         "toolsets":toolsets(&settings)}))
                 }).await
@@ -613,55 +648,20 @@ impl Shared {
                 if input.is_empty() || input.len() + instructions.len() > 256 * 1024 {
                     return Err(RpcError::invalid("Enter up to 256 KiB of input"));
                 }
-                let text = hermes_engine::oneshot_with_options(
-                    self.provider(), self.provider_options(), &instructions, &input,
-                ).await.map_err(RpcError::internal)?;
-                Ok(json!({"text":text}))
+                let _foreground = self.skill_foreground();
+                let selection = self.profile_model();
+                let route = hermes_engine::inference::ProviderRoute::new(selection.config, selection.group)
+                    .with_native(self.provider_route());
+                let (text, route) = hermes_engine::oneshot_on_route(route, &instructions, &input).await.map_err(RpcError::internal)?;
+                if peer.member.is_some() {
+                    Ok(json!({"text":text}))
+                } else {
+                    Ok(json!({"text":text,"route":route}))
+                }
             }
             "cron.manage" => self.manage_cron(params).await,
             "rollback.list" | "rollback.diff" | "rollback.restore" => {
-                let session = self.attached(params, peer).await?;
-                // A newly admitted turn cannot run tools while the restore is writing the workspace.
-                let idle_engine = if method == "rollback.restore" {
-                    let engine = session.engine.clone().try_lock_owned().map_err(|_| {
-                        RpcError::new(4001, "session_busy", "Wait for the current response")
-                    })?;
-                    {
-                        let view = lock(&session.view);
-                        if view.running {
-                            return Err(RpcError::fenced("session_busy", "Finish the active turn before restoring a checkpoint", &view));
-                        }
-                    }
-                    Some(engine)
-                } else {
-                    None
-                };
-                let workspace = lock(&session.settings).cwd.clone();
-                let (method, hash) = (method.to_owned(), optional_string(params, "hash")?.map(str::to_owned));
-                let whole = params["file_path"].is_null();
-                blocking(move || {
-                    let _session = session;
-                    let _engine = idle_engine;
-                    let settings = ProfileSettings::load(library.root())?;
-                    if !settings.checkpoints_enabled {
-                        return Ok(json!({"enabled":false,"checkpoints":[],"success":false,"reason":"Checkpoints are off for this profile"}));
-                    }
-                    let store = hermes_engine::checkpoint::Store::open(library.root(), settings.checkpoint_max_snapshots)?;
-                    // Only this conversation's folder: another chat's files are not its to change.
-                    let own: Vec<_> = store.list()?.into_iter().filter(|item| workspace.as_ref().is_some_and(|folder| item.workspace == *folder)).collect();
-                    if method == "rollback.list" {
-                        return Ok(json!({"enabled":true,"checkpoints":own.iter().map(|item| json!({"hash":item.id,"timestamp":item.created_at,"message":item.label})).collect::<Vec<_>>()}));
-                    }
-                    let hash = hash.context("hash is required")?;
-                    ensure!(own.iter().any(|item| item.id == hash), "No such checkpoint in this conversation");
-                    let plan = store.prepare_restore(&hash)?;
-                    if method == "rollback.diff" {
-                        return Ok(json!({"stat":plan.description,"diff":plan.preview}));
-                    }
-                    ensure!(whole, "Checkpoints hold one file each; restore it without file_path");
-                    let restored = store.restore(&plan, true)?;
-                    Ok(json!({"success":true,"restored_to":restored.id,"file":restored.path,"restored_files":[restored.path]}))
-                }).await
+                self.workspace_recovery(method, params, peer).await
             }
             "complete.path" => {
                 let word = optional_string(params, "word")?.unwrap_or_default().to_owned();
@@ -674,7 +674,10 @@ impl Shared {
             }
             "command.complete" => self.command_complete(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
-            "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject" => {
+            "skill.curator.consolidate" => self.consolidate_skills(params).await,
+            "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
+            | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
+            | "skill.curator.resume" | "skill.curator.status" | "skill.learning.graph" => {
                 self.skill_review(method, params).await
             }
             "skills.reload" => {
@@ -719,9 +722,30 @@ impl Shared {
         }
     }
 
+    async fn refresh_session_context(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let session = self.attached(params, peer).await?;
+        let _catalog_order = self.catalog_edits.lock().await;
+        let _admissions = lock(&self.admissions);
+        let summary = lock(&session.summary);
+        if summary.archived {
+            return Err(RpcError::new(4001, "session_archived", "Restore the conversation before refreshing its context"));
+        }
+        let view = lock(&session.view);
+        require_idle_context(&view)?;
+        let cleared = session.writer.clear_prompt_snapshots().map_err(RpcError::internal)?;
+        Ok(json!({"status":"refresh_pending","session_id":summary.id,"cleared":cleared}))
+    }
+
     async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
+        let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
+        let (revision, generation) = {
+            let view = lock(&session.view);
+            view.authority.route.require_unhosted_maintenance()?;
+            require_idle_context(&view)?;
+            (view.revision, view.generation)
+        };
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
@@ -739,11 +763,20 @@ impl Shared {
             &mut history, config, self.library.root(), &session.dir, options,
         ).await.map_err(RpcError::internal)?;
         if changed {
+            let _catalog_order = self.catalog_edits.lock().await;
+            let _admissions = lock(&self.admissions);
+            let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
             let mut view = lock(&session.view);
-            if view.running || view.history.turns != history.turns {
-                return Err(RpcError::new(4001, "session_busy", "The conversation changed while it was being summarized"));
+            require_idle_context(&view)?;
+            if view.revision != revision || view.generation != generation || view.history.turns != history.turns {
+                return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
             }
-            view.authority.persist(&session.writer, Some(&history)).map_err(RpcError::internal)?;
+            if refresh_prompt {
+                let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
+                session.writer.commit_refreshing_prompt(Some(&history), &authority).map_err(RpcError::internal)?;
+            } else {
+                view.authority.persist(&session.writer, Some(&history)).map_err(RpcError::internal)?;
+            }
             engine.accept_committed_history(history.clone());
             view.history = history.clone();
             view.revision += 1;
@@ -807,7 +840,7 @@ impl Shared {
                 "run" => {
                     let id = find()?;
                     let _admissions = lock(&shared.admissions);
-                    ensure!(!shared.shutdown.is_cancelled(), "Gateway is shutting down");
+                    shared.require_admission().map_err(|error| anyhow::Error::msg(error.message))?;
                     store.claim_gateway_now(&id, &new_id(), now)?;
                     Some(id)
                 }
@@ -1033,7 +1066,7 @@ mod tests {
     }
 
     fn peer(local_native: bool) -> Peer {
-        Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None }
+        Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
     }
 
     #[tokio::test]
@@ -1159,13 +1192,34 @@ mod tests {
         assert_eq!(call("skill.review.approve", decision).await.unwrap()["status"], "approved");
         let protection = json!({"name":"method-fixture","expected_revision":1,"protected":true});
         assert_eq!(call("skill.protect", protection).await.unwrap()["protected"], true);
+        let pinned = json!({"name":"method-fixture","expected_revision":2,"pinned":true});
+        assert_eq!(call("skill.curator.pin", pinned).await.unwrap()["pinned"], true);
+        let policy = json!({"idle_seconds":30,"interval_seconds":60,"stale_days":14,"archive_days":30});
+        assert_eq!(call("skill.curator.configure", json!({"policy":policy})).await.unwrap()["policy"], policy);
+        let graph = call("skill.learning.graph", json!({"name":"method-fixture"})).await.unwrap();
+        assert_eq!(graph["skills"][0]["id"], "method-fixture");
+        assert_eq!(graph["skills"][0]["pinned"], true);
+        let restorable = propose("restore-fixture");
+        store.resolve(&restorable.id, &restorable.revision, true).unwrap();
+        let archive = store.propose(vec![Operation {
+            name: "restore-fixture".into(),
+            action: SkillAction::Archive,
+            expected_revision: Some(1),
+            files: vec![],
+        }]).unwrap();
+        store.resolve(&archive.id, &archive.revision, true).unwrap();
+        assert_eq!(call("skill.curator.restore", json!({"name":"restore-fixture","expected_revision":2})).await.unwrap()["archived"], false);
         let review = propose("rejection-fixture");
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
 
-        let unanswered = ["llm.oneshot", "command.resolve", "free_tier.challenge_result", "display.start", "display.lease.acquire"];
+        let unanswered = [
+            "llm.oneshot", "command.resolve", "skill.curator.consolidate",
+            "free_tier.challenge_result", "display.start", "display.lease.acquire",
+        ];
         let exercised_with_arguments = [
             "profiles.create", "projects.create", "projects.update", "projects.get",
+            "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
         ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
@@ -1180,6 +1234,8 @@ mod tests {
             assert!(shared.dispatch(method, &params, &other).await.is_err(), "{method}");
         }
         assert!(shared.dispatch("projects.list", &json!({}), &other).await.is_ok());
+        assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
+        assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
         assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
         gateway.shutdown().await.unwrap();
     }
