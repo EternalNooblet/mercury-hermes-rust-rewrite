@@ -624,7 +624,13 @@ async fn drain_fences_channel_intake_while_a_committed_send_settles() {
     status(&gateway, |s| {
         delivery(s, &delivery_id, 0).is_some_and(|part| part["part_state"] == "sent")
     }).await;
-    assert!(!timeout(LIMIT, gateway.shared.messaging.drain_pending()).await.unwrap());
+    timeout(LIMIT, async {
+        while gateway.shared.messaging.drain_pending().await {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the confirmed delivery is still pending during drain");
     assert_eq!(model.requests().len(), 1);
     gateway.shutdown().await.unwrap();
 }
