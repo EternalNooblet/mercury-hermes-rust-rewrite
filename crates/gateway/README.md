@@ -84,6 +84,21 @@ Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and
 
 A published native socket can create, attach to, and control sessions according to its grants. Profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
 
+### HTTP runs
+
+Use the profile's authenticated HTTP base and an existing session ID. A run uses the same admission receipt as `prompt.submit` on the WebSocket.
+
+| Request | Body or query | Result |
+| --- | --- | --- |
+| `POST /api/sessions/{session_id}/runs` | `text`, `submission_id`, and optional `queued`, `attachments`, or a complete `expected_instance_id` / `expected_revision` / `expected_generation` fence | Native receipt. A matching submission ID returns the existing admission. |
+| `GET /api/sessions/{session_id}/runs/{admission_id}` | Optional `last_sequence` and `replay_epoch` | `receipt`, `events`, `open_requests`, and the next cursor. Events are limited to the selected run. |
+| `POST /api/sessions/{session_id}/runs/{admission_id}/approvals/{prompt_id}` | `choice` (`once` or `deny`) and `execution_generation` | Settles the pending tool approval for that run. |
+| `POST /api/sessions/{session_id}/runs/{admission_id}/clarifications/{prompt_id}` | `answer` and `execution_generation` | Answers the pending clarification for that run. |
+
+Follow a run by polling with the returned `latest_seq` as the next `last_sequence` and carrying forward `replay_epoch`. Other turns can leave gaps in the session sequence. If `snapshot_required` is true, rebuild the local view from the returned receipt, open requests, and active transcript in `messages`, then resume from the returned cursor. The terminal receipt includes the committed result and survives an owner restart within the native ledger's retention window.
+
+The mounted listener selects the profile. Each request uses the existing full-profile HTTP credentials for that listener. Replaying a submission against the same session preserves its admission ID. A stale approval or clarification returns HTTP 409 and the native error reason. During drain, new work receives HTTP 503 and pending decisions remain available through their original run addresses.
+
 ### Mercury OAuth clients
 
 The selected gateway advertises `mercury_oauth` in `GET /api/status`. Desktop opens a loopback callback and sends `POST /auth/mercury/start` with `redirect_uri`, a random `state`, and the base64url S256 `code_challenge`. Open its `authorization_url` in the system browser and confirm the returned state. Send the returned provider code, matching `state`, `request` from the start response, and `code_verifier` to `POST /auth/mercury/token`. Add `enroll_owner: true` only for local enrollment and authenticate both requests with the existing private local owner credential. Private authenticated status also returns `oauth_owner_enrolled`.
@@ -129,6 +144,24 @@ The native gateway uses the profile's existing bot and group registries. `bots.l
 `groups.create` takes `name` and a `members` array of stable bot IDs. It requires Create Group in General and view grants for the selected bots. The server creates the group ID. An administrator registers the new scope and assigns access through Teams. `groups.update` takes `group_id`, `name`, and the complete `members` array. It requires Edit Group in that group and view grants for its selected bots. `groups.delete` takes `group_id` and requires Delete Group in that group. Resolve pending group work before changing membership or deleting the group. The gateway archives a deleted group's transcript and retains its original audience for source maintenance.
 
 A member roster lists only the scopes that grant Session View. Opening the first chat for a roster entry also requires Create Session. For the private owner, roster access works before Teams enrollment. A `scope_id` is available when the gateway has a governance catalog. Native bot and group memory bindings use the existing persistent source identities. [Library source ownership](../library/README.md#roster-transcripts)
+
+## Peer routes and handoff
+
+A private native owner can look up `session.route` and transfer an existing session with `session.handoff`. Supply `session_id`, `expected_route_generation`, `request_id`, and a `peer` object with `agent`, `tenant`, `actor`, and `context_id`. Send `peer: null` to return the route to native ownership. The response contains the new generation. Repeating the same transfer request returns its original receipt.
+
+Use `OwnerConnection::mint_peer` with the session and generation to issue a one-use ticket. A peer sends `peer.submit` with the bound session, `route_generation`, exact `peer` identity, `request_id`, and text. The target profile queues the turn and returns its durable receipt. `peer.result` takes the session, route generation, and request ID and returns the retained receipt and its committed result. A matching retry is safe after reconnect or owner restart. Peer turns use the unattended execution policy and treat prompt references as literal text.
+
+Handoff requires a settled conversation. Busy or unknown work is reported with its admission ID so the owner can settle it before transferring. A peer ticket from a retired generation loses both submit and result access. When a session returns to native ownership, include `expected_route_generation` with subsequent owner submissions over native RPC or HTTP and with `file.attach`. Stage pending files again on the current route. The conversation and its history retain the same session ID.
+
+To delegate native Submit or Control after handback, the private owner issues `OwnerConnection::mint_scoped_at_route` for a single session at its current native generation. Ordinary `mint_scoped` binds those operations to the initial generation. Read permissions are independent of route ownership. Background publishers without a generation use the initial native route. A scheduler retry can still settle an already committed result after handoff, and existing outbound deliveries continue through the outbox.
+
+### Hosted rooms
+
+Start `hermes-gateway --hosted-rooms` or `hermes-gateway gateway host --profile PATH --hosted-rooms` to enable room execution. Embedded gateways set `GatewayConfig.hosted_rooms` when starting the profile. Native discovery reports `hosted_room_execution` to a private owner on an enabled profile and to a peer holding its current hosted lease. The profile and session IDs identify the room and its conversation storage.
+
+A private native owner calls `room.handoff` with `session_id`, `expected_route_generation`, `request_id`, `peer`, and `lease_seconds` from 1 to 3600. The durable response includes the new generation and `hosted_room.expires_at_ms` in Unix milliseconds. An exact retry returns the original expiry. Assign a fresh term at a settled boundary with a new handoff request and the current generation.
+
+Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.submit` and `peer.result` with that ticket and generation. Lease expiry stops new work and fences result publication. Handoff waits for already-dispatched work to settle. Terminal jobs stay with the turn that launched them. The profile cancels unstarted requests and records expired claims and unconfirmed external tool outcomes as unknown for private operator settlement. `session.handoff` with `peer: null` returns a settled room to native ownership. A hosted room requires that handoff before a native client can compress or rewind its transcript.
 
 ## Supported operations
 

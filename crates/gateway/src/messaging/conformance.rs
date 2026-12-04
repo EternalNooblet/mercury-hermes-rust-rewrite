@@ -1925,6 +1925,116 @@ async fn blocked_saved_route_keeps_one_held_notification_intent() {
 }
 
 #[tokio::test]
+async fn scheduler_recovers_only_committed_routine_results_after_handoff() {
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
+
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "routine-recovery", false);
+    let mut gateway = model.gateway(root.path(), vec![push.config(policy())]).await;
+    push.ready().await;
+    let route = push.push(dm("route", "destination", "create route")).await.route.unwrap();
+    let initial = push.sent().await.attempt.delivery_id;
+    status(&gateway, |state| {
+        delivery(state, &initial, 0).is_some_and(|part| part["part_state"] == "sent")
+    }).await;
+    let scheduler = gateway.scheduler_task.take().unwrap();
+    scheduler.abort();
+    let _ = scheduler.await;
+    assert!(gateway.stop_adapter("fixture").await);
+
+    let store = &gateway.shared.scheduler;
+    let mut cases = Vec::new();
+    for (prompt, committed, notified) in [
+        ("committed notification", true, true),
+        ("missing notification", true, false),
+        ("uncommitted result", false, false),
+    ] {
+        let now = chrono::Utc::now();
+        let job = store.create(Draft {
+            prompt: prompt.into(), paused: true, deliver: format!("channel:{route}"),
+            ..Draft::default()
+        }, now).unwrap();
+        let claim = store.claim_gateway_now(&job.id, prompt, now).unwrap();
+        let run_chat = gateway.shared.library.create_session(None, None).unwrap();
+        store.bind_gateway_session(&claim.run.id, &run_chat.id).unwrap();
+        store.begin(&claim, now).unwrap();
+        let run_session = gateway.shared.session(&run_chat.id).await.unwrap();
+        let submission = format!("cron:{}", claim.run.id);
+        gateway.shared.submit_background(run_session.clone(), prompt.into(), submission.clone(), true, false)
+            .await.unwrap();
+        timeout(LIMIT, async {
+            loop {
+                if gateway.shared.submission_receipt(&run_session, &submission)
+                    .is_some_and(|receipt| receipt["status"] == "terminal")
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+
+        let routine = gateway.shared.library.create_session(None, None).unwrap();
+        let routine_session = gateway.shared.session(&routine.id).await.unwrap();
+        store.bind_gateway_routine(&claim.run.id, &routine.id).unwrap();
+        let turn = crate::read_record(&run_chat.directory).unwrap().history.turns.remove(0);
+        let output = format!("answer {prompt}");
+        if committed {
+            assert!(gateway.shared.try_publish_background_turn(&routine_session, &submission, &turn, || Ok(())).unwrap());
+        }
+        if notified {
+            gateway.shared.messaging.notify_route(&route, &("cron", &claim.run.id), output.clone()).unwrap();
+        }
+        gateway.shared.handoff_route(&json!({
+            "session_id":routine.id,"request_id":"change-owner","expected_route_generation":1,
+            "peer":{"agent":"fixture-agent","tenant":"fixture-tenant","actor":"fixture-actor","context_id":"fixture-context"}
+        })).await.unwrap();
+        cases.push((job.id, claim.run.id, routine.directory, output, committed, notified));
+    }
+    gateway.shutdown().await.unwrap();
+
+    let restarted = model.gateway(root.path(), vec![push.config(policy())]).await;
+    push.ready().await;
+    for (job, run_id, routine, output, committed, notified) in &cases {
+        let run = timeout(LIMIT, async {
+            loop {
+                let run = restarted.shared.scheduler.runs(job).unwrap().remove(0);
+                if !run.status.live() {
+                    break run;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        if *notified {
+            assert_eq!(run.status, RunStatus::Completed);
+            assert_eq!(&run.output, output);
+            let checkpoint = run.delivery.unwrap();
+            assert_eq!(checkpoint.status, DeliveryStatus::Queued);
+            assert_eq!(checkpoint.route, route);
+            assert_eq!(checkpoint.intent_id.unwrap(), store::key("notification", &("cron", run_id)).unwrap());
+        } else {
+            assert_eq!(run.status, RunStatus::Failed);
+            let error = run.error.unwrap();
+            if *committed {
+                assert!(error.contains("routine result was saved"));
+                assert!(error.contains("Channel delivery was held"));
+            } else {
+                assert!(error.contains("before the result could be published"));
+            }
+            assert!(error.contains("changed ownership"));
+        }
+        assert_eq!(crate::read_record(routine).unwrap().history.turns.len(), usize::from(*committed));
+        assert_eq!(
+            restarted.shared.messaging.notification_text(&route, &("cron", run_id)).unwrap().as_deref(),
+            notified.then_some(output.as_str()),
+        );
+    }
+    assert_eq!(reply(&push.sent().await.attempt), "answer committed notification");
+    assert_eq!(model.requests().len(), 4, "recovery must reuse the original executions");
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn progress_edits_only_its_confirmed_platform_message() {
     let root = TempDir::new().unwrap();
     let model = Model::new().await;
