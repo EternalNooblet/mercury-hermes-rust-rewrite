@@ -85,6 +85,19 @@ impl Shared {
                 .await?;
             return Ok(reply(action, args, result));
         }
+        if matches!(action, Action::Learn | Action::Refine) {
+            let session =
+                session.ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
+            let result = self
+                .draft_skill(
+                    &session,
+                    action == Action::Learn,
+                    args,
+                    optional_string(params, "request_id")?,
+                )
+                .await?;
+            return Ok(reply(action, args, result));
+        }
         let sid = session.as_ref().map(|s| lock(&s.summary).id.clone());
         let chat = || {
             sid.as_ref()

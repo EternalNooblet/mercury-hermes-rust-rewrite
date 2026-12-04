@@ -365,13 +365,7 @@ impl Shared {
                 ));
             }
             if matches!(command, LoopCommand::Start(_) | LoopCommand::Resume) {
-                if self.shutdown.is_cancelled() {
-                    return Err(RpcError::new(
-                        4001,
-                        "shutdown",
-                        "The profile owner is stopping",
-                    ));
-                }
+                self.require_admission()?;
                 if summary.archived {
                     return Err(RpcError::new(
                         4001,
@@ -379,7 +373,8 @@ impl Shared {
                         "Reopen the conversation before scheduling a loop",
                     ));
                 }
-                if !matches!(summary.source, hermes_library::SessionSource::Native)
+                if !view.authority.allows_background()
+                    || !matches!(summary.source, hermes_library::SessionSource::Native)
                     || settings.channel_route.is_some()
                     || settings.is_telegram_session()
                     || matches!(settings.source.as_str(), "scheduled" | "webhook")
@@ -475,7 +470,6 @@ impl Shared {
         self.scheduler_notify.notify_one();
         if released {
             self.start_after_loop_control(session.clone())
-                .await
                 .map_err(RpcError::internal)?;
         }
         Ok(response)

@@ -9,7 +9,7 @@ use tokio::sync::{Notify, oneshot};
 type Requests = Arc<Mutex<Vec<Value>>>;
 
 #[tokio::test]
-async fn external_memory_connector_follows_live_profile_selection() {
+async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh() {
     use hermes_engine::{connector, settings::ProfileSettings};
 
     async fn mcp(State(requests): State<Requests>, Json(request): Json<Value>) -> Json<Value> {
@@ -31,15 +31,23 @@ async fn external_memory_connector_follows_live_profile_selection() {
         Json(json!({"jsonrpc":"2.0", "id":request["id"], "result":result}))
     }
 
-    async fn model(Json(body): Json<Value>) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+    async fn model(State(model_requests): State<Requests>, Json(body): Json<Value>) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        model_requests.lock().unwrap().push(body.clone());
         let tools = body["tools"].as_array().unwrap();
         let offers = |name: &str| tools.iter().any(|s| s["function"]["name"] == name);
         assert!(!offers("memory_query"));
         let last = body["messages"].as_array().unwrap().last().unwrap();
         let (delta, finish) = if last["role"] == "tool" {
-            assert!(last["content"].as_str().unwrap().contains("external answer"));
+            let expected = if body["messages"].as_array().unwrap().iter().any(|message| {
+                matches!(message["content"].as_str(), Some("rotated" | "off"))
+            }) {
+                "Tool is unavailable for this turn"
+            } else {
+                "external answer"
+            };
+            assert!(last["content"].as_str().unwrap().contains(expected));
             (json!({"content":"found"}), "stop")
-        } else if last["content"] == "external" {
+        } else if matches!(last["content"].as_str(), Some("external" | "rotated" | "off")) {
             assert!(offers("mcp__lookup"));
             assert!(!offers("memory"));
             (json!({"tool_calls":[{"index":0,"id":"lookup-1","type":"function","function":{
@@ -55,22 +63,31 @@ async fn external_memory_connector_follows_live_profile_selection() {
     }
 
     let seen = Requests::default();
+    let model_requests = Requests::default();
     let server = Router::new().route("/mcp", post(mcp)).with_state(seen.clone())
-        .route("/v1/chat/completions", post(model));
+        .route("/v1/chat/completions", post(model)).with_state(model_requests.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
     let profile = tempdir().unwrap();
     let chat = tempdir().unwrap();
     let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("{url}/v1"), model:"fixture".into(), api_key:String::new() };
-    connector::save(profile.path(), &format!("{url}/mcp"), "", false).unwrap();
-    let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    connector::save(profile.path(), &format!("{url}/mcp"), "fixture-principal-one", false).unwrap();
+    std::fs::write(profile.path().join("SOUL.md"), "Initial fixture persona").unwrap();
     let (events, _receiver) = async_channel::unbounded();
     let mut external_count = 0;
-    for selection in ["external", "off", "notes"] {
+    for (prompt, selection) in [("external", "external"), ("rotated", "external"), ("off", "off"), ("notes", "notes")] {
+        let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+        if prompt == "rotated" {
+            std::fs::write(profile.path().join("SOUL.md"), "New fixture persona").unwrap();
+            connector::save(profile.path(), &format!("{url}/mcp"), "fixture-principal-two", false).unwrap();
+        }
+        if selection == "notes" {
+            assert!(session.writer().clear_prompt_snapshots().unwrap());
+        }
         let patch = json!({"external_memory_connector":true, "memory_provider":selection, "approval_mode":"off"});
         ProfileSettings::update(profile.path(), patch.as_object().unwrap()).unwrap();
-        session.turn(config.clone(), selection.into(), events.clone(), CancellationToken::new()).await.unwrap();
+        session.turn(config.clone(), prompt.into(), events.clone(), CancellationToken::new()).await.unwrap();
         assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
         let requests = seen.lock().unwrap();
         if selection == "external" {
@@ -80,6 +97,14 @@ async fn external_memory_connector_follows_live_profile_selection() {
             assert_eq!(requests.len(), external_count, "deselected memory server was contacted");
         }
     }
+    let requests = model_requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    for body in &requests[..6] {
+        assert_eq!(body["messages"][0], requests[0]["messages"][0]);
+        assert_eq!(body["tools"], requests[0]["tools"]);
+    }
+    assert!(requests[6]["messages"][0]["content"].as_str().unwrap().contains("New fixture persona"));
+    assert_ne!(requests[6]["tools"], requests[0]["tools"]);
     server.abort();
 }
 
@@ -374,6 +399,35 @@ async fn denied_tool_sends_denial_and_never_returns_time() {
 }
 
 #[tokio::test]
+async fn a_clock_revoked_while_approval_is_pending_stays_advertised_but_never_runs() {
+    let (config, seen) = setup().await;
+    let dir = tempdir().unwrap();
+    manual(dir.path());
+    let mut session = Session::open(dir.path()).unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    let task = tokio::spawn(async move {
+        session.turn(config, "Time?".into(), tx, CancellationToken::new()).await.unwrap();
+        session
+    });
+    while let Ok(event) = rx.recv().await {
+        if let Event::Approval { answer, .. } = event {
+            hermes_engine::settings::ProfileSettings::update(
+                dir.path(), json!({"clock_tools":false}).as_object().unwrap(),
+            ).unwrap();
+            answer.send(true).await.unwrap();
+        }
+    }
+    let session = task.await.unwrap();
+    let turn = &session.history().turns[0];
+    assert_eq!(turn.status, Status::Complete);
+    assert!(matches!(&turn.entries[1], Entry::Tool { approved:false, result, .. }
+        if result.contains("unavailable") && !result.contains("\"utc\"")));
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+}
+
+#[tokio::test]
 async fn cancelling_at_approval_never_executes_or_resends_tool() {
     let (config, seen) = setup().await;
     let dir = tempdir().unwrap();
@@ -444,7 +498,8 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     let req=requests.lock().unwrap();
     assert_eq!(req.len(),3);
     assert!(!req[1]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
-    assert!(req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
+    assert!(!req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
+    assert!(req[2]["messages"][1]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
     for (request, skills_enabled) in [(&req[0], true), (&req[1], true), (&req[2], false)] {
         let tools = request["tools"].as_array().unwrap();
         let description = tools.iter()
@@ -590,6 +645,9 @@ async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
     for n in 0..8 {
+        if n == 1 {
+            std::fs::write(dir.path().join("SOUL.md"), "Edited during ongoing conversation").unwrap();
+        }
         let (tx, rx) = async_channel::unbounded();
         let prompt = format!("message {n} the code word is heron {}", "x".repeat(12_000));
         session.turn(config.clone(), prompt, tx, CancellationToken::new()).await.unwrap();
@@ -598,12 +656,107 @@ async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
         assert_eq!(turn.status, Status::Complete, "message {n}");
     }
     assert_eq!(session.history().turns.len(), 8, "the transcript is kept");
-    let last = seen.lock().unwrap().last().unwrap()["messages"].to_string();
+    let seen = seen.lock().unwrap();
+    let last = seen.last().unwrap()["messages"].to_string();
     assert!(last.contains("The code word is heron.") && !last.contains("message 0"));
+    assert_eq!(seen[0]["messages"][0], seen.last().unwrap()["messages"][0]);
+    assert_eq!(seen[0]["tools"], seen.last().unwrap()["tools"]);
+    drop(seen);
     drop(session);
     // The summary is part of the saved conversation.
     let reopened = Session::open(dir.path()).unwrap();
     assert!(reopened.history().active_summary().is_some());
+}
+
+#[tokio::test]
+async fn provider_fallback_uses_the_same_prompt_and_ordered_tools() {
+    async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Response {
+        let primary = body["model"] == "primary";
+        requests.lock().unwrap().push(body);
+        if primary {
+            return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "Unavailable").into_response();
+        }
+        model_reply(json!({"content":"Finished on fallback"}), "stop")
+    }
+    let dir = tempdir().unwrap();
+    hermes_engine::settings::ProfileSettings::update(dir.path(), json!({
+        "fallback_providers":[{"provider":"chat","model":"secondary"}],
+    }).as_object().unwrap()).unwrap();
+    let seen = Requests::default();
+    let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        kind: Default::default(), cliproxyapi: None, model: "primary".into(), api_key: String::new(),
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let (tx, _rx) = async_channel::unbounded();
+    let mut session = Session::open(dir.path()).unwrap();
+    session.turn(config, "Keep the prompt on fallback".into(), tx, CancellationToken::new()).await.unwrap();
+    assert_eq!(session.history().turns[0].status, Status::Complete);
+    assert_eq!(session.history().turns[0].model, "secondary");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["model"], "primary");
+    assert_eq!(requests[1], requests[0]);
+    assert_eq!(requests[2]["model"], "secondary");
+    assert_eq!(requests[0]["messages"], requests[2]["messages"]);
+    assert_eq!(requests[0]["tools"], requests[2]["tools"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn fallback_preflights_the_smaller_reported_context_window() {
+    async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Response {
+        let summary = body["messages"][0]["content"].as_str().unwrap().starts_with("You compress");
+        let current = body["messages"].as_array().unwrap().iter().any(|m| m["content"] == "current turn marker");
+        requests.lock().unwrap().push(body.clone());
+        if body["model"] == "primary" && current {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Unavailable").into_response();
+        }
+        model_reply(json!({"content": if summary { "Earlier turns mention heron." } else { "ok" }}), "stop")
+    }
+    let dir = tempdir().unwrap();
+    hermes_engine::settings::ProfileSettings::update(dir.path(), json!({
+        "fallback_providers":[{"provider":"chat","model":"secondary"}],
+    }).as_object().unwrap()).unwrap();
+    let seen = Requests::default();
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(|| async { Json(json!({"data":[
+            {"id":"primary","context_length":128000}, {"id":"secondary","context_length":12000}
+        ]})) }))
+        .route("/v1/chat/completions", post(model)).with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config { kind: Default::default(), cliproxyapi: None, model:"primary".into(),
+        api_key:String::new(), base_url:format!("http://{}/v1", listener.local_addr().unwrap()) };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let mut session = Session::open(dir.path()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    for n in 0..4 {
+        session.turn(config.clone(), format!("old turn {n} heron {}", "x".repeat(12_000)), tx.clone(), CancellationToken::new()).await.unwrap();
+    }
+    session.turn(config, "current turn marker".into(), tx, CancellationToken::new()).await.unwrap();
+    assert_eq!(session.history().turns.last().unwrap().status, Status::Complete);
+    assert_eq!(session.effective_route().unwrap().model, "secondary");
+    let requests = seen.lock().unwrap();
+    let fallback_start = requests.iter().position(|r| r["model"] == "secondary").unwrap();
+    let primary = &requests[fallback_start - 1];
+    assert_eq!(primary["model"], "primary");
+    assert!(primary["messages"].to_string().contains("current turn marker"));
+    assert!(requests[..fallback_start].iter().all(|r| r["model"] == "primary"));
+    let fallback = &requests[fallback_start..];
+    assert!(fallback.len() >= 2, "summary must precede the fallback conversational send");
+    assert!(fallback.iter().all(|r| r["model"] == "secondary"));
+    assert!(fallback[..fallback.len() - 1].iter().all(|r| r["messages"][0]["content"].as_str().unwrap().starts_with("You compress")));
+    let conversation = fallback.last().unwrap();
+    assert!(!conversation["messages"][0]["content"].as_str().unwrap().starts_with("You compress"));
+    let messages = conversation["messages"].to_string();
+    assert!(messages.contains("Earlier turns mention heron."));
+    assert!(!messages.contains("old turn 0"));
+    assert!(messages.contains("current turn marker"));
+    assert_eq!(primary["messages"][0], conversation["messages"][0]);
+    assert_eq!(primary["tools"], conversation["tools"]);
+    server.abort();
 }
 
 /// A model that delegates one task, recording which tools each request offered.
@@ -611,7 +764,10 @@ async fn delegating_model(State(requests): State<Requests>, Json(body): Json<Val
     let messages = body["messages"].as_array().unwrap().clone();
     let names: Vec<String> = body["tools"].as_array().map(|tools| tools.iter().map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect()).unwrap_or_default();
     let child = messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.starts_with("You are a subagent")));
-    requests.lock().unwrap().push(json!({"child": child, "tools": names}));
+    requests.lock().unwrap().push(json!({
+        "child": child, "tools": names, "system": messages[0]["content"],
+        "input": messages[1]["content"],
+    }));
     let chunk = if child || messages.last().unwrap()["role"] == "tool" || !names.iter().any(|n| n == "delegate_task") {
         json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]})
     } else {
@@ -691,16 +847,23 @@ async fn a_channel_turn_does_not_delegate_past_its_limits() {
     let (config, seen) = delegating_server().await;
     let dir = tempdir().unwrap();
     let mut session = Session::open_channel(&dir.path().join("chat"), dir.path()).unwrap();
-    let controls = hermes_engine::TurnControls { channel_tools: true, ..Default::default() };
-    let (tx, rx) = async_channel::unbounded();
-    let run = tokio::spawn(async move {
-        session.run_controlled_turn(config, Default::default(), "Split this work".into(), vec![], tx, CancellationToken::new(), controls).await.unwrap()
-    });
-    while rx.recv().await.is_ok() {}
-    run.await.unwrap();
+    let controls = hermes_engine::TurnControls {
+        channel_tools: true,
+        channel_policy: hermes_engine::ChannelTurnPolicy {
+            prompt: Some("Authorized room instructions".into()), ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (tx, _rx) = async_channel::unbounded();
+    session.run_controlled_turn(config.clone(), Default::default(), "Split this work".into(), vec![], tx.clone(), CancellationToken::new(), controls).await.unwrap();
+    session.run_controlled_turn(config, Default::default(), "Restricted channel message".into(), vec![], tx, CancellationToken::new(), Default::default()).await.unwrap();
     let requests = seen.lock().unwrap();
-    assert!(!requests.is_empty());
+    assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|r| r["child"] == false && !r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")), "{requests:?}");
+    assert!(requests[0]["system"].as_str().unwrap().contains("Authorized room instructions"));
+    assert_eq!(requests[0]["input"], "Split this work");
+    assert!(!requests[1]["system"].as_str().unwrap().contains("Authorized room instructions"));
+    assert!(requests[1]["tools"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

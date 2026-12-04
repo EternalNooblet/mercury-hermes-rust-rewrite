@@ -20,18 +20,25 @@ mod cpa_status;
 mod ego_commands;
 mod methods;
 mod permissions;
+mod peer_routes;
 pub use permissions::{SessionGrant, SessionOperation};
+pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::Principal;
 mod provider;
 mod provider_catalog;
+mod skill_commands;
+mod skill_consolidation;
+mod skill_curator;
 mod skill_reviews;
 mod tls;
 
 pub use tls::TlsConfig;
 
 mod auth;
-mod teams;
+mod http_runs;
 mod rest;
+mod run_projection;
+mod teams;
 mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
@@ -43,7 +50,9 @@ mod plugin_updates;
 mod scheduler;
 mod session_loop;
 mod catalog;
+mod drain;
 mod host;
+mod readiness;
 mod socket_events;
 mod turn_control;
 use authority::{Authority, Receipt};
@@ -77,7 +86,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -109,6 +118,11 @@ pub const METHODS: &[&str] = &[
     "gateway.capabilities",
     "client.capabilities",
     "session.create",
+    "session.route",
+    "session.handoff",
+    "room.handoff",
+    "peer.submit",
+    "peer.result",
     "session.resume",
     "session.activate",
     "session.list",
@@ -187,6 +201,8 @@ pub struct GatewayConfig {
     /// TLS certificate and key. Required for every non-loopback bind.
     pub tls: Option<TlsConfig>,
     pub provider: Config,
+    /// Enables hosted-room execution for callers with native or hosted-peer authority.
+    pub hosted_rooms: bool,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
@@ -206,6 +222,7 @@ impl GatewayConfig {
             allow_remote: false,
             tls: None,
             provider,
+            hosted_rooms: false,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
@@ -297,18 +314,20 @@ impl RunningGateway {
         self.shared.messaging.set_wake_target(connection,target).await
     }
     pub fn send_messaging_notification(&self, route: &str, request: &str, text: String) -> Result<String> {
+        let _operation = self.shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
         self.shared.messaging.manual_notification(route,request,text)
     }
     /// Publish a committed native reply with its source and audience retained.
     pub fn publish_messaging_result(&self, source: &str, route: &str, request: &str) -> Result<String> {
+        let _operation = self.shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
         self.shared.messaging.attributed_result(source, route, request)
     }
     pub async fn restore_messaging_route(&self, route: String) -> Result<bool> {
         self.shared.messaging.restore_route(route).await
     }
-    /// Stop the gateway and wait for its profile lock to be released.
+    /// Stop the gateway immediately and wait for its profile lock to be released.
     pub async fn shutdown(mut self) -> Result<()> {
-        self.shared.shutdown.cancel();
+        self.shared.stop_now();
         if let Some(task) = self.scheduler_task.take() {
             let _ = task.await;
         }
@@ -330,7 +349,7 @@ impl RunningGateway {
 
 impl Drop for RunningGateway {
     fn drop(&mut self) {
-        self.shared.shutdown.cancel();
+        self.shared.stop_now();
     }
 }
 
@@ -489,6 +508,7 @@ impl Gateway {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
+            hosted_rooms: config.hosted_rooms,
             profile_id,
             memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider.clone()),
             plugins: hermes_engine::plugins::PluginRuntime::for_profile(
@@ -507,6 +527,10 @@ impl Gateway {
             epoch: new_id(),
             instance_id: new_id(),
             shutdown,
+            admission_paused: CancellationToken::new(),
+            drain_deadline: OnceLock::new(),
+            admitted_operations: tokio_util::task::TaskTracker::new(),
+            readiness: readiness::Readiness::new(),
             sessions: Mutex::new(HashMap::new()),
             bot_lifecycle_locks: Mutex::new(HashMap::new()),
             tickets: auth::Tickets::default(),
@@ -517,11 +541,12 @@ impl Gateway {
             creates: Mutex::new(HashMap::new()),
             catalog_edits: Mutex::new(()),
             admissions: StdMutex::new(()),
-            turns: Mutex::new(Vec::new()),
+            turns: StdMutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
             gateway_tasks: tokio_util::task::TaskTracker::new(),
             scheduler: scheduler_store.clone(),
             scheduler_notify: tokio::sync::Notify::new(),
+            skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
         });
         let restored: Result<()> = async {
@@ -536,13 +561,15 @@ impl Gateway {
         }.await;
         if let Err(error) = restored {
             // Restoration can already have started workers which own the profile lock.
-            shared.shutdown.cancel();
+            shared.stop_now();
             shared.stop_services().await;
             drop(shared);
             profile_released.cancelled().await;
             return Err(error);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
+        shared.skill_curator.note_activity();
+        shared.gateway_tasks.spawn(skill_curator::run(shared.clone()));
         plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
@@ -550,6 +577,7 @@ impl Gateway {
             shared.selected_memory().await;
             shared.memory.wake.notify_one();
         }
+        readiness::Readiness::start(&shared).await;
         let router = profile_router(shared.clone());
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
@@ -608,6 +636,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/profiles/sessions/sidebar", get(rest::sidebar))
             .route("/api/sessions", get(rest::sessions))
             .route("/api/sessions/{session_id}/messages", get(rest::history))
+            .merge(http_runs::routes())
             .route("/api/ws", get(upgrade))
             .route("/api/webapp/socket-ticket", post(terminal::ticket))
             .route("/api/host-terminal", get(terminal::upgrade))
@@ -668,6 +697,7 @@ struct ListFilter {
 
 struct Shared {
     authority_epoch: u64,
+    hosted_rooms: bool,
     profile_id: String,
     profile_name: String,
     memory: Arc<profile_memory::NativeSlot>,
@@ -684,6 +714,10 @@ struct Shared {
     epoch: String,
     instance_id: String,
     shutdown: CancellationToken,
+    admission_paused: CancellationToken,
+    drain_deadline: OnceLock<tokio::time::Instant>,
+    admitted_operations: tokio_util::task::TaskTracker,
+    readiness: readiness::Readiness,
     sessions: Mutex<HashMap<String, Arc<LiveSession>>>,
     bot_lifecycle_locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     tickets: auth::Tickets,
@@ -693,13 +727,14 @@ struct Shared {
     messaging: messaging::Host,
     creates: Mutex<HashMap<String, (String, String)>>,
     catalog_edits: Mutex<()>,
-    // Serialize the final admission commit with an idle provider restart.
+    // Serialize admission with drain, provider restart, and idle-only profile operations.
     admissions: StdMutex<()>,
-    turns: Mutex<Vec<JoinHandle<()>>>,
+    turns: StdMutex<Vec<JoinHandle<()>>>,
     connections: AtomicUsize,
     gateway_tasks: tokio_util::task::TaskTracker,
     scheduler: hermes_engine::cron::Store,
     scheduler_notify: tokio::sync::Notify,
+    skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
@@ -737,6 +772,23 @@ struct Peer {
 impl Peer {
     fn grant(&self) -> Option<&SessionGrant> {
         self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
+    }
+
+    fn peer_route(&self) -> Option<&crate::peer_routes::PeerRouteGrant> {
+        self.principal.as_ref().and_then(|principal| principal.peer_route.as_deref())
+    }
+
+    fn native_route_generation(&self) -> Option<u64> {
+        self.principal.as_ref().and_then(|principal| principal.native_route_generation)
+    }
+
+    fn check_native_route(&self, view: &View) -> Result<(), RpcError> {
+        if let Some(generation) = self.native_route_generation()
+            && (view.authority.route.peer.is_some() || view.authority.route.generation != generation)
+        {
+            return Err(RpcError::new(4001, "stale_route", "The scoped native route has changed"));
+        }
+        Ok(())
     }
 
     fn scoped(&self) -> bool {
@@ -941,6 +993,11 @@ enum ApprovalAction {
     Identity { peer: String, apply: Box<dyn FnOnce() -> Result<()> + Send> },
 }
 
+enum EventScope {
+    ActiveAdmission,
+    Session,
+}
+
 fn live_tool_approvals(approvals: &BTreeMap<String, Approval>) -> impl Iterator<Item = (&String, &Approval)> {
     approvals.iter().filter(|(_, approval)| approval.tool_is_live())
 }
@@ -1026,11 +1083,14 @@ impl Shared {
     }
 
     async fn stop_services(&self) {
+        self.shutdown.cancel();
         self.telegram.shutdown().await;
         self.messaging.shutdown().await;
         self.stop_turns().await;
         self.gateway_tasks.close();
         self.gateway_tasks.wait().await;
+        self.admitted_operations.close();
+        self.admitted_operations.wait().await;
     }
 
     async fn stop_turns(&self) {
@@ -1042,7 +1102,7 @@ impl Shared {
                 peer.stop.cancel();
             }
         }
-        let tasks = std::mem::take(&mut *self.turns.lock().await);
+        let tasks = std::mem::take(&mut *lock(&self.turns));
         for task in tasks {
             let _ = task.await;
         }
@@ -1222,7 +1282,7 @@ impl Shared {
         }
         let history = engine.history().clone();
         let writer = engine.writer();
-        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len()).map_err(RpcError::internal)?;
+        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len(), self.hosted_rooms).map_err(RpcError::internal)?;
         let process_epoch = authority.source_rewinds.iter().rev().find_map(|rewind| rewind.process_epoch()).unwrap_or(0);
         engine.set_process_rewind_epoch(process_epoch);
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
@@ -1274,6 +1334,18 @@ impl Shared {
     }
 
     fn emit_locked(&self, session: &LiveSession, id: &str, view: &mut View, kind: &str, payload: Value) {
+        self.emit_scoped_locked(session, id, view, kind, payload, EventScope::ActiveAdmission);
+    }
+
+    fn emit_scoped_locked(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        view: &mut View,
+        kind: &str,
+        payload: Value,
+        scope: EventScope,
+    ) {
         // Every way a native request ends is announced here; a remote prompt for it must end too.
         let ended: Vec<String> = match kind {
             "approval.settled" | "clarify.settled" => payload["request_id"].as_str().map(str::to_owned).into_iter().collect(),
@@ -1285,7 +1357,9 @@ impl Shared {
         view.sequence += 1;
         let mut params = json!({"type":kind,"session_id":id,"payload":payload,
             "seq":view.sequence,"replay_epoch":view.replay_epoch,"authority_epoch":self.authority_epoch,"execution_generation":view.generation});
-        if let Some(admission) = &view.current_admission {
+        if matches!(scope, EventScope::ActiveAdmission)
+            && let Some(admission) = &view.current_admission
+        {
             params["admission_id"] = json!(admission);
         }
         let size = params.to_string().len();
@@ -1435,7 +1509,34 @@ impl Shared {
         result
     }
 
+    async fn can_execute_hosted_rooms(&self, peer: &Peer) -> bool {
+        if !self.hosted_rooms {
+            return false;
+        }
+        if peer.canonical && peer.local_native && !peer.scoped() {
+            return true;
+        }
+        let Some(grant) = peer.peer_route().filter(|grant| grant.hosted_room) else {
+            return false;
+        };
+        let Ok(session) = self.session(&grant.session_id).await else {
+            return false;
+        };
+        lock(&session.view).authority.route.check_peer(grant, self.hosted_rooms).is_ok()
+    }
+
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        if peer.peer_route().is_some() {
+            return permissions::handshake(method)
+                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");
+        }
+        if matches!(method, "peer.submit" | "peer.result") {
+            return false;
+        }
+        if matches!(method, "session.route" | "session.handoff" | "room.handoff") {
+            return peer.canonical && peer.local_native && !peer.scoped()
+                && (method != "room.handoff" || self.hosted_rooms);
+        }
         (self.mount.is_empty() || method != "profiles.create")
             && peer.grant().is_none_or(|grant| {
                 permissions::handshake(method) || permissions::operation(method)
@@ -1480,6 +1581,8 @@ impl Shared {
             && matches!(operation, Some(SessionOperation::Submit | SessionOperation::Control));
         let scoped_peer = scoped_action.then(|| Peer { allow_unattached: true, ..peer.clone() });
         let peer = scoped_peer.as_ref().unwrap_or(peer);
+        let _operation = drain::starts_operation(method, params["action"].as_str())
+            .then(|| self.admit_operation()).transpose()?;
         if roster {
             return self.roster_method(method, params, peer).await;
         }
@@ -1491,6 +1594,7 @@ impl Shared {
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
                 }
@@ -1507,7 +1611,8 @@ impl Shared {
                 Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
-            "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
+            "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
+                "hosted_room_execution":self.can_execute_hosted_rooms(peer).await})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
@@ -1526,7 +1631,7 @@ impl Shared {
                 let request_id = required_string(params, "request_id")?;
                 let claim = {
                     let _admissions = lock(&self.admissions);
-                    if self.shutdown.is_cancelled() { return Err(RpcError::new(4001, "shutdown", "Gateway is shutting down")); }
+                    self.require_admission()?;
                     self.scheduler.claim_gateway_now(id, request_id, chrono::Utc::now()).map_err(RpcError::internal)?
                 };
                 self.scheduler_notify.notify_one();
@@ -1540,6 +1645,11 @@ impl Shared {
                 Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error,
                     "delivery":run.delivery}))
             }
+            "peer.submit" => self.submit_peer(params, peer.peer_route().ok_or_else(denied)?).await,
+            "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
+            "session.route" => self.session_route_rpc(params).await,
+            "session.handoff" => self.handoff_route(params).await,
+            "room.handoff" => self.handoff_hosted_room(params).await,
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
                 self.list(params, peer, method == "session.active_list")
@@ -1843,6 +1953,7 @@ impl Shared {
                     let connections = self.messaging.stock_connections(adapter).await.map_err(RpcError::internal)?;
                     return Ok(json!({"connections":connections}));
                 }
+                let _operation = self.admit_operation()?;
                 let name = required_string(params, "name")?;
                 let configuration = (adapter.configure)(self.library.root(), params["settings"].clone())
                     .map_err(|_| RpcError::invalid("Invalid messaging adapter settings"))?;
@@ -2400,6 +2511,7 @@ impl Shared {
         let id = summary.id.clone();
         let action = if admission { "cancel_turn" } else { "interrupt_turn" };
         let mut view = lock(&session.view);
+        peer.check_native_route(&view)?;
         if admission {
             let admission_id = required_string(params, "admission_id")?;
             let receipt = view.authority
@@ -2432,14 +2544,9 @@ impl Shared {
                 drop(view);
                 self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
-                let owner = self.clone();
-                self.gateway_tasks.spawn(async move {
-                    match owner.claim_next(&session) {
-                        Ok(Some(first)) => owner.spawn_worker(session, first).await,
-                        Ok(None) => {},
-                        Err(error) => owner.emit(&session,"error",json!({"message":error.to_string()})),
-                    }
-                });
+                if let Err(error) = self.start_next(session.clone()) {
+                    self.emit(&session,"error",json!({"message":error.to_string()}));
+                }
                 return Ok(result);
             }
             if view.current_admission.as_deref() != Some(admission_id) {
@@ -2487,6 +2594,7 @@ impl Shared {
 
     async fn respond(&self, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
+        let _settlement = self.admitted_operations.token();
         let choice = optional_string(params, "choice")?.unwrap_or("deny");
         if !matches!(choice, "once" | "deny") {
             return Err(RpcError::invalid(
@@ -2499,10 +2607,12 @@ impl Shared {
             return Err(RpcError::invalid("prompt_id is required"));
         }
         let all = params["all"].as_bool() == Some(true);
-        let mut resolved = Vec::new();
+        let session_id = lock(&session.summary).id.clone();
+        let mut resolved = 0;
         let mut identity = Vec::new();
         {
             let mut view = lock(&session.view);
+            peer.check_native_route(&view)?;
             if peer.canonical {
                 let generation = params["execution_generation"]
                     .as_u64()
@@ -2532,8 +2642,8 @@ impl Shared {
                 live_tool_approvals(&view.approvals).take(1).map(|(id, _)| id.clone()).collect()
             };
             for id in ids {
-                if Self::answer_approval(&mut view, &id, choice == "once") {
-                    resolved.push(id);
+                if self.answer_tool_approval(&session, &session_id, &mut view, &id, choice == "once") {
+                    resolved += 1;
                     continue;
                 }
                 let can_review = view.approvals.get(&id).is_some_and(|approval| {
@@ -2549,42 +2659,50 @@ impl Shared {
                     if choice == "once" {
                         identity.push((id, apply));
                     } else {
-                        resolved.push(id);
+                        resolved += 1;
+                        self.emit_scoped_locked(
+                            &session, &session_id, &mut view, "approval.settled",
+                            json!({"prompt_id":id,"request_id":id,"status":"resolved"}),
+                            EventScope::Session,
+                        );
                     }
                 }
             }
         }
         let mut identity_failed = false;
         for (id, apply) in identity {
-            if tokio::task::spawn_blocking(apply).await.is_ok_and(|result| result.is_ok()) {
-                resolved.push(id);
+            let settlement = self.admitted_operations.token();
+            let apply = tokio::task::spawn_blocking(move || {
+                let _settlement = settlement;
+                apply()
+            });
+            let status = if apply.await.is_ok_and(|result| result.is_ok()) {
+                resolved += 1;
+                "resolved"
             } else {
                 identity_failed = true;
-                self.emit(&session, "approval.settled",
-                    json!({"prompt_id":id,"request_id":id,"status":"failed"}));
-            }
+                "failed"
+            };
+            self.emit_scoped_locked(
+                &session, &session_id, &mut lock(&session.view), "approval.settled",
+                json!({"prompt_id":id,"request_id":id,"status":status}),
+                EventScope::Session,
+            );
         }
         if identity_failed {
             return Err(RpcError::new(4001, "ego_identity_stale", "The Identity draft could not be saved. Review it again."));
         }
-        if peer.canonical && resolved.is_empty() {
+        if peer.canonical && resolved == 0 {
             return Err(RpcError::new(
                 4001,
                 "prompt_stale",
                 "Approval is no longer waiting; resume to refresh",
             ));
         }
-        for id in &resolved {
-            self.emit(
-                &session,
-                "approval.settled",
-                json!({"prompt_id":id,"request_id":id,"status":"resolved"}),
-            );
-        }
         if peer.canonical {
             Ok(json!({"status":"resolved"}))
         } else {
-            Ok(json!({"resolved":resolved.len()}))
+            Ok(json!({"resolved":resolved}))
         }
     }
 
@@ -2622,7 +2740,7 @@ impl Shared {
         }
         let fingerprint=json!({"operation":operation,"payload":payload,"expected_revision":params["expected_revision"],"expected_generation":params["expected_generation"]}).to_string();
         let _admissions = lock(&self.admissions);
-        if self.shutdown.is_cancelled() { return Err(RpcError::new(4001, "shutdown", "Gateway is shutting down")); }
+        self.require_admission()?;
         // The lock order is shared with info(): summary, settings, config, view.
         let mut summary = lock(&session.summary);
         let mut settings = lock(&session.settings);
@@ -2771,6 +2889,46 @@ impl Shared {
         Ok(receipt)
     }
 
+    fn hold_hosted_turn_unknown(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        view: &mut View,
+        admission: &Receipt,
+        cause: HostedTurnUncertainty,
+    ) {
+        let Some(claim) = peer_routes::active_claim(view, admission) else {
+            return;
+        };
+        let (reason, message) = match cause {
+            HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
+            HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
+        };
+        let mut authority = view.authority.clone();
+        let receipt = &mut authority.receipts[claim];
+        receipt.status = "unknown".into();
+        receipt.turn_index = None;
+        receipt.result = Some(json!({"status":"unknown","reason":reason,"unknown_execution":true}));
+        authority.cancel_unavailable_hosted_queue(self.hosted_rooms);
+        let failed = authority.persist(&session.writer, None).err();
+        // A failed write leaves the started claim on disk. Recovery also marks it unknown.
+        view.authority = authority;
+        view.revision += 1;
+        view.running = false;
+        view.started = None;
+        view.cancel = None;
+        view.current_admission = None;
+        view.corrections = None;
+        view.correction_receipts.clear();
+        if let Some(error) = failed {
+            self.emit_locked(session, id, view, "error", json!({"message":format!("Could not save unknown room execution: {error:#}")}));
+        }
+        self.emit_locked(
+            session, id, view, "message.complete",
+            json!({"text":"","status":"unknown","error":message,"partial":true}),
+        );
+    }
+
     async fn run_turn(
         self: Arc<Self>,
         session: Arc<LiveSession>,
@@ -2814,11 +2972,42 @@ impl Shared {
         let governed_query = governed.then(|| governed_memory::turn_query(&self, &session, &admission)).flatten();
         #[cfg(feature = "reliquary")]
         let governed_revision = governed_query.as_ref().map(|(_, revision)| *revision);
+        let hosted_lease_expires_at_ms = {
+            let mut view = lock(&session.view);
+            if peer_routes::active_claim(&view, &admission).is_none() {
+                eprintln!("Cannot start stale turn {}", admission.id);
+                return false;
+            }
+            if view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
+                self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
+                return false;
+            }
+            view.authority.route.hosted_room.as_ref().map(|lease| lease.expires_at_ms)
+        };
+        let deadline = hosted_lease_expires_at_ms.map(|expires_at_ms| {
+            let millis = expires_at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
+            tokio::time::Instant::now() + Duration::from_millis(millis.max(0) as u64)
+        });
+        let hosted = deadline.is_some();
+        let deadline_elapsed = || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+        let timer_lifetime = CancellationToken::new();
+        let _stop_timer = timer_lifetime.clone().drop_guard();
+        if let Some(deadline) = deadline {
+            let cancel = cancel.clone();
+            self.gateway_tasks.spawn(async move {
+                tokio::select! {
+                    _ = timer_lifetime.cancelled() => {},
+                    _ = tokio::time::sleep_until(deadline) => cancel.cancel(),
+                }
+            });
+        }
         let controls = hermes_engine::TurnControls {
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
+            volatile_history: hosted,
+            hosted_lease_expires_at_ms,
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
             model_route_pinned: admission.model_route_pinned.unwrap_or_else(|| {
                 // Scheduled receipts from before fallback support keep their original route policy.
@@ -2888,8 +3077,8 @@ impl Shared {
             target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
         let prior = engine.history().clone();
-        let (result, mut history, reasoning_summaries) = if let Err(error) = preparation {
-            (Err(error), prior.clone(), Vec::new())
+        let (result, mut history, reasoning_summaries, effective_route) = if let Err(error) = preparation {
+            (Err(error), prior.clone(), Vec::new(), None)
         } else {
             let target = if let Some(member) = &admission.group {
                 let target = members.get_mut(&member.name).expect("prepared member");
@@ -2898,6 +3087,7 @@ impl Shared {
             } else { &mut *engine };
             let prompt = match &admission.group {
                 Some(member) if member.first => format!("{}\u{2063}{}\u{2063}\n\n(Group chat \"{}\": you are {}. Reply in your own voice; the other members answer after you.)", admission.text, member.display, member.title, member.display),
+                _ if admission.peer_admission.is_some() => hermes_engine::references::inert(&admission.text),
                 _ => admission.text.clone(),
             };
             if restricted {
@@ -2915,7 +3105,19 @@ impl Shared {
                 selected_memory.configure_turn(target, &self.library, &session, &mut admission);
                 target.set_python_memory(python.clone());
             }
-            let result = {
+            if hosted {
+                let mut view = lock(&session.view);
+                if peer_routes::active_claim(&view, &admission).is_none() {
+                    return false;
+                }
+                if deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
+                    target.clear_native_query();
+                    target.set_python_memory(None);
+                    self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
+                    return false;
+                }
+            }
+            let mut result = {
                 let future = target.run_controlled_turn(config, admission.options.clone(), prompt, admission.attachments.clone(), tx, cancel.clone(), controls);
                 tokio::pin!(future);
                 let mut recheck = tokio::time::interval(Duration::from_millis(200));
@@ -2937,7 +3139,9 @@ impl Shared {
                                 cancel.cancel();
                             }
                         },
-                        event=rx.recv() => if !restricted && let Ok(event)=event {self.handle_event(&session,event,&mut stream,&cancel);},
+                        event=rx.recv() => if !restricted && let Ok(event)=event {
+                            self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
+                        },
                     }
                 }
             };
@@ -2945,14 +3149,28 @@ impl Shared {
             target.set_python_memory(None);
             let abandoned = result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
                 matches!(turn.status, Status::Interrupted | Status::Failed(_)));
-            if !restricted && abandoned && !self.shutdown.is_cancelled() && let Err(error) = target.release_abandoned_turn(initial_count).await {
-                self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
+            if (hosted || (!restricted && abandoned && !self.shutdown.is_cancelled()))
+                && let Err(error) = target.release_abandoned_turn(initial_count).await
+            {
+                if hosted {
+                    result = Err(anyhow::Error::new(hermes_engine::HostedEffectUnconfirmed)
+                        .context(format!("Could not settle hosted processes: {error:#}")));
+                } else {
+                    self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
+                }
             }
-            (result, target.history().clone(), target.take_reasoning_summaries())
+            (
+                result,
+                target.history().clone(),
+                target.take_reasoning_summaries(),
+                target.effective_route().cloned(),
+            )
         };
         feedback_stop.cancel();
         while let Ok(event) = rx.try_recv() {
-            if !restricted { self.handle_event(&session, event, &mut stream, &cancel); }
+            if !restricted {
+                self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
+            }
         }
         if restricted {
             let turn = history.turns.get(initial_count).cloned();
@@ -2963,7 +3181,8 @@ impl Shared {
             engine.accept_committed_history(history.clone());
         }
         drop(members);
-        let loop_engine = admission.loop_occurrence.is_some().then_some(engine);
+        let mut committing_engine = (hosted || admission.loop_occurrence.is_some()).then_some(engine);
+        let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<hermes_engine::HostedEffectUnconfirmed>());
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
             Ok(()) => match history.turns.get(initial_count).map(|t| &t.status) {
@@ -3003,6 +3222,9 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
+        if !restricted && let Some(route) = effective_route {
+            payload["route"] = json!(route);
+        }
         let mut capture = if admission.ordinary_chat && (selected_memory.native() || admission.governed_memory.is_some()) {
             self.pending_memory_capture(&session, &admission, initial_count, &history, reasoning_summaries)
         } else { None };
@@ -3021,31 +3243,33 @@ impl Shared {
         let has_python_capture = python_capture.is_some();
         {
             let mut view = lock(&session.view);
-            if admission.loop_occurrence.is_some()
-                && (!view.running || view.current_admission.as_deref() != Some(admission.id.as_str())
-                    || !view.authority.receipts.iter().any(|receipt| receipt.id == admission.id
-                        && receipt.generation == admission.generation && receipt.status == "started"))
-            {
+            let Some(claim) = peer_routes::active_claim(&view, &admission) else {
+                if let Some(engine) = committing_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
+                eprintln!("Discarded completion for stale turn {}", admission.id);
+                return false;
+            };
+            if hosted && (unconfirmed_effect || deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err()) {
+                if let Some(engine) = committing_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
+                let cause = if unconfirmed_effect { HostedTurnUncertainty::EffectUnconfirmed } else { HostedTurnUncertainty::LeaseExpired };
+                self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, cause);
                 return false;
             }
             let mut authority = view.authority.clone();
             view.revision += 1;
-            let current = view.current_admission.clone();
-            if let Some(receipt) = authority
-                .receipts
-                .iter_mut()
-                .find(|r| Some(&r.id) == current.as_ref())
-            {
-                if let Some(channel) = &mut receipt.channel {
-                    channel.first_tool_feedback = None;
-                }
-                receipt.status = "terminal".into();
-                receipt.outcome = Some(status.into());
-                receipt.result = Some(payload.clone());
-                receipt.capture = capture;
-                receipt.committed_ns = committed_ns;
-                receipt.python_delivery = python_capture;
+            let receipt = &mut authority.receipts[claim];
+            if let Some(channel) = &mut receipt.channel {
+                channel.first_tool_feedback = None;
             }
+            receipt.status = "terminal".into();
+            receipt.outcome = Some(status.into());
+            receipt.result = Some(payload.clone());
+            receipt.capture = capture;
+            receipt.committed_ns = committed_ns;
+            receipt.python_delivery = python_capture;
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
             if let Some(occurrence) = &admission.loop_occurrence
                 && let Some(state) = authority.session_loop.as_mut()
@@ -3053,7 +3277,21 @@ impl Shared {
                 let outcome = if cancel.is_cancelled() { "interrupted" } else { status };
                 state.settle(occurrence, outcome, &text, verdict, chrono::Utc::now().timestamp_millis());
             }
-            let publish = || authority.persist(&session.writer, Some(&history));
+            let route = authority.route.clone();
+            let check_hosted_commit = || {
+                ensure!(
+                    !deadline_elapsed() && route.check_hosted_execution(self.hosted_rooms).is_ok(),
+                    peer_routes::HostedCommitExpired,
+                );
+                Ok(())
+            };
+            let publish = || {
+                if hosted {
+                    authority.persist_checked(&session.writer, &history, &check_hosted_commit)
+                } else {
+                    authority.persist(&session.writer, Some(&history))
+                }
+            };
             #[cfg(feature = "reliquary")]
             let publication = if admission.member_turn.is_none()
                 && let (Some(route), Some(login), Some(revision)) = (
@@ -3079,11 +3317,22 @@ impl Shared {
                         receipt.result = Some(payload.clone());
                     }
                     if let Some(group) = &admission.group { authority.cancel_group(&group.round); }
-                    history = prior;
-                    authority.persist(&session.writer, None)
+                    history = prior.clone();
+                    if hosted {
+                        authority.persist_checked(&session.writer, &history, &check_hosted_commit)
+                    } else {
+                        authority.persist(&session.writer, None)
+                    }
                 }
             };
             if let Err(error) = commit {
+                if let Some(engine) = committing_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
+                if error.is::<peer_routes::HostedCommitExpired>() {
+                    self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
+                    return false;
+                }
                 // A failed commit leaves the on-disk claim uncertain. Fence this
                 // session until the owner reopens and reconciles it.
                 view.running = false;
@@ -3111,6 +3360,7 @@ impl Shared {
                 self.emit_locked(&session, &id, &mut view, "approval.cancelled",
                     json!({"session_id":id,"stored_session_id":id,"reason":status,"cancelled_count":cancelled.len(),"request_ids":cancelled}));
             }
+            self.skill_curator.note_activity();
             view.running = false;
             view.cancel = None;
             view.started = None;
@@ -3119,7 +3369,7 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
-        drop(loop_engine);
+        drop(committing_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }
         if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }
         if has_capture { self.memory.wake.notify_one(); }
@@ -3130,6 +3380,25 @@ impl Shared {
         }
         self.emit(&session, "session.info", self.info(&session));
         true
+    }
+
+    fn handle_worker_event(
+        self: &Arc<Self>,
+        session: &Arc<LiveSession>,
+        event: Event,
+        stream: &mut TurnStream,
+        cancel: &CancellationToken,
+        hosted: bool,
+    ) {
+        // A hosted result becomes visible when the current lease commits it.
+        // Hosted work runs unattended, so tool approval is still declined.
+        if hosted {
+            if let Event::Approval { answer, .. } = event {
+                let _ = answer.try_send(false);
+            }
+        } else {
+            self.handle_event(session, event, stream, cancel);
+        }
     }
 
     fn handle_event(
@@ -3148,14 +3417,14 @@ impl Shared {
                     return;
                 }
                 let request = new_id();
+                let id = lock(&session.summary).id.clone();
                 let mut view = lock(&session.view);
                 let payload = json!({"kind":"clarification","request_id":request,"execution_generation":view.generation,
                     "question":question,"choices":choices});
                 view.clarifications.insert(request, Clarification {
                     payload:payload.clone(), expires_ms:chrono::Utc::now().timestamp_millis() + 300_000, answer,
                 });
-                drop(view);
-                self.emit(session, "clarify.request", payload);
+                self.emit_locked(session, &id, &mut view, "clarify.request", payload);
             }
             Event::Correction { text } => {
                 self.emit(session,"message.correction",json!({"text":text,"turn_id":stream.id,"segment":stream.segment}));
@@ -3226,21 +3495,24 @@ impl Shared {
                 if !key.is_empty() {
                     command = command.replace(&key, "[redacted]");
                 }
-                let generation = lock(&session.view).generation;
-                let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":generation,
-                    "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
-                    "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
-                lock(&session.view).approvals.insert(
-                    id.clone(),
-                    Approval {
-                        payload: payload.clone(),
-                        action: ApprovalAction::Tool(answer),
-                        tool,
-                        expires_ms,
-                        timeout: timeout.clone(),
-                    },
-                );
-                self.emit(session, "approval.request", payload);
+                let session_id = lock(&session.summary).id.clone();
+                {
+                    let mut view = lock(&session.view);
+                    let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":view.generation,
+                        "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
+                        "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
+                    view.approvals.insert(
+                        id.clone(),
+                        Approval {
+                            payload: payload.clone(),
+                            action: ApprovalAction::Tool(answer),
+                            tool,
+                            expires_ms,
+                            timeout: timeout.clone(),
+                        },
+                    );
+                    self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
+                }
                 let shared = self.clone();
                 let session = session.clone();
                 let cancel = cancel.clone();
@@ -3250,11 +3522,13 @@ impl Shared {
                         _=cancel.cancelled()=>return,
                         _=tokio::time::sleep(Duration::from_secs(300))=>{},
                     }
-                    let approval = lock(&session.view).approvals.remove(&id);
-                    if let Some(approval) = approval {
+                    let mut view = lock(&session.view);
+                    if let Some(approval) = view.approvals.remove(&id) {
                         approval.decline();
-                        shared.emit(
+                        shared.emit_locked(
                             &session,
+                            &session_id,
+                            &mut view,
                             "approval.settled",
                             json!({"prompt_id":id,"request_id":id,"status":"expired"}),
                         );
@@ -3263,6 +3537,11 @@ impl Shared {
             }
         }
     }
+}
+
+enum HostedTurnUncertainty {
+    LeaseExpired,
+    EffectUnconfirmed,
 }
 
 struct TurnStream {
@@ -3361,36 +3640,51 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
     let mut messages = Vec::new();
     let receipts: HashMap<usize, &Receipt> = authority.into_iter().flat_map(|a| a.receipts.iter())
         .filter_map(|r| r.turn_index.map(|n| (n,r))).collect();
-    for (turn_index, turn) in history.turns.iter().enumerate() {
-        let receipt = receipts.get(&turn_index);
-        let turn_id = transcript_turn_id(sid, turn_index, receipt.copied());
-        let first = messages.len();
-        messages.push(json!({"role":"user","text":turn.prompt,"content":turn.prompt,"row_id":messages.len()+1,
-            "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}));
-        for entry in &turn.entries {
-            match entry {
-                Entry::User { text } => messages.push(json!({"role":"user","text":text,"content":text,"row_id":messages.len()+1})),
-                Entry::Assistant{text,calls, .. }=>{
-                    let mut message=json!({"role":"assistant","text":text,"content":text,"row_id":messages.len()+1});
-                    if !calls.is_empty() {message["tool_calls"]=json!(calls.iter().map(|call|json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());}
-                    messages.push(message);
+    for turn_index in 0..history.turns.len() {
+        let receipt = receipts.get(&turn_index).copied();
+        let turn_id = transcript_turn_id(sid, turn_index, receipt);
+        let restored_at = authority.and_then(|authority| authority.restored_times.get(&turn_index).copied());
+        messages.extend(turn_transcript(history, turn_index, &turn_id, receipt, restored_at, messages.len()));
+    }
+    messages
+}
+
+fn turn_transcript(
+    history: &History, turn_index: usize, turn_id: &str, receipt: Option<&Receipt>, restored_at: Option<i64>, row_offset: usize,
+) -> Vec<Value> {
+    let turn = &history.turns[turn_index];
+    let mut messages = vec![json!({"role":"user","text":turn.prompt,"content":turn.prompt,
+        "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status})];
+    for entry in &turn.entries {
+        let message = match entry {
+            Entry::User { text } => json!({"role":"user","text":text,"content":text}),
+            Entry::Assistant { text, calls, .. } => {
+                let mut message = json!({"role":"assistant","text":text,"content":text});
+                if !calls.is_empty() {
+                    message["tool_calls"] = json!(calls.iter().map(|call|json!({"id":call.id,"type":"function",
+                        "function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());
                 }
-                Entry::Tool{id,name,result,approved, .. }=>messages.push(json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved,"row_id":messages.len()+1})),
+                message
             }
-        }
-        for (ordinal, message) in messages[first..].iter_mut().enumerate() {
-            message["turn_id"] = json!(turn_id);
-            message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
-            message["model"] = json!(turn.model);
-            let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0)
-                .or_else(|| authority.and_then(|authority| authority.restored_times.get(&turn_index).copied()));
-            if let Some(ns) = sent {
-                message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
+            Entry::Tool { id, name, result, approved, .. } => {
+                json!({"role":"tool","text":result,"content":result,"tool_call_id":id,"name":name,"approved":approved})
             }
-            message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
-            // A summary stands in for this turn in model requests.
-            message["compacted"] = json!(u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through)));
+        };
+        messages.push(message);
+    }
+    let sent = receipt.map(|receipt| receipt.admitted_ns).filter(|ns| *ns > 0).or(restored_at);
+    // A summary stands in for this turn in model requests.
+    let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
+    for (ordinal, message) in messages.iter_mut().enumerate() {
+        message["row_id"] = json!(row_offset + ordinal + 1);
+        message["turn_id"] = json!(turn_id);
+        message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
+        message["model"] = json!(turn.model);
+        if let Some(ns) = sent {
+            message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
         }
+        message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
+        message["compacted"] = json!(compacted);
     }
     messages
 }
@@ -3428,8 +3722,14 @@ async fn health(
         }
         Err(status) => return status.into_response(),
     }
-    Json(json!({"status":"ok","implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION")}))
-        .into_response()
+    let state = shared.readiness_snapshot().state;
+    let (code, status) = if state == readiness::State::Ready {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, state.as_str())
+    };
+    let accepting_work = state != readiness::State::Draining;
+    (code, Json(json!({"state":state,"status":status,"accepting_work":accepting_work,"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION")}))).into_response()
 }
 impl Shared {
     fn issue_ticket(&self) -> Option<String> {

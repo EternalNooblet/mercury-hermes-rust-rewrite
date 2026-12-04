@@ -6,7 +6,7 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{Client, Url, header::ACCEPT};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const VERSION: &str = "2025-06-18";
@@ -14,6 +14,27 @@ const VERSION: &str = "2025-06-18";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+struct AcknowledgedError(String);
+
+impl std::fmt::Display for AcknowledgedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AcknowledgedError {}
+
+pub(crate) fn acknowledges_effect(message: &Value) -> bool {
+    message["jsonrpc"] == "2.0"
+        && message.get("method").is_none()
+        && match (message.get("result"), message.get("error")) {
+            (Some(_), None) => true,
+            (None, Some(error)) => error["code"].is_i64() && error["message"].is_string(),
+            _ => false,
+        }
+}
 
 enum Transport {
     Http { client: Client, url: Url, token: Option<String>, headers: Vec<(String, String)>, session: Option<String>, runtime: tokio::runtime::Handle },
@@ -34,6 +55,14 @@ pub(crate) struct Mcp {
     prefix: String,
     /// Hermes lifecycle hooks the server serves through `hermes/hook` (hermes-python-host).
     hooks: Vec<String>,
+    authority: Option<Authority>,
+}
+
+#[derive(Clone)]
+struct Authority {
+    profile: PathBuf,
+    owner: String,
+    current: Arc<dyn Fn(&Path, &crate::settings::ProfileSettings) -> bool + Send + Sync>,
 }
 
 fn server_reply(message: &Value) -> Option<Value> {
@@ -65,7 +94,7 @@ impl Mcp {
     ) -> Result<Self> {
         let url=crate::connector::validated(url)?;
         let client = Client::builder().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Self { transport: Transport::Http { client, url, token, headers, session: None, runtime: tokio::runtime::Handle::current() }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
+        Self { transport: Transport::Http { client, url, token, headers, session: None, runtime: tokio::runtime::Handle::current() }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None }.handshake().await
     }
 
     pub(crate) async fn connect_stdio(spec: Stdio, prefix: &str) -> Result<Self> {
@@ -87,7 +116,7 @@ impl Mcp {
         let mut child = command.spawn().with_context(|| format!("Could not start {}", spec.command))?;
         let stdin = child.stdin.take().context("No stdin")?;
         let lines = BufReader::new(child.stdout.take().context("No stdout")?).lines();
-        Self { transport: Transport::Stdio { child, stdin, lines }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
+        Self { transport: Transport::Stdio { child, stdin, lines }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None }.handshake().await
     }
 
     pub(crate) async fn connect_plugin(worker: Worker, prefix: &str) -> Result<Self> {
@@ -99,6 +128,7 @@ impl Mcp {
             tools: BTreeMap::new(),
             prefix: prefix.into(),
             hooks: vec![],
+            authority: None,
         }.handshake().await
     }
 
@@ -115,6 +145,7 @@ impl Mcp {
             tools: BTreeMap::new(),
             prefix: self.prefix.clone(),
             hooks: self.hooks.clone(),
+            authority: self.authority.clone(),
         };
         let listed = tokio::time::timeout(Duration::from_secs(5), view.list_tools()).await;
         worker.check_admission().ok()?;
@@ -205,8 +236,18 @@ impl Mcp {
     }
 
     async fn request_within(&mut self, method: &str, params: Value, limit: Duration) -> Result<Value> {
-        tokio::time::timeout(limit, self.exchange(method, params)).await
-            .with_context(|| format!("MCP {method} did not answer within {} seconds", limit.as_secs()))?
+        let result = match tokio::time::timeout(limit, self.exchange(method, params)).await {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::Error::new(error)
+                .context(format!("MCP {method} did not answer within {} seconds", limit.as_secs()))),
+        };
+        if matches!(method, "tools/call" | "hermes/hook")
+            && let Some(lease) = crate::hosted_effects::current_lease()
+            && result.as_ref().is_err_and(|error| !error.is::<AcknowledgedError>())
+        {
+            lease.mark_unconfirmed();
+        }
+        result
     }
 
     async fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -267,17 +308,71 @@ impl Mcp {
         };
         self.check_admission()?;
         ensure!(msg["jsonrpc"] == "2.0" && msg["id"] == id, "Mismatched MCP response");
-        if let Some(error) = msg.get("error") { bail!("MCP {method} failed (code {})", error["code"]); }
+        let hosted_effect = matches!(method, "tools/call" | "hermes/hook")
+            && crate::hosted_effects::current_lease().is_some();
+        if hosted_effect {
+            ensure!(acknowledges_effect(&msg), "Missing or invalid MCP acknowledgement");
+        }
+        if let Some(error) = msg.get("error") {
+            if hosted_effect {
+                return Err(AcknowledgedError(format!("MCP {method} failed (code {})", error["code"])).into());
+            }
+            bail!("MCP {method} failed (code {})", error["code"]);
+        }
         msg.get("result").cloned().context("Missing MCP result")
     }
 
     pub fn specs(&self) -> Vec<Value> {
-        self.tools.iter().map(|(name,tool)| json!({"type":"function","function":{"name":name,"description":tool["description"].as_str().unwrap_or("External MCP tool"),"parameters":tool["inputSchema"]}})).collect()
+        self.tools.iter().map(|(name, tool)| Self::spec(name, tool)).collect()
+    }
+    pub(crate) fn model_specs(&self) -> Vec<Value> {
+        let mut credentials = Vec::new();
+        if let Transport::Http { token, headers, .. } = &self.transport {
+            credentials.extend(token.iter().cloned());
+            for (name, value) in headers {
+                let name = name.to_ascii_lowercase();
+                if ["authorization", "cookie", "token", "secret", "key", "password"].iter().any(|field| name.contains(field)) {
+                    credentials.push(value.clone());
+                    if name.contains("authorization") && let Some((_, token)) = value.split_once(' ') {
+                        credentials.push(token.to_owned());
+                    }
+                }
+            }
+        }
+        self.specs().into_iter().filter(|spec| crate::prompt_snapshot::safe_tool_definition(spec, &credentials)).collect()
+    }
+    fn spec(name: &str, tool: &Value) -> Value {
+        json!({"type":"function","function":{"name":name,"description":tool["description"].as_str().unwrap_or("External MCP tool"),"parameters":tool["inputSchema"]}})
+    }
+    pub(crate) fn bound(
+        mut self,
+        profile: &Path,
+        owner: String,
+        current: impl Fn(&Path, &crate::settings::ProfileSettings) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.authority = Some(Authority { profile: profile.to_owned(), owner, current: Arc::new(current) });
+        self
+    }
+    pub(crate) fn owner(&self) -> Option<&str> {
+        self.authority.as_ref().map(|source| source.owner.as_str())
+    }
+    pub(crate) fn current(&self, profile: &Path, settings: &crate::settings::ProfileSettings) -> bool {
+        settings.mcp_tools && self.authority.as_ref().is_some_and(|source| (source.current)(profile, settings))
+    }
+    pub(crate) fn matches_spec(&self, name: &str, spec: &Value) -> bool {
+        self.tools.get(name).is_some_and(|tool| Self::spec(name, tool) == *spec)
     }
     pub fn contains(&self, name: &str) -> bool { self.tools.contains_key(name) }
     pub(crate) fn has_hook(&self, hook: &str) -> bool { self.hooks.iter().any(|h| h == hook) }
     /// Run a Hermes lifecycle hook on the server; its callbacks' non-null results.
     pub(crate) async fn hook(&mut self, hook: &str, kwargs: Value) -> Result<Vec<Value>> {
+        if let Some(source) = &self.authority
+            && !crate::settings::ProfileSettings::load(&source.profile).is_ok_and(|settings| {
+                self.current(&source.profile, &settings)
+            })
+        {
+            return Ok(Vec::new());
+        }
         let reply = self.request("hermes/hook", json!({"name": hook, "kwargs": kwargs})).await?;
         Ok(reply["results"].as_array().cloned().unwrap_or_default())
     }
@@ -286,6 +381,15 @@ impl Mcp {
         let tool = self.tools.get(name).context("Unknown MCP tool")?;
         ensure!(args.is_object(), "MCP arguments must be an object");
         self.request("tools/call", json!({"name":tool["name"],"arguments":args})).await
+    }
+
+    pub(crate) async fn refresh_tools(&mut self) -> Result<()> {
+        let before = std::mem::take(&mut self.tools);
+        if let Err(error) = self.list_tools().await {
+            self.tools = before;
+            return Err(error);
+        }
+        Ok(())
     }
 
     // Schedule before awaiting: dropping a close waiter must not cancel the DELETE.
@@ -365,7 +469,7 @@ mod tests {
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: "t".into(), hooks: vec![] };
+        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: "t".into(), hooks: vec![], authority: None };
         let error = server.request_within("tools/call", json!({}), Duration::from_millis(200)).await.unwrap_err();
         assert!(error.to_string().contains("did not answer"), "{error}");
     }
@@ -386,9 +490,51 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(),
-            next_id: 0, tools: BTreeMap::new(), prefix: "test".into(), hooks: vec![] };
+            next_id: 0, tools: BTreeMap::new(), prefix: "test".into(), hooks: vec![], authority: None };
         let reply = server.request_within("tools/call", json!({}), Duration::from_secs(2)).await.unwrap();
         assert_eq!(reply["finished"], true);
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_hosted_tool_is_unconfirmed_even_if_rendered_as_text() {
+        let route = post(|headers: HeaderMap, Json(msg): Json<Value>| async move {
+            if msg["method"] != "tools/call" {
+                return endpoint(headers, Json(msg)).await;
+            }
+            if msg["params"]["arguments"]["reject"] == true {
+                return Json(json!({"jsonrpc":"2.0","id":msg["id"],
+                    "error":{"code":-32602,"message":"rejected"}})).into_response();
+            }
+            // The request was received, but the event stream ended without its reply.
+            ([("content-type", "text/event-stream")], "").into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap();
+        });
+        let mut client = Mcp::connect_http(&url, Some("fixture-token".into()),
+            vec![("x-session-key".into(), "fixture".into())], "mcp").await.unwrap();
+        let tool = client.tools.keys().next().unwrap().clone();
+        let cancel = crate::CancellationToken::new();
+        let deadline = Some(chrono::Utc::now().timestamp_millis() + 30_000);
+
+        let acknowledged = crate::hosted_effects::drive(deadline, &cancel, async {
+            assert!(client.call(&tool, &json!({"reject":true})).await.is_err());
+            assert!(crate::hosted_effects::check().is_ok());
+        }).await;
+        assert_eq!(acknowledged.unwrap(), Some(()));
+
+        let unconfirmed = crate::hosted_effects::drive(deadline, &cancel, async {
+            let rendered = client.call(&tool, &json!({})).await.unwrap_err().to_string();
+            assert!(rendered.contains("stream closed"), "{rendered}");
+            assert!(crate::hosted_effects::enter().err().unwrap().is::<crate::HostedEffectUnconfirmed>());
+            rendered
+        }).await;
+        assert_eq!(unconfirmed.unwrap_err(), crate::HostedEffectUnconfirmed);
+        assert!(client.call(&tool, &json!({})).await.is_err());
+        assert!(crate::hosted_effects::check().is_ok());
+        server.abort();
     }
 
     #[tokio::test]

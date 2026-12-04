@@ -48,4 +48,4 @@ The [build instructions](../README.md#build-from-source) list the package script
 
 ## Notes
 
-Use `cargo test --locked --workspace` from the repo root after the setup in the README. The test suite contains local gateway/model fixtures. Live third-party service checks are described with the relevant adapter.
+Use `cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway --no-fail-fast` from the repo root after the setup in the README. The CLIProxyAPI launcher feature runs the gateway startup and local environment precedence tests. Live third-party service checks are described with the relevant adapter.

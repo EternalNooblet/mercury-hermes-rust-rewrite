@@ -180,6 +180,22 @@ fn write_with_rollback(root: &Path, previous: &Store, next: &Store, publish: imp
 pub fn document(root:&Path,id:&str)->Result<Option<String>>{
     let s=read(root)?;Ok(s.installed.get(id).or_else(||DOCUMENTS.get(id)).cloned())
 }
+pub(crate) fn fingerprint(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Visible installed catalog and plugin documents, with content revisions.
+pub fn installed_skills(root: &Path) -> Result<Vec<crate::managed_skills::SkillUse>> {
+    use crate::managed_skills::{SkillSource, SkillUse};
+    let owners = owners(root);
+    let store = read(root)?;
+    let status = state(&store, &owners);
+    Ok(status.installed.difference(&status.disabled).filter_map(|id| {
+        let doc = store.installed.get(id).or_else(|| DOCUMENTS.get(id))?;
+        Some(SkillUse { source: SkillSource::Installed, id: format!("catalog:{id}"), name: id.rsplit('/').next().unwrap_or(id).to_owned(), revision: fingerprint(doc.as_bytes()) })
+    }).collect())
+}
+
 pub(crate) fn merge(root:&Path,name:&str,args:&Value,local:Result<Value>)->Result<Value>{
     if name=="skills_list"{
         let mut result=local?;let rows=result["skills"].as_array_mut().context("Invalid workspace skills list")?;
@@ -206,7 +222,7 @@ pub(crate) fn merge(root:&Path,name:&str,args:&Value,local:Result<Value>)->Resul
             let doc=s.installed.get(id).or_else(||DOCUMENTS.get(id)).context("Missing installed document")?;
             let offset=args["offset"].as_u64().unwrap_or(1).max(1) as usize;let limit=(args["limit"].as_u64().unwrap_or(160) as usize).clamp(1,1000);
             let lines=doc.lines().collect::<Vec<_>>();let start=offset.saturating_sub(1).min(lines.len());let end=start.saturating_add(limit).min(lines.len());
-            return Ok(json!({"id":id,"content":lines[start..end].join("\n"),"next_offset":(end<lines.len()).then_some(end+1)}))
+            return Ok(json!({"id":id,"_skill_id":format!("catalog:{id}"),"name":id.rsplit('/').next().unwrap_or(id),"_skill_revision":fingerprint(doc.as_bytes()),"lines_returned":end-start,"total_lines":lines.len(),"content":lines[start..end].join("\n"),"next_offset":(end<lines.len()).then_some(end+1)}))
         }
     }
     local
@@ -226,6 +242,29 @@ mod tests{
         assert!(raw_url("clawhub/apple-docs").is_none());
         assert!(raw_url("a/../b/c").is_none());
         assert!(can_install("NousResearch/hermes-agent/skills/apple/apple-notes"));
+    }
+    #[test]
+    fn installed_revisions_follow_visible_document_content(){
+        let dir=tempfile::tempdir().unwrap();
+        let id="plugin/example/demo";
+        let checkout = dir.path().join("plugins/example");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(checkout.join("plugin.json"), r#"{"name":"example"}"#).unwrap();
+        let owner = crate::plugins::stamp_fixture(dir.path(), crate::plugins::Installed {
+            name: "example".into(),
+            enabled: true,
+            skills: vec!["demo".into()],
+            ..Default::default()
+        });
+        fs::write(dir.path().join("plugins/installed.json"), serde_json::to_vec(&[owner]).unwrap()).unwrap();
+        put_documents(dir.path(),"plugin/example/",vec![(id.into(),"first".into())]).unwrap();
+        let first=installed_skills(dir.path()).unwrap().into_iter().find(|s|s.id==format!("catalog:{id}")).unwrap();
+        assert_eq!(first.revision,fingerprint(b"first"));
+        put_documents(dir.path(),"plugin/example/",vec![(id.into(),"second".into())]).unwrap();
+        let second=installed_skills(dir.path()).unwrap().into_iter().find(|s|s.id==format!("catalog:{id}")).unwrap();
+        assert_ne!(first.revision,second.revision);
+        enable(dir.path(),id,false).unwrap();
+        assert!(!installed_skills(dir.path()).unwrap().iter().any(|s|s.id==format!("catalog:{id}")));
     }
     #[test]
     fn disabled_skill_is_hidden_from_the_agent(){

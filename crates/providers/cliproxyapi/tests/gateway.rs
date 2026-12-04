@@ -195,16 +195,29 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
     let app = Router::new()
         .route("/v1/models", axum::routing::get(listing))
         .route("/billing/v1/models", axum::routing::get(listing))
-        .route("/billing/v1/chat/completions", post(move |headers: HeaderMap| {
+        .route("/billing/v1/chat/completions", post(move |headers: HeaderMap, Json(body): Json<Value>| {
             let route = match headers["authorization"].to_str().unwrap() {
                 "Bearer fixture-group-before" => "original",
                 "Bearer fixture-group-after" => "replacement",
                 _ => panic!("unexpected billing route"),
             };
             billing.lock().unwrap().push(route);
-            async {
+            let input = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str();
+            let draft = input.and_then(|text| serde_json::from_str::<Value>(text).ok());
+            let content = if draft.as_ref().is_some_and(|draft| draft["task"] == "learn") {
+                assert_eq!(body["model"], "devin/fixture");
+                assert!(
+                    body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty),
+                    "/learn must not expose callable tools"
+                );
+                json!({"operations":[]}).to_string()
+            } else {
+                "ok".to_owned()
+            };
+            let event = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+            async move {
                 ([(header::CONTENT_TYPE, "text/event-stream")],
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                    format!("data: {event}\n\ndata: [DONE]\n\n"))
             }
         }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -248,8 +261,8 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
     };
     let prompt = async |gateway: &RunningGateway, id: &Value| {
         let turn = transcript(gateway, id.as_str().unwrap()).await["turns"].as_array().unwrap().len();
-        submit(gateway, id).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        let admitted = submit(gateway, id).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let history = transcript(gateway, id.as_str().unwrap()).await;
                 let status = &history["turns"][turn]["status"];
@@ -258,7 +271,21 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("turn did not finish")
+        }).await.expect("turn did not finish");
+        let receipt = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                resume(gateway, id).await;
+                let receipt = dispatch(gateway, "prompt.receipt", &json!({
+                    "session_id":id, "admission_id":admitted["admission_id"], "include_result":true,
+                }), true).await.unwrap();
+                if receipt["status"] == "terminal" { break receipt; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("receipt did not finish");
+        assert_eq!(receipt["result"]["route"]["model"], "devin/fixture");
+        assert_eq!(receipt["result"]["route"]["group"], "devin");
+        assert!(!receipt.to_string().contains("fixture-group-"));
+        status
     };
 
     let original = start("fixture-group-before").await;
@@ -294,12 +321,33 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
         assert_eq!(reopened["info"]["provider"], "cpa-current-devin");
         assert_eq!(reopened["info"]["credential_warning"], "The selected provider changed. Select it again.");
         assert_eq!(submit(&replacement, id).await.unwrap_err(), 4001);
+        assert_eq!(dispatch(
+            &replacement,
+            "slash.exec",
+            &json!({"session_id":id,"command":"/learn A draft after provider rotation"}),
+            true,
+        ).await.unwrap_err(), 4001);
     }
     assert_eq!(*calls.lock().unwrap(), ["original", "original"]);
     select(&replacement, &created, "reselect-group").await;
-    resume(&replacement, &created).await;
-    assert_eq!(prompt(&replacement, &created).await["state"], "complete");
+    let selected = resume(&replacement, &created).await;
+    assert_eq!(selected["info"]["provider"], "cpa-current-devin");
+    let draft = dispatch(
+        &replacement,
+        "slash.exec",
+        &json!({"session_id":created,"command":"/learn Fixture source without a reusable procedure"}),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(draft["result"]["status"], "no_change");
     assert_eq!(*calls.lock().unwrap(), ["original", "original", "replacement"]);
+
+    assert_eq!(prompt(&replacement, &created).await["state"], "complete");
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["original", "original", "replacement", "replacement"]
+    );
     replacement.shutdown().await.unwrap();
     server.abort();
 }

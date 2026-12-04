@@ -118,24 +118,25 @@ impl TurnMemory {
         config: &Config,
         settings: &ProfileSettings,
         reserved_tools: &[Value],
+        recall_enabled: bool,
     ) -> Self {
         let protected: Vec<_> = config.credential_values().collect();
         let protected = protected.as_slice();
         // Use the raw user turn. @-expansion and attachments are model-side data, not provider input.
         let query = privacy::redact_capture(&turn.prompt, protected);
         let deadline = Instant::now() + PREPARE_TIMEOUT;
-        let _ = timeout_at(
-            deadline,
-            Self::request(
-                &provider,
-                "on_turn_start",
-                json!([index + 1, query]),
-                json!({
-                    "model":config.model,
-                }),
-            ),
-        )
-        .await;
+        if recall_enabled {
+            let _ = timeout_at(
+                deadline,
+                Self::request(
+                    &provider,
+                    "on_turn_start",
+                    json!([index + 1, query]),
+                    json!({"model":config.model}),
+                ),
+            )
+            .await;
+        }
         let get = |method: &'static str, args, kwargs| {
             let provider = &provider;
             async move {
@@ -146,19 +147,19 @@ impl TurnMemory {
                     .unwrap_or_default()
             }
         };
-        let prompt_block = bounded_text(
-            get("system_prompt_block", json!([]), json!({})).await,
-            protected,
-            MAX_CONTEXT_BYTES,
-        );
-        let recalled_context = if query.trim().is_empty() {
-            String::new()
+        let prompt_block = if recall_enabled {
+            bounded_text(get("system_prompt_block", json!([]), json!({})).await, protected, MAX_CONTEXT_BYTES)
         } else {
+            String::new()
+        };
+        let recalled_context = if recall_enabled && !query.trim().is_empty() {
             bounded_text(
                 get("prefetch", json!([query]), json!({})).await,
                 protected,
                 MAX_CONTEXT_BYTES.saturating_sub(prompt_block.len()),
             )
+        } else {
+            String::new()
         };
         let recall_status = if recalled_context.is_empty() {
             None
@@ -191,11 +192,12 @@ impl TurnMemory {
         }
     }
 
-    pub(crate) fn append_prompt(&self, prompt: &mut String) {
-        if !self.prompt_block.is_empty() {
-            prompt.push_str("\n\n");
-            prompt.push_str(&self.prompt_block);
-        }
+    pub(crate) fn prompt_block(&self) -> &str {
+        &self.prompt_block
+    }
+
+    pub(crate) fn tool_owner(&self) -> String {
+        self.provider.plugin.memory_tool_owner(self.provider.selection_revision)
     }
 
     /// Add this turn's recall to its user message, which is followed by `entries` messages.
@@ -218,6 +220,10 @@ impl TurnMemory {
         self.tools
             .iter()
             .any(|spec| spec["function"]["name"] == name)
+    }
+
+    pub(crate) fn matches_spec(&self, spec: &Value) -> bool {
+        self.tools.contains(spec)
     }
 
     fn tools_enabled(&self, profile: &Path) -> Option<ProfileSettings> {
@@ -274,6 +280,7 @@ impl TurnMemory {
         let Some(settings) = self.tools_enabled(profile) else {
             return Ok(unavailable());
         };
+        let _effect = crate::hosted_effects::enter()?;
         let Ok(result) = Self::request(
             &self.provider,
             "handle_tool_call",
