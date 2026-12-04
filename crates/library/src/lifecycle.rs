@@ -25,6 +25,14 @@ pub struct SessionQuery {
     pub hide_empty: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryDeletionSource {
+    pub roster: Option<RosterAudience>,
+    /// A gateway-owned protected source operation that must survive removal of the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<serde_json::Value>,
+}
+
 /// Whether the chat was ever bound to profile memory. One that cannot be read counts as bound.
 fn has_memory_binding(directory: &Path) -> bool {
     match std::fs::read(directory.join("gateway.json")) {
@@ -64,19 +72,31 @@ impl Library {
 
     /// Journal removal before unlinking conversation files. User-created files
     /// in a chat's default workspace are retained outside the session directory.
-    pub fn delete_archived(&self,id:&str)->Result<()>{
+    pub fn delete_archived(&self, id: &str) -> Result<()> {
+        self.delete_archived_with_memory(id, None)
+    }
+
+    pub fn delete_archived_with_memory(&self, id: &str, protected: Option<serde_json::Value>) -> Result<()> {
         let directory=self.session_dir(id)?;
         let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join("session.lock"))?;
         lock.try_lock_exclusive().context("Close the conversation before deleting it")?;
+        let saved = fs::read(directory.join("gateway.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        ensure!(protected.is_some() || saved.as_ref().is_none_or(|saved| saved["governed_memory"].is_null()),
+            "Use the authenticated gateway to delete a conversation with a protected memory source");
         let bound = has_memory_binding(&directory);
+        let roster = self.roster_audience(id)?;
         self.with_catalog(true,|catalog|{
             let record=find_session(catalog,id)?;
             ensure!(record.archived && catalog.active_session.as_deref()!=Some(id),"Only archived, inactive conversations can be deleted here");
             catalog.sessions.retain(|s|s.id!=id);
             catalog.pinned_order.retain(|p|p!=id);
             catalog.pending_deletion.push(id.to_owned());
-            if bound {
+            if bound || protected.is_some() {
                 catalog.pending_memory_deletions.push(id.to_owned());
+                if roster.is_some() || protected.is_some() {
+                    catalog.memory_deletion_sources.insert(id.to_owned(), MemoryDeletionSource { roster, protected });
+                }
             }
             Ok(())
         })?;
@@ -88,10 +108,15 @@ impl Library {
         self.with_catalog(false, |catalog| Ok(catalog.pending_memory_deletions.clone()))
     }
 
+    pub fn memory_deletion_source(&self, id: &str) -> Result<MemoryDeletionSource> {
+        self.with_catalog(false, |catalog| Ok(catalog.memory_deletion_sources.get(id).cloned().unwrap_or_default()))
+    }
+
     pub fn acknowledge_memory_deletion(&self, id: &str) -> Result<()> {
         ensure!(safe_id(id), "Invalid session identity");
         self.with_catalog(true, |catalog| {
             catalog.pending_memory_deletions.retain(|entry| entry != id);
+            catalog.memory_deletion_sources.remove(id);
             Ok(())
         })
     }

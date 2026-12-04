@@ -84,19 +84,23 @@ fn tokens(bytes: usize) -> usize {
 impl Shared {
     async fn model_catalog_options(&self, params: &Value, peer: &Peer) -> RpcResult {
         use futures_util::{StreamExt, stream};
+        let member = peer.member.is_some();
         let refresh = params["refresh"].as_bool().unwrap_or(false);
         let current = self.profile_model();
         let default_model = current.config.model.clone();
         let current = provider_catalog::Entry { id: "current".into(), name: String::new(), config: current.config };
         let root = self.library.root().to_owned();
         let mut entries = vec![current];
-        if peer.local_native {
+        if peer.local_native && !member {
             entries.extend(blocking(move || provider_catalog::entries(&root)).await?);
         }
         let mut selected_group = None;
         let endpoint_ids: std::collections::HashSet<_> = entries.iter().map(|entry| entry.id.clone()).collect();
         if let Some(selected) = optional_string(params, "provider")? {
-            let route = self.select_model_provider(selected, peer.local_native)?;
+            if member && !matches!(selected, "" | "current") {
+                return Err(RpcError::unsupported("Only the current provider is available"));
+            }
+            let route = self.select_model_provider(selected, peer.local_native && !member)?;
             selected_group = route.group;
             let is_current = selected.is_empty() || matches!(selected, "current" | "cpa-current")
                 || selected.starts_with("cpa-current-") || selected == provider_label(&entries[0].config);
@@ -132,7 +136,9 @@ impl Shared {
                     None => !model.group_only,
                 }).map(|model| model.id.as_str()).collect(),
             );
-            let name = if !entry.name.is_empty() && !config.contains_credential(&entry.name) {
+            let name = if member {
+                "Current provider".into()
+            } else if !entry.name.is_empty() && !config.contains_credential(&entry.name) {
                 entry.name
             } else if config.kind == hermes_engine::ProviderKind::CliProxyApi {
                 "CLIProxyAPI".into()
@@ -145,12 +151,13 @@ impl Shared {
             }
             let validation = validation.validate_model_route(selection);
             let warning = warning.or_else(|| validation.as_ref().err().map(ToString::to_string));
+            let warning = warning.map(|warning| if member { "Model discovery is unavailable".into() } else { warning });
             let authenticated = if validation.is_ok() { authenticated } else { Some(false) };
             let mut provider = json!({
                 "slug":entry.id,"name":name,"total_models":listed.len(),"models":listed,
-                "is_current":current,"api_url":config.base_url,"authenticated":authenticated,"warning":warning,
+                "is_current":current,"api_url":(!member).then_some(&config.base_url),"authenticated":authenticated,"warning":warning,
             });
-            if config.kind == hermes_engine::ProviderKind::CliProxyApi {
+            if !member && config.kind == hermes_engine::ProviderKind::CliProxyApi {
                 let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
                 for model in catalog.iter().flatten() {
                     for group in &model.provider_groups {
@@ -214,7 +221,10 @@ impl Shared {
             return Err(RpcError::unsupported("A native session is required"));
         }
         let changes = method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list");
-        if !peer.local_native && (changes || PRIVATE.contains(&method)) {
+        if !peer.local_native
+            && (changes || PRIVATE.contains(&method))
+            && !(peer.member.is_some() && matches!(method, "session.archive" | "session.delete" | "llm.oneshot"))
+        {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
         let library = self.library.clone();
@@ -236,7 +246,7 @@ impl Shared {
             }
             "session.most_recent" => {
                 let sessions = blocking(move || library.sessions(None)).await?;
-                let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none()).max_by(|a, b| a.recency().cmp(b.recency()))
+                let latest = sessions.into_iter().filter(|s| !s.archived && s.bot.is_none() && peer.member.is_none_or(|actor| self.member_views_session(&actor, s))).max_by(|a, b| a.recency().cmp(b.recency()))
                     .ok_or_else(|| RpcError::new(4004, "not_found", "There are no conversations"))?;
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
@@ -279,7 +289,7 @@ impl Shared {
                 let profiles = blocking(move || {
                     if hosted { Ok(vec![library.current_profile()]) } else { library.registry()?.profiles() }
                 }).await?;
-                Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
+                Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot && (peer.member.is_none() || p.name == self.profile_name)).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
             }
             "profiles.create" => {
                 let name = required_string(params, "name")?.to_owned();
@@ -318,7 +328,11 @@ impl Shared {
                 }).await
             }
             "projects.list" => {
-                let (projects, active) = blocking(move || Ok((library.projects()?, library.selected_project()?))).await?;
+                let (mut projects, mut active) = blocking(move || Ok((library.projects()?, library.selected_project()?))).await?;
+                if let Some(actor) = peer.member {
+                    projects.retain(|project| self.member_views_project(&actor, &project.id));
+                    active = active.filter(|project| projects.iter().any(|shown| shown.id == project.id));
+                }
                 Ok(json!({"projects":projects.iter().map(project).collect::<Vec<_>>(),"active_id":active.map(|p| p.id)}))
             }
             "projects.get" => {
@@ -385,17 +399,23 @@ impl Shared {
             }
             "model.options" => self.model_catalog_options(params, peer).await,
             "setup.status" => {
-                let ready = self.provider.validate().is_ok();
+                let ready = self.provider().validate().is_ok();
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true}))
             }
-            "setup.runtime_check" => Ok(match self.provider.validate() {
-                Ok(()) => json!({"ok":true,"model":self.provider.model,"source":"profile","profile":self.profile_name}),
-                Err(error) => json!({"ok":false,"error":error.to_string(),"error_code":"provider_unconfigured","profile":self.profile_name}),
-            }),
+            "setup.runtime_check" => {
+                let provider = self.provider();
+                Ok(match provider.validate() {
+                    Ok(()) => json!({"ok":true,"model":provider.model,"source":"profile","profile":self.profile_name}),
+                    Err(error) => json!({"ok":false,"error":error.to_string(),"error_code":"provider_unconfigured","profile":self.profile_name}),
+                })
+            },
             "config.show" => {
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
                 let value = serde_json::to_value(settings).map_err(RpcError::internal)?;
-                let rows = value.as_object().into_iter().flatten().map(|(key, value)| json!([key, value.as_str().map_or_else(|| value.to_string(), str::to_owned)])).collect::<Vec<_>>();
+                let member = peer.member.is_some();
+                let rows = value.as_object().into_iter().flatten().filter(|(key, _)| !member || matches!(key.as_str(),
+                    "memory_provider" | "checkpoints_enabled" | "redact_secrets" | "auto_archive" | "auto_archive_days"))
+                    .map(|(key, value)| json!([key, value.as_str().map_or_else(|| value.to_string(), str::to_owned)])).collect::<Vec<_>>();
                 Ok(json!({"sections":[{"title":"Profile","rows":rows}]}))
             }
             "llm.oneshot" => {
@@ -404,7 +424,7 @@ impl Shared {
                 if input.is_empty() || input.len() + instructions.len() > 256 * 1024 {
                     return Err(RpcError::invalid("Enter up to 256 KiB of input"));
                 }
-                let text = hermes_engine::oneshot(self.provider.clone(), &instructions, &input).await.map_err(RpcError::internal)?;
+                let text = hermes_engine::oneshot(self.provider(), &instructions, &input).await.map_err(RpcError::internal)?;
                 Ok(json!({"text":text}))
             }
             "cron.manage" => self.manage_cron(params).await,
@@ -732,8 +752,13 @@ mod tests {
         assert_eq!(first["native_history"]["turns"][0]["entries"][0]["text"], "🌱");
         shared.handle_event(&session, Event::Snapshot(history("🌱")), &mut stream, &cancel);
         shared.handle_event(&session, Event::Text(" grows".into()), &mut stream, &cancel);
-        let replay = shared.replay(&json!({"session_id":id,"last_sequence":first["last_sequence"]}), &client).await.unwrap();
+        let replay = shared.replay(&json!({
+            "session_id":id,"last_sequence":first["last_sequence"],"replay_epoch":first["replay_epoch"]
+        }), &client).await.unwrap();
         assert_eq!(replay["count"], 1);
+        let unqualified = shared.replay(&json!({"session_id":id,"last_sequence":first["last_sequence"]}), &client).await.unwrap();
+        assert_eq!(unqualified["snapshot_required"], true);
+        assert_eq!(unqualified["events"], json!([]));
         let final_snapshot = shared.snapshot(&session, &client, false);
         assert_eq!(final_snapshot["messages"][1]["text"], "🌱 grows");
         assert_eq!(final_snapshot["last_sequence"], replay["last_sequence"]);
@@ -793,8 +818,7 @@ mod tests {
     }
 
     fn peer(local_native: bool) -> Peer {
-        let (tx, _rx) = mpsc::channel(64);
-        Peer { id: new_id(), tx, stop: CancellationToken::new(), canonical: true, local_native, principal: None, allow_unattached: false }
+        Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
     }
 
     #[tokio::test]

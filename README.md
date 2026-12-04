@@ -18,7 +18,7 @@ The Linux link is for the `linux-v0.2.0` prerelease, which also includes a Debia
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
-Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/7a9743578f2728340ac3909974bc2ade3a4d1a33).
+Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/0e554a5879c65ed90529bb162b073882e7e760bb).
 
 To enable Perception for a Reliquary profile, configure General, Embedding and General Decision in Switchboard. Observation Contribution and Verify use the endpoint and model selected in **General Decision**. Perception waits when that route is unset. If you previously used the separate Perception picker, select a structured completion endpoint under General Decision. Mercury runs Perception on the profile’s writable General and project RELs. Enable **Private PHY Perception** to publish Observations in the active private PHY. Ordinary memory queries search Memories and current Observations across the chat’s assigned REL and active PHY using one ranked selection with exact owner-qualified references. Archive and Echo reads remain explicit REL operations.
 
@@ -83,7 +83,8 @@ python3 benchmarks/summarize.py
 - **Accounts and models:**
   - Nous Portal, OpenAI Codex, xAI, MiniMax and Qwen device sign-ins;
   - API keys, custom endpoints;
-  - model picker, reasoning presets.
+  - model picker, reasoning presets;
+  - configure the remote gateway's provider from the connected desktop over its authenticated JSON-RPC connection.
 - **Capabilities:**
   - skills and MCP servers (HTTP, stdio, OAuth 2.1);
   - the plugin catalog, with Agent Plugins v1 packages running natively;
@@ -101,9 +102,13 @@ python3 benchmarks/summarize.py
 
 The [backend parity plan](BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
 
+## Team gateways
+
+Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. Teams can use Reliquary for governed RELs when enabled. [Gateway setup](crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](docs/teams-governance-spec-2026-12-02.md)
+
 ## CLIProxyAPI
 
-Mercury releases use the desktop launcher from the `hermes-cliproxyapi-plugin` crate. It registers with the engine and starts the Mercury desktop. The stock `hermes-gateway` and `hermes-desktop` crates build independently.
+Mercury releases use the desktop launcher from the `hermes-cliproxyapi-launcher` crate. It registers the stock provider plugin with the engine and starts the Mercury desktop. The stock `hermes-gateway` and `hermes-desktop` crates build independently.
 
 Under **Providers → Custom Endpoints**, choose **Add CLIProxyAPI endpoint**. Enter the proxy URL and its client API key, then choose **Discover models**. The default URL is `http://127.0.0.1:8317/v1`. Mercury reads the proxy's public catalogs for context and output limits, image input, and supported reasoning levels. The model picker groups models by provider and uses the appropriate Chat Completions, Anthropic Messages, or Responses protocol.
 
@@ -113,10 +118,10 @@ Use **Group overrides** to name a group, replace its membership with case-sensit
 
 Set a **Billing gateway URL** and key to route inference through that gateway. Mercury continues to discover models from the proxy, then filters each group against the billing gateway's model list for its key. A group can have its own billing key. When that group declares a key variable in YAML, its route needs that variable even if the default billing key is available. Groups with their own working keys can still serve when the default key is unset. CLIProxyAPI source and billing endpoints accept HTTPS and private-network HTTP addresses.
 
-For a headless gateway with CLIProxyAPI, run the plugin's gateway launcher with the standard Mercury gateway arguments.
+For a headless gateway with CLIProxyAPI, run the launcher crate's gateway binary with the standard Mercury gateway arguments.
 
 ```bash
-cargo run --locked -p hermes-cliproxyapi-plugin --features gateway --bin hermes-cliproxyapi-gateway -- gateway
+cargo run --locked -p hermes-cliproxyapi-launcher --features gateway --bin hermes-cliproxyapi-gateway -- gateway
 ```
 
 Set `HERMES_RUST_PROVIDER_KIND=cliproxyapi` along with `HERMES_RUST_BASE_URL`, `HERMES_RUST_API_KEY`, and `HERMES_RUST_MODEL`. Optional settings go in the `HERMES_RUST_CLIPROXYAPI_SETTINGS` environment variable as JSON.
@@ -234,7 +239,7 @@ done <<EOF
 $python_settings
 EOF
 cargo build --locked -p hermes-python-host
-cargo run --locked -p hermes-cliproxyapi-plugin --features embedded-herdr --bin hermes-cliproxyapi-desktop
+cargo run --locked -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
 ```
 
 On Windows, add the Python DLL directory to this shell's `PATH` and stage the pinned ConPTY helpers next to the debug executables:
@@ -246,7 +251,7 @@ cargo build --locked -p hermes-python-host
 $fixture = ./scripts/prepare-herdr.ps1
 $target = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $fixture) "conpty") -Destination (Join-Path $target "debug") -Recurse -Force
-cargo run --locked -p hermes-cliproxyapi-plugin --features embedded-herdr --bin hermes-cliproxyapi-desktop
+cargo run --locked -p hermes-cliproxyapi-launcher --features embedded-herdr --bin hermes-cliproxyapi-desktop
 ```
 
 Run the workspace tests in the same shell after setting up Python:

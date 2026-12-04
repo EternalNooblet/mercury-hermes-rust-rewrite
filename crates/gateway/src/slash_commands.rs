@@ -172,7 +172,11 @@ fn plugin_claims<'a>(
 
 impl Shared {
     /// Profile-level discovery works before a chat has been created.
-    pub(crate) async fn commands_catalog(&self, _params: &Value, _peer: &Peer) -> RpcResult {
+    pub(crate) async fn commands_catalog(&self, _params: &Value, peer: &Peer) -> RpcResult {
+        if peer.member.is_some() {
+            return Ok(json!({"pairs":[],"canon":{},"commands":{},"categories":[],
+                "plugin_commands":{},"plugin_status":[],"skills":[],"subscriptions":[]}));
+        }
         let inventory = self.plugins.inventory().await;
         let (commands, conflicts) = plugin_claims(&inventory);
         let mut pairs = Vec::new();
@@ -373,13 +377,16 @@ mod tests {
     }
 
     fn local_peer() -> Peer {
-        let (tx, _rx) = tokio::sync::mpsc::channel(32);
         Peer {
             id: crate::new_id(),
-            tx,
+            events: std::sync::Arc::default(),
             stop: crate::CancellationToken::new(),
             canonical: true,
-            local_native: true, principal: None, allow_unattached: false,
+            local_native: true,
+            verified_identity: None, member: None,
+            provider_admin: true,
+            principal: None,
+            allow_unattached: false,
         }
     }
 

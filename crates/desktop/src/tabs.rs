@@ -11,7 +11,7 @@ pub(super) struct Tab { pub id: String, pub title: String, pub draft: bool }
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub entries: Vec<Tab>, pub active: Option<String>, pub hover: Option<String>,
-    pub menu: Option<String>, pub dragging: Option<String>, closed: Vec<String>,
+    pub menu: Option<String>, pub dragging: Option<String>, pub scroll_x: f32, closed: Vec<String>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,7 +20,7 @@ struct Saved { order: Vec<String>, active: Option<String>, closed: Vec<String> }
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Press(String), Select(String), Close(String), CloseOthers(String), CloseToRight(String), CloseAll,
-    Reopen, Next(bool), Menu(String), Hover(Option<String>), Release, Dismiss,
+    Reopen, Next(bool), Menu(String), Hover(Option<String>), Scroll(f32), Release, Dismiss,
 }
 
 impl State {
@@ -89,10 +89,29 @@ pub(super) fn pristine(summary:&SessionSummary)->bool {
         && !summary.directory.join("queued-prompts.json").exists()
 }
 
+pub(super) const MENU_WIDTH: f32 = 180.0;
+const HEADER_PADDING_X: f32 = 12.0;
+
 /// Uppercase 11px labels run ~7.6px a character, plus the status dot, close button and padding.
 pub(super) fn tab_width(tab:&Tab)->f32 {
     let chars = if tab.draft { "NEW SESSION".len() } else { tab.title.chars().count().min(19) };
     (chars as f32 * 7.6 + 64.).clamp(112., 210.)
+}
+
+/// Horizontal start position of tab `index` inside the tab strip.
+pub(super) fn tab_offset(entries: &[Tab], index: usize) -> f32 {
+    entries.iter().take(index).map(tab_width).sum()
+}
+
+/// Computes `(left_padding, menu_width)` so the context menu opens directly under the
+/// right-clicked tab while staying within `available_width` even on narrow windows or
+/// horizontally scrolled tab strips.
+pub(super) fn menu_layout(tab_offset: f32, scroll_x: f32, available_width: f32) -> (f32, f32) {
+    let inner = (available_width - HEADER_PADDING_X * 2.0).max(0.0);
+    let width = MENU_WIDTH.min(inner);
+    let visible_x = (tab_offset - scroll_x).max(0.0);
+    let max_offset = (inner - width).max(0.0);
+    (HEADER_PADDING_X + visible_x.min(max_offset), width)
 }
 
 #[cfg(test)]
@@ -111,5 +130,35 @@ mod tests {
         let restored = State::load(&library);
         assert_eq!(restored.active.as_deref(), Some(active.id.as_str()));
         assert_eq!(restored.entries[0].id, active.id);
+    }
+
+    #[test]
+    fn menu_layout_aligns_under_tab_and_clamps_in_narrow_windows() {
+        let entries = vec![
+            Tab { id: "a".into(), title: "First".into(), draft: false },
+            Tab { id: "b".into(), title: "Second session".into(), draft: false },
+            Tab { id: "c".into(), title: "Third session".into(), draft: false },
+        ];
+        // First tab aligns at the header's left inset.
+        assert_eq!(menu_layout(tab_offset(&entries, 0), 0.0, 900.0), (12.0, 180.0));
+
+        // Third tab aligns directly under tab 2 in a wide window.
+        let third_x = tab_offset(&entries, 2);
+        let (left, width) = menu_layout(third_x, 0.0, 900.0);
+        assert_eq!((left, width), (12.0 + third_x, 180.0));
+
+        // Horizontal tab scroll shifts the menu back under the tab's visible position.
+        let (scrolled_left, scrolled_width) = menu_layout(third_x, 120.0, 900.0);
+        assert_eq!((scrolled_left, scrolled_width), (12.0 + third_x - 120.0, 180.0));
+
+        // Narrow window clamps the left offset so the 180px menu never overflows the right edge.
+        let (narrow_left, narrow_width) = menu_layout(third_x, 0.0, 300.0);
+        assert_eq!(narrow_width, 180.0);
+        assert_eq!(narrow_left, 300.0 - 12.0 - 180.0);
+        assert!(narrow_left + narrow_width <= 300.0 - 12.0);
+
+        // Ultra-narrow window shrinks the menu width to fit within the header insets.
+        let (tiny_left, tiny_width) = menu_layout(third_x, 0.0, 160.0);
+        assert_eq!((tiny_left, tiny_width), (12.0, 136.0));
     }
 }
