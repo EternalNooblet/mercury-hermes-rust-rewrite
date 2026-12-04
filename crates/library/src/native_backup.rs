@@ -744,11 +744,14 @@ mod tests {
             "attachments":[file],"model":"test","options":{},"sequence":1,"generation":0,"status":status,"outcome":null,"result":null,
             "turn_index":turn,"admitted_ns":ns});
         let mut history = History::default();
-        history.turns.push(hermes_engine::Turn { prompt: "sent".into(), context: String::new(), attachments: vec![], model: "test".into(),
-            entries: vec![], status: hermes_engine::Status::Complete });
+        let turn = |prompt: &str| hermes_engine::Turn { prompt: prompt.into(), context: String::new(), attachments: vec![], model: "test".into(),
+            entries: vec![], status: hermes_engine::Status::Complete };
+        history.turns.extend([turn("sent"), turn("send time unavailable")]);
         let mut saved = serde_json::to_value(&history).unwrap();
         saved["authority"] = serde_json::json!({"version":1,"generation":0,"receipts":[
-            receipt("sent", "terminal", Some(0), 1_700_000_000_000_000_000), receipt("waiting", "queued", None, 1_700_000_100_000_000_000)]});
+            receipt("sent", "terminal", Some(0), 1_700_000_000_000_000_000),
+            receipt("unknown-time", "terminal", Some(1), 0),
+            receipt("waiting", "queued", None, 1_700_000_100_000_000_000)]});
         hermes_engine::restore_conversation(&chat.directory, saved).unwrap();
         chat
     }

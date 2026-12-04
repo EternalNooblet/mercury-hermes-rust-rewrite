@@ -1003,6 +1003,9 @@ mod tests {
             split(&format!("{prefix}{opening}code\n{closing}")),
             [format!("{prefix}{opening}{closing}"), format!("{opening}code\n{closing}")],
         );
+        let almost_fits = format!("p{prefix}");
+        let fenced = format!("{opening}code\n{closing}");
+        assert_eq!(split(&format!("{almost_fits}{fenced}")), [almost_fits, fenced]);
 
         let body = "x".repeat(MAX_TEXT - opening.len() - closing.len() - 2) + "\n";
         let exact = format!("{opening}{body}````");
@@ -1011,10 +1014,28 @@ mod tests {
             split(&format!("{opening}{body}````\nAfter")),
             [format!("{opening}{body}{closing}"), format!("{opening}````\nAfter")],
         );
+        let padded = format!("{closing}{}\n", " ".repeat(MAX_TEXT / 2));
+        assert_eq!(
+            split(&format!("{opening}{body}{padded}")),
+            [format!("{opening}{body}{closing}"), format!("{opening}{padded}")],
+        );
         let padded_close = format!("{opening}{body}{closing}{}\nAfter", " ".repeat(MAX_TEXT));
         let pieces = split(&padded_close);
         assert_eq!(pieces.concat(), padded_close);
         assert!(pieces.iter().all(|piece| piece.encode_utf16().count() <= MAX_TEXT));
+    }
+
+    #[test]
+    fn the_longest_reopened_fence_has_room_for_a_two_unit_scalar() {
+        let marker = "```";
+        let info = "x".repeat(MAX_TEXT - 2 * (marker.len() + 1) - '😀'.len_utf16());
+        let opening = format!("{marker}{info}\n");
+        assert_eq!(
+            split(&format!("{opening}😀😀")),
+            [format!("{opening}😀\n{marker}"), format!("{opening}😀")],
+        );
+        let oversized = format!("{marker}{info}x\n😀😀");
+        assert_eq!(split(&oversized), [oversized]);
     }
 
     #[test]
