@@ -411,6 +411,32 @@ impl Store {
         Ok((store, history))
     }
 
+    /// Find session loop timing hints without reading transcript or receipt rows.
+    /// The gateway validates each hint against the session's current authority.
+    pub fn session_loop_deadlines(profile: &Path) -> Result<Vec<(String, Option<i64>)>> {
+        let Some(db) = db::open_existing(profile)? else { return Ok(Vec::new()); };
+        let mut query = db.prepare(
+            "WITH heads AS (
+                 SELECT id, CASE WHEN json_valid(authority) THEN authority END AS head
+                 FROM conversations WHERE id LIKE 'sessions/%'
+             ), loop_fields AS (
+                 SELECT id,
+                     json_extract(head, '$.session_loop.next_due_ms') AS deadline,
+                     json_type(head, '$.session_loop.next_due_ms') AS deadline_type,
+                     json_type(head, '$.session_loop.active') = 'object' AS pending
+                 FROM heads
+             ), schedules AS (
+                 SELECT id, pending,
+                     CASE WHEN deadline_type = 'integer' AND typeof(deadline) = 'integer'
+                         THEN deadline END AS due_ms
+                 FROM loop_fields
+             )
+             SELECT substr(id, 10), due_ms FROM schedules WHERE due_ms IS NOT NULL OR pending",
+        )?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn authority(&self) -> Option<Value> {
         self.saved.lock().expect("conversation writer poisoned").record.as_ref()?.authority.clone()
     }
@@ -549,6 +575,33 @@ mod storage_tests {
         assert!(matches!(history.turns[0].entries.last(), Some(Entry::Assistant { continuation: None, .. })));
         history.rewind(0);
         assert!(history.summary.is_none());
+    }
+
+    #[test]
+    fn loop_discovery_includes_pending_and_armed_sessions_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(Store::session_loop_deadlines(root.path()).unwrap().is_empty());
+
+        for (path, state) in [
+            ("sessions/armed", json!({"next_due_ms": 1000})),
+            ("sessions/pending", json!({"active": {"loop_id": "loop", "ordinal": 1}, "next_due_ms": "bad"})),
+            ("sessions/invalid-deadline", json!({"next_due_ms": u64::MAX})),
+            ("sessions/paused", json!({"active": null, "next_due_ms": null})),
+            ("sessions/legacy", Value::Null),
+            ("subagents/hidden", json!({"next_due_ms": 1000})),
+        ] {
+            let (store, _) = Store::open(&root.path().join(path)).unwrap();
+            store.commit(None, &json!({"session_loop": state, "receipts": []})).unwrap();
+        }
+
+        db::open(root.path()).unwrap().execute(
+            "INSERT INTO conversations (id, format, authority) VALUES ('sessions/damaged', 1, '{')",
+            [],
+        ).unwrap();
+
+        let mut schedules = Store::session_loop_deadlines(root.path()).unwrap();
+        schedules.sort();
+        assert_eq!(schedules, vec![("armed".into(), Some(1000)), ("pending".into(), None)]);
     }
 
     #[test]

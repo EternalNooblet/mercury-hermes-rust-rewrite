@@ -11,9 +11,15 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(String, bool)>();
         let mut active = HashSet::new();
         let mut workers: Vec<JoinHandle<()>> = Vec::new();
+        let mut loop_checked_through = i64::MIN;
         let mut checked_at = chrono::Utc::now();
         loop {
-            let soonest = deadline_wait(&store, checked_at, chrono::Utc::now());
+            let now = chrono::Utc::now();
+            let cron_wait = deadline_wait(&store, checked_at, now);
+            let loop_wait = next_loop_deadline(loop_deadlines(&shared).unwrap_or_default(), loop_checked_through)
+                .map(|at| (at - now).to_std().unwrap_or_default())
+                .filter(|wait| *wait < Duration::from_secs(15));
+            let soonest = cron_wait.into_iter().chain(loop_wait).min();
             let due = async { match soonest { Some(wait) => tokio::time::sleep(wait).await, None => std::future::pending().await } };
             tokio::select! {
                 biased;
@@ -30,6 +36,12 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
                 _ = due => {},
             };
             checked_at = chrono::Utc::now();
+            // Keep the scan's cutoff. A wakeup that comes due between this scan and the next
+            // timer calculation is still eligible for an immediate wake.
+            loop_checked_through = checked_at.timestamp_millis();
+            if let Err(error) = service_session_loops(&shared, loop_checked_through).await {
+                eprintln!("scheduler session loops: {error:#}");
+            }
             let claims = claim_due(&shared, &store, checked_at);
             for claim in claims {
                 if !active.insert(claim.run.id.clone()) { continue; }
@@ -45,6 +57,59 @@ pub(super) fn start(shared: Arc<Shared>, store: Store) -> JoinHandle<()> {
         }
         for worker in workers { let _ = worker.await; }
     })
+}
+
+fn next_loop_deadline(deadlines: Vec<(String, Option<i64>)>, checked_through: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    deadlines.into_iter().filter_map(|(_, at)| at).filter(|at| *at > checked_through)
+        .min().and_then(chrono::DateTime::from_timestamp_millis)
+}
+
+fn loop_deadlines(shared: &Shared) -> Result<Vec<(String, Option<i64>)>> {
+    let mut deadlines = ConversationWriter::session_loop_deadlines(shared.library.root())?;
+    if !deadlines.is_empty() {
+        let sessions = shared.library.authority_sessions()?;
+        let eligible: HashSet<_> = sessions.iter().filter(|summary| {
+            !summary.archived && !summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"))
+        }).map(|summary| summary.id.as_str()).collect();
+        deadlines.retain(|(id, _)| eligible.contains(id.as_str()));
+    }
+    Ok(deadlines)
+}
+
+async fn service_session_loops(shared: &Arc<Shared>, checked_through: i64) -> Result<()> {
+    for (id, deadline) in loop_deadlines(shared)? {
+        if deadline.is_some_and(|at| at > checked_through) {
+            continue;
+        }
+        let _catalog = tokio::select! {
+            biased;
+            _ = shared.shutdown.cancelled() => break,
+            guard = shared.catalog_edits.lock() => guard,
+        };
+        if !shared.library.session(&id).is_ok_and(|summary| !summary.archived) {
+            continue;
+        }
+        let Ok(session) = shared.session(&id).await else { continue; };
+        let (occurrence, queued) = {
+            let view = lock(&session.view);
+            let Some(state) = &view.authority.session_loop else { continue; };
+            let queued = !view.running && state.active.as_ref().is_some_and(|active| {
+                view.authority.receipts.iter().find(|receipt| receipt.status != "terminal")
+                    .is_some_and(|head| head.status == "queued" && head.loop_occurrence.as_ref() == Some(active))
+            });
+            (state.due(checked_through), queued)
+        };
+        if let Some(occurrence) = occurrence {
+            // Capacity and provider errors leave the occurrence due for the next poll.
+            let _ = shared.submit_loop(session, occurrence).await;
+        } else if queued {
+            drop(_catalog);
+            if let Some(first) = shared.claim_next(&session)? {
+                shared.spawn_worker(session, first).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn deadline_wait(
@@ -370,6 +435,13 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loop_deadline_crossed_after_a_scan_remains_visible() {
+        let deadlines = vec![("inspected".to_owned(), Some(100)), ("newly due".to_owned(), Some(101))];
+        assert_eq!(next_loop_deadline(deadlines.clone(), 100).unwrap().timestamp_millis(), 101);
+        assert!(next_loop_deadline(deadlines, 101).is_none());
+    }
     use axum::{Json, Router, body::{Body, Bytes}, http::header, response::{IntoResponse, Response}, routing::post};
     use futures_util::{stream, StreamExt};
     use std::convert::Infallible;

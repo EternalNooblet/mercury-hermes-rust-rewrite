@@ -41,6 +41,7 @@ mod terminal;
 mod authority;
 mod plugin_updates;
 mod scheduler;
+mod session_loop;
 mod catalog;
 mod host;
 mod socket_events;
@@ -2416,13 +2417,20 @@ impl Shared {
                 pending.outcome = Some("cancelled".into());
                 let result = pending.value(&self.profile_id, &id, self.authority_epoch, false);
                 let round = pending.group.as_ref().map(|group| group.round.clone());
+                let occurrence = pending.loop_occurrence.clone();
                 if let Some(round) = round { next.cancel_group(&round); }
+                if let Some(occurrence) = occurrence
+                    && let Some(state) = next.session_loop.as_mut()
+                {
+                    state.settle(&occurrence, "cancelled", "", None, chrono::Utc::now().timestamp_millis());
+                }
                 self.member_session_publication(peer.member, &summary, &[action], || {
                     next.persist(&session.writer, None).map_err(RpcError::internal)
                 })?;
                 view.authority = next;
                 view.revision += 1;
                 drop(view);
+                self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
                 let owner = self.clone();
                 self.gateway_tasks.spawn(async move {
@@ -2794,6 +2802,7 @@ impl Shared {
             return false;
         }
         config.model.clone_from(&admission.model);
+        let judge_config = admission.loop_occurrence.as_ref().map(|_| config.clone());
         let summary = lock(&session.summary).clone();
         let id = summary.id.clone();
         let selected_memory = if restricted {
@@ -2954,7 +2963,7 @@ impl Shared {
             engine.accept_committed_history(history.clone());
         }
         drop(members);
-        drop(engine);
+        let loop_engine = admission.loop_occurrence.is_some().then_some(engine);
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
             Ok(()) => match history.turns.get(initial_count).map(|t| &t.status) {
@@ -2978,6 +2987,15 @@ impl Shared {
                 })
             })
             .unwrap_or_default();
+        let verdict = if status == "complete" && let Some(config) = &judge_config {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                verdict = self.loop_until_verdict(&session, &admission, config, &text) => verdict,
+            }
+        } else {
+            None
+        };
         let error = if restricted {
             error.map(|_| "The configured model did not complete this turn".to_owned())
         } else {
@@ -3003,6 +3021,13 @@ impl Shared {
         let has_python_capture = python_capture.is_some();
         {
             let mut view = lock(&session.view);
+            if admission.loop_occurrence.is_some()
+                && (!view.running || view.current_admission.as_deref() != Some(admission.id.as_str())
+                    || !view.authority.receipts.iter().any(|receipt| receipt.id == admission.id
+                        && receipt.generation == admission.generation && receipt.status == "started"))
+            {
+                return false;
+            }
             let mut authority = view.authority.clone();
             view.revision += 1;
             let current = view.current_admission.clone();
@@ -3022,6 +3047,12 @@ impl Shared {
                 receipt.python_delivery = python_capture;
             }
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
+            if let Some(occurrence) = &admission.loop_occurrence
+                && let Some(state) = authority.session_loop.as_mut()
+            {
+                let outcome = if cancel.is_cancelled() { "interrupted" } else { status };
+                state.settle(occurrence, outcome, &text, verdict, chrono::Utc::now().timestamp_millis());
+            }
             let publish = || authority.persist(&session.writer, Some(&history));
             #[cfg(feature = "reliquary")]
             let publication = if admission.member_turn.is_none()
@@ -3088,7 +3119,9 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
+        drop(loop_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }
+        if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }
         if has_capture { self.memory.wake.notify_one(); }
         if has_python_capture { self.schedule_python_delivery(&id); }
         match self.library.touch_session(&id) {
