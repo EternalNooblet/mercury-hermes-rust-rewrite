@@ -198,6 +198,7 @@ fn connect(path: &Path) -> Result<Connection> {
         }
         change.commit()?;
     }
+    crate::history_search::install(&mut db).context("Could not set up transcript search")?;
     Ok(db)
 }
 

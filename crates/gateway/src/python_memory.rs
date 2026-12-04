@@ -522,7 +522,7 @@ impl Shared {
             .get(id)
             .map(|live| lock(&live.config).clone())
             .unwrap_or_else(|| {
-                let mut route = self.provider.clone();
+                let mut route = self.provider();
                 if let Some(model) = &settings.model { route.model.clone_from(model); }
                 route
             });
@@ -973,7 +973,7 @@ impl Shared {
         let mut file = NamedTempFile::new_in(&dir)?;
         serde_json::to_writer(&mut file, fence)?;
         file.as_file().sync_all()?;
-        file.persist(self.python_fence_path(id)?)?;
+        hermes_engine::persist_with_retry(file, &self.python_fence_path(id)?)?;
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())

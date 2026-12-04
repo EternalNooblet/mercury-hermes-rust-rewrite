@@ -35,6 +35,8 @@ pub(super) struct Receipt {
     pub(super) id: String,
     pub(super) input_id: Option<String>,
     pub(super) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_text_digest: Option<[u8; 32]>,
     pub(super) attachments: Vec<Attachment>,
     pub(super) model: String,
     pub(super) options: GenerationOptions,
@@ -69,9 +71,31 @@ pub(super) struct Receipt {
     pub(super) ordinary_chat: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) group: Option<GroupMember>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) member_turn: Option<teams::MemberTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) verified_login: Option<auth::mercury::VerifiedLogin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) governed_memory: Option<governed_memory::ProtectedRoute>,
 }
 
 impl Receipt {
+    fn matches_submission(&self, candidate: &Receipt) -> bool {
+        let text_matches = match self.original_text_digest {
+            Some(original) => ring::digest::digest(&ring::digest::SHA256, candidate.text.as_bytes()).as_ref() == original,
+            None => self.text == candidate.text,
+        };
+        text_matches && self.attachments == candidate.attachments && self.unattended == candidate.unattended
+    }
+
+    pub(super) fn replace_queued_text(&mut self, text: &str) {
+        if self.input_id.is_some() && self.original_text_digest.is_none() {
+            let digest = ring::digest::digest(&ring::digest::SHA256, self.text.as_bytes());
+            self.original_text_digest = Some(digest.as_ref().try_into().expect("SHA-256 digest has 32 bytes"));
+        }
+        self.text = text.to_owned();
+    }
+
     pub(super) fn value(&self, profile: &str, sid: &str, authority_epoch: u64, include_result: bool) -> Value {
         // The claim remains attributable to its original owner after recovery.
         // Earlier Rust records used epoch 1 and did not serialize it.
@@ -185,6 +209,7 @@ impl Authority {
                 input_id: Some(format!("legacy-queue-v1-{}", entry.id)),
                 sequence: self.receipts.len() as u64 + 1,
                 text: entry.text,
+                original_text_digest: None,
                 attachments: entry.attachments,
                 options: settings.generation_options.clone(),
                 model: settings.model.clone().unwrap_or_default(),
@@ -212,6 +237,9 @@ impl Authority {
                 model_route_pinned: None,
                 channel: None,
                 ordinary_chat: false,
+                member_turn: None,
+                verified_login: None,
+                governed_memory: None,
                 capture: None,
                 memory_retention: None,
                 group: None,
@@ -294,7 +322,8 @@ struct LegacyEntry {
 }
 
 enum AdmissionOrigin {
-    Chat,
+    Chat(Option<auth::mercury::VerifiedLogin>),
+    Member { actor: teams::MemberTurn, login: auth::mercury::VerifiedLogin },
     Background { unattended: bool, model_route_pinned: bool },
     Channel,
     Telegram,
@@ -310,25 +339,32 @@ impl Shared {
     pub(super) async fn attach_file(&self, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
         let name = required_string(params, "name")?.to_owned();
-        let attachment = if let Some(descriptor) = params.get("staged_upload").filter(|v| !v.is_null()) {
-            let source = upload::resolve_staged(self.library.root(),descriptor).map_err(|e| RpcError::invalid(e.to_string()))?;
-            let mut snapshot = Attachment::capture(&session.dir,&source).map_err(|e| RpcError::invalid(e.to_string()))?;
-            snapshot.name = name;
-            snapshot
-        } else {
-            Attachment::capture_data_url(&session.dir,name,required_string(params,"data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?
-        };
-        let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
-        let key = path.to_string_lossy().into_owned();
+        let summary = lock(&session.summary).clone();
         let mut view = lock(&session.view);
-        if view.authority.staged.get(&key) != Some(&attachment) {
-            let mut next = view.authority.clone();
-            next.staged.insert(key.clone(),attachment.clone());
-            next.persist(&session.writer,None).map_err(RpcError::internal)?;
-            view.authority = next;
-        }
-        Ok(json!({"attached":true,"uploaded":true,"path":path,"name":attachment.name,
-            "ref_text":format!("@file:{key}"),"attachment":attachment}))
+        self.member_session_publication(peer.member, &summary, &["view_session", "attach_files"], || {
+            let attachment = if let Some(descriptor) = params.get("staged_upload").filter(|v| !v.is_null()) {
+                let source = if let Some(member) = peer.member {
+                    upload::resolve_scoped(&session.dir, member.member(), descriptor)
+                } else {
+                    upload::resolve_staged(self.library.root(), descriptor)
+                }.map_err(|_| RpcError::invalid("Invalid or unavailable staged upload"))?;
+                let mut snapshot = Attachment::capture(&session.dir,&source).map_err(|e| RpcError::invalid(e.to_string()))?;
+                snapshot.name = name;
+                snapshot
+            } else {
+                Attachment::capture_data_url(&session.dir,name,required_string(params,"data_url")?).map_err(|e| RpcError::invalid(e.to_string()))?
+            };
+            let path = attachment.snapshot_path(&session.dir).map_err(|e| RpcError::invalid(e.to_string()))?;
+            let key = path.to_string_lossy().into_owned();
+            if view.authority.staged.get(&key) != Some(&attachment) {
+                let mut next = view.authority.clone();
+                next.staged.insert(key.clone(),attachment.clone());
+                next.persist(&session.writer,None).map_err(RpcError::internal)?;
+                view.authority = next;
+            }
+            Ok(json!({"attached":true,"uploaded":true,"path":path,"name":attachment.name,
+                "ref_text":format!("@file:{key}"),"attachment":attachment}))
+        })
     }
 
     pub(super) async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
@@ -370,6 +406,14 @@ impl Shared {
                 if let Some(staged) = view.authority.staged.get(path) && !attachments.contains(staged) { attachments.push(staged.clone()); }
             }
         }
+        if let Some(actor) = peer.member && !attachments.is_empty() {
+            let summary = lock(&session.summary).clone();
+            self.authorize_member_session(&actor, &summary, &["use_session", "attach_files"])?;
+            let view = lock(&session.view);
+            if attachments.iter().any(|attachment| !view.authority.staged.values().any(|staged| staged == attachment)) {
+                return Err(RpcError::invalid("A member attachment must be staged in this conversation"));
+            }
+        }
         Attachment::validate_set(&attachments).map_err(|e| RpcError::invalid(e.to_string()))?;
         if (text.is_empty() && attachments.is_empty()) || text.len() > MAX_PROMPT_BYTES {
             return Err(RpcError::invalid(
@@ -390,7 +434,14 @@ impl Shared {
                 "Queueing requires the native gateway protocol",
             ));
         }
-        lock(&session.peers).insert(peer.id.clone(), peer.clone());
+        if !peer.canonical {
+            let sid = required_string(params, "session_id")?;
+            let sessions = self.sessions.lock().await;
+            if !sessions.get(sid).is_some_and(|live| Arc::ptr_eq(live, &session)) {
+                return Err(RpcError::new(4004, "not_found", "The live session was removed"));
+            }
+            peer.subscribe(&session, sid);
+        }
         let fence = if let Some(instance) = params.get("expected_instance_id") {
             Some(SubmissionFence {
                 instance: instance.as_str().filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("Invalid expected_instance_id"))?.into(),
@@ -398,7 +449,18 @@ impl Shared {
                 generation: params["expected_generation"].as_u64().ok_or_else(|| RpcError::invalid("expected_generation is required"))?,
             })
         } else { None };
-        let receipt = self.admit(session, text, attachments, input, queue, AdmissionOrigin::Chat, fence).await?;
+        let origin = if let Some(actor) = peer.member {
+            let login = peer.verified_identity.clone().ok_or_else(teams::denied)?;
+            let summary = lock(&session.summary).clone();
+            let actor = self.member_turn_at_admission(&actor, login.identity().clone(), &summary, !attachments.is_empty())?;
+            AdmissionOrigin::Member { actor, login }
+        } else {
+            AdmissionOrigin::Chat(peer.verified_identity.clone())
+        };
+        let input = peer.member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
+            Some(format!("teams:{}:{id}", actor.member()))
+        });
+        let receipt = self.admit(session, text, attachments, input, queue, origin, fence).await?;
         if peer.canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
     }
 
@@ -492,12 +554,12 @@ impl Shared {
         let mut authority = view.authority.clone();
         authority.generation += 1;
         authority.receipts.push_back(Receipt {
-            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), attachments: turn.attachments.clone(),
+            id: new_id(), input_id: Some(source), text: turn.prompt.clone(), original_text_digest: None, attachments: turn.attachments.clone(),
             model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
-            capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None,
+            capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
         });
         authority.persist(&session.writer, Some(&history))?;
         engine.accept_committed_history(history.clone());
@@ -522,6 +584,10 @@ impl Shared {
             return Err(RpcError::invalid("Telegram conversations only accept messages from their connector"));
         }
         let summary = lock(&session.summary).clone();
+        // Serialize group membership edits/deletion with this admission. A
+        // group key is distinct from the bot profile names it contains.
+        let group_keys: Vec<_> = summary.bot.iter().filter(|owner| owner.starts_with("group:")).cloned().collect();
+        let _group_guards = self.bot_read_guards(&group_keys).await;
         let bot_names = match summary.bot.as_deref() {
             Some(name) if !name.starts_with("group:") => vec![name.to_owned()],
             Some(name) if name.starts_with("group:") => self.library.groups().map_err(RpcError::internal)?
@@ -530,6 +596,14 @@ impl Shared {
             _ => Vec::new(),
         };
         let _bot_guards = self.bot_read_guards(&bot_names).await;
+        if summary.bot.is_some() {
+            let registered = self.library.session(&summary.id).ok().filter(|current| current.bot == summary.bot)
+                .and_then(|current| self.library.active_roster_audience(&current).ok().flatten());
+            if registered.is_none() {
+                return Err(RpcError::new(4004, "not_found", "The roster chat is no longer active"));
+            }
+        }
+
         if let Some(name) = summary.bot.as_deref().filter(|name| !name.starts_with("group:"))
             && !self.library.bots().map_err(RpcError::internal)?.iter().any(|bot| bot.name == name)
         {
@@ -541,9 +615,17 @@ impl Shared {
             let settings = lock(&session.settings);
             (settings.generation_options.clone(), settings.accepts_profile_memory())
         };
-        let ordinary_chat = matches!(origin, AdmissionOrigin::Chat) && summary.bot.is_none()
-            && accepts_profile_memory && self.selected_memory().await.native();
-        let python_selection = if matches!(origin, AdmissionOrigin::Chat)
+        let (member_turn, verified_login) = match &origin {
+            AdmissionOrigin::Chat(login) => (None, login.clone()),
+            AdmissionOrigin::Member { actor, login } => (Some(actor.clone()), Some(login.clone())),
+            _ => (None, None),
+        };
+        let governed_memory = accepts_profile_memory.then(|| {
+            self.prepare_governed_memory(&session, &summary, verified_login.as_ref())
+        }).flatten();
+        let ordinary_chat = governed_memory.is_some() || matches!(origin, AdmissionOrigin::Chat(_))
+            && accepts_profile_memory && self.prepare_plain_memory(&session, &summary).await;
+        let python_selection = if matches!(origin, AdmissionOrigin::Chat(_))
             && attachments.is_empty()
             && hermes_engine::references::parse(&text).is_empty()
             && !hermes_engine::memory_capture::contains_inline_data(&text)
@@ -558,6 +640,7 @@ impl Shared {
             id: new_id(),
             input_id: input,
             text,
+            original_text_digest: None,
             attachments,
             options,
             model: config.model.clone(),
@@ -584,6 +667,9 @@ impl Shared {
             capture: None,
             memory_retention: None,
             group: None,
+            member_turn,
+            verified_login,
+            governed_memory,
         };
         let first = {
             let _admissions = lock(&self.admissions);
@@ -597,7 +683,7 @@ impl Shared {
                     .iter()
                     .find(|r| r.input_id.as_ref() == Some(input))
             {
-                if existing.text != candidate.text || existing.attachments != candidate.attachments || existing.unattended != candidate.unattended
+                if !existing.matches_submission(&candidate)
                 {
                     return Err(RpcError::new(
                         4001,
@@ -668,6 +754,7 @@ impl Shared {
                 child.id = new_id();
                 child.input_id = Some(format!("group-child:{}:{}", candidate.id, next.receipts.len()));
                 child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
+                child.original_text_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
                 child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
@@ -678,7 +765,8 @@ impl Shared {
             } else {
                 next.claim(view.history.turns.len(), self.authority_epoch)
             };
-            next.persist(&session.writer, None)
+            self.publish_member_turn(candidate.member_turn.as_ref(), || next.persist(&session.writer, None))
+                .map_err(|_| teams::denied())?
                 .map_err(RpcError::internal)?;
             view.authority = next;
             view.revision += 1;
@@ -705,6 +793,7 @@ impl Shared {
         view.started = Some(now());
         view.cancel = Some(cancel);
         view.current_admission = Some(receipt.id.clone());
+        view.turn_approval_mode = None;
         view.corrections = Some(async_channel::bounded(16));
         view.correction_receipts.clear();
     }
@@ -829,6 +918,10 @@ impl Shared {
         }
         let session = self.attached(params, peer).await?;
         let summary = lock(&session.summary).clone();
+        // Serialize group membership edits/deletion with this admission. A
+        // group key is distinct from the bot profile names it contains.
+        let group_keys: Vec<_> = summary.bot.iter().filter(|owner| owner.starts_with("group:")).cloned().collect();
+        let _group_guards = self.bot_read_guards(&group_keys).await;
         let bot_names = match summary.bot.as_deref() {
             Some(name) if !name.starts_with("group:") => vec![name.to_owned()],
             Some(name) if name.starts_with("group:") => self.library.groups().map_err(RpcError::internal)?
@@ -837,6 +930,14 @@ impl Shared {
             _ => Vec::new(),
         };
         let _bot_guards = self.bot_read_guards(&bot_names).await;
+        if summary.bot.is_some() {
+            let registered = self.library.session(&summary.id).ok().filter(|current| current.bot == summary.bot)
+                .and_then(|current| self.library.active_roster_audience(&current).ok().flatten());
+            if registered.is_none() {
+                return Err(RpcError::new(4004, "not_found", "The roster chat is no longer active"));
+            }
+        }
+
         if let Some(name) = summary.bot.as_deref().filter(|name| !name.starts_with("group:"))
             && !self.library.bots().map_err(RpcError::internal)?.iter().any(|bot| bot.name == name)
         {
@@ -853,8 +954,14 @@ impl Shared {
                 return Ok(next.receipts[index].value(&self.profile_id, &sid, self.authority_epoch, false));
             }
             let mut root = next.receipts[index].clone();
+            root.member_turn = self.refresh_member_turn(root.member_turn.as_ref(), peer, &summary)?;
+            if let Some(login) = peer.verified_identity.as_ref()
+                && root.verified_login.as_ref().is_some_and(|prior| prior.identity() == login.identity())
+            {
+                root.verified_login = Some(login.clone());
+            }
             root.status = "queued".into();
-            if root.model.is_empty() { root.model = self.provider.model.clone(); }
+            if root.model.is_empty() { root.model = self.provider().model.clone(); }
             let mut children = Vec::new();
             if let Some(group_id) = summary.bot.as_deref().and_then(|bot| bot.strip_prefix("group:"))
                 && root.group.is_none() {
@@ -879,6 +986,7 @@ impl Shared {
                     child.id = new_id();
                     child.input_id = Some(format!("group-child:{}:legacy-{}", root.id, offset + 1));
                     child.text = format!("\u{2063}{display}\u{2063}@{display} — your turn. Reply to the group's last message in your own voice; the earlier replies above are from the other members.");
+                    child.original_text_digest = None;
                     child.attachments.clear();
                     child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
                     children.push(child);
@@ -893,8 +1001,19 @@ impl Shared {
                 for receipt in next.receipts.iter_mut().skip(index + 1) { sequence += 1; receipt.sequence = sequence; }
             }
             let result = root.value(&self.profile_id, &sid, self.authority_epoch, false);
-            next.persist(&session.writer, None)
-                .map_err(RpcError::internal)?;
+            if peer.member.is_some() {
+                let actions: &[&str] = if root.attachments.is_empty() {
+                    &["resume_parked_turn", "use_session"]
+                } else {
+                    &["resume_parked_turn", "use_session", "attach_files"]
+                };
+                self.member_session_publication(peer.member, &summary, actions, || {
+                    next.persist(&session.writer, None).map_err(RpcError::internal)
+                })?;
+            } else {
+                self.publish_member_turn(root.member_turn.as_ref(), || next.persist(&session.writer, None))
+                    .map_err(|_| teams::denied())?.map_err(RpcError::internal)?;
+            }
             view.authority = next;
             view.revision += 1;
             result
@@ -917,7 +1036,8 @@ impl Shared {
             ));
         }
         let session = self.attached(params, peer).await?;
-        let sid = lock(&session.summary).id.clone();
+        let summary = lock(&session.summary).clone();
+        let sid = summary.id.clone();
         let id = required_string(params, "admission_id")?;
         let generation = params["execution_generation"]
             .as_u64()
@@ -967,8 +1087,9 @@ impl Shared {
             let result = receipt.value(&self.profile_id, &sid, self.authority_epoch, true);
             let round = receipt.group.as_ref().map(|group| group.round.clone());
             if let Some(round) = round { next.cancel_group(&round); }
-            next.persist(&session.writer, Some(&history))
-                .map_err(RpcError::internal)?;
+            self.member_session_publication(peer.member, &summary, &["resolve_unknown_turn"], || {
+                next.persist(&session.writer, Some(&history)).map_err(RpcError::internal)
+            })?;
             engine.accept_committed_history(history.clone());
             view.history = history;
             view.authority = next;
@@ -986,6 +1107,39 @@ impl Shared {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+
+    #[test]
+    fn legacy_receipt_retry_identity_survives_edits() {
+        let legacy = json!({"id":"a", "input_id":"once", "text":"original", "attachments":[],
+            "model":"model", "options":GenerationOptions::default(), "sequence":1, "generation":0,
+            "status":"queued", "outcome":null, "result":null, "turn_index":null, "admitted_ns":1});
+        let mut receipt: Receipt = serde_json::from_value(legacy).unwrap();
+        let original = receipt.clone();
+        assert!(receipt.matches_submission(&original));
+        let mut changed = original.clone();
+        changed.text = "other".into();
+        assert!(!receipt.matches_submission(&changed));
+        changed = original.clone();
+        changed.unattended = true;
+        assert!(!receipt.matches_submission(&changed));
+        changed = original.clone();
+        changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
+        assert!(!receipt.matches_submission(&changed));
+        receipt.replace_queued_text("first edit");
+        receipt.replace_queued_text("second edit");
+        let persisted = serde_json::to_value(&receipt).unwrap();
+        let recovered: Receipt = serde_json::from_value(persisted).unwrap();
+        assert!(recovered.matches_submission(&original));
+        changed = original.clone();
+        changed.text = "second edit".into();
+        assert!(!recovered.matches_submission(&changed));
+        changed = original.clone();
+        changed.unattended = true;
+        assert!(!recovered.matches_submission(&changed));
+        changed = original.clone();
+        changed.attachments.push(serde_json::from_value(json!({"name":"a", "digest":"abc", "media_type":"text/plain", "bytes":1})).unwrap());
+        assert!(!recovered.matches_submission(&changed));
+    }
     #[tokio::test]
     async fn selected_model_admission_is_fenced_and_retryable() {
         let requests = Arc::new(StdMutex::new(Vec::<Value>::new()));
@@ -1008,12 +1162,11 @@ mod publication_tests {
             cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
         })).await.unwrap();
-        let (tx, _rx) = mpsc::channel(64);
-        let peer = Peer { id: "settings-client".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
+        let peer = Peer { id: "settings-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         let created = gateway.shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap();
         let session = gateway.shared.session(sid).await.unwrap_or_else(|e| panic!("{}", e.message));
-        lock(&session.peers).insert(peer.id.clone(), peer.clone());
+        peer.subscribe(&session, sid);
         let before = gateway.shared.snapshot(&session, &peer, false);
         let changed = gateway.shared.mutate(&json!({"session_id":sid,"operation":"model","request_id":"select-second",
             "expected_revision":before["revision"],"expected_generation":before["execution_generation"],
@@ -1060,9 +1213,8 @@ mod publication_tests {
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let session = gateway.shared.session(&chat.id).await.unwrap();
         let id = lock(&session.view).authority.receipts[1].id.clone();
-        let (tx, _rx) = mpsc::channel(4);
-        let peer = Peer { id: "legacy-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true };
-        lock(&session.peers).insert(peer.id.clone(), peer.clone());
+        let peer = Peer { id: "legacy-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        peer.subscribe(&session, &chat.id);
         library.delete_bot("grace").unwrap();
         // A group saved by an earlier version can still name a bot that is gone.
         let groups = dir.path().join("groups.json");

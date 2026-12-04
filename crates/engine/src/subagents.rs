@@ -41,11 +41,7 @@ pub(crate) fn delegate<'a>(args: &'a Value, config: Config, options: crate::mode
 }
 async fn delegate_inner(args: &Value, config: Config, options: crate::models::GenerationOptions, profile_root: &Path, workspace: &Path, native_enrolled: bool, processes: Option<crate::processes::Terminals>,
     runtime: Arc<crate::plugins::PluginRuntime>, events: &Sender<Event>, cancel: CancellationToken) -> Value {
-    let tasks: Vec<(String, String)> = args["tasks"].as_array().into_iter().flatten()
-        .filter_map(|t| Some((t["goal"].as_str()?.trim().to_owned(), t["context"].as_str().unwrap_or_default().trim().to_owned())))
-        .filter(|(g, _)| !g.is_empty()).collect();
-    if tasks.is_empty() { return json!({"error":"Give at least one task with a goal"}); }
-    if tasks.len() > MAX_TASKS { return json!({"error":format!("At most {MAX_TASKS} tasks per delegation")}); }
+    let tasks = match validate_tasks(args) { Ok(tasks) => tasks, Err(error) => return error };
     let delegation = uuid_like();
     let count = tasks.len();
     let mut progress: Vec<Progress> = tasks.iter().enumerate().map(|(i, (goal, _))| Progress {
@@ -64,6 +60,39 @@ async fn delegate_inner(args: &Value, config: Config, options: crate::models::Ge
     });
     futures_util::future::join_all(runs).await;
     json!({"delegation_id": delegation, "results": progress.iter().map(|p| json!({"task_index":p.task_index,"goal":p.goal,"status":p.status,"summary":p.summary,"tool_calls":p.tool_count})).collect::<Vec<_>>()})
+}
+
+fn validate_tasks(args: &Value) -> Result<Vec<(String, String)>, Value> {
+    let tasks = args.get("tasks").and_then(Value::as_array)
+        .filter(|tasks| !tasks.is_empty())
+        .ok_or_else(|| json!({"error":"Give at least one task with a goal"}))?;
+    if tasks.len() > MAX_TASKS { return Err(json!({"error":format!("At most {MAX_TASKS} tasks per delegation")})); }
+    tasks.iter().enumerate().map(|(task_index, task)| {
+        let goal = task.get("goal").and_then(Value::as_str).map(str::trim).filter(|goal| !goal.is_empty())
+            .ok_or_else(|| json!({"error":"Each task must have a nonempty string goal", "task_index":task_index}))?;
+        let context = task.get("context").and_then(Value::as_str).unwrap_or_default().trim();
+        Ok((goal.to_owned(), context.to_owned()))
+    }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn delegation_tasks_validate_before_normalizing() {
+    for args in [json!({}), json!({"tasks":null}), json!({"tasks":{}}), json!({"tasks":[]})] {
+        assert!(validate_tasks(&args).unwrap_err().get("error").is_some());
+    }
+    for invalid in [json!(null), json!([]), json!({}), json!({"goal": 42}), json!({"goal": "  \n "})] {
+        let error = validate_tasks(&json!({"tasks":[{"goal":"first"}, invalid, {"goal":"last"}]})).unwrap_err();
+        assert!(error.get("error").is_some());
+        assert_eq!(error["task_index"], 1);
+    }
+    let oversized = json!({"tasks": vec![json!({}); MAX_TASKS + 1]});
+    let error = validate_tasks(&oversized).unwrap_err();
+    assert!(error["error"].as_str().unwrap().contains("At most"));
+    assert!(error.get("task_index").is_none());
+    assert_eq!(validate_tasks(&json!({"tasks":[
+        {"goal":" first ", "context":" context "}, {"goal":"second", "context":42}
+    ]})).unwrap(), vec![("first".into(), "context".into()), ("second".into(), "".into())]);
 }
 
 /// The model wrote the goal and context. Expanded, their @-references would read files outside the

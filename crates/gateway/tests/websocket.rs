@@ -16,6 +16,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex,
     },
     time::Duration,
 };
@@ -166,6 +167,7 @@ impl Client {
 struct Provider {
     address: SocketAddr,
     memory_requests: Arc<AtomicUsize>,
+    observed_requests: Option<Arc<Mutex<Vec<Value>>>>,
     observation_review: Arc<ObservationReview>,
     task: JoinHandle<()>,
 }
@@ -187,17 +189,28 @@ impl Drop for Provider {
 }
 impl Provider {
     async fn start() -> Self {
+        Self::start_with_observation(false).await
+    }
+    async fn start_observing_requests() -> Self {
+        Self::start_with_observation(true).await
+    }
+    async fn start_with_observation(capture_requests: bool) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let memory_requests = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&memory_requests);
+        let observed_requests = capture_requests.then(|| Arc::new(Mutex::new(Vec::new())));
+        let capture = observed_requests.clone();
         let observation_review = Arc::new(ObservationReview::default());
         let review = Arc::clone(&observation_review);
         let task = tokio::spawn(async move {
             axum::serve(
                 listener,
                 Router::new()
-                    .route("/v1/chat/completions", post(move |state, headers, request| {
+                    .route("/v1/chat/completions", post(move |state, headers, request: Json<Value>| {
+                        if let Some(capture) = &capture {
+                            capture.lock().unwrap().push(request.0.clone());
+                        }
                         model(state, headers, Arc::clone(&review), request)
                     }))
                     .route("/v1/embeddings", post(embed_memory_fixture))
@@ -206,7 +219,7 @@ impl Provider {
             .await
             .unwrap();
         });
-        Self { address, memory_requests, observation_review, task }
+        Self { address, memory_requests, observed_requests, observation_review, task }
     }
     fn config(&self) -> Config {
         Config {
@@ -247,7 +260,8 @@ async fn model(
         let updated_decision = schema["name"] == "decision_answers"
             && request["model"] == "fixture-updated-decision";
         let route = match schema["name"].as_str().unwrap() {
-            "insomnia_authority_disposition_ledger" | "insomnia_memory_wording" => "insomnia",
+            "insomnia_authority_disposition_ledger" | "insomnia_memory_wording"
+            | "insomnia_memory_entity_mentions" => "insomnia",
             "insomnia_memory_ownership" => "metadata",
             "decision_response" => "recall",
             "decision_answers" if request["model"] == "fixture-replacement-decision" || updated_decision => {
@@ -487,7 +501,7 @@ fn assert_hermes_inference(headers: &HeaderMap) {
 }
 
 fn assert_memory_route(headers: &HeaderMap, request: &Value, route: &str) {
-    assert_eq!(request["model"], format!("fixture-{route}"));
+    assert_eq!(request["model"], format!("fixture-{route}"), "schema {}", request["response_format"]["json_schema"]["name"]);
     let auth = headers.get(header::AUTHORIZATION).unwrap().to_str().unwrap();
     assert_eq!(auth, format!("Bearer fixture-{route}-key"));
 }
@@ -617,6 +631,14 @@ fn structured_memory_fixture(request: &Value, schema: &Value) -> Value {
                 }).collect::<Vec<_>>();
             json!({"candidates":candidates})
         }
+        "insomnia_memory_entity_mentions" => {
+            let input: Value = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let memories: serde_json::Map<String, Value> = input["memories"].as_array().unwrap()
+                .iter()
+                .map(|memory| (memory["memory_key"].as_str().unwrap().to_owned(), json!({"entity_mentions":[]})))
+                .collect();
+            json!({"memories": memories})
+        }
         "decision_response" => {
             let payload: Value = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
             let approved = payload["state"]["candidates"].as_array().into_iter().flatten()
@@ -654,6 +676,172 @@ fn structured_memory_fixture(request: &Value, schema: &Value) -> Value {
 
 fn saved_json(directory: &std::path::Path) -> Value {
     hermes_engine::conversation_json(directory).unwrap().expect("a saved conversation")
+}
+
+#[tokio::test]
+async fn replay_cutoff_then_resume_warms_a_completed_turn_after_the_result() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut viewer = Client::native(&gateway).await;
+    let target = viewer.ok("session.create", json!({"title":"Replay target"})).await;
+    let sid = target["session_id"].as_str().unwrap().to_owned();
+    let sibling = viewer.ok("session.create", json!({"title":"Replay sibling"})).await["session_id"].as_str().unwrap().to_owned();
+    viewer.ok("session.resume", json!({"session_id":sibling,"detach_others":true})).await;
+    let cutoff = target["last_sequence"].clone();
+    let epoch = target["replay_epoch"].clone();
+    let since = viewer.ok("session.events.since", json!({"session_id":sid,"last_seen":cutoff,"replay_epoch":epoch})).await;
+    assert_eq!(since["events"], json!([]));
+    let mut producer = Client::native(&gateway).await;
+    producer.ok("session.resume", json!({"session_id":sid})).await;
+    producer.ok("prompt.submit", json!({"session_id":sid,"submission_id":"between-replay-and-resume","text":"hello"})).await;
+    let complete = producer.event("message.complete").await;
+    assert_eq!(complete["payload"]["status"], "complete");
+    assert_eq!(complete["payload"]["text"], "Hello 😀 world");
+    let completion_seq = complete["seq"].clone();
+    assert!(!viewer
+        .events
+        .iter()
+        .any(|event| event["type"] == "message.complete" && event["session_id"] == sid));
+    viewer
+        .socket
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","method":"session.resume","params":{"session_id":sid}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let notification_close = viewer
+        .call("session.close", json!({"session_id":sid}))
+        .await;
+    assert_eq!(notification_close["error"]["data"]["reason"], "not_attached");
+    let resumed = viewer.ok("session.resume", json!({"session_id":sid})).await;
+    assert_eq!(resumed["running"], false);
+    assert_eq!(resumed["replay_from_sequence"], cutoff);
+    assert_eq!(resumed["latest_receipt"]["outcome"], "complete");
+    let warmed = viewer.event("message.complete").await;
+    assert_eq!(warmed["session_id"], sid);
+    assert_eq!(warmed["payload"]["status"], "complete");
+    assert_eq!(warmed["payload"]["text"], "Hello 😀 world");
+    assert_eq!(warmed["replayed"], true);
+    assert_eq!(warmed["seq"], completion_seq);
+    viewer.ok("gateway.ping", json!({})).await;
+    viewer.socket.close(None).await.unwrap();
+    producer.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_stream_identity_is_fenced_after_close_and_reopen_with_overlapping_sequences() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut old = Client::native(&gateway).await;
+    let session = old.ok("session.create", json!({"title":"Recreated stream"})).await;
+    let sid = session["session_id"].as_str().unwrap().to_owned();
+    old.ok("prompt.submit", json!({"session_id":sid,"submission_id":"old-turn","text":"hello"})).await;
+    old.event("message.complete").await;
+    let old_snapshot = old.ok("session.resume", json!({"session_id":sid})).await;
+    let old_epoch = old_snapshot["replay_epoch"].clone();
+    let old_sequence = old_snapshot["last_sequence"].as_u64().unwrap();
+    old.ok("session.close", json!({"session_id":sid})).await;
+    old.socket.close(None).await.unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let fillers: Vec<_> = (0..64)
+        .map(|index| library.create_session(None, Some(&format!("Eviction filler {index}"))).unwrap().id)
+        .collect();
+    let mut holder = Client::native(&gateway).await;
+    for filler in &fillers {
+        holder.ok("session.resume", json!({"session_id":filler})).await;
+    }
+    holder.ok("session.close", json!({"session_id":fillers[0]})).await;
+    let mut reopened = Client::native(&gateway).await;
+    let fresh = reopened.ok("session.resume", json!({"session_id":sid})).await;
+    assert_ne!(fresh["replay_epoch"], old_epoch);
+    reopened.ok("prompt.submit", json!({"session_id":sid,"submission_id":"new-turn","text":"hello"})).await;
+    reopened.event("message.complete").await;
+    reopened.ok("prompt.submit", json!({"session_id":sid,"submission_id":"new-turn-2","text":"hello"})).await;
+    reopened.event("message.complete").await;
+    let new_sequence = reopened.ok("session.info", json!({"session_id":sid})).await["last_sequence"].as_u64().unwrap();
+    assert!(new_sequence > old_sequence);
+    let replay = reopened.ok("session.events.since", json!({"session_id":sid,"last_seen":old_sequence,"replay_epoch":old_epoch})).await;
+    assert_eq!(replay["snapshot_required"], true);
+    assert_eq!(replay["truncated"], true);
+    assert_eq!(replay["events"], json!([]));
+    reopened.socket.close(None).await.unwrap();
+    holder.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn detach_others_failures_preserve_the_original_attachment() {
+    let root = TempDir::new().unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let ids: Vec<_> = (0..65).map(|index| library.create_session(None, Some(&format!("Switch fixture {index}"))).unwrap().id).collect();
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(root.path(), config)).await.unwrap();
+    let mut holder = Client::native(&gateway).await;
+    let mut viewer = Client::native(&gateway).await;
+    viewer
+        .ok("session.resume", json!({"session_id":ids[0]}))
+        .await;
+    let missing = viewer
+        .call(
+            "session.resume",
+            json!({"session_id":"missing-switch-target","detach_others":true}),
+        )
+        .await;
+    assert_eq!(missing["error"]["data"]["reason"], "not_found");
+    viewer
+        .ok("session.close", json!({"session_id":ids[0]}))
+        .await;
+    for id in ids.iter().take(64) { holder.ok("session.resume", json!({"session_id":id})).await; }
+    viewer.ok("session.resume", json!({"session_id":ids[0]})).await;
+    let full = viewer.call("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
+    assert_eq!(full["error"]["data"]["reason"], "session_limit");
+    viewer.ok("session.close", json!({"session_id":ids[0]})).await;
+    viewer.ok("session.resume", json!({"session_id":ids[0]})).await;
+    holder.ok("session.close", json!({"session_id":ids[0]})).await;
+    let invalid_epoch = viewer
+        .call(
+            "session.resume",
+            json!({"session_id":ids[64],"detach_others":true,"last_seen":0,"replay_epoch":1}),
+        )
+        .await;
+    assert_eq!(invalid_epoch["error"]["code"], -32602);
+    let live = viewer.ok("session.list", json!({"scope":"live"})).await;
+    let live_sessions = live["sessions"].as_array().unwrap();
+    assert_eq!(live_sessions.len(), 64);
+    assert!(!live_sessions.iter().any(|row| row["id"] == ids[64]));
+    viewer.ok("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
+    let live = viewer.ok("session.list", json!({"scope":"live"})).await;
+    let live_sessions = live["sessions"].as_array().unwrap();
+    assert_eq!(live_sessions.len(), 64);
+    assert!(live_sessions.iter().any(|row| row["id"] == ids[64]));
+    assert!(!live_sessions.iter().any(|row| row["id"] == ids[0]));
+    viewer.ok("session.close", json!({"session_id":ids[64]})).await;
+    assert_eq!(viewer.call("session.close", json!({"session_id":ids[0]})).await["error"]["data"]["reason"], "not_attached");
+    holder.socket.close(None).await.unwrap();
+    viewer.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_detach_others_releases_the_old_session_only() {
+    let root = TempDir::new().unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let old = library.create_session(None, Some("Old switch target")).unwrap().id;
+    let new = library.create_session(None, Some("New switch target")).unwrap().id;
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(root.path(), config)).await.unwrap();
+    let mut client = Client::native(&gateway).await;
+    client.ok("session.resume", json!({"session_id":old})).await;
+    client.ok("session.resume", json!({"session_id":new,"detach_others":true})).await;
+    assert_eq!(client.call("session.close", json!({"session_id":old})).await["error"]["data"]["reason"], "not_attached");
+    client.ok("session.close", json!({"session_id":new})).await;
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
 }
 
 #[cfg(feature = "reliquary")]
@@ -1543,6 +1731,9 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
         .to_owned();
     let generation = approval["execution_generation"].as_u64().unwrap();
     assert_eq!(approval["payload"]["choices"], json!(["once", "deny"]));
+    let edits = json!({"approval_mode":"off"});
+    hermes_engine::settings::ProfileSettings::update(root.path(), edits.as_object().unwrap())
+        .unwrap();
     assert_eq!(
         client.ok("gateway.ping", json!({})).await["ok"],
         true,
@@ -1556,6 +1747,7 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
         .ok("session.resume", json!({"session_id":sid}))
         .await;
     assert_eq!(snapshot["running"], true);
+    assert_eq!(snapshot["info"]["approval_mode"], "manual");
     assert_eq!(snapshot["prompts"][0]["prompt_id"], prompt);
     assert_eq!(
         resumed
@@ -1617,6 +1809,7 @@ async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history()
     assert_eq!(snapshot["messages"], json!([]));
     assert_eq!(snapshot["message_count"], 4);
     assert_eq!(snapshot["running"], false);
+    assert_eq!(snapshot["info"]["approval_mode"], "off");
     let mutation = json!({"session_id":sid,"request_id":"rename-once","operation":"rename","expected_revision":snapshot["revision"],"payload":{"title":"Renamed clock"}});
     let renamed = resumed.ok("session.mutate", mutation.clone()).await;
     assert_eq!(resumed.ok("session.mutate", mutation).await, renamed);
@@ -2287,6 +2480,112 @@ async fn crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_a
 }
 
 #[tokio::test]
+async fn queued_submission_retry_keeps_original_identity_after_edits_and_restart() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Queued retry"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"queued-retry-head","text":"slow"}),
+        )
+        .await;
+    client.event("message.delta").await;
+
+    let original = json!({
+        "session_id":sid,
+        "submission_id":"queued-retry-follower",
+        "text":"original queued text",
+        "queued":true
+    });
+    let queued = client.ok("prompt.submit", original.clone()).await;
+    assert_eq!(queued["status"], "queued");
+    let first_edit = client
+        .ok(
+            "prompt.replace_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"],"text":"first edited text"}),
+        )
+        .await;
+    assert_eq!(first_edit["admission_id"], queued["admission_id"]);
+    assert_eq!(first_edit["sequence"], queued["sequence"]);
+    let latest_text = "latest edited text";
+    let latest_edit = client
+        .ok(
+            "prompt.replace_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"],"text":latest_text}),
+        )
+        .await;
+    assert_eq!(latest_edit["admission_id"], queued["admission_id"]);
+    assert_eq!(latest_edit["sequence"], queued["sequence"]);
+
+    let retried = client.ok("prompt.submit", original.clone()).await;
+    assert_eq!(retried["admission_id"], queued["admission_id"]);
+    assert_eq!(retried["sequence"], queued["sequence"]);
+    assert_eq!(retried["status"], "queued");
+    let changed = json!({
+        "session_id":sid,
+        "submission_id":"queued-retry-follower",
+        "text":latest_text,
+        "queued":true
+    });
+    assert_eq!(
+        client.call("prompt.submit", changed.clone()).await["error"]["data"]["reason"],
+        "admission_conflict"
+    );
+
+    client
+        .ok(
+            "prompt.cancel",
+            json!({"session_id":sid,"admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "complete"
+    );
+    let completed = client.ok("session.resume", session.clone()).await;
+    let turns = completed["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "the queued submission commits exactly once");
+    assert_eq!(turns[1]["prompt"], latest_text);
+    assert!(completed["pending"].as_array().unwrap().is_empty());
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    let gateway = provider.gateway(&root).await;
+    let mut restarted = Client::native(&gateway).await;
+    restarted.ok("session.resume", session).await;
+    let after_restart = restarted.ok("prompt.submit", original).await;
+    assert_eq!(after_restart["admission_id"], queued["admission_id"]);
+    assert_eq!(after_restart["sequence"], queued["sequence"]);
+    assert_eq!(after_restart["status"], "terminal");
+    assert_eq!(
+        restarted.call("prompt.submit", changed).await["error"]["data"]["reason"],
+        "admission_conflict"
+    );
+    let final_state = restarted
+        .ok("session.resume", json!({"session_id":sid}))
+        .await;
+    let turns = final_state["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1]["prompt"], latest_text);
+    restarted.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn due_routine_runs_and_publishes_with_no_desktop() {
     use hermes_engine::cron::{Draft, RunStatus, Store};
     let provider = Provider::start().await;
@@ -2321,11 +2620,18 @@ async fn due_routine_runs_and_publishes_with_no_desktop() {
 
 #[tokio::test]
 async fn manual_routine_retry_reuses_run_and_accepts_approval() {
-    use hermes_engine::cron::{Draft, RunStatus, Store};
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus, Store};
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let store = Store::open_view(root.path()).unwrap();
-    let job = store.create(Draft { name: "Manual".into(), prompt: "Read the clock".into(), paused: true, ..Draft::default() }, chrono::Utc::now()).unwrap();
+    let route = format!("route-{}", "a".repeat(64));
+    let job = store.create(Draft {
+        name: "Manual".into(),
+        prompt: "Read the clock".into(),
+        deliver: format!("channel:{route}"),
+        paused: true,
+        ..Draft::default()
+    }, chrono::Utc::now()).unwrap();
     let gateway = provider.gateway(&root).await;
     let mut client = Client::native(&gateway).await;
     let request = json!({"job_id":job.id,"request_id":"trigger-once"});
@@ -2340,7 +2646,10 @@ async fn manual_routine_retry_reuses_run_and_accepts_approval() {
     let generation = if snapshot["execution_generation"].as_u64().unwrap_or(0) > 0 { snapshot["execution_generation"].as_u64().unwrap() } else { 1 };
     client.ok("approval.respond", json!({"session_id":sid,"prompt_id":prompt,"execution_generation":generation,"choice":"once"})).await;
     timeout(Duration::from_secs(20), async { loop {
-        if store.runs(&job.id).unwrap().iter().any(|run| run.status == RunStatus::Completed) { break; }
+        if store.runs(&job.id).unwrap().iter().any(|run| {
+            run.status == RunStatus::Completed
+                && run.delivery.as_ref().is_some_and(|delivery| delivery.status == DeliveryStatus::MissingRoute)
+        }) { break; }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }}).await.unwrap();
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
@@ -2350,6 +2659,9 @@ async fn manual_routine_retry_reuses_run_and_accepts_approval() {
     let mut client = Client::native(&gateway).await;
     let retried = client.ok("cron.trigger", request).await;
     assert_eq!(retried["run_id"], first["run_id"]);
+    assert_eq!(retried["status"], "completed");
+    assert_eq!(retried["delivery"]["status"], "missing_route");
+    assert_eq!(retried["delivery"]["route"], route);
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
@@ -2584,4 +2896,158 @@ async fn native_gateway_captures_the_verified_ego_package_and_reviews_identity()
     drop(chat);
     gateway.shutdown().await;
     provider.abort();
+}
+
+#[tokio::test]
+async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provider_request() {
+    let root = TempDir::new().unwrap();
+    let source_path = root.path().join("state.db");
+    let connection = rusqlite::Connection::open(&source_path).unwrap();
+    connection.execute_batch(r#"
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, source TEXT NOT NULL, model TEXT, model_config TEXT,
+            parent_session_id TEXT, started_at REAL NOT NULL, ended_at REAL,
+            end_reason TEXT, title TEXT, cwd TEXT
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT,
+            tool_name TEXT, timestamp REAL NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+            compacted INTEGER NOT NULL DEFAULT 0, display_metadata TEXT,
+            display_identity BLOB, message_uid TEXT, absorbed_message_uids TEXT
+        );
+        INSERT INTO sessions VALUES ('ancestor', 'cli', 'fixture-model', NULL, NULL, 1.0, 2.0, 'compression', 'Rewound import', NULL);
+        INSERT INTO sessions VALUES ('compressed', 'cli', 'fixture-model', NULL, 'ancestor', 2.0, 3.0, 'compression', 'Rewound import', NULL);
+        INSERT INTO sessions VALUES ('rewound', 'cli', 'fixture-model', NULL, 'compressed', 3.0, NULL, NULL, 'Rewound import', NULL);
+    "#).unwrap();
+
+    connection.execute_batch(r#"
+        INSERT INTO messages (session_id, role, content, timestamp, active, compacted, display_identity, message_uid, absorbed_message_uids) VALUES
+        ('ancestor','user','Rewound prompt',1.0,1,0,'prompt-display','prompt-uid',NULL),
+        ('ancestor','assistant','Rewound response',2.0,1,0,'response-display','response-uid',NULL),
+        ('ancestor','user','Shared display copy',3.0,1,0,'shared-display','shared-uid',NULL),
+        ('ancestor','user','Cross-display UID copy',4.0,1,0,'uid-old-display','cross-display-uid',NULL),
+        ('ancestor','user','Legacy copy',5.0,1,0,NULL,NULL,NULL),
+        ('ancestor','user','Later surviving copy',6.0,1,0,'later-display','later-uid',NULL),
+        ('ancestor','user','Compacted ancestor',7.0,0,1,'compacted-display','compacted-uid',NULL),
+        ('ancestor','user','Repeated equal text',8.0,1,0,'repeat-a','repeat-uid-a',NULL),
+        ('ancestor','user','Repeated equal text',9.0,1,0,'repeat-b','repeat-uid-b',NULL),
+        ('ancestor','user','Absorbed source copy',10.0,1,0,'absorbed-source','absorbed-uid',NULL),
+        ('ancestor','user','Same timestamp',13.0,1,0,NULL,'same-time-live',NULL),
+        ('ancestor','user','Same timestamp',13.0,1,0,'same-time-removed','same-time-removed',NULL),
+        ('ancestor','user','Mixed migrated copy',12.0,1,0,NULL,NULL,NULL),
+        ('compressed','user','Rewound prompt',1.0,0,0,'prompt-display','prompt-uid',NULL),
+        ('compressed','assistant','Rewound response',2.0,0,0,'response-display','response-uid',NULL),
+        ('compressed','user','Shared display copy',3.0,0,0,'shared-display','shared-uid',NULL),
+        ('compressed','user','Cross-display UID copy',4.0,0,0,'uid-new-display','cross-display-uid',NULL),
+        ('compressed','user','Legacy copy',5.0,0,0,NULL,NULL,NULL),
+        ('compressed','user','Later surviving copy',6.0,0,0,'later-display','later-uid',NULL),
+        ('compressed','user','Absorbed merge marker',10.0,0,0,'absorbed-marker','merge-marker-uid','["absorbed-uid"]'),
+        ('compressed','user','Mixed migrated copy',12.0,1,0,NULL,'backfilled-copy-one',NULL),
+        ('rewound','user','Later surviving copy',6.0,1,0,'later-display','later-uid',NULL),
+        ('rewound','user','Added after rewind',11.0,1,0,'after-rewind','after-rewind-uid',NULL),
+        ('rewound','user','Same timestamp',13.0,0,0,'same-time-removed','same-time-removed',NULL),
+        ('rewound','user','Mixed migrated copy',12.0,0,0,NULL,'backfilled-copy-two',NULL);
+    "#).unwrap();
+    drop(connection);
+
+    let original_bytes = std::fs::read(&source_path).unwrap();
+    let source = hermes_library::HermesHistory::open(&source_path).unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let imported = library.import_hermes(&source, "rewound", None).unwrap();
+
+    let archive: Value =
+        serde_json::from_slice(&std::fs::read(&imported.archive_path).unwrap()).unwrap();
+    let archived_messages = archive["messages"].as_array().unwrap();
+    assert_eq!(archived_messages.len(), 25);
+    assert!(
+        archived_messages
+            .iter()
+            .any(|row| row["content"] == "Rewound prompt" && row["active"] == false)
+    );
+    assert!(
+        archived_messages
+            .iter()
+            .any(|row| row["content"] == "Compacted ancestor"
+                && row["active"] == false
+                && row["compacted"] == true)
+    );
+    assert_eq!(std::fs::read(&source_path).unwrap(), original_bytes);
+
+    // Resume the public Gateway session and verify the engine sends the
+    // projected native history, rather than only checking the stored rows.
+    let provider = Provider::start_observing_requests().await;
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = imported.session.id;
+    let resumed = client.ok("session.resume", json!({"session_id":sid})).await;
+    let history: hermes_engine::History =
+        serde_json::from_value(resumed["native_history"].clone()).unwrap();
+    let prompts: Vec<_> = history.turns.iter().map(|turn| turn.prompt.as_str()).collect();
+    assert_eq!(
+        prompts,
+        [
+            "Later surviving copy",
+            "Compacted ancestor",
+            "Repeated equal text",
+            "Repeated equal text",
+            "Same timestamp",
+            "Added after rewind",
+        ]
+    );
+    assert_eq!(imported.imported_messages, prompts.len());
+    assert!(history.turns.iter().all(|turn| {
+        turn.entries.iter().all(|entry| {
+            !matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "Rewound response")
+        })
+    }));
+
+    let visible = client
+        .ok("session.search", json!({"query":"Later surviving copy"}))
+        .await;
+    let hits = visible["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], sid);
+    assert_eq!(hits[0]["turn_index"], 0);
+    let removed = client
+        .ok("session.search", json!({"query":"Rewound prompt"}))
+        .await;
+    assert!(removed["hits"].as_array().unwrap().is_empty());
+
+    client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"after-rewind","text":"Continue after rewind"}),
+        )
+        .await;
+    let complete = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let submitted_prompts: Vec<_> = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            submitted_prompts,
+            [
+                "Later surviving copy",
+                "Compacted ancestor",
+                "Repeated equal text",
+                "Repeated equal text",
+                "Same timestamp",
+                "Added after rewind",
+                "Continue after rewind",
+            ]
+        );
+        assert!(!requests[0].to_string().contains("Rewound prompt"));
+        assert!(!requests[0].to_string().contains("Rewound response"));
+        assert!(!requests[0].to_string().contains("Cross-display UID copy"));
+    }
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
 }

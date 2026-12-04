@@ -638,10 +638,7 @@ impl Files {
                             if selected || hovered {
                                 p.foreground
                             } else {
-                                Color {
-                                    a: 0.74,
-                                    ..p.foreground
-                                }
+                                p.ink(0.74)
                             }
                         }
                     }),
@@ -887,10 +884,7 @@ fn surface(theme: &Theme) -> container::Style {
     let p = ui::palette(theme.palette().background.r < 0.5);
     container::Style {
         background: Some(p.sidebar.into()),
-        text_color: Some(Color {
-            a: 0.54,
-            ..p.foreground
-        }),
+        text_color: Some(p.ink(0.54)),
         ..Default::default()
     }
 }
