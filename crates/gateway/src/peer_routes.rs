@@ -390,6 +390,15 @@ impl Shared {
                 "Settle existing work before transferring the session",
             ));
         }
+        if view.authority.session_loop.as_ref().is_some_and(|state| {
+            state.next_due_ms.is_some() || state.active.is_some()
+        }) {
+            return Err(RpcError::new(
+                4001,
+                "session_busy",
+                "Pause or stop the session loop before transferring the session",
+            ));
+        }
         // Engine maintenance can write the conversation even while its turn lane is idle.
         let _engine = session.engine.try_lock().map_err(|_| {
             RpcError::new(

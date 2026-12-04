@@ -4,6 +4,7 @@ use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
     initial_route_generation, is_initial_route_generation,
 };
+use super::session_loop::{LoopMutation, LoopOccurrence, LoopState};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct GroupMember {
@@ -38,6 +39,8 @@ pub(super) struct ChannelExecution {
 pub(super) struct Receipt {
     pub(super) id: String,
     pub(super) input_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) loop_occurrence: Option<LoopOccurrence>,
     pub(super) text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original_text_digest: Option<[u8; 32]>,
@@ -135,6 +138,9 @@ impl Receipt {
         let mut result = json!({"admission_id":self.id,"ref":{"profile_id":profile,"session_id":sid},
             "sequence":self.sequence,"status":self.status,"outcome":self.outcome,
             "authority_epoch":epoch,"execution_generation":self.generation,"route_generation":self.route_generation});
+        if let Some(occurrence) = &self.loop_occurrence {
+            result["loop_occurrence"] = json!(occurrence);
+        }
         if include_result {
             result["result"] = json!(self.result);
             if let Some(delivery) = self.python_delivery {
@@ -163,6 +169,10 @@ pub(super) struct Authority {
     pub(super) route: SessionRoute,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub(super) handoffs: VecDeque<RouteHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) session_loop: Option<LoopState>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub(super) loop_mutations: VecDeque<LoopMutation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) source_rewinds: Vec<memory_capture::CommittedRewind>,
     #[serde(default)]
@@ -183,6 +193,8 @@ impl Default for Authority {
             receipts: VecDeque::new(),
             route: SessionRoute::default(),
             handoffs: VecDeque::new(),
+            session_loop: None,
+            loop_mutations: VecDeque::new(),
             source_rewinds: Vec::new(),
             imported_queue: false,
             staged: BTreeMap::new(),
@@ -228,6 +240,15 @@ impl Authority {
             }
         }
         changed |= authority.cancel_unavailable_hosted_queue(hosted_rooms);
+        if let Some(state) = authority.session_loop.as_mut()
+            && let Some(occurrence) = state.active.clone()
+            && authority.receipts.iter().any(|receipt| {
+                receipt.status == "unknown" && receipt.loop_occurrence.as_ref() == Some(&occurrence)
+            })
+        {
+            state.settle(&occurrence, "unknown", "", None, chrono::Utc::now().timestamp_millis());
+            changed = true;
+        }
         if !authority.imported_queue && authority.allows_background() {
             match fs::read(dir.join("queued-prompts.json")) {
                 Ok(bytes) => {
@@ -254,6 +275,7 @@ impl Authority {
         for (entry, turn_index) in pending {
             Attachment::validate_set(&entry.attachments)?;
             self.receipts.push_back(Receipt {
+                loop_occurrence: None,
                 id: new_id(),
                 input_id: Some(format!("legacy-queue-v1-{}", entry.id)),
                 sequence: self.receipts.len() as u64 + 1,
@@ -336,6 +358,21 @@ impl Authority {
         writer.commit_checked(Some(history), &serde_json::to_value(self)?, check)
     }
 
+    pub(super) fn cancel_queued_loop_occurrences(&mut self, loop_id: &str) -> bool {
+        let mut cancelled = false;
+        for receipt in &mut self.receipts {
+            if matches!(receipt.status.as_str(), "queued" | "parked")
+                && receipt.loop_occurrence.as_ref().is_some_and(|tick| tick.loop_id == loop_id)
+            {
+                receipt.status = "terminal".into();
+                receipt.outcome = Some("cancelled".into());
+                receipt.result = Some(json!({"status":"cancelled","reason":"Loop was paused, stopped, or replaced"}));
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+
     pub(super) fn cancel_group(&mut self, round: &str) {
         for receipt in &mut self.receipts {
             if receipt.status == "queued" && receipt.group.as_ref().is_some_and(|group| group.round == round) {
@@ -373,13 +410,19 @@ impl Authority {
         })
     }
 
-    fn claim(&mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool) -> Option<Receipt> {
+    fn claim(
+        &mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool,
+        allow_loop: impl FnOnce() -> bool,
+    ) -> Option<Receipt> {
         self.route.check_hosted_execution(hosted_rooms).ok()?;
+        let allows_scheduled_work = self.allows_background();
         let head = self
             .receipts
             .iter_mut()
             .find(|item| item.status != "terminal")?;
-        if head.status != "queued" || !self.route.matches_receipt(head) {
+        if head.status != "queued" || !self.route.matches_receipt(head)
+            || (head.loop_occurrence.is_some() && (!allows_scheduled_work || !allow_loop()))
+        {
             return None;
         }
         self.generation += 1;
@@ -411,6 +454,7 @@ struct LegacyEntry {
 }
 
 enum AdmissionOrigin {
+    Loop(LoopOccurrence),
     Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64> },
     Member {
         actor: teams::MemberTurn,
@@ -442,7 +486,7 @@ impl AdmissionOrigin {
                     }
                 });
             }
-            Self::Background { .. } | Self::Channel | Self::Telegram => authority.allows_background(),
+            Self::Loop(_) | Self::Background { .. } | Self::Channel | Self::Telegram => authority.allows_background(),
         };
         if allowed { Ok(()) } else { Err(stale_route(view)) }
     }
@@ -659,6 +703,12 @@ impl Shared {
         self.admit(session, text, Vec::new(), Some(submission_id), true, AdmissionOrigin::Background { unattended, model_route_pinned }, None).await
     }
 
+    pub(super) async fn submit_loop(
+        self: &Arc<Self>, session: Arc<LiveSession>, occurrence: LoopOccurrence,
+    ) -> RpcResult {
+        self.admit(session, String::new(), Vec::new(), None, true, AdmissionOrigin::Loop(occurrence), None).await
+    }
+
     pub(super) async fn submit_channel(
         self: &Arc<Self>, session: Arc<LiveSession>, text: String, attachments: Vec<Attachment>, id: String,
     ) -> RpcResult {
@@ -771,6 +821,7 @@ impl Shared {
         let mut authority = view.authority.clone();
         authority.generation += 1;
         authority.receipts.push_back(Receipt {
+            loop_occurrence: None,
             id: new_id(), input_id: Some(source), text: turn.prompt.clone(), original_text_digest: None, attachments: turn.attachments.clone(),
             rewound_attachments_digest: None,
             model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
@@ -858,6 +909,10 @@ impl Shared {
         let mut candidate = Receipt {
             id: new_id(),
             input_id: input,
+            loop_occurrence: match &origin {
+                AdmissionOrigin::Loop(occurrence) => Some(occurrence.clone()),
+                _ => None,
+            },
             text,
             original_text_digest: None,
             attachments,
@@ -882,7 +937,7 @@ impl Shared {
             python_selection,
             python_delivery: None,
             unattended: telegram || matches!(
-                origin, AdmissionOrigin::Peer { .. } | AdmissionOrigin::Background { unattended: true, .. }
+                origin, AdmissionOrigin::Loop(_) | AdmissionOrigin::Peer { .. } | AdmissionOrigin::Background { unattended: true, .. }
             ),
             model_route_pinned: match origin {
                 AdmissionOrigin::Background { model_route_pinned, .. } => Some(model_route_pinned),
@@ -942,6 +997,21 @@ impl Shared {
                     return Err(RpcError::fenced("revision_conflict", "Session settings changed; reconnect before sending", &view));
                 }
             }
+            if let Some(occurrence) = &candidate.loop_occurrence {
+                if let Some(existing) = view.authority.receipts.iter()
+                    .find(|receipt| receipt.loop_occurrence.as_ref() == Some(occurrence))
+                {
+                    return Ok(existing.value(&self.profile_id, &sid, self.authority_epoch, false));
+                }
+                let blocked = summary.archived || summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"));
+                let due = view.authority.session_loop.as_ref().filter(|state| {
+                    state.due(chrono::Utc::now().timestamp_millis()).as_ref() == Some(occurrence)
+                });
+                let Some(state) = due.filter(|_| !blocked) else {
+                    return Ok(json!({"status":"stale"}));
+                };
+                candidate.text = state.wake_prompt(occurrence);
+            }
             // Snapshot settings while holding the same locks as session.mutate.
             // A concurrent model change must not slip between fencing and admission.
             candidate.model = config.model.clone();
@@ -982,6 +1052,9 @@ impl Shared {
                     .map_err(|e| RpcError::invalid(e.to_string()))?;
             }
             let mut next = view.authority.clone();
+            if let Some(occurrence) = &candidate.loop_occurrence {
+                next.session_loop.as_mut().expect("validated due loop").reserve(occurrence);
+            }
             candidate.sequence = next.receipts.len() as u64 + 1;
             if let Some((name, display)) = members.first() {
                 candidate.group = Some(GroupMember { round: candidate.id.clone(), name: name.clone(), display: display.clone(), title: summary.title.clone(), first: true });
@@ -1001,10 +1074,21 @@ impl Shared {
                 child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
                 next.receipts.push_back(child);
             }
+            // A scheduled loop submission already holds the catalog fence. A
+            // regular submit may encounter an older loop at the head of the queue.
+            let mut catalog = None;
             let claim = if view.running || channel || telegram {
                 None
             } else {
-                next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms)
+                next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, || {
+                    if !matches!(origin, AdmissionOrigin::Loop(_)) {
+                        catalog = self.catalog_edits.try_lock().ok();
+                        if catalog.is_none() {
+                            return false;
+                        }
+                    }
+                    self.library.session(&sid).is_ok_and(|summary| !summary.archived)
+                })
             };
             if claim.is_none() && next.cancel_unavailable_hosted_queue(self.hosted_rooms) {
                 candidate = next.receipts.iter().find(|receipt| receipt.id == candidate.id)
@@ -1051,6 +1135,13 @@ impl Shared {
         view.correction_receipts.clear();
     }
 
+    pub(super) fn start_after_loop_control(self: &Arc<Self>, session: Arc<LiveSession>) -> Result<()> {
+        self.start_next(session.clone())?;
+        self.emit(&session, "session.info", self.info(&session));
+        self.scheduler_notify.notify_one();
+        Ok(())
+    }
+
     fn claim_next(&self, session: &LiveSession) -> Result<Option<Receipt>> {
         let connector_owned = {
             let settings = lock(&session.settings);
@@ -1084,6 +1175,7 @@ impl Shared {
     }
 
     fn claim_pending_locked(&self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>) -> Result<Option<Receipt>> {
+        let sid = lock(&session.summary).id.clone();
         let mut view = lock(&session.view);
         self.settle_unavailable_hosted_queue(session, &mut view)?;
         if view.running || !self.is_accepting_work() {
@@ -1103,7 +1195,13 @@ impl Shared {
             }
             head.channel = Some(permissions);
         }
-        let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms) else {
+        let mut catalog = None;
+        let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, || {
+            // Archive takes the opposite lock order. A busy catalog leaves the
+            // loop queued for the scheduler to retry.
+            catalog = self.catalog_edits.try_lock().ok();
+            catalog.is_some() && self.library.session(&sid).is_ok_and(|summary| !summary.archived)
+        }) else {
             return Ok(None);
         };
         next.persist(&session.writer, None)?;
@@ -1393,7 +1491,13 @@ impl Shared {
             );
             let result = receipt.value(&self.profile_id, &sid, self.authority_epoch, true);
             let round = receipt.group.as_ref().map(|group| group.round.clone());
+            let occurrence = receipt.loop_occurrence.clone();
             if let Some(round) = round { next.cancel_group(&round); }
+            if let Some(occurrence) = occurrence
+                && let Some(state) = next.session_loop.as_mut()
+            {
+                state.settle(&occurrence, "unknown", "", None, chrono::Utc::now().timestamp_millis());
+            }
             self.member_session_publication(peer.member, &summary, &["resolve_unknown_turn"], || {
                 next.persist(&session.writer, Some(&history)).map_err(RpcError::internal)
             })?;

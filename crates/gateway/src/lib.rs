@@ -45,6 +45,7 @@ mod terminal;
 mod authority;
 mod plugin_updates;
 mod scheduler;
+mod session_loop;
 mod catalog;
 mod drain;
 mod host;
@@ -2520,13 +2521,20 @@ impl Shared {
                 pending.outcome = Some("cancelled".into());
                 let result = pending.value(&self.profile_id, &id, self.authority_epoch, false);
                 let round = pending.group.as_ref().map(|group| group.round.clone());
+                let occurrence = pending.loop_occurrence.clone();
                 if let Some(round) = round { next.cancel_group(&round); }
+                if let Some(occurrence) = occurrence
+                    && let Some(state) = next.session_loop.as_mut()
+                {
+                    state.settle(&occurrence, "cancelled", "", None, chrono::Utc::now().timestamp_millis());
+                }
                 self.member_session_publication(peer.member, &summary, &[action], || {
                     next.persist(&session.writer, None).map_err(RpcError::internal)
                 })?;
                 view.authority = next;
                 view.revision += 1;
                 drop(view);
+                self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
                 if let Err(error) = self.start_next(session.clone()) {
                     self.emit(&session,"error",json!({"message":error.to_string()}));
@@ -2944,6 +2952,7 @@ impl Shared {
             return false;
         }
         config.model.clone_from(&admission.model);
+        let judge_config = admission.loop_occurrence.as_ref().map(|_| config.clone());
         let summary = lock(&session.summary).clone();
         let id = summary.id.clone();
         let selected_memory = if restricted {
@@ -3159,7 +3168,7 @@ impl Shared {
             engine.accept_committed_history(history.clone());
         }
         drop(members);
-        let mut hosted_engine = hosted.then_some(engine);
+        let mut committing_engine = (hosted || admission.loop_occurrence.is_some()).then_some(engine);
         let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<hermes_engine::HostedEffectUnconfirmed>());
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
@@ -3184,6 +3193,15 @@ impl Shared {
                 })
             })
             .unwrap_or_default();
+        let verdict = if status == "complete" && let Some(config) = &judge_config {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                verdict = self.loop_until_verdict(&session, &admission, config, &text) => verdict,
+            }
+        } else {
+            None
+        };
         let error = if restricted {
             error.map(|_| "The configured model did not complete this turn".to_owned())
         } else {
@@ -3210,14 +3228,14 @@ impl Shared {
         {
             let mut view = lock(&session.view);
             let Some(claim) = peer_routes::active_claim(&view, &admission) else {
-                if let Some(engine) = hosted_engine.as_mut() {
+                if let Some(engine) = committing_engine.as_mut() {
                     engine.accept_committed_history(prior);
                 }
                 eprintln!("Discarded completion for stale turn {}", admission.id);
                 return false;
             };
             if hosted && (unconfirmed_effect || deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err()) {
-                if let Some(engine) = hosted_engine.as_mut() {
+                if let Some(engine) = committing_engine.as_mut() {
                     engine.accept_committed_history(prior);
                 }
                 let cause = if unconfirmed_effect { HostedTurnUncertainty::EffectUnconfirmed } else { HostedTurnUncertainty::LeaseExpired };
@@ -3237,6 +3255,12 @@ impl Shared {
             receipt.committed_ns = committed_ns;
             receipt.python_delivery = python_capture;
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
+            if let Some(occurrence) = &admission.loop_occurrence
+                && let Some(state) = authority.session_loop.as_mut()
+            {
+                let outcome = if cancel.is_cancelled() { "interrupted" } else { status };
+                state.settle(occurrence, outcome, &text, verdict, chrono::Utc::now().timestamp_millis());
+            }
             let route = authority.route.clone();
             let check_hosted_commit = || {
                 ensure!(
@@ -3286,7 +3310,7 @@ impl Shared {
                 }
             };
             if let Err(error) = commit {
-                if let Some(engine) = hosted_engine.as_mut() {
+                if let Some(engine) = committing_engine.as_mut() {
                     engine.accept_committed_history(prior);
                 }
                 if error.is::<peer_routes::HostedCommitExpired>() {
@@ -3328,8 +3352,9 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
-        drop(hosted_engine);
+        drop(committing_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }
+        if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }
         if has_capture { self.memory.wake.notify_one(); }
         if has_python_capture { self.schedule_python_delivery(&id); }
         match self.library.touch_session(&id) {

@@ -301,6 +301,52 @@ fn assert_reason(error: hermes_gateway::client::ClientError, expected: &[&str]) 
 }
 
 #[tokio::test]
+async fn pause_an_armed_native_loop_before_handoff() {
+    let sandbox = TempDir::new().unwrap();
+    let model = LocalModel::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let home = sandbox.path().join("loop-owner");
+    std::fs::create_dir_all(&home).unwrap();
+    let owner = host.start_profile(model.config(&home)).await.unwrap();
+    let (client, session_id) = create_session(&owner, "native loop before handoff").await;
+    let loop_state = client
+        .request(
+            "slash.exec",
+            json!({"session_id":session_id,"command":"/loop 1h check fixture --later --forever"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(loop_state["result"]["loop"]["status"], "running");
+
+    let identity = peer("agent-a", "alice");
+    let blocked = try_handoff(&client, &session_id, 1, "blocked-loop", Some(identity.clone()))
+        .await
+        .unwrap_err();
+    assert_reason(blocked, &["session_busy"]);
+    assert_eq!(
+        client
+            .request("session.route", json!({"session_id":session_id}))
+            .await
+            .unwrap()["generation"],
+        1
+    );
+
+    let paused = client
+        .request("slash.exec", json!({"session_id":session_id,"command":"/loop pause"}))
+        .await
+        .unwrap();
+    assert_eq!(paused["result"]["loop"]["status"], "paused");
+    let moved = handoff(&client, &session_id, 1, "paused-loop", Some(identity)).await;
+    assert_eq!(moved["route"]["generation"], 2);
+    assert_eq!(model.state.requests.load(Ordering::Relaxed), 0);
+
+    client.close();
+    assert!(host.stop_profile(&home).await.unwrap());
+}
+
+#[tokio::test]
 async fn peer_route_generations_fence_admissions_and_recover_committed_results() {
     let sandbox = TempDir::new().unwrap();
     let model = LocalModel::start().await;

@@ -220,6 +220,13 @@ impl Shared {
             if receipt.peer_admission.is_some() {
                 return Err(RpcError::new(4001, "stale_route", "Peer request text is fixed by its admission"));
             }
+            if receipt.loop_occurrence.is_some() {
+                return Err(RpcError::new(
+                    4001,
+                    "loop_managed",
+                    "Replace the loop definition to change a scheduled wakeup",
+                ));
+            }
             if !matches!(receipt.status.as_str(), "queued" | "parked") || receipt.group.is_some() {
                 return Err(RpcError::fenced(
                     "already_claimed",
