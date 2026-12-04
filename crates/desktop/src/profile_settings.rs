@@ -34,7 +34,7 @@ const FIELDS:&[Field]=&[
     field(View::Advanced,"skill_tools","Skills","Allow Hermes to discover and read workspace skills.",Kind::Check),
     field(View::Advanced,"memory_tool","Memory tools","Allow Hermes to call the selected provider’s memory tools.",Kind::Check),
     field(View::Advanced,"mcp_tools","MCP tools","Connect to the configured MCP server and offer its tools to Hermes.",Kind::Check),
-    field(View::Advanced,"plugin_auto_update","Update plugins daily","Once a day, move installed plugins to the newest versions reviewed in the plugin catalog. Plugins you switched off stay off.",Kind::Check),
+    field(View::Advanced,"plugin_auto_update","Update plugins automatically","Each time Hermes starts and once a day, refresh the plugin catalog, show newly published plugins and move installed plugins to the newest versions in the catalog. Plugins you switched off stay off.",Kind::Check),
     field(View::Advanced,"max_turns","Maximum iterations","Maximum tool-call rounds per agent turn.",Kind::Count),
     field(View::Advanced,"tool_output_bytes","Maximum output bytes","Size limit for each tool result.",Kind::Count),
     field(View::Advanced,"tool_output_lines","Maximum output lines","Line limit for tool output.",Kind::Count),

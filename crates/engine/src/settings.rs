@@ -131,7 +131,7 @@ pub struct ProfileSettings {
     pub auto_archive: bool,
     pub auto_archive_days: u32,
     pub keep_awake: bool,
-    /// Move installed plugins to the catalog's newest reviewed pin once a day.
+    /// Refresh the plugin catalog at launch and daily, and move installed plugins to its newest pins.
     pub plugin_auto_update: bool,
     /// Which defaults the saved file was written with. Not a user setting.
     pub settings_version: u32,

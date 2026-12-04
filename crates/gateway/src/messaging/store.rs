@@ -220,6 +220,7 @@ impl Store {
         connection.execute_batch(super::approvals::TABLES)?;
         connection.execute_batch(super::commands::TABLES)?;
         connection.execute_batch(super::intake::TABLES)?;
+        connection.execute_batch(super::mutes::TABLES)?;
         connection.execute_batch(super::prepared_threads::TABLES)?;
         connection.execute_batch(super::quotes::TABLES)?;
         connection.execute_batch(super::receiver::TABLES)?;
@@ -1041,6 +1042,12 @@ pub(super) fn append(
         decision
     } else {
         attachment_decision(tx, connection, &event, decision)?
+    };
+    // A muted chat drops a person's ordinary message at arrival; commands still pierce it.
+    let decision = match decision {
+        Ok(route) if matches!(event.body, InboundBody::Message(_))
+            && super::mutes::muted(tx, connection, &route.room, super::runtime::now())? => Err(Disposition::Muted),
+        decision => decision,
     };
     let (route, disposition, input, stage) = match decision {
         Ok(route) => {
