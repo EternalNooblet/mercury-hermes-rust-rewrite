@@ -1175,4 +1175,78 @@ mod opencode_go_usage_tests {
         assert!(format!("{error:#}").contains("OpenCode Go subscription required."), "{error:#}");
         server.abort();
     }
+    #[test]
+    fn native_catalog_entries_keep_every_model_field() {
+        let long_name = "n".repeat(2_048);
+        let entries = vec![
+            json!({
+                "id": "native-model",
+                "display_name": "Native Model",
+                "type": "chat",
+                "recommended_api": "responses",
+                "api": {"responses": {"base_url": "https://opencode.ai/inference/go/openai/v1", "compatibility": {"reasoning_field": "reasoning_content"}}},
+                "go": {"monthly_usage": {"go": 3}, "training": true, "zdr": false, "limited_regions": true},
+                "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high"]}, "temperature": true, "tools": {"supported": true}, "structured_output": true},
+                "modalities": {"input": ["text", "image/png", "application/pdf"]},
+                "family": "kimi",
+                "context_window": 200_000,
+                "max_output_tokens": 8_192,
+                "supported_parameters": ["temperature"],
+                "pricing": {"prompt": "0", "completion": "0"}
+            }),
+            json!({
+                "id": "boundary-model",
+                "display_name": long_name,
+                "type": "c".repeat(64),
+                "recommended_api": "r".repeat(64),
+                "family": "f".repeat(128)
+            }),
+            json!({
+                "id": "effort-model",
+                "capabilities": {"reasoning": {"effort": ["minimal", "high"]}}
+            }),
+            json!({
+                "id": "levels-model",
+                "capabilities": {"reasoning": {"supported": true}},
+                "supported_reasoning_levels": [{"effort": "low"}],
+                "max_output_tokens": 100,
+                "supported_parameters": ["max_tokens"]
+            }),
+        ];
+        let models = catalog_entries(&entries, &|_, _| None, true).unwrap();
+        let model = &models[0];
+        assert_eq!(model.id, "native-model");
+        assert_eq!(model.name, "Native Model");
+        assert_eq!(model.model_type.as_deref(), Some("chat"));
+        assert_eq!(model.recommended_api.as_deref(), Some("responses"));
+        let api = model.api.get("responses").unwrap();
+        assert_eq!(api.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(api.compatibility.reasoning_field.as_deref(), Some("reasoning_content"));
+        let go = model.go.as_ref().unwrap();
+        assert_eq!(go.monthly_usage.get("go"), Some(&3));
+        assert_eq!((go.training, go.zdr, go.limited_regions), (Some(true), Some(false), Some(true)));
+        assert_eq!(model.supports_vision, Some(true));
+        assert_eq!(model.supports_pdf, Some(true));
+        assert_eq!(model.supports_structured_output, Some(true));
+        assert_eq!(model.supports_tools, Some(true));
+        assert_eq!(model.supports_reasoning, Some(true));
+        assert_eq!(model.model_family.as_deref(), Some("kimi"));
+        assert_eq!(model.reasoning_efforts, ["low", "high"]);
+        assert_eq!(model.context_length, Some(200_000));
+        assert_eq!(model.max_output_tokens, Some(8_192));
+        assert_eq!(model.supported_parameters, ["temperature", "reasoning_effort", "max_tokens"]);
+        assert!(model.free);
+
+        let boundary = &models[1];
+        assert_eq!(boundary.name, "boundary-model");
+        assert_eq!(boundary.model_type, None);
+        assert_eq!(boundary.recommended_api, None);
+        assert_eq!(boundary.model_family, None);
+        assert_eq!(boundary.supports_vision, None);
+
+        assert_eq!(models[2].supports_reasoning, Some(true));
+        assert_eq!(models[3].supports_reasoning, Some(true));
+        assert_eq!(models[3].supported_parameters, ["max_tokens", "reasoning"]);
+    }
+
 }

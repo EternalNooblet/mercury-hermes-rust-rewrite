@@ -487,4 +487,76 @@ mod tests {
         assert_eq!(document["endpoints"][0]["native"]["protocol"], "messages");
         assert_eq!(store.native_route("legacy").unwrap().unwrap().reasoning_field.as_deref(), Some("reasoning_content"));
     }
+    #[test]
+    fn set_protocol_writes_a_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let saved = store.save(None, "Go", &config).unwrap();
+        store.set_protocol(&saved.id, Some("responses")).unwrap();
+        assert_eq!(store.native_route(&saved.id).unwrap().unwrap().protocol.as_deref(), Some("responses"));
+        let document: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.path().join("endpoints.json")).unwrap()).unwrap();
+        assert!(document["endpoints"][0].get("protocol").is_none());
+        assert_eq!(document["endpoints"][0]["native"]["protocol"], "responses");
+    }
+
+    #[test]
+    fn saving_an_existing_endpoint_keeps_its_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let saved = store.save(Some("kept"), "Go", &config).unwrap();
+        store.set_route(&saved.id, Some(&NativeRoute {
+            protocol: Some("responses".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            ..Default::default()
+        })).unwrap();
+        let again = store.save(Some(&saved.id), "Go again", &config).unwrap();
+        assert_eq!(again.id, saved.id);
+        let route = store.native_route(&saved.id).unwrap().unwrap();
+        assert_eq!(route.protocol.as_deref(), Some("responses"));
+        assert_eq!(route.reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+
+    #[test]
+    fn native_route_for_config_matches_kind_model_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = |model: &str| Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: model.into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let other = store.save(None, "Other", &config("other")).unwrap();
+        store.set_route(&other.id, Some(&NativeRoute { protocol: Some("messages".into()), ..Default::default() })).unwrap();
+        let wanted = store.save(None, "Kimi", &config("kimi-k3")).unwrap();
+        store.set_route(&wanted.id, Some(&NativeRoute { protocol: Some("responses".into()), ..Default::default() })).unwrap();
+
+        let found = store.native_route_for_config(&config("opencode-go/kimi-k3")).unwrap().unwrap();
+        assert_eq!(found.protocol.as_deref(), Some("responses"));
+        let other_found = store.native_route_for_config(&config("other")).unwrap().unwrap();
+        assert_eq!(other_found.protocol.as_deref(), Some("messages"));
+
+        let mut kind = config("kimi-k3");
+        kind.kind = ProviderKind::Auto;
+        assert!(store.native_route_for_config(&kind).unwrap().is_none());
+    }
+
 }
