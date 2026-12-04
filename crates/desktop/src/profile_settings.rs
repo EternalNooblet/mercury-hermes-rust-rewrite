@@ -34,6 +34,7 @@ const FIELDS:&[Field]=&[
     field(View::Advanced,"skill_tools","Skills","Allow Hermes to discover and read workspace skills.",Kind::Check),
     field(View::Advanced,"memory_tool","Memory tools","Allow Hermes to call the selected provider’s memory tools.",Kind::Check),
     field(View::Advanced,"mcp_tools","MCP tools","Connect to the configured MCP server and offer its tools to Hermes.",Kind::Check),
+    field(View::Advanced,"plugin_auto_update","Update plugins daily","Once a day, move installed plugins to the newest versions reviewed in the plugin catalog. Plugins you switched off stay off.",Kind::Check),
     field(View::Advanced,"max_turns","Maximum iterations","Maximum tool-call rounds per agent turn.",Kind::Count),
     field(View::Advanced,"tool_output_bytes","Maximum output bytes","Size limit for each tool result.",Kind::Count),
     field(View::Advanced,"tool_output_lines","Maximum output lines","Line limit for tool output.",Kind::Count),
@@ -70,6 +71,8 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct State {
     pub saved:ProfileSettings,
+    /// Another agent's settings, edited from this window: its keep-awake belongs to its own window.
+    passive:bool,
     #[cfg(feature = "reliquary")]
     switchboard: Option<HostedSwitchboardConfig>,
     #[cfg(feature = "reliquary")]
@@ -95,6 +98,11 @@ pub(super) fn load_memory_providers(app:&mut Hermes)->Task<Message>{
     let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
         return Task::none();
     };
+    if super::profiles::owner_active(app) {
+        let config=app.config.clone(); let request_root=root.clone();
+        return Task::perform(super::local_gateway::catalog_request(request_root,config,"memory.providers",serde_json::json!({})),
+            move |result| Message::ProfileSetting(Action::MemoryProvidersLoaded(root.clone(), result)));
+    }
     let Ok(conn)=app.chat_connection() else{return Task::none()};
     Task::perform(
         async move { conn.request("memory.providers", serde_json::json!({})).await },
@@ -105,6 +113,7 @@ impl Drop for State{fn drop(&mut self){self.release_awake();}}
 impl State {
     fn release_awake(&mut self){if let Some(mut child)=self.awake.take(){let _=child.kill();let _=child.wait();}}
     fn sync_awake(&mut self)->Result<(),String>{
+        if self.passive {return Ok(());}
         #[cfg(target_os="macos")]
         if self.saved.keep_awake && self.awake.is_none(){
             self.awake=Some(Command::new("/usr/bin/caffeinate").args(["-i","-w",&std::process::id().to_string()]).spawn().map_err(|e|e.to_string())?);return Ok(());
@@ -112,8 +121,11 @@ impl State {
         if !self.saved.keep_awake {self.release_awake();}
         Ok(())
     }
-    pub fn load(root:&Path)->Self{
-        let mut state=Self::default();
+    /// Another agent's settings, read from its folder for its agent page.
+    pub fn load_for_agent(root:&Path)->Self{Self::load_with(root,true)}
+    pub fn load(root:&Path)->Self{Self::load_with(root,false)}
+    fn load_with(root:&Path,passive:bool)->Self{
+        let mut state=Self::default(); state.passive=passive;
         match ProfileSettings::load(root) {
             Ok(saved)=>{
                 state.saved=saved;
@@ -210,12 +222,20 @@ fn set_memory_provider(app:&mut Hermes,id:String)->Task<Message>{
     let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
         return Task::none();
     };
+    if super::profiles::owner_active(app) {
+        let config=app.config.clone(); let request_root=root.clone();
+        return Task::perform(super::local_gateway::catalog_request(request_root,config,"memory.provider.set",serde_json::json!({"provider":id})),
+            move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), result)));
+    }
     let Ok(conn)=app.chat_connection() else {app.profile_settings.feedback=Some(Err("The profile gateway is unavailable.".into()));return Task::none()};
     Task::perform(
         async move { conn.request("memory.provider.set", serde_json::json!({"provider":id})).await },
         move |result| Message::ProfileSetting(Action::MemoryProviderSet(root.clone(), result)),
     )
 }
+/// The settings the page shows: the viewed agent's on its agent page, else this window's.
+fn settings(app:&Hermes)->&State{ super::profiles::owner_settings(app).unwrap_or(&app.profile_settings) }
+
 fn update_other(app:&mut Hermes,action:Action)->Task<Message>{
     let Some(lib)=app.library.clone() else{return Task::none()};
     let state=&mut app.profile_settings;
@@ -476,7 +496,7 @@ fn slot_name(slot: ModelSlot) -> &'static str {
 fn switchboard_route_row(app: &Hermes, slot: ModelSlot) -> Element<'_, Message> {
     use hermes_engine::{accounts, inference::InferenceTarget};
 
-    let current = switchboard_route(&app.profile_settings, slot);
+    let current = switchboard_route(settings(app), slot);
     let endpoint = current.map(|route| route.endpoint.as_str()).unwrap_or("");
     let no_route_label = match slot {
         ModelSlot::Embedding => "No embedding route",
@@ -560,7 +580,7 @@ fn switchboard_rows(app: &Hermes) -> Vec<Element<'_, Message>> {
     let mut rows = ModelSlot::ALL.into_iter()
         .map(|slot| switchboard_route_row(app, slot))
         .collect::<Vec<_>>();
-    let state = &app.profile_settings;
+    let state = settings(app);
     let dimensions = text_input("Dimensions", &state.switchboard_dimensions)
         .size(11)
         .padding([5, 7])
@@ -597,7 +617,7 @@ fn switchboard_rows(app: &Hermes) -> Vec<Element<'_, Message>> {
 }
 
 pub(super) fn view(app:&Hermes,page:View)->Element<'_,Message>{
-    let p=ui::palette(app.dark);let state=&app.profile_settings;
+    let p=ui::palette(app.dark);let state=settings(app);
     let title=match page {View::Chat=>"Behavior",View::Workspace=>"Projects & files",View::Memory=>"Persistent memory",View::Safety=>"Approvals",View::Advanced=>"Runtime & tool output",View::Sessions=>"Sessions",_=>""};
     let dark=app.dark;
     let mut body=column![super::settings::section_title(title,dark)].spacing(8);

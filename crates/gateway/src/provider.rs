@@ -265,10 +265,9 @@ mod tests {
     async fn provider_writes_require_the_provider_admin_scope() {
         let dir = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let viewer = Peer {
             id: "viewer".into(),
-            tx,
+            events: Arc::default(),
             stop: CancellationToken::new(),
             canonical: true,
             local_native: false,
@@ -471,10 +470,9 @@ mod tests {
         let session = gateway.shared.session(&summary.id).await.unwrap();
 
         lock(&session.view).running = true;
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let admin = Peer {
             id: "provider-admin".into(),
-            tx,
+            events: Arc::default(),
             stop: CancellationToken::new(),
             canonical: true,
             local_native: true,

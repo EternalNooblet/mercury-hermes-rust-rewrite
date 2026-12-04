@@ -709,11 +709,9 @@ async fn exercise_admitted_member(disable_teams: bool) {
         .await
         .unwrap())
     .await;
-
-    let (tx, _rx) = mpsc::channel(8);
     let owner = Peer {
         id: "trusted-fixture".into(),
-        tx,
+        events: Arc::default(),
         stop: CancellationToken::new(),
         canonical: true,
         local_native: true,

@@ -337,10 +337,9 @@ async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
         let identity = &sign_ins.native[access].identity;
         (identity.verified.clone().unwrap(), identity.member.unwrap())
     };
-    let (tx, _frames) = mpsc::channel(256);
     let peer = Peer {
         id: "governed-roster-fixture".into(),
-        tx,
+        events: Arc::default(),
         stop: CancellationToken::new(),
         canonical: true,
         local_native: false,
