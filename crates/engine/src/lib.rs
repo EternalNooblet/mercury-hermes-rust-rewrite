@@ -56,7 +56,7 @@ pub mod petgen;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI};
+pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI, OPENCODE_GO};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::Store;
 use std::sync::Arc;
@@ -291,6 +291,24 @@ impl Session {
     }
     pub fn history(&self) -> &History { &self.history }
 
+    /// OpenCode Go's `x-opencode-session`, stable for this conversation. It hashes the profile
+    /// root and conversation directory, so compaction cannot change it and delegated children
+    /// inherit the parent's value through `GenerationOptions`.
+    pub(crate) fn opencode_session_id(&self) -> String {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(self.profile_root.to_string_lossy().as_bytes());
+        digest.update(&[0]);
+        digest.update(self.directory.to_string_lossy().as_bytes());
+        let bytes = digest.finish();
+        let mut id = String::with_capacity(4 + bytes.as_ref().len() * 2);
+        id.push_str("ses_");
+        for byte in bytes.as_ref() {
+            use std::fmt::Write;
+            let _ = write!(id, "{byte:02x}");
+        }
+        id
+    }
+
     /// Install a snapshot already written through this session's exclusive writer.
     pub fn accept_committed_history(&mut self, history: History) { self.history = history; }
     pub fn writer(&self) -> Arc<ConversationWriter> { self.store.clone() }
@@ -326,6 +344,10 @@ impl Session {
 
     async fn execute(&mut self, config:Config, options:models::GenerationOptions, prompt:String, attachments:Vec<Attachment>, events:Sender<Event>, cancel:CancellationToken, save_terminal: bool, mut controls: TurnControls) -> Result<()> {
         let python_memory = self.python_memory.take();
+        let mut options = options;
+        if options.session_id.is_empty() {
+            options.session_id = self.opencode_session_id();
+        }
         options.validate()?;
         Attachment::validate_set(&attachments)?;
         let input = if controls.restricted { SessionInput::TextOnly } else { self.input };

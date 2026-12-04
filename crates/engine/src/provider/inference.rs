@@ -1,4 +1,4 @@
-use super::{Protocol, Provider, Url, Value, anthropic_body, json, responses_body};
+use super::{Protocol, Provider, Url, Value, anthropic_body, json, responses_body_aliased};
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 
@@ -78,7 +78,7 @@ impl Provider {
                     .collect::<String>()
             }
             Protocol::Responses => {
-                let mut body = responses_body(model, messages, &[]);
+                let mut body = responses_body_aliased(model, messages, &[], self.aliases_reserved_tools());
                 self.apply_generation_options(&mut body)?;
                 body["text"] = json!({"format":{"type":"json_schema", "name":name,
                     "strict":true, "schema":schema}});
@@ -87,7 +87,7 @@ impl Provider {
                     .timeout(INFERENCE_TIMEOUT);
                 let mut content = String::new();
                 let output = self
-                    .read_stream(Self::send_request(request).await?, &mut |delta| {
+                    .read_stream(self.send_request(request).await?, &mut |delta| {
                         content.push_str(delta);
                         Ok(())
                     })
@@ -140,7 +140,7 @@ impl Provider {
                 body
             }
             Protocol::Responses => {
-                let mut body = responses_body(model, messages, &[local]);
+                let mut body = responses_body_aliased(model, messages, &[local], self.aliases_reserved_tools());
                 body["parallel_tool_calls"] = json!(false);
                 body["include"] = json!(["reasoning.encrypted_content"]);
                 body["text"] = json!({"format":{"type":"json_schema","name":name,"strict":true,"schema":schema}});
@@ -234,7 +234,7 @@ impl Provider {
                     let mut text = String::new();
                     let output = self
                         .read_stream_with_items(
-                            Self::send_request(req).await?,
+                            self.send_request(req).await?,
                             &mut |delta| {
                                 text.push_str(delta);
                                 Ok(())
@@ -369,7 +369,7 @@ impl Provider {
         let request = self
             .post(endpoint, body, "application/json")
             .timeout(INFERENCE_TIMEOUT);
-        let mut response = Self::send_request(request).await?;
+        let mut response = self.send_request(request).await?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(

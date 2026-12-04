@@ -190,6 +190,7 @@ impl Chain {
                 reasoning_effort: proxy
                     .then(|| self.options.reasoning_effort.clone())
                     .flatten(),
+                session_id: self.options.session_id.clone(),
                 ..Default::default()
             };
             let Ok(resolved) = Provider::resolve_config(config.clone()).await else {

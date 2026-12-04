@@ -136,6 +136,7 @@ pub const METHODS: &[&str] = &[
     "memory.provider.set",
     "provider.get",
     "provider.set",
+    "provider.usage",
     "process.list",
     "process.kill",
     "process.stop",
@@ -1458,6 +1459,7 @@ impl Shared {
             "memory.providers" => self.python_memory_providers(peer).await,
             "memory.provider.set" => self.set_python_memory_provider(params, peer).await,
             "provider.get" => Ok(provider::get(self)),
+            "provider.usage" => provider::usage(self).await,
             "provider.set" => {
                 if !peer.provider_admin {
                     return Err(RpcError::new(

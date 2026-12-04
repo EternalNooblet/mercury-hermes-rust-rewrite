@@ -2,7 +2,7 @@
 use crate::appearance::text;
 use super::{Config, Hermes, Message, Preferences, Screen, Session, connections, settings, ui};
 use hermes_engine::{
-    CLIPROXYAPI, ProviderKind,
+    CLIPROXYAPI, OPENCODE_GO, ProviderKind,
     credentials::{EndpointProfile, EndpointStore, scope_for},
     models::{GenerationOptions, Model, provider_group_label},
     portal,
@@ -41,6 +41,8 @@ pub(super) enum Action {
     Reasoning(String),
     SaveOptions,
     ResetOptions,
+    RefreshUsage,
+    UsageLoaded(Result<hermes_engine::models::GoUsage, String>),
     ProviderPushed(Result<serde_json::Value, String>),
 }
 impl std::fmt::Debug for Action {
@@ -55,6 +57,7 @@ pub(super) enum Preset {
     OpenRouter,
     OpenAi,
     Anthropic,
+    OpenCodeGo,
     Local,
     CliProxyApi,
 }
@@ -65,6 +68,7 @@ impl Preset {
             Self::OpenRouter => "OpenRouter",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
+            Self::OpenCodeGo => "OpenCode Go",
             Self::Local => "Local / custom endpoint",
             Self::CliProxyApi => "CLIProxyAPI",
         }
@@ -75,6 +79,7 @@ impl Preset {
             Self::OpenRouter => hermes_engine::OPENROUTER,
             Self::OpenAi => hermes_engine::OPENAI,
             Self::Anthropic => hermes_engine::ANTHROPIC,
+            Self::OpenCodeGo => OPENCODE_GO,
             Self::Local => "http://localhost:11434/v1",
             Self::CliProxyApi => CLIPROXYAPI,
         }
@@ -113,6 +118,9 @@ pub(super) struct State {
     pub max_output: String,
     pub reasoning: String,
     pub options: GenerationOptions,
+    pub usage: Option<hermes_engine::models::GoUsage>,
+    pub usage_loading: bool,
+    pub usage_error: Option<String>,
     pub disconnecting: bool,
     generation: u64,
     catalog_scope: Option<String>,
@@ -139,6 +147,9 @@ impl Default for State {
             max_output: String::new(),
             reasoning: String::new(),
             options: GenerationOptions::default(),
+            usage: None,
+            usage_loading: false,
+            usage_error: None,
             disconnecting: false,
             generation: 0,
             catalog_scope: None,
@@ -219,6 +230,12 @@ impl State {
         }
         state.restore_catalog(config);
         state.load_options(config);
+        if config.kind == ProviderKind::OpenCodeGo && state.options.api_protocol.is_none()
+            && let Some(profile) = state.selected_endpoint.as_ref()
+                .and_then(|id| state.endpoints.iter().find(|profile| &profile.id == id))
+        {
+            state.options.api_protocol.clone_from(&profile.protocol);
+        }
         state
     }
     pub fn current_model<'a>(&'a self, config: &Config) -> Option<std::borrow::Cow<'a, Model>> {
@@ -280,6 +297,32 @@ impl State {
                     .and_then(|selected| selected.group.clone());
                 GenerationOptions { provider_group, ..Default::default() }
             });
+        // The catalog is authoritative for a Go model's native protocol. Keep a saved
+        // protocol when no catalog is loaded yet; clear a stale one once the list is known.
+        if config.kind == ProviderKind::OpenCodeGo && !self.catalog.is_empty() {
+            let route = self.catalog.iter().find(|model| model.id == config.model).and_then(|model| {
+                let protocol = model.recommended_api.clone();
+                protocol.map(|protocol| {
+                    let base_url = model.api.get(&protocol).and_then(|api| api.base_url.clone());
+                    let reasoning_field = model.reasoning_field(&protocol).map(str::to_owned);
+                    (protocol, base_url, reasoning_field, model.reasoning_efforts.clone())
+                })
+            });
+            match route {
+                Some((protocol, base_url, reasoning_field, reasoning_efforts)) => {
+                    self.options.api_protocol = Some(protocol);
+                    self.options.api_base_url = base_url;
+                    self.options.reasoning_field = reasoning_field;
+                    self.options.reasoning_efforts = reasoning_efforts;
+                }
+                None => {
+                    self.options.api_protocol = None;
+                    self.options.api_base_url = None;
+                    self.options.reasoning_field = None;
+                    self.options.reasoning_efforts.clear();
+                }
+            }
+        }
         self.temperature = self
             .options
             .temperature
@@ -399,12 +442,53 @@ impl Hermes {
             "base_url": self.config.base_url.clone(),
             "model": self.config.model.clone(),
             "api_key": self.config.api_key.clone(),
+            "kind": self.config.kind,
         });
         Task::perform(
             async move { conn.request("provider.set", body).await },
             |result| Message::Models(Action::ProviderPushed(result)),
         )
     }
+    fn refresh_opencode_usage(&mut self) -> Task<Message> {
+        self.models.usage_error = None;
+        if self.config.kind != ProviderKind::OpenCodeGo {
+            self.models.usage = None;
+            self.models.usage_loading = false;
+            return Task::none();
+        }
+        self.models.usage_loading = true;
+        match self.connections.config.mode {
+            connections::Mode::Remote | connections::Mode::Ssh => {
+                let conn = match self.chat_connection() {
+                    Ok(conn) => conn,
+                    Err(error) => {
+                        self.models.usage_loading = false;
+                        self.models.usage_error = Some(error);
+                        return Task::none();
+                    }
+                };
+                Task::perform(
+                    async move {
+                        conn.request("provider.usage", serde_json::json!({})).await
+                            .and_then(|value| serde_json::from_value(value)
+                                .map_err(|error| format!("Invalid OpenCode Go usage: {error}")))
+                    },
+                    |result| Message::Models(Action::UsageLoaded(result)),
+                )
+            }
+            connections::Mode::Local | connections::Mode::Cloud => {
+                let config = self.config.clone();
+                Task::perform(
+                    async move {
+                        hermes_engine::models::opencode_go_usage(config).await
+                            .map_err(|error| format!("{error:#}"))
+                    },
+                    |result| Message::Models(Action::UsageLoaded(result)),
+                )
+            }
+        }
+    }
+
     fn refresh_perception_runtime(&self) -> Task<Message> {
         #[cfg(feature = "reliquary")]
         if let Some(library) = self.library.as_ref()
@@ -483,6 +567,31 @@ impl Hermes {
                         self.models.catalog_scope = Some(source);
                         self.models.error = None;
                         self.portal_connected = portal::is_available();
+                        if self.config.kind == ProviderKind::OpenCodeGo {
+                            if let Some(model) = self.models.catalog.iter().find(|model| model.id == self.config.model) {
+                                let protocol = model.recommended_api.clone();
+                                self.models.options.api_protocol.clone_from(&protocol);
+                                self.models.options.api_base_url = protocol.as_deref()
+                                    .and_then(|protocol| model.api.get(protocol))
+                                    .and_then(|api| api.base_url.clone());
+                                self.models.options.reasoning_field = protocol.as_deref()
+                                    .and_then(|protocol| model.reasoning_field(protocol))
+                                    .map(str::to_owned);
+                                self.models.options.reasoning_efforts = model.reasoning_efforts.clone();
+                                if let Err(error) = self.models.save_options(&self.config) {
+                                    self.models.error = Some(error);
+                                }
+                                if let Some(id) = self.models.selected_endpoint.clone() {
+                                    let vault = self.models.vault.clone();
+                                    if let Some(vault) = vault
+                                        && let Err(error) = vault.set_protocol(&id, self.models.options.api_protocol.as_deref())
+                                    {
+                                        self.models.error = Some(error.to_string());
+                                    }
+                                }
+                            }
+                            return self.refresh_opencode_usage();
+                        }
                     }
                     Err(error) => {
                         if self.is_portal()
@@ -498,12 +607,29 @@ impl Hermes {
                 let listed = self.models.catalog.iter().any(|model| model.id == id
                     && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
                 if listed || (self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
+                    let selected = self.models.catalog.iter()
+                        .find(|model| model.id == id
+                            && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)))
+                        .cloned();
                     self.config.model = id;
                     self.models.load_options(&self.config);
                     self.models.options.provider_group = group;
+                    if self.config.kind == ProviderKind::OpenCodeGo
+                        && let Some(model) = &selected
+                    {
+                        let protocol = model.recommended_api.clone();
+                        self.models.options.api_protocol.clone_from(&protocol);
+                        self.models.options.api_base_url = protocol.as_deref()
+                            .and_then(|protocol| model.api.get(protocol))
+                            .and_then(|api| api.base_url.clone());
+                        self.models.options.reasoning_field = protocol.as_deref()
+                            .and_then(|protocol| model.reasoning_field(protocol))
+                            .map(str::to_owned);
+                        self.models.options.reasoning_efforts = model.reasoning_efforts.clone();
+                    }
                     let restore = self.close_model_picker();
                     let result = self.persist_provider(false).and_then(|()| {
-                        if self.config.kind == ProviderKind::CliProxyApi {
+                        if matches!(self.config.kind, ProviderKind::CliProxyApi | ProviderKind::OpenCodeGo) {
                             self.models.save_options(&self.config)?;
                         }
                         Ok(())
@@ -530,7 +656,11 @@ impl Hermes {
                 };
                 self.screen = Screen::Provider;
                 self.config = Config {
-                    kind: if preset == Preset::CliProxyApi { ProviderKind::CliProxyApi } else { ProviderKind::Auto },
+                    kind: match preset {
+                        Preset::CliProxyApi => ProviderKind::CliProxyApi,
+                        Preset::OpenCodeGo => ProviderKind::OpenCodeGo,
+                        _ => ProviderKind::Auto,
+                    },
                     cliproxyapi: None,
                     base_url: preset.base().into(),
                     model: if preset == Preset::Nous {
@@ -587,6 +717,12 @@ impl Hermes {
                         self.models.invalidate();
                         self.models.restore_catalog(&self.config);
                         self.models.load_options(&self.config);
+                        if self.config.kind == ProviderKind::OpenCodeGo
+                            && self.models.options.api_protocol.is_none()
+                            && let Some(profile) = self.models.endpoints.iter().find(|profile| profile.id == id)
+                        {
+                            self.models.options.api_protocol.clone_from(&profile.protocol);
+                        }
                         if let Err(error) = Preferences::save(&self.config, Some(&id)) {
                             self.models.error = Some(error);
                         }
@@ -595,8 +731,15 @@ impl Hermes {
                         } else {
                             Task::none()
                         };
+                        let usage = if self.config.kind == ProviderKind::OpenCodeGo
+                            && self.models.catalog_scope.is_some()
+                        {
+                            self.refresh_opencode_usage()
+                        } else {
+                            Task::none()
+                        };
                         let push = self.push_provider_to_remote();
-                        return Task::batch([discover, push]);
+                        return Task::batch([discover, usage, push]);
                     }
                     Err(error) => self.models.error = Some(error),
                 }
@@ -672,6 +815,10 @@ impl Hermes {
             Action::ResetOptions if !self.running => {
                 self.models.options = GenerationOptions {
                     provider_group: self.models.options.provider_group.take(),
+                    api_protocol: self.models.options.api_protocol.take(),
+                    api_base_url: self.models.options.api_base_url.take(),
+                    reasoning_field: self.models.options.reasoning_field.take(),
+                    reasoning_efforts: std::mem::take(&mut self.models.options.reasoning_efforts),
                     ..Default::default()
                 };
                 self.models.temperature.clear();
@@ -739,12 +886,28 @@ impl Hermes {
                         reasoning_object: model.supports("reasoning"),
                         max_completion_tokens: model.supports("max_completion_tokens")
                             && !model.supports("max_tokens"),
+                        api_protocol: self.models.options.api_protocol.clone(),
+                        api_base_url: self.models.options.api_base_url.clone(),
+                        reasoning_field: self.models.options.reasoning_field.clone(),
+                        reasoning_efforts: self.models.options.reasoning_efforts.clone(),
+                        session_id: String::new(),
                     };
                     self.models.save_options(&self.config)
                 })();
                 match result {
                     Ok(()) => self.note("Model settings saved"),
                     Err(error) => self.models.error = Some(error),
+                }
+            }
+            Action::RefreshUsage if !self.running => return self.refresh_opencode_usage(),
+            Action::UsageLoaded(result) => {
+                self.models.usage_loading = false;
+                match result {
+                    Ok(usage) => {
+                        self.models.usage = Some(usage);
+                        self.models.usage_error = None;
+                    }
+                    Err(error) => self.models.usage_error = Some(error),
                 }
             }
             Action::ProviderPushed(result) => match result {
@@ -774,6 +937,10 @@ impl Hermes {
             let saved = vault
                 .save(self.models.selected_endpoint.as_deref(), name, &self.config)
                 .map_err(|e| e.to_string())?;
+            let protocol = (self.config.kind == ProviderKind::OpenCodeGo)
+                .then(|| self.models.options.api_protocol.as_deref())
+                .flatten();
+            vault.set_protocol(&saved.id, protocol).map_err(|e| e.to_string())?;
             self.models.selected_endpoint = Some(saved.id);
             self.models.reload_endpoints();
         }
@@ -991,6 +1158,49 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
         if let Some(limit) = model.max_output_tokens {
             content = content.push(text(format!("Output limit · {limit} tokens")).size(11).color(p.muted));
         }
+        if let Some(go) = &model.go {
+            if let Some(usage) = go.monthly_usage.get("go") {
+                content = content.push(text(format!("OpenCode Go monthly usage weight · {usage}")).size(11).color(p.muted));
+            }
+            if go.training == Some(true) {
+                content = content.push(text("Data handling: this model may train on requests").size(11).color(p.muted));
+            }
+            if go.zdr == Some(false) {
+                content = content.push(text("Data handling: zero data retention is unavailable").size(11).color(p.muted));
+            }
+            if go.limited_regions == Some(true) {
+                content = content.push(text("Availability: limited regions").size(11).color(p.muted));
+            }
+        }
+        if app.config.kind == ProviderKind::OpenCodeGo {
+            content = content.push(
+                row![
+                    text("OpenCode Go usage").size(12),
+                    Space::new().width(Fill),
+                    button(text(if app.models.usage_loading { "Loading…" } else { "Refresh" }).size(11))
+                        .on_press_maybe((!app.running && !app.models.usage_loading)
+                            .then_some(Message::Models(Action::RefreshUsage)))
+                        .padding([4, 8])
+                        .style(button::text),
+                ]
+                .align_y(Alignment::Center),
+            );
+            if let Some(error) = &app.models.usage_error {
+                content = content.push(text(error).size(11).color(p.muted));
+            } else if let Some(usage) = &app.models.usage {
+                for (label, window) in [
+                    ("5-hour limit", usage.rolling.as_ref()),
+                    ("Weekly limit", usage.weekly.as_ref()),
+                    ("Monthly limit", usage.monthly.as_ref()),
+                ] {
+                    let Some(window) = window else { continue };
+                    let percent = window.percent.map_or_else(|| "—".to_owned(), |percent| format!("{percent:.0}%"));
+                    let status = if window.limited() { "limit reached".to_owned() } else { window.status.clone().unwrap_or_else(|| "ok".into()) };
+                    let reset = window.resets_at.as_deref().map(|reset| format!(" · resets {reset}")).unwrap_or_default();
+                    content = content.push(text(format!("{label}: {percent} · {status}{reset}")).size(11).color(p.muted));
+                }
+            }
+        }
         if let Some(vision) = model.supports_vision {
             content = content.push(text(if vision { "Image input supported" } else { "Image input unavailable" }).size(11).color(p.muted));
         }
@@ -1135,6 +1345,8 @@ pub(super) fn provider_label(app: &Hermes) -> &str {
         .map(|endpoint| endpoint.name.as_str())
         .unwrap_or(if app.config.kind == ProviderKind::CliProxyApi {
             "CLIProxyAPI"
+        } else if app.config.kind == ProviderKind::OpenCodeGo {
+            "OpenCode Go"
         } else if app.is_portal() {
             "Nous Portal"
         } else if app.config.base_url.contains("openrouter.ai") {
@@ -1160,19 +1372,25 @@ fn model_button<'a>(
     if model.is_some_and(|model| model.free) {
         title = title.push(text("Free").size(10).color(p.accent));
     }
+    if let Some(api) = model.and_then(|model| model.recommended_api.as_deref()) {
+        title = title.push(text(format!("native: {api}")).size(10).color(p.muted));
+    }
     if selected {
         title = title.push(text("✓").size(13).color(p.accent));
     }
     let details = model
         .map(|model| {
-            format!(
-                "{}{}",
-                model.id,
-                model
-                    .context_length
-                    .map(|limit| format!(" · {limit} context"))
-                    .unwrap_or_default()
-            )
+            let mut details = model.id.clone();
+            if let Some(limit) = model.context_length {
+                details.push_str(&format!(" · {limit} context"));
+            }
+            if let Some(limit) = model.max_output_tokens {
+                details.push_str(&format!(" · {limit} output"));
+            }
+            if let Some(usage) = model.go.as_ref().and_then(|go| go.monthly_usage.get("go")) {
+                details.push_str(&format!(" · Go usage weight {usage}"));
+            }
+            details
         })
         .unwrap_or_else(|| id.to_owned());
     button(column![title, text(details).size(10).color(p.muted)].spacing(4))
@@ -1237,6 +1455,11 @@ fn catalog_groups(app: &Hermes) -> Vec<(Option<&str>, Vec<&Model>)> {
     let mut groups = BTreeMap::<&str, Vec<&Model>>::new();
     let mut default = Vec::new();
     for model in &app.models.catalog {
+        // The Go catalog also lists decision and embedding models; the chat picker
+        // only offers text chat models.
+        if app.config.kind == ProviderKind::OpenCodeGo && !model.is_chat() {
+            continue;
+        }
         for group in &model.provider_groups {
             groups.entry(group).or_default().push(model);
         }
@@ -1325,4 +1548,79 @@ mod tests {
         restore_endpoint(&vault, &endpoints, &mut config, Some(&work.id)).unwrap();
         assert_eq!(config.api_key, "explicit-fixture-key");
     }
+    #[test]
+    fn go_model_options_take_the_native_protocol_from_the_catalog() {
+        let mut state = State::default();
+        state.catalog = vec![Model {
+            id: "kimi-k3".into(),
+            name: "Kimi K3".into(),
+            recommended_api: Some("responses".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            api: std::collections::BTreeMap::from([(
+                "responses".into(),
+                hermes_engine::models::ModelApi {
+                    base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                    compatibility: hermes_engine::models::ModelCompatibility {
+                        reasoning_field: Some("reasoning_content".into()),
+                    },
+                },
+            )]),
+            ..Default::default()
+        }];
+        state.load_options(&Config {
+            base_url: OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            cliproxyapi: None,
+        });
+        assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
+        assert_eq!(state.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(state.options.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(state.options.reasoning_efforts, ["low", "high"]);
+    }
+
+    #[test]
+    fn saved_options_and_endpoints_keep_the_opencode_go_kind() {
+        let saved = SavedOptions {
+            entries: vec![OptionEntry {
+                scope: "https://opencode.ai/inference/go".into(),
+                model: "kimi-k3".into(),
+                kind: ProviderKind::OpenCodeGo,
+                options: GenerationOptions {
+                    api_protocol: Some("responses".into()),
+                    api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                    reasoning_field: Some("reasoning_content".into()),
+                    reasoning_efforts: vec!["low".into(), "high".into()],
+                    ..Default::default()
+                },
+                endpoint: None,
+            }],
+        };
+        let encoded = serde_json::to_string(&saved).unwrap();
+        assert!(encoded.contains("\"opencode_go\""));
+        assert!(encoded.contains("\"responses\""));
+        let restored: SavedOptions = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.entries[0].kind, ProviderKind::OpenCodeGo);
+        assert_eq!(restored.entries[0].options.api_protocol.as_deref(), Some("responses"));
+        assert_eq!(restored.entries[0].options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            cliproxyapi: None,
+        };
+        let saved = vault.save(None, "OpenCode Go", &config).unwrap();
+        vault.set_protocol(&saved.id, Some("responses")).unwrap();
+        let profile = vault.list().unwrap().into_iter().find(|profile| profile.id == saved.id).unwrap();
+        assert_eq!(profile.protocol.as_deref(), Some("responses"));
+        let loaded = vault.config(&saved.id).unwrap();
+        assert_eq!(loaded.kind, ProviderKind::OpenCodeGo);
+        assert_eq!(scope_for(&loaded.base_url, loaded.kind).unwrap(), "https://opencode.ai/inference/go");
+    }
+
 }

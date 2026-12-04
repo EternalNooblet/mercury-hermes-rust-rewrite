@@ -15,6 +15,14 @@
 
 If there is no usable model, check the connected provider under **Settings → Providers** and select one of its models in the chat picker. If the UI cannot attach to a local profile or a reply was interrupted, see [local runtime and recovery](local-runtime.md#recover-a-chat-without-resending). For an isolated test of a code change, the [contributor guide](../CONTRIBUTING.md#run-your-first-test) has a local test that uses a temporary catalog.
 
+## Use OpenCode Go
+
+**Settings → Providers → API keys → OpenCode Go** saves an OpenCode Go key for `https://opencode.ai/inference/go`, then **Discover models** lists the models that key can use. The older `https://opencode.ai/zen/go/v1` URL is accepted as a compatibility alias.
+
+OpenCode Go requires a stable `x-opencode-session` on every inference request; Mercury derives one from the conversation and sends it with Bearer auth and a `Mercury/<version>` user agent. The catalog also lists decision and embedding models; Mercury's chat picker shows only `chat` models. Each model names a native protocol (`chat-completions`, `responses`, or `messages`) and Mercury routes to that protocol, falling back to Chat Completions when the catalog names an unsupported one such as `interactions`. Picker rows show the native protocol. The Model page also shows the rolling, weekly, and monthly Go usage meters from `/v1/usage`.
+
+OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace without Go, or a model outside the plan stops the turn instead of retrying another provider.
+
 ## Respond to a tool approval
 
 When a turn reaches a tool requiring approval, Hermes shows **Approval required** in the transcript. Read the tool name and arguments, then choose **Allow once** or **Deny**. If the connection drops while the card is open, reopen the same chat to recover its pending request. Use [the recovery guide](local-runtime.md#recover-a-chat-without-resending) if the active outcome is uncertain after a restart.

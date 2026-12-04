@@ -23,6 +23,9 @@ pub struct EndpointProfile {
     pub has_key: bool,
     #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
     pub kind: ProviderKind,
+    /// The native protocol last chosen for this endpoint's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -36,6 +39,8 @@ struct Record {
     kind: ProviderKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     cliproxyapi: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Document {
@@ -94,6 +99,7 @@ impl EndpointStore {
                 endpoints.push(EndpointProfile {
                     id: entry.id, name: entry.name, base_url: entry.config.base_url,
                     model: entry.config.model, has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
+                    protocol: None,
                 });
             }
         }
@@ -224,6 +230,8 @@ impl EndpointStore {
                     crate::secret::seal(&self.dir, &serde_json::to_string(settings.as_ref())?)?,
                 _ => String::new(),
             },
+            protocol: doc.endpoints.iter().find(|record| record.id == id)
+                .and_then(|record| record.protocol.clone()),
         };
         let result = public(&record);
         if let Some(index) = doc.endpoints.iter().position(|existing| existing.id == id) {
@@ -234,6 +242,16 @@ impl EndpointStore {
         }
         self.write(&doc)?;
         Ok(result)
+    }
+    /// Store the native protocol chosen for this endpoint's selected model.
+    pub fn set_protocol(&self, id: &str, protocol: Option<&str>) -> Result<()> {
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        let Some(record) = doc.endpoints.iter_mut().find(|record| record.id == id) else {
+            return Ok(());
+        };
+        record.protocol = protocol.map(str::to_owned);
+        self.write(&doc)
     }
     pub fn remove(&self, id: &str) -> Result<()> {
         let _guard = self.lock()?;
@@ -311,6 +329,7 @@ fn public(record: &Record) -> EndpointProfile {
         model: record.model.clone(),
         has_key: !record.api_key.is_empty(),
         kind: record.kind,
+        protocol: record.protocol.clone(),
     }
 }
 fn reject_link(path: &Path) -> Result<()> {

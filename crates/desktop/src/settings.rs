@@ -434,7 +434,7 @@ fn api_keys(app: &Hermes) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key","API keys",app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic] {
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::OpenCodeGo] {
         content=content.push(button(row![text(preset.name()).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     content=content.push(super::models::endpoint_rows(app));
@@ -464,11 +464,15 @@ fn endpoints(app: &Hermes) -> Element<'_, Message> {
     if !app.running {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
     let heading = if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
         "CLIProxyAPI endpoint"
+    } else if app.config.kind == hermes_engine::ProviderKind::OpenCodeGo {
+        "OpenCode Go endpoint"
     } else {
         "Local / custom endpoint"
     };
     let description = if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
         "Enter the proxy URL and its client API key, then discover its models."
+    } else if app.config.kind == hermes_engine::ProviderKind::OpenCodeGo {
+        "OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models."
     } else {
         "Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
     };

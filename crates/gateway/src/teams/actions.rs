@@ -127,6 +127,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
         "provider.get"
+        | "provider.usage"
         | "provider.set"
         | "catalog.session.move_pin"
         | "display.install"

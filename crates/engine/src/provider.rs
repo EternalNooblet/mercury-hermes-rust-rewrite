@@ -14,6 +14,7 @@ pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
+pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
 pub const DEFAULT_MODEL: &str = "openrouter/free";
 
 const MAX_REPLY_BYTES: usize = 1_048_576;
@@ -43,6 +44,8 @@ pub enum ProviderKind {
     Auto,
     #[serde(rename = "cliproxyapi")]
     CliProxyApi,
+    #[serde(rename = "opencode_go")]
+    OpenCodeGo,
 }
 
 impl ProviderKind {
@@ -50,11 +53,16 @@ impl ProviderKind {
         match self {
             Self::Auto => "auto",
             Self::CliProxyApi => "cliproxyapi",
+            Self::OpenCodeGo => "opencode_go",
         }
     }
 
     pub fn is_auto(&self) -> bool {
         *self == Self::Auto
+    }
+
+    pub fn is_opencode_go(&self) -> bool {
+        *self == Self::OpenCodeGo
     }
 }
 
@@ -95,20 +103,22 @@ impl Config {
         }
         let kind = match std::env::var("HERMES_RUST_PROVIDER_KIND").as_deref() {
             Ok("cliproxyapi") => ProviderKind::CliProxyApi,
+            Ok("opencode_go") => ProviderKind::OpenCodeGo,
             _ => ProviderKind::Auto,
         };
         let base_url = std::env::var("HERMES_RUST_BASE_URL").unwrap_or_else(|_| match kind {
             ProviderKind::Auto => crate::portal::INFERENCE.into(),
             ProviderKind::CliProxyApi => CLIPROXYAPI.into(),
+            ProviderKind::OpenCodeGo => OPENCODE_GO.into(),
         });
         // A custom endpoint must explicitly opt into its own credential. In
         // particular, never forward an official service's key to a local proxy.
         let mut key = std::env::var("HERMES_RUST_API_KEY").ok();
-        if key.is_none() && kind.is_auto() {
+        if key.is_none() && (kind.is_auto() || kind.is_opencode_go()) {
             key = official_key_env(&base_url).and_then(|name| std::env::var(name).ok());
         }
         let default_model = match kind {
-            ProviderKind::CliProxyApi => "",
+            ProviderKind::CliProxyApi | ProviderKind::OpenCodeGo => "",
             ProviderKind::Auto if base_url.trim_end_matches('/') == OPENROUTER => DEFAULT_MODEL,
             ProviderKind::Auto => crate::portal::AUTO_MODEL,
         };
@@ -132,6 +142,12 @@ impl Config {
             HeaderValue::from_str(self.api_key.trim()).is_ok(),
             "The provider API key contains invalid characters"
         );
+        if self.kind.is_opencode_go() {
+            ensure!(
+                !self.api_key.trim().is_empty(),
+                "Enter your OpenCode Go API key in Provider settings"
+            );
+        }
         if self.kind.is_auto() && matches!(
             url.host_str(),
             Some("openrouter.ai" | "api.openai.com" | "api.anthropic.com")
@@ -148,7 +164,88 @@ impl Config {
         match self.kind {
             ProviderKind::Auto => validate_url(&self.base_url),
             ProviderKind::CliProxyApi => cliproxyapi::validate_url(&self.base_url),
+            ProviderKind::OpenCodeGo => self.opencode_go_base(),
         }
+    }
+
+    /// OpenCode Go's base URL. The documented gateway is `…/inference/go`; the older
+    /// `…/zen/go/v1` path is accepted as a compatibility alias. A custom proxy keeps the
+    /// path it was given.
+    pub fn opencode_go_base(&self) -> Result<Url> {
+        let mut url = validate_url(&self.base_url)?;
+        let path = url.path().trim_end_matches('/').to_owned();
+        if url.host_str() == Some("opencode.ai") {
+            let canonical = match path.as_str() {
+                "" | "/inference/go" | "/zen/go" | "/zen/go/v1" => "/inference/go",
+                _ => bail!("Use the OpenCode Go base URL {OPENCODE_GO}"),
+            };
+            url.set_path(canonical);
+        } else {
+            url.set_path(if path.is_empty() { "/" } else { &path });
+        }
+        Ok(url)
+    }
+
+    fn opencode_go_url(&self, suffix: &str) -> Result<Url> {
+        let mut url = self.opencode_go_base()?;
+        let base = url.path().trim_end_matches('/');
+        url.set_path(&format!("{base}{suffix}"));
+        Ok(url)
+    }
+
+    pub fn opencode_go_catalog_url(&self) -> Result<Url> {
+        self.opencode_go_url("/v1/models")
+    }
+
+    pub fn opencode_go_usage_url(&self) -> Result<Url> {
+        self.opencode_go_url("/v1/usage")
+    }
+
+    /// The native endpoint for a catalog model protocol. A catalog `base_url` is used only
+    /// when it stays on the configured host; otherwise the documented gateway grammar wins.
+    /// `interactions` and `generate-content` fall back to Chat Completions translation.
+    fn opencode_go_native_endpoint(
+        &self,
+        protocol: Option<&str>,
+        catalog_base: Option<&str>,
+    ) -> Result<(Protocol, Url)> {
+        let (protocol, prefix, suffix, native) = match protocol {
+            Some("responses") => (Protocol::Responses, "/openai/v1", "/responses", true),
+            Some("messages") => (Protocol::Anthropic, "/anthropic/v1", "/messages", true),
+            Some("chat-completions") => (Protocol::OpenAi, "/openai/v1", "/chat/completions", true),
+            Some("interactions") | Some("generate-content") | None => {
+                (Protocol::OpenAi, "/openai/v1", "/chat/completions", false)
+            }
+            Some(_) => (Protocol::OpenAi, "/openai/v1", "/chat/completions", false),
+        };
+        let documented = self.opencode_go_base()?;
+        let catalog = native.then_some(catalog_base).flatten()
+            .and_then(|raw| Url::parse(raw.trim()).ok())
+            .filter(|candidate| {
+                candidate.scheme() == "https" || (is_loopback(candidate) && candidate.scheme() == "http")
+            })
+            .filter(|candidate| {
+                candidate.host_str() == documented.host_str()
+                    && candidate.port_or_known_default() == documented.port_or_known_default()
+            })
+            .map(|mut candidate| {
+                let path = candidate.path().trim_end_matches('/').to_owned();
+                candidate.set_path(&path);
+                candidate
+            });
+        let mut url = if let Some(catalog) = catalog {
+            catalog
+        } else {
+            let mut base = documented;
+            let path = base.path().trim_end_matches('/').to_owned();
+            base.set_path(&format!("{path}{prefix}"));
+            base
+        };
+        let path = url.path().trim_end_matches('/');
+        if !path.ends_with(suffix) {
+            url.set_path(&format!("{path}{suffix}"));
+        }
+        Ok((protocol, url))
     }
 
     /// Check the selected route without discovering models or contacting the provider.
@@ -211,6 +308,10 @@ impl Config {
             let base = settings.and_then(|settings| settings.billing.as_ref())
                 .map_or(self.base_url.as_str(), |billing| billing.base_url.as_str());
             return Ok((Protocol::OpenAi, cliproxyapi::url(&cliproxyapi::root(base)?, "/v1/chat/completions")));
+        }
+        if self.kind.is_opencode_go() {
+            // Native protocol routing is chosen per selected model in `Provider::build`.
+            return self.opencode_go_native_endpoint(None, None);
         }
         if is_codex_subscription_url(&url) {
             let path = if path.ends_with("/responses") { path } else { format!("{path}/responses") };
@@ -293,6 +394,7 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
         ("openrouter.ai", "/api/v1" | "/api/v1/chat/completions") => Some("OPENROUTER_API_KEY"),
         ("api.openai.com", "" | "/v1" | "/v1/chat/completions") => Some("OPENAI_API_KEY"),
         ("api.anthropic.com", "" | "/v1" | "/v1/messages") => Some("ANTHROPIC_API_KEY"),
+        ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
         _ => None,
     }
 }
@@ -520,6 +622,8 @@ struct Delta {
     content: Option<String>,
     refusal: Option<String>,
     tool_calls: Option<Vec<CallDelta>>,
+    #[serde(flatten)]
+    other: BTreeMap<String, Value>,
 }
 #[derive(Deserialize)]
 struct CallDelta {
@@ -533,9 +637,18 @@ struct FunctionDelta {
     arguments: Option<String>,
 }
 
+fn delta_reasoning<'a>(delta: &'a Delta, field: &str) -> Option<&'a str> {
+    if field == "reasoning_content" {
+        delta.reasoning_content.as_deref()
+    } else {
+        delta.other.get(field).and_then(Value::as_str)
+    }
+}
+
 #[derive(Default)]
 struct OpenAiStream {
     reasoning_content: Option<String>,
+    reasoning_field: String,
     calls: BTreeMap<usize, ToolCall>,
     finish: Option<String>,
     content_bytes: usize,
@@ -551,11 +664,17 @@ impl OpenAiStream {
         if let Some(error) = chunk.error {
             return Err(provider_error(&error));
         }
+        let field = if self.reasoning_field.is_empty() {
+            "reasoning_content"
+        } else {
+            self.reasoning_field.as_str()
+        };
         for choice in chunk.choices.into_iter().filter(|choice| choice.index == 0) {
             if let Some(finish) = self.finish.as_ref() {
                 // Routers can send a usage/metadata frame with choice 0 after
                 // the final delta, before [DONE]. It must not change the reply.
                 let empty = choice.delta.reasoning_content.as_deref().unwrap_or_default().is_empty()
+                    && delta_reasoning(&choice.delta, field).unwrap_or_default().is_empty()
                     && choice.delta.content.as_deref().unwrap_or_default().is_empty()
                     && choice.delta.refusal.as_deref().unwrap_or_default().is_empty()
                     && choice.delta.tool_calls.as_ref().is_none_or(Vec::is_empty);
@@ -563,7 +682,7 @@ impl OpenAiStream {
                     "Provider sent conflicting response data after its finish reason");
                 continue;
             }
-            if let Some(part) = choice.delta.reasoning_content {
+            if let Some(part) = delta_reasoning(&choice.delta, field).map(str::to_owned) {
                 let saved = self.reasoning_content.get_or_insert_with(String::new);
                 ensure!(saved.len() + part.len() <= MAX_REPLY_BYTES, "Provider continuation exceeded the maximum size");
                 saved.push_str(&part);
@@ -942,6 +1061,124 @@ fn safe_label(value: &str) -> String {
         .collect()
 }
 
+/// OpenCode Go accepts bare model slugs. Catalog entries are already bare; a user
+/// may paste a prefixed ID from another client.
+pub(crate) fn opencode_go_model_id(model: &str) -> &str {
+    let model = model.trim();
+    model
+        .strip_prefix("opencode-go/")
+        .or_else(|| model.strip_prefix("opencode/"))
+        .unwrap_or(model)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenCodeGoFamily {
+    Kimi,
+    DeepSeek,
+    Other,
+}
+
+fn opencode_go_family(model: &str) -> OpenCodeGoFamily {
+    let model = model.trim().to_ascii_lowercase();
+    if model.starts_with("kimi") {
+        OpenCodeGoFamily::Kimi
+    } else if model.starts_with("deepseek") {
+        OpenCodeGoFamily::DeepSeek
+    } else {
+        OpenCodeGoFamily::Other
+    }
+}
+
+fn opencode_go_effort(effort: &str) -> &str {
+    if effort == "ultra" { "max" } else { effort }
+}
+
+/// Prefer an effort the catalog lists. Without a listing, keep the requested value.
+fn opencode_go_clamp_effort<'a>(effort: &'a str, efforts: &'a [String]) -> &'a str {
+    const ORDER: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    let effort = opencode_go_effort(effort);
+    if efforts.is_empty() || efforts.iter().any(|candidate| candidate == effort) {
+        return effort;
+    }
+    let rank = ORDER.iter().position(|candidate| *candidate == effort).unwrap_or(3);
+    ORDER[..=rank].iter().rev()
+        .find(|candidate| efforts.iter().any(|listed| listed == **candidate))
+        .copied()
+        .or_else(|| efforts.first().map(String::as_str))
+        .unwrap_or(effort)
+}
+
+/// OpenCode Go Chat Completions takes reasoning effort at the top level. Kimi and
+/// DeepSeek reject `thinking` plus `reasoning_effort` together, so the toggle is only
+/// used for an explicit off switch or an effort the model does not list.
+fn apply_opencode_go_chat_reasoning(
+    model: &str,
+    body: &mut Value,
+    effort: &str,
+    efforts: &[String],
+) {
+    let family = opencode_go_family(model);
+    if effort == "none" {
+        if matches!(family, OpenCodeGoFamily::Kimi | OpenCodeGoFamily::DeepSeek) {
+            body["thinking"] = json!({"type": "disabled"});
+        } else {
+            body["reasoning_effort"] = json!(opencode_go_clamp_effort(effort, efforts));
+        }
+        return;
+    }
+    let effort = opencode_go_effort(effort);
+    if matches!(family, OpenCodeGoFamily::Kimi | OpenCodeGoFamily::DeepSeek) {
+        if efforts.is_empty() || efforts.iter().any(|listed| listed == effort) {
+            body["reasoning_effort"] = json!(effort);
+        } else {
+            // No supported top-level effort: the binary toggle is the only
+            // control left, and sending both is rejected.
+            body["thinking"] = json!({"type": "enabled"});
+        }
+        return;
+    }
+    body["reasoning_effort"] = json!(opencode_go_clamp_effort(effort, efforts));
+}
+
+fn apply_opencode_go_anthropic_reasoning(body: &mut Value, effort: &str, efforts: &[String]) {
+    let effort = opencode_go_clamp_effort(effort, efforts);
+    if effort == "none" {
+        body["thinking"] = json!({"type": "disabled"});
+        return;
+    }
+    let budget = match effort {
+        "minimal" | "low" => 1_024,
+        "medium" => 4_096,
+        "high" => 10_240,
+        _ => 24_576,
+    };
+    let budget = budget.min(body["max_tokens"].as_u64().unwrap_or(8_192).saturating_sub(1));
+    if budget >= 1_024 {
+        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+        if let Some(body) = body.as_object_mut() {
+            body.remove("temperature");
+        }
+    }
+}
+
+/// A route-stable `x-opencode-session` for inference that belongs to no conversation
+/// (plugin structured calls, embeddings). Conversation turns use `Session`'s ID instead.
+fn opencode_go_route_session(config: &Config) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    for field in [config.base_url.as_str(), config.model.as_str(), config.api_key.as_str()] {
+        digest.update(field.trim().as_bytes());
+        digest.update(&[0]);
+    }
+    let bytes = digest.finish();
+    let mut id = String::with_capacity(4 + bytes.as_ref().len() * 2);
+    id.push_str("ses_");
+    for byte in bytes.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
 /// Fetches a current token for a managed sign-in, refreshing it when near expiry.
 pub(crate) type Renew = std::sync::Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> + Send + Sync>;
 
@@ -969,7 +1206,7 @@ impl Provider {
     }
 
     pub(crate) async fn resolve_config(config: Config) -> Result<Config> {
-        if config.kind == ProviderKind::CliProxyApi {
+        if config.kind == ProviderKind::CliProxyApi || config.kind.is_opencode_go() {
             return Ok(config);
         }
         let config = crate::portal::resolve(config).await?;
@@ -986,6 +1223,14 @@ impl Provider {
 
     fn build(config: Config, mut options: crate::models::GenerationOptions, inference: bool) -> Result<Self> {
         config.validate()?;
+        let mut config = config;
+        if config.kind.is_opencode_go() {
+            config.model = opencode_go_model_id(&config.model).to_owned();
+            ensure!(!config.model.is_empty(), "Enter a model ID");
+            if options.session_id.trim().is_empty() {
+                options.session_id = opencode_go_route_session(&config);
+            }
+        }
         let group = options.provider_group.as_deref();
         let route_key = if inference {
             if config.kind == ProviderKind::CliProxyApi && options.reasoning_effort.is_none() {
@@ -998,7 +1243,14 @@ impl Provider {
             None
         };
         options.validate()?;
-        let (protocol, endpoint) = config.endpoint_for_group(group, inference)?;
+        let (protocol, endpoint) = if config.kind.is_opencode_go() {
+            config.opencode_go_native_endpoint(
+                options.api_protocol.as_deref(),
+                options.api_base_url.as_deref(),
+            )?
+        } else {
+            config.endpoint_for_group(group, inference)?
+        };
         let model = config.model.strip_prefix("openai/").unwrap_or(&config.model);
         if protocol == Protocol::OpenAi && matches!(model.split('-').next(), Some("o1" | "o3" | "o4")) {
             options.max_completion_tokens = true;
@@ -1007,7 +1259,11 @@ impl Provider {
             .connect_timeout(Duration::from_secs(15))
             // Silence, not length: a long reply may stream for many minutes.
             .read_timeout(Duration::from_secs(180))
-            .user_agent(concat!("HermesRust/", env!("CARGO_PKG_VERSION")))
+            .user_agent(if config.kind.is_opencode_go() {
+                concat!("Mercury/", env!("CARGO_PKG_VERSION"))
+            } else {
+                concat!("HermesRust/", env!("CARGO_PKG_VERSION"))
+            })
             .redirect(reqwest::redirect::Policy::none());
         let builder = if config.kind == ProviderKind::CliProxyApi {
             cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
@@ -1235,7 +1491,12 @@ impl Provider {
                 body
             }
             Protocol::Anthropic => anthropic_body(self.config.model.trim(), messages, tools)?,
-            Protocol::Responses => responses_body(self.config.model.trim(), messages, tools),
+            Protocol::Responses => responses_body_aliased(
+                self.config.model.trim(),
+                messages,
+                tools,
+                self.aliases_reserved_tools(),
+            ),
         };
         match self.protocol {
             Protocol::Anthropic => cache_anthropic_prefix(&mut body),
@@ -1253,10 +1514,10 @@ impl Provider {
         }
         let request = self.post(&self.endpoint, &body, "text/event-stream");
         let mut rejected_reasoning = false;
-        let response = match Self::send_request(request).await {
+        let response = match self.send_request(request).await {
             Err(error) if keep_items && responses_reasoning::discard_rejected_items(&error, &mut body) => {
                 rejected_reasoning = true;
-                Self::send_request(self.post(&self.endpoint, &body, "text/event-stream")).await?
+                self.send_request(self.post(&self.endpoint, &body, "text/event-stream")).await?
             }
             result => result?,
         };
@@ -1269,6 +1530,9 @@ impl Provider {
     }
 
     fn apply_generation_options(&self, body: &mut Value) -> Result<()> {
+        if self.config.kind.is_opencode_go() {
+            return self.apply_opencode_go_options(body);
+        }
         if self.config.kind != ProviderKind::CliProxyApi {
             return match self.protocol {
                 Protocol::Responses => self.options.apply_responses(body),
@@ -1312,18 +1576,59 @@ impl Provider {
         Ok(())
     }
 
+    fn apply_opencode_go_options(&self, body: &mut Value) -> Result<()> {
+        let mut options = self.options.clone();
+        let effort = options.reasoning_effort.take();
+        match self.protocol {
+            Protocol::Responses => {
+                options.apply_responses(body)?;
+                if let Some(effort) = effort.as_deref() {
+                    let effort = opencode_go_clamp_effort(effort, &self.options.reasoning_efforts);
+                    body["reasoning"] = json!({"effort": effort});
+                }
+            }
+            Protocol::Anthropic => {
+                options.apply(body, true)?;
+                if let Some(effort) = effort.as_deref() {
+                    apply_opencode_go_anthropic_reasoning(body, effort, &self.options.reasoning_efforts);
+                }
+            }
+            Protocol::OpenAi => {
+                options.apply(body, false)?;
+                if let Some(effort) = effort.as_deref() {
+                    apply_opencode_go_chat_reasoning(&self.config.model, body, effort, &self.options.reasoning_efforts);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn aliases_reserved_tools(&self) -> bool {
+        self.config.kind.is_opencode_go() && self.protocol == Protocol::Responses
+    }
+
     fn post(&self, endpoint: &Url, body: &Value, accept: &str) -> RequestBuilder {
-        let request = self
+        let mut request = self
             .client
             .post(endpoint.clone())
             .header("accept", accept)
             .json(body);
+        if self.config.kind.is_opencode_go() {
+            let session = self.options.session_id.trim();
+            if !session.is_empty() {
+                request = request.header("x-opencode-session", session);
+            }
+            request = request.header("x-title", "Mercury");
+        }
         self.authenticate(request, endpoint)
     }
 
     pub(crate) fn catalog_url(&self) -> Result<Url> {
         if self.config.kind == ProviderKind::CliProxyApi {
             return Ok(cliproxyapi::url(&cliproxyapi::root(&self.config.base_url)?, "/v1/models"));
+        }
+        if self.config.kind.is_opencode_go() {
+            return self.config.opencode_go_catalog_url();
         }
         let base = self.endpoint.path().strip_suffix(self.protocol.path())
             .ok_or_else(|| anyhow!("Invalid model catalog endpoint"))?;
@@ -1358,9 +1663,37 @@ impl Provider {
         }).collect())
     }
 
+    /// `GET {base}/v1/usage`: the rolling, weekly, and monthly Go meters.
+    pub(crate) async fn opencode_go_usage(&self) -> Result<crate::models::GoUsage> {
+        ensure!(self.config.kind.is_opencode_go(), "OpenCode Go usage is only available for OpenCode Go");
+        let endpoint = self.config.opencode_go_usage_url()?;
+        let request = self.client.get(endpoint.clone())
+            .header("accept", "application/json")
+            .timeout(Duration::from_secs(35));
+        let response = self.send_request(self.authenticate(request, &endpoint)).await?;
+        let bytes = response.bytes().await
+            .map_err(|_| anyhow!("OpenCode Go usage response was interrupted"))?;
+        ensure!(bytes.len() <= 65_536, "OpenCode Go usage response exceeded the maximum size");
+        let value: Value = serde_json::from_slice(&bytes)
+            .context("OpenCode Go returned an invalid usage response")?;
+        let usage = value.get("usage").unwrap_or(&value);
+        serde_json::from_value(usage.clone())
+            .context("OpenCode Go returned an invalid usage response")
+    }
+
     fn authenticate(&self, mut request: RequestBuilder, endpoint: &Url) -> RequestBuilder {
         let key = self.key();
         let key = key.trim();
+        if self.config.kind.is_opencode_go() {
+            if !key.is_empty() {
+                request = request.bearer_auth(key);
+            }
+            // The Messages wire reads its version even when auth is bearer.
+            if self.protocol == Protocol::Anthropic {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            return request;
+        }
         match self.protocol {
             Protocol::Anthropic => {
                 request = request.header("anthropic-version", "2023-06-01");
@@ -1386,7 +1719,7 @@ impl Provider {
         request
     }
 
-    async fn send_request(request: RequestBuilder) -> Result<Response> {
+    async fn send_request(&self, request: RequestBuilder) -> Result<Response> {
         let response = request.send().await.map_err(|error| {
             let message = if error.is_timeout() {
                 "Model provider connection timed out"
@@ -1396,7 +1729,7 @@ impl Provider {
             request_failure(message.into(), error.is_connect() || error.is_timeout())
         })?;
         if !response.status().is_success() {
-            return Err(http_error(response).await);
+            return Err(http_error(self.config.kind, response).await);
         }
         Ok(response)
     }
@@ -1438,9 +1771,16 @@ impl Provider {
             Ok(chunk)
         });
         let mut events = bytes.eventsource();
-        let mut openai = OpenAiStream::default();
+        let mut openai = OpenAiStream {
+            reasoning_field: self.options.reasoning_field.clone().unwrap_or_default(),
+            ..OpenAiStream::default()
+        };
         let mut anthropic = AnthropicStream::default();
-        let mut responses = ResponsesStream { keep_items, ..ResponsesStream::default() };
+        let mut responses = ResponsesStream {
+            keep_items,
+            aliases: self.aliases_reserved_tools(),
+            ..ResponsesStream::default()
+        };
         while let Some(event) = events.next().await {
             // Do not expose parser/transport error bodies reflected by a proxy.
             let event = event.map_err(|error| match error {
@@ -1492,7 +1832,31 @@ fn codex_account_headers(token: &str) -> Vec<(&'static str, String)> {
 }
 
 /// Chat-completions messages → a Responses request (instructions + input items).
-fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
+/// OpenCode Go reserves `web_search` and `search_files` on its Responses endpoints.
+/// Alias them on the wire and map the model's calls back to Mercury's tool names.
+const RESPONSES_RESERVED_TOOLS: [(&str, &str); 2] = [
+    ("web_search", "mercury_web_search"),
+    ("search_files", "mercury_search_files"),
+];
+
+fn responses_tool_alias(name: &str) -> Option<&'static str> {
+    RESPONSES_RESERVED_TOOLS.iter()
+        .find(|(local, _)| *local == name)
+        .map(|(_, wire)| *wire)
+}
+
+fn responses_tool_local(name: &str) -> Option<&'static str> {
+    RESPONSES_RESERVED_TOOLS.iter()
+        .find(|(_, wire)| *wire == name)
+        .map(|(local, _)| *local)
+}
+
+fn responses_body_aliased(
+    model: &str,
+    messages: Vec<Value>,
+    tools: &[Value],
+    aliases: bool,
+) -> Value {
     let mut instructions = String::new();
     let mut input = vec![];
     for message in messages {
@@ -1520,7 +1884,24 @@ fn responses_body(model: &str, messages: Vec<Value>, tools: &[Value]) -> Value {
             _ => {}
         }
     }
-    let tools: Vec<Value> = tools.iter().map(|t| json!({"type":"function","name":t["function"]["name"],"description":t["function"]["description"],"parameters":t["function"]["parameters"]})).collect();
+    if aliases {
+        for item in &mut input {
+            if item["type"] == "function_call"
+                && let Some(wire) = item["name"].as_str().and_then(responses_tool_alias)
+            {
+                item["name"] = json!(wire);
+            }
+        }
+    }
+    let tools: Vec<Value> = tools.iter().map(|t| {
+        let name = t["function"]["name"].as_str().unwrap_or_default();
+        let name = if aliases {
+            responses_tool_alias(name).unwrap_or(name)
+        } else {
+            name
+        };
+        json!({"type":"function","name":name,"description":t["function"]["description"],"parameters":t["function"]["parameters"]})
+    }).collect();
     let mut body = json!({"model":model,"instructions":instructions,"input":input,"stream":true,"store":false,"parallel_tool_calls":true});
     if !tools.is_empty() { body["tools"] = json!(tools); body["tool_choice"] = json!("auto"); }
     body
@@ -1533,6 +1914,7 @@ struct ResponsesStream {
     done: bool,
     reasoning_summary: String,
     keep_items: bool,
+    aliases: bool,
     items: Vec<Value>,
     // Track each output item independently when one arrives as deltas and another as a whole item.
     shown: BTreeMap<(u64, usize), usize>,
@@ -1562,8 +1944,14 @@ pub(crate) struct ProviderOutput {
 impl ResponsesStream {
     fn record_call(&mut self, item: &Value) -> Result<()> {
         ensure!(self.calls.len() < MAX_TOOL_CALLS, "Too many tool calls in one response");
+        let name = item["name"].as_str().unwrap_or_default();
+        let name = if self.aliases {
+            responses_tool_local(name).unwrap_or(name)
+        } else {
+            name
+        };
         self.calls.push(ToolCall { id: item["call_id"].as_str().unwrap_or_default().to_owned(),
-            name: item["name"].as_str().unwrap_or_default().to_owned(), arguments: item["arguments"].as_str().unwrap_or("{}").to_owned() });
+            name: name.to_owned(), arguments: item["arguments"].as_str().unwrap_or("{}").to_owned() });
         Ok(())
     }
 
@@ -1657,17 +2045,12 @@ impl ResponsesStream {
     }
 }
 
-async fn http_error(mut response: Response) -> anyhow::Error {
+async fn http_error(kind: ProviderKind, mut response: Response) -> anyhow::Error {
     let status = response.status();
     let retry_until = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
         .then(|| response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header|
             parse_retry_after(header.to_str().ok()?)
         )).flatten();
-    let unavailable = matches!(status.as_u16(), 401 | 402 | 429 | 500..=599);
-    let failure = |message| {
-        if unavailable { ProviderUnavailable { message, retry_until }.into() }
-        else { anyhow!("{message}") }
-    };
     let content_type = response
         .headers()
         .get("content-type")
@@ -1692,6 +2075,28 @@ async fn http_error(mut response: Response) -> anyhow::Error {
             .or_else(|| value.get("message").and_then(Value::as_str))
             .or_else(|| value.get("detail").and_then(Value::as_str))
     });
+    if kind.is_opencode_go()
+        && let Some(error) = opencode_go_entitlement_error(status, reason, value.as_ref())
+    {
+        return error;
+    }
+    if kind.is_opencode_go()
+        && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        && opencode_go_quota_exhausted(reason, value.as_ref())
+    {
+        return ProviderUnavailable {
+            message: format!(
+                "OpenCode Go usage limit reached — {}",
+                reason.unwrap_or("wait for the current usage window to reset")
+            ),
+            retry_until,
+        }.into();
+    }
+    let unavailable = matches!(status.as_u16(), 401 | 402 | 429 | 500..=599);
+    let failure = |message| {
+        if unavailable { ProviderUnavailable { message, retry_until }.into() }
+        else { anyhow!("{message}") }
+    };
     if let Some(reason) = reason {
         return failure(format!("Provider HTTP {status} — {reason}"));
     }
@@ -1711,6 +2116,68 @@ async fn http_error(mut response: Response) -> anyhow::Error {
         "non-JSON error"
     };
     failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
+}
+
+/// A Go-window 429 is different from a per-model throttle: it means the rolling,
+/// weekly, or monthly allowance is used up. Recognise the wording OpenCode and
+/// OpenAI-compatible proxies use around usage meters.
+fn opencode_go_quota_exhausted(reason: Option<&str>, value: Option<&Value>) -> bool {
+    let code = value
+        .and_then(|value| {
+            value
+                .pointer("/error/type")
+                .or_else(|| value.pointer("/error/code"))
+                .or_else(|| value.get("type"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(code.as_str(), "usage_limit_reached" | "quota_exceeded" | "insufficient_quota") {
+        return true;
+    }
+    let reason = reason.unwrap_or_default().to_ascii_lowercase();
+    ["usage limit", "allowance", "monthly limit", "weekly limit", "5-hour", "rolling limit", "go limit", "quota", "rate-limited"]
+        .iter()
+        .any(|phrase| reason.contains(phrase))
+}
+
+/// OpenCode Go entitlement failures are final: they are not retried and do not fall back.
+/// Invalid keys (401), workspace/model entitlement (403), and models outside the plan (400)
+/// all reach the user as one clear message.
+fn opencode_go_entitlement_error(
+    status: reqwest::StatusCode,
+    reason: Option<&str>,
+    value: Option<&Value>,
+) -> Option<anyhow::Error> {
+    let code = value
+        .and_then(|value| {
+            value
+                .pointer("/error/type")
+                .or_else(|| value.pointer("/error/code"))
+                .or_else(|| value.get("type"))
+                .and_then(Value::as_str)
+        })
+        .filter(|code| !code.is_empty());
+    let entitlement = code.is_some_and(|code| code.eq_ignore_ascii_case("EntitlementError"))
+        || reason.is_some_and(|reason| {
+            let reason = reason.to_ascii_lowercase();
+            reason.contains("entitlement")
+                || reason.contains("opencode go subscription")
+                || reason.contains("isn't included")
+                || reason.contains("is not included")
+                || reason.contains("not included in opencode go")
+        });
+    let detail = match status.as_u16() {
+        401 => reason.unwrap_or("OpenCode Go rejected this API key; check it in Provider settings"),
+        403 => reason.unwrap_or("OpenCode Go subscription required"),
+        400 if entitlement => reason.unwrap_or("This model isn't included in OpenCode Go"),
+        _ => return None,
+    };
+    let code = code
+        .filter(|code| code.eq_ignore_ascii_case("EntitlementError"))
+        .map(|code| format!("{code}: "))
+        .unwrap_or_default();
+    Some(anyhow!("Provider HTTP {status} — {code}{detail}"))
 }
 
 fn parse_retry_after(value: &str) -> Option<std::time::Instant> {

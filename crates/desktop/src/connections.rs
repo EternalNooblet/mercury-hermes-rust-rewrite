@@ -42,6 +42,7 @@ pub(super) struct ProviderForm {
     base_url: String,
     model: String,
     api_key: String,
+    kind: hermes_engine::ProviderKind,
     has_key: bool,
     source: String,
     loading: bool,
@@ -279,6 +280,7 @@ async fn test_remote(url: String, token: String, tls_ca: String) -> Result<Strin
 fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &str) {
     form.base_url = value["base_url"].as_str().unwrap_or_default().to_owned();
     form.model = value["model"].as_str().unwrap_or_default().to_owned();
+    form.kind = serde_json::from_value(value["kind"].clone()).unwrap_or_default();
     form.has_key = value["has_key"].as_bool().unwrap_or(false);
     form.source = value["source"].as_str().unwrap_or_default().to_owned();
     form.api_key.clear();
@@ -590,7 +592,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 state.provider.result = Some(Err("Enter a provider URL and model first.".into()));
                 return Task::none();
             }
-            let mut body = serde_json::json!({"base_url": base_url, "model": model});
+            let mut body = serde_json::json!({"base_url": base_url, "model": model, "kind": state.provider.kind});
             if !state.provider.api_key.trim().is_empty() {
                 body["api_key"] = serde_json::json!(state.provider.api_key.trim());
             }
