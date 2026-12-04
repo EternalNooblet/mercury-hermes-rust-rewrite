@@ -325,8 +325,16 @@ pub(crate) async fn invoke(
         return Ok(Reply::error("Memory query denied or approval expired"));
     }
     let config = config.clone();
-    let task = tokio::task::spawn_blocking(move || backend.invoke(request, &config));
-    let Ok(Ok(Ok(selection))) = tokio::time::timeout(Duration::from_secs(60), task).await else {
+    let selection = {
+        let effect = crate::hosted_effects::enter()?;
+        let task = crate::hosted_effects::blocking(move || backend.invoke(request, &config));
+        if effect.is_some() {
+            task.await.ok()
+        } else {
+            tokio::time::timeout(Duration::from_secs(60), task).await.ok().and_then(|settled| settled.ok())
+        }
+    };
+    let Some(Ok(selection)) = selection else {
         return Ok(Reply::error("Memory query unavailable"));
     };
     match selection {

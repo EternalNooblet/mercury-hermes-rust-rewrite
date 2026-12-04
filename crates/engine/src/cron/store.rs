@@ -563,6 +563,28 @@ impl Store {
     }
     /// Save successful gateway output and the frozen channel publication checkpoint together.
     pub fn finish_gateway_output(&self, claim: &Claim, output: String, now: DateTime<Utc>) -> Result<()> {
+        self.finish_gateway_run_output(claim, output, None, now)
+    }
+
+    /// Save output with a publication already attempted by the gateway.
+    pub fn finish_gateway_publication(
+        &self,
+        claim: &Claim,
+        output: String,
+        delivery: RunDelivery,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        validate_gateway_delivery(delivery.status, delivery.intent_id.as_deref())?;
+        self.finish_gateway_run_output(claim, output, Some(delivery), now)
+    }
+
+    fn finish_gateway_run_output(
+        &self,
+        claim: &Claim,
+        output: String,
+        publication: Option<RunDelivery>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
         self.transaction(|document| {
             let run = document.runs.iter().find(|run| run.id == claim.run.id)
@@ -570,19 +592,25 @@ impl Store {
             let route = run.gateway_job.as_ref()
                 .context("Run has no frozen gateway job")?
                 .deliver.strip_prefix("channel:")
-                .filter(|route| !route.is_empty())
-                .map(str::to_owned);
-            finish(document, &self.owner.id, claim, Outcome::Completed { output }, route, now)
+                .filter(|route| !route.is_empty());
+            let delivery = match publication {
+                Some(delivery) => {
+                    ensure!(route == Some(delivery.route.as_str()), "Publication route differs from the frozen job");
+                    Some(delivery)
+                }
+                None => route.map(|route| RunDelivery {
+                    route: route.to_owned(),
+                    status: DeliveryStatus::Pending,
+                    intent_id: None,
+                }),
+            };
+            finish(document, &self.owner.id, claim, Outcome::Completed { output }, delivery, now)
         })
     }
     /// Record the one durable outcome of a pending gateway publication.
     pub fn record_gateway_delivery(&self, run_id: &str, status: DeliveryStatus, intent_id: Option<String>) -> Result<()> {
         ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
-        match status {
-            DeliveryStatus::Queued | DeliveryStatus::Held => ensure!(intent_id.as_deref().is_some_and(|id| !id.is_empty()), "Queued delivery needs an intent ID"),
-            DeliveryStatus::MissingRoute => ensure!(intent_id.is_none(), "Missing route has no delivery intent"),
-            DeliveryStatus::Pending => anyhow::bail!("Pending delivery is not a recorded publication"),
-        }
+        validate_gateway_delivery(status, intent_id.as_deref())?;
         self.transaction(|document| {
             let run = document.runs.iter_mut().find(|run| run.id == run_id).context("Run no longer exists")?;
             ensure!(run.owner == self.owner.id && run.gateway_job.is_some(), "Run owner changed");
@@ -598,12 +626,25 @@ impl Store {
         })
     }
 }
+
+fn validate_gateway_delivery(status: DeliveryStatus, intent_id: Option<&str>) -> Result<()> {
+    match status {
+        DeliveryStatus::Queued | DeliveryStatus::Held => ensure!(
+            intent_id.is_some_and(|id| !id.is_empty()),
+            "Queued or held delivery needs an intent ID"
+        ),
+        DeliveryStatus::MissingRoute => ensure!(intent_id.is_none(), "Missing route has no delivery intent"),
+        DeliveryStatus::Pending => anyhow::bail!("Pending delivery is not a recorded publication"),
+    }
+    Ok(())
+}
+
 fn finish(
     document: &mut Document,
     owner: &str,
     claim: &Claim,
     outcome: Outcome,
-    delivery: Option<String>,
+    delivery: Option<RunDelivery>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let (runs, jobs) = (&mut document.runs, &mut document.jobs);
@@ -619,7 +660,7 @@ fn finish(
             run.output = bounded(&output, 262144);
             run.error = None;
             if !run.output.trim().is_empty() {
-                run.delivery = delivery.map(|route| RunDelivery { route, status: DeliveryStatus::Pending, intent_id: None });
+                run.delivery = delivery;
             }
         }
         Outcome::Failed { error } => {

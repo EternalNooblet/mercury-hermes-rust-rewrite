@@ -186,7 +186,13 @@ pub async fn compress_history_with_group(
 
 /// One answer without tools, history or a saved conversation.
 pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<String> {
-    oneshot_with_options(config, instructions, input, Default::default(), None).await
+    oneshot_with_group(config, instructions, input, None).await
+}
+
+/// One answer on the chosen provider group, without tools or conversation writes.
+pub async fn oneshot_with_group(config: Config, instructions: &str, input: &str, provider_group: Option<String>) -> Result<String> {
+    let options = models::GenerationOptions { provider_group, ..Default::default() };
+    oneshot_with_options(config, instructions, input, options, None).await
 }
 
 /// One tool-free answer on an explicit model route, optionally bounded by response bytes.

@@ -1158,7 +1158,13 @@ async fn thread_history_is_attributed_and_uses_a_durable_delta_after_restart() {
     );
     second["payload"]["event"]["thread_ts"] = json!(thread);
     peer.ack(second).await;
-    until(|| fixture.calls("chat.postMessage").len() > first_posts).await;
+    state(&gateway, |status| {
+        status["deliveries"].as_array().unwrap().iter()
+            .filter(|row| row["state"] == "sent")
+            .filter_map(|row| row["id"].as_str())
+            .collect::<std::collections::HashSet<_>>().len() == 2
+    }).await;
+    assert!(fixture.calls("chat.postMessage").len() > first_posts);
     let history = fixture.calls("conversations.replies");
     assert_eq!(history[1].body["oldest"], "1730000000.000041");
     assert!(

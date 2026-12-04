@@ -761,6 +761,7 @@ pub(super) fn claim(
     generation: &str,
     pending: &PendingDelivery,
     policy: &OutboundPolicy,
+    recover_uncertain: bool,
 ) -> Result<Option<SendAttempt>> {
     let id = &pending.intent.id;
     let row: Option<(u32,u32,String,String)> = tx.query_row(
@@ -799,6 +800,9 @@ pub(super) fn claim(
     }
     let retransmission = stage == "uncertain";
     if retransmission {
+        if !recover_uncertain {
+            return Ok(None);
+        }
         let Some(guarantee) = &payload.effect.replay else {
             return Ok(None);
         };

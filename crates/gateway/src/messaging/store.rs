@@ -520,6 +520,14 @@ impl Store {
         }))
     }
 
+    pub(super) fn existing_route_notification(
+        &self,
+        route_id: &str,
+        intent_id: &str,
+    ) -> Result<Option<RouteNotificationState>> {
+        route_notification(&crate::lock(&self.0), route_id, intent_id)
+    }
+
     /// Stage a producer notification with the route lookup in one transaction.
     /// Existing intents are authoritative: recovery may only have bounded output,
     /// and must not rewrite a previously handed-off reply.
@@ -530,19 +538,8 @@ impl Store {
         text: String,
     ) -> Result<RouteNotificationState> {
         self.write(|tx| {
-            let existing: Option<(String, DeliveryIntent, String)> = tx.query_row(
-                "SELECT route,intent,stage FROM messaging_deliveries WHERE id = ?1",
-                [intent_id],
-                |row| Ok((row.get(0)?, decode(row, 1)?, row.get(2)?)),
-            ).optional()?;
-            if let Some((saved_route, intent, stage)) = existing {
-                ensure!(saved_route == route_id && intent.id == intent_id,
-                    "Messaging notification identity reused for another route");
-                ensure!(matches!(intent.body, DeliveryBody::Reply(_)),
-                    "Messaging notification identity reused for a non-reply");
-                let held = matches!(stage.as_str(), "pending" | "planned")
-                    && read_route(tx, route_id)?.is_some_and(|route| route.blocked);
-                return Ok(if held { RouteNotificationState::Held } else { RouteNotificationState::Queued });
+            if let Some(existing) = route_notification(tx, route_id, intent_id)? {
+                return Ok(existing);
             }
             let Some(route) = read_route(tx, route_id)? else {
                 return Ok(RouteNotificationState::Missing);
@@ -749,8 +746,9 @@ impl Store {
         generation: &str,
         pending: &PendingDelivery,
         policy: &OutboundPolicy,
+        recover_uncertain: bool,
     ) -> Result<Option<SendAttempt>> {
-        self.write(|tx| effect_store::claim(tx,connection,generation,pending,policy))
+        self.write(|tx| effect_store::claim(tx,connection,generation,pending,policy,recover_uncertain))
     }
 
     pub(super) fn recheck(
@@ -956,6 +954,38 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn route_notification(
+    db: &Connection,
+    route_id: &str,
+    intent_id: &str,
+) -> Result<Option<RouteNotificationState>> {
+    let existing: Option<(String, DeliveryIntent, String)> = db
+        .query_row(
+            "SELECT route,intent,stage FROM messaging_deliveries WHERE id = ?1",
+            [intent_id],
+            |row| Ok((row.get(0)?, decode(row, 1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((saved_route, intent, stage)) = existing else {
+        return Ok(None);
+    };
+    ensure!(
+        saved_route == route_id && intent.id == intent_id,
+        "Messaging notification identity reused for another route"
+    );
+    ensure!(
+        matches!(intent.body, DeliveryBody::Reply(_)),
+        "Messaging notification identity reused for a non-reply"
+    );
+    let held = matches!(stage.as_str(), "pending" | "planned")
+        && read_route(db, route_id)?.is_some_and(|route| route.blocked);
+    Ok(Some(if held {
+        RouteNotificationState::Held
+    } else {
+        RouteNotificationState::Queued
+    }))
 }
 
 pub fn read_route(db: &Connection, id: &str) -> rusqlite::Result<Option<Route>> {

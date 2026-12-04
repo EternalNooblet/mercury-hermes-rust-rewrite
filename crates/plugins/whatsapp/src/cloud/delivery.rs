@@ -26,7 +26,7 @@ pub(super) fn open_window(
     time: i64,
 ) -> Result<bool, GatewayError> {
     let proof = db(storage::key("whatsapp-cloud-window", &(source, time)))?;
-    ingress.checked(true, |_| {
+    ingress.checked_admission(|_| {
         db(ingress.storage().write(|tx| {
             let connection = ingress.connection_name();
             tx.execute("INSERT OR IGNORE INTO messaging_whatsapp_cloud_window_events VALUES(?1,?2,?3)",

@@ -291,6 +291,7 @@ impl Shared {
                     return Err(error);
                 }
             }
+            view.authority.route.require_unhosted_maintenance()?;
             if params["expected_revision"].as_u64() != Some(view.revision)
                 || params["expected_generation"].as_u64() != Some(view.generation)
             {

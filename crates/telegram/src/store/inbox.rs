@@ -287,8 +287,25 @@ impl Store {
         next_offset: i64,
         now: i64,
     ) -> Result<(), String> {
+        self.commit_poll_guarded(bot, token, messages, offset, next_offset, now, || Some(()))
+    }
+
+    /// Hold the caller's admission guard through the cursor and inbox commit.
+    /// Acquire it after the same settings lock used for native turn claims.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_poll_guarded<G>(
+        &self,
+        bot: &Identity,
+        token: &Token,
+        messages: &[Incoming],
+        offset: i64,
+        next_offset: i64,
+        now: i64,
+        admit: impl FnOnce() -> Option<G>,
+    ) -> Result<(), String> {
         let _settings = self.lock("settings.lock")?;
         let settings = self.connection_settings(bot, token)?;
+        let Some(_admission) = admit() else { return Ok(()) };
         if next_offset <= offset && messages.is_empty() {
             return Ok(());
         }

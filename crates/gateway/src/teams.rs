@@ -1069,7 +1069,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 135);
+        assert_eq!(methods.len(), 140);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),

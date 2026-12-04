@@ -112,7 +112,7 @@ pub(crate) fn refuse(
     occurrence: &str,
     reason: &str,
 ) -> Result<(), GatewayError> {
-    ingress.checked(true, |_| {
+    ingress.checked_admission(|_| {
         db(ingress.storage().write(|tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO messaging_whatsapp_refusals VALUES(?1,?2,?3)",
@@ -157,6 +157,10 @@ pub(crate) async fn stage(ingress: &Ingress, source: Source) -> Result<bool, Gat
     if !common::permits(ingress, &source.room, &source.actor)? {
         refuse(ingress, &source.event, "actor_forbidden")?;
         return Ok(false);
+    }
+    if !ingress.is_accepting_work() {
+        let answer = outbound::answer(ingress, &source)?.ok_or(GatewayError::TemporarilyUnavailable)?;
+        return submit_control(ingress, source.event(InboundBody::Control(answer))).await;
     }
     let scope = ingress.clone();
     let persisted = source.clone();
@@ -297,7 +301,7 @@ pub(crate) async fn stage_burst(
             .skip(1)
             .map(|source| source.event.as_str())
             .collect();
-        ingress.checked(true, |_| {
+        ingress.checked_admission(|_| {
             db(ingress.storage().write(|tx| {
                 tx.execute(
                     "INSERT OR IGNORE INTO messaging_whatsapp_bursts VALUES(?1,?2,?3)",
@@ -339,7 +343,7 @@ fn save_source(ingress: &Ingress, source: &Source) -> Result<Option<i64>, Gatewa
     let fingerprint = db(storage::key("whatsapp-source", source))?;
     let serialized = db(serde_json::to_string(source).map_err(anyhow::Error::from))?;
     let protected = db(hermes_engine::secret::seal(ingress.root(), &serialized))?;
-    ingress.checked(true, |_| db(ingress.storage().write(|tx| {
+    ingress.checked_admission(|_| db(ingress.storage().write(|tx| {
         let scope = ingress.connection_name();
         tx.execute(
             "INSERT OR IGNORE INTO messaging_whatsapp_sources VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",

@@ -2,7 +2,7 @@
 //! A plugin uses these operations under its connection lease to commit its
 //! protocol state together with the gateway's cursor or delivery receipt.
 
-use super::{Advance, IntakeResult, intake::Staged, store::Store};
+use super::{Advance, GatewayError, Ingress, IntakeResult, intake::Staged};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, Transaction};
 
@@ -12,22 +12,26 @@ pub use super::store::{
 };
 
 pub struct AdapterStorage<'a> {
-    store: &'a Store,
-    connection: &'a str,
+    scope: &'a Ingress,
 }
 
 impl<'a> AdapterStorage<'a> {
-    pub(super) fn new(store: &'a Store, connection: &'a str) -> Self {
-        Self { store, connection }
+    pub(super) fn new(scope: &'a Ingress) -> Self {
+        Self { scope }
     }
 
     pub fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.store.read(read)
+        self.scope.store.read(read)
     }
 
     /// Commit within an operation that has checked the current connection lease.
     pub fn write<T>(&self, change: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.store.write(change)
+        self.scope.store.write(change)
+    }
+
+    /// Commit provider intake while the caller holds the connection lease.
+    pub fn write_admission<T>(&self, change: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.admit(|| self.scope.store.write(change))
     }
 
     pub fn intake(
@@ -36,40 +40,48 @@ impl<'a> AdapterStorage<'a> {
         candidates: Vec<Candidate>,
         advance: Option<&Advance>,
     ) -> Result<Option<IntakeResult>> {
-        self.store
-            .intake(self.connection, revision, candidates, advance)
+        self.admit(|| self.scope.store.intake(self.scope.connection_name(), revision, candidates, advance))
+    }
+
+    fn admit<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.scope.with_admission(|open| {
+            if !open {
+                return Err(GatewayError::TemporarilyUnavailable);
+            }
+            super::runtime::db(action())
+        }).map_err(anyhow::Error::from)
     }
 
     pub fn preparation(&self, event: &str) -> Result<Option<Staged>> {
-        self.store.preparation(self.connection, event)
+        self.scope.store.preparation(self.scope.connection_name(), event)
     }
 
     pub fn route(&self, id: &str) -> Result<Option<Route>> {
         Ok(self
-            .store
+            .scope.store
             .route(id)?
-            .filter(|route| route.connection == self.connection))
+            .filter(|route| route.connection == self.scope.connection_name()))
     }
 
     pub fn action(&self, route: &Route, id: &str) -> Result<Option<Action>> {
         ensure!(
-            route.connection == self.connection,
+            route.connection == self.scope.connection_name(),
             "Messaging connection does not own this route"
         );
-        self.store.action(route, id)
+        self.scope.store.action(route, id)
     }
 
     #[cfg(feature = "test-support")]
     pub fn put_attachment(&self, name: String, bytes: &[u8]) -> Result<super::AttachmentRef> {
-        self.store.put_attachment(self.connection, name, bytes)
+        self.scope.store.put_attachment(self.scope.connection_name(), name, bytes)
     }
 
     #[cfg(feature = "test-support")]
     pub fn enqueue(&self, route: &Route, intent: &super::DeliveryIntent) -> Result<()> {
         ensure!(
-            route.connection == self.connection,
+            route.connection == self.scope.connection_name(),
             "Messaging connection does not own this route"
         );
-        self.store.enqueue(route, intent)
+        self.scope.store.enqueue(route, intent)
     }
 }

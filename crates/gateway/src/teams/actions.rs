@@ -129,7 +129,12 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
         "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
-        "catalog.session.move_pin"
+        "session.route"
+        | "session.handoff"
+        | "room.handoff"
+        | "peer.submit"
+        | "peer.result"
+        | "catalog.session.move_pin"
         | "display.install"
         | "display.lease.acquire"
         | "display.lease.release"

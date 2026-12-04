@@ -708,6 +708,7 @@ impl Shared {
         let session = self.attached(params, peer).await?;
         let _foreground = self.skill_foreground();
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
+        lock(&session.view).authority.route.require_unhosted_maintenance()?;
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
@@ -783,7 +784,7 @@ impl Shared {
                 "run" => {
                     let id = find()?;
                     let _admissions = lock(&shared.admissions);
-                    ensure!(!shared.shutdown.is_cancelled(), "Gateway is shutting down");
+                    shared.require_admission().map_err(|error| anyhow::Error::msg(error.message))?;
                     store.claim_gateway_now(&id, &new_id(), now)?;
                     Some(id)
                 }

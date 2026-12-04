@@ -55,7 +55,7 @@ impl SharedReceiver {
             .iter()
             .map(|route| route.map(binding).transpose())
             .collect::<Result<Vec<_>>>())?;
-        let store = live.store.clone();
+        let live = live.clone();
         let receiver = self.identity.clone();
         let envelope = id.clone();
         let (items, bindings, repeated) = blocking(move || {
@@ -73,9 +73,10 @@ impl SharedReceiver {
                 })
                 .collect::<Result<Vec<_>>>();
             let digest = db(fingerprints.and_then(|items| store::key("receiver-items", &items)))?;
-            let (bindings, repeated) =
-                db(store.bind_envelope(&receiver, &envelope, &digest, &proposed))?
-                    .ok_or(GatewayError::Conflict)?;
+            let (bindings, repeated) = live.checked_admission(|_| {
+                db(live.store.bind_envelope(&receiver, &envelope, &digest, &proposed))?
+                    .ok_or(GatewayError::Conflict)
+            })?;
             Ok((items, bindings, repeated))
         })
         .await?;
