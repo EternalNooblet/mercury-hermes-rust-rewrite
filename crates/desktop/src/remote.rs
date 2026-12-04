@@ -674,6 +674,75 @@ mod tests {
         a.close(); b.close();
     }
 
+    #[tokio::test]
+    async fn remote_settings_retry_fences_and_return_other_errors_without_retrying() {
+        use axum::{Json, Router, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+        type Requests = Arc<std::sync::Mutex<Vec<Value>>>;
+        let requests: Requests = Arc::default();
+        let router = Router::new()
+            .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"settings-fixture"})) }))
+            .route("/api/ws", get(|State(requests): State<Requests>, ws: WebSocketUpgrade| async move {
+                ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                        let request: Value = serde_json::from_str(&text).unwrap();
+                        let method = request["method"].as_str().unwrap();
+                        let sid = &request["params"]["session_id"];
+                        let attempt = {
+                            let mut seen = requests.lock().unwrap();
+                            seen.push(request.clone());
+                            seen.iter().filter(|call| call["method"] == method && call["params"]["session_id"] == *sid).count()
+                        };
+                        let mut reply = json!({"jsonrpc":"2.0", "id":request["id"]});
+                        let conflict = match (method, sid.as_str(), attempt) {
+                            ("session.resume", _, attempt) => {
+                                reply["result"] = json!({"revision":attempt,"execution_generation":attempt+10,
+                                    "info":{"model":"gateway-model","generation_options":{"temperature":attempt as f64/10.0,"provider_group":"xai"}}});
+                                None
+                            }
+                            ("session.mutate", Some("chat"), 1) => Some("revision_conflict"),
+                            ("session.mutate", Some("chat"), 2) => Some("stale_generation"),
+                            ("session.mutate", Some("busy"), _) => Some("session_busy"),
+                            _ => {
+                                reply["result"] = json!({});
+                                None
+                            }
+                        };
+                        if let Some(reason) = conflict {
+                            reply["error"] = json!({"code":-32000, "message":reason, "data":{"reason":reason}});
+                        }
+                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                    }
+                })
+            })).with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        let connection = Connection::new(root.path().into(), Route::Remote {
+            origin, token: "fixture".into(), binding: "test".into(), tls_ca: None, tls_pin: None,
+        }, Config::default());
+        connection.connect().await.unwrap();
+
+        let edits = json!({"max_output_tokens":72}).as_object().unwrap().clone();
+        let current = connection.configure_remote_options("chat", &edits).await.unwrap();
+        let error = connection.configure_remote_options("busy", &edits).await.unwrap_err();
+        assert!(error.contains("session_busy"), "{error}");
+        let seen = requests.lock().unwrap();
+        let edits: Vec<_> = seen.iter().filter(|call| call["method"] == "session.mutate").map(|call| &call["params"]).collect();
+        assert_eq!(edits.len(), 4);
+        for (revision, edit) in (1..=3).zip(&edits) {
+            assert_eq!(edit["expected_revision"], revision);
+            assert_eq!(edit["expected_generation"], revision + 10);
+            assert_eq!(edit["payload"]["model"], "gateway-model");
+            assert_eq!(edit["payload"]["generation_options"], json!({"max_output_tokens":72, "temperature":f64::from(revision)/10.0, "provider_group":"xai"}));
+        }
+        assert_eq!(edits[3]["session_id"], "busy");
+        assert_eq!(current["info"]["generation_options"], edits[2]["payload"]["generation_options"]);
+        drop(seen);
+        connection.close();
+        server.abort();
+    }
+
     #[test]
     fn remote_cache_isolated_by_gateway_and_sign_in() {
         let root = tempfile::tempdir().unwrap();

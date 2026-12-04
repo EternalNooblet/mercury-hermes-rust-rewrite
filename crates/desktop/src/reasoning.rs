@@ -123,6 +123,17 @@ pub(super) fn keyboard(app:&mut Hermes,event:&keyboard::Event)->Option<Task<Mess
         }
     }Some(Task::none())
 }
+
+fn effort_style(p: ui::Palette, index: usize, cursor: usize, status: button::Status) -> button::Style {
+    let highlighted = index == cursor || matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: highlighted.then_some(p.secondary.into()),
+        text_color: p.foreground,
+        border: Border { radius: 3.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 /// `below`: open under the trigger (the HUD's composer sits at the top of its band).
 pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Message>{
     let p=ui::palette(app.dark);let picked=effective(app);
@@ -135,13 +146,13 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
     }
     items=items.push(rule::horizontal(1)).push(text("Effort").size(11).color(p.muted));
     let choices=levels(app);
+    let cursor = app.reasoning.cursor;
     for (index,(id,label)) in choices.iter().enumerate(){
-        let selected=picked==*id;let hovered=index==app.reasoning.cursor;
+        let selected=picked==*id;
         let title=if selected && *id=="ultra" && app.composer_config().kind != hermes_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
         let item=row![text(if selected{"●"}else{""}).size(9).width(13),text(title).size(13),Space::new().width(Fill)].align_y(Alignment::Center);
-        items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id))).style(move|_,status|{
-            button::Style{background:(matches!(status,button::Status::Hovered|button::Status::Pressed)||hovered).then_some(p.secondary.into()),text_color:p.foreground,border:Border{radius:3.into(),..Default::default()},..Default::default()}
-        }));
+        items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id)))
+            .style(move |_, status| effort_style(p, index, cursor, status)));
     }
     let height=12.+14.+(if allows_off(app){28.}else{0.})+(if fast(app){28.}else{0.})+1.+15.+choices.len() as f32*27.+5.;
     let panel=container(items).width(208).style(move |_|container::Style{background:Some(p.card.into()),text_color:Some(p.foreground),border:Border{radius:6.into(),width:1.,color:p.border},..Default::default()});
@@ -155,6 +166,18 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
 mod tests {
     use super::*;
     use hermes_engine::{ProviderKind, models::Model};
+
+    #[test]
+    fn the_effort_style_highlights_keyboard_focus_hover_and_press() {
+        let p = ui::palette(true);
+        let resting = effort_style(p, 0, 1, button::Status::Active);
+        assert_eq!(resting.background, None);
+        assert_eq!(resting.text_color, p.foreground);
+        assert_eq!(resting.border.radius, 3.into());
+        for (index, status) in [(1, button::Status::Active), (0, button::Status::Hovered), (0, button::Status::Pressed)] {
+            assert_eq!(effort_style(p, index, 1, status).background, Some(p.secondary.into()));
+        }
+    }
 
     #[test]
     fn reasoning_menu_keyboard_wraps_and_applies_the_selected_effort() {
@@ -241,8 +264,12 @@ mod tests {
             assert!(!app.models.options.fast);
             let _ = update(&mut app, Action::Toggle);
             assert!(app.models.options.reasoning_effort.is_none());
+            let _ = update(&mut app, Action::Pick("none"));
+            assert!(app.models.options.reasoning_effort.is_none());
 
             app.models.catalog[0].reasoning_efforts = vec!["none".into(), "medium".into()];
+            let _ = update(&mut app, Action::Pick("ultra"));
+            assert!(app.models.options.reasoning_effort.is_none());
             let _ = update(&mut app, Action::Toggle);
             assert_eq!(effective(&app), "none");
             let _ = update(&mut app, Action::Toggle);

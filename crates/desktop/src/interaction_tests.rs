@@ -964,9 +964,43 @@ fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
         app.running = true;
         assert!(!click(&app, &mut renderer).1);
         app.running = false;
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        assert!(click(&app, &mut renderer).1);
+        app.running = true;
+        assert!(!click(&app, &mut renderer).1);
+        app.running = false;
+        app.artwork = None;
         let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), Some(bounds))));
         let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
         assert_eq!(app.models.reasoning_label(app.config.kind), "High", "a pick from the opened menu sticks");
+    });
+}
+
+#[test]
+fn the_reasoning_menu_marks_the_current_effort_and_explains_the_ultra_fallback() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.config.kind = hermes_engine::ProviderKind::Auto;
+        app.models.catalog = vec![hermes_engine::models::Model {
+            id: app.config.model.clone(),
+            reasoning_efforts: vec!["high".into(), "max".into(), "ultra".into()],
+            ..Default::default()
+        }];
+        let menu = |app: &Hermes| element_texts(reasoning::overlay(app, iced::Rectangle::default(), true));
+        for (kind, effort, title) in [
+            (hermes_engine::ProviderKind::Auto, "ultra", "Ultra (sends Max on this route)"),
+            (hermes_engine::ProviderKind::Auto, "high", "High"),
+            (hermes_engine::ProviderKind::CliProxyApi, "ultra", "Ultra"),
+        ] {
+            app.config.kind = kind;
+            app.models.options.reasoning_effort = Some(effort.into());
+            let shown = menu(&app);
+            assert_eq!(shown.iter().filter(|label| label.as_str() == "●").count(), 1, "{shown:?}");
+            assert!(shown.windows(2).any(|row| row == ["●", title]), "{shown:?}");
+            if title == "High" {
+                assert!(shown.iter().any(|label| label == "Ultra"), "{shown:?}");
+            }
+        }
     });
 }
 
@@ -1143,12 +1177,15 @@ fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
 fn the_context_popup_reports_the_share_used_and_lists_a_summary_only_when_there_is_one() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        app.statusbar.preferences.hidden.remove("context-usage");
         // 2,251 tokens of 9,004: exactly a quarter.
         app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), context_length: Some(9004), ..Default::default() }];
         app.statusbar.menu = Some(statusbar::Menu::Context);
         compacted_history(&mut app, "");
         for turn in &mut app.history.turns { turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. })); }
         let shown = texts(&app);
+        assert!(shown.iter().any(|text| text == "2.3k / 9.0k · 25%"), "{shown:?}");
         assert!(shown.iter().any(|text| text == "~25% full"), "{shown:?}");
         assert!(shown.iter().any(|text| text == "Tool results"), "a kind with nothing in it still has its row");
         assert!(!shown.iter().any(|text| text == "Summary"));
