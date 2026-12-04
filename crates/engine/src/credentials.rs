@@ -206,11 +206,24 @@ impl EndpointStore {
                 chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
             )
         });
-        ensure!(
-            doc.endpoints.iter().any(|record| record.id == id)
-                || !self.configured().iter().any(|entry| entry.id == id),
-            "Edit this CLIProxyAPI instance in config.yaml",
-        );
+        if !doc.endpoints.iter().any(|record| record.id == id)
+            && let Some(entry) = self.configured().into_iter().find(|entry| entry.id == id)
+        {
+            // config.yaml owns the instance. Choosing one of its models is not an edit: the caller
+            // keeps that choice with its own preferences, so nothing is written here.
+            ensure!(
+                entry.name == name.trim()
+                    && entry.config.kind == config.kind
+                    && scope_for(&entry.config.base_url, entry.config.kind)? == scope
+                    && entry.config.api_key.trim() == config.api_key.trim()
+                    && entry.config.cliproxyapi == config.cliproxyapi,
+                "Edit this CLIProxyAPI instance in config.yaml",
+            );
+            return Ok(EndpointProfile {
+                id, name: entry.name, base_url: scope, model: config.model.trim().into(),
+                has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
+            });
+        }
         let record = Record {
             id: id.clone(),
             name: name.trim().into(),

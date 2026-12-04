@@ -112,6 +112,30 @@ fn secondary_session() -> Option<String> {
     while let Some(arg) = args.next() { if arg == "--open-session" { return args.next().filter(|id| !id.is_empty() && id.len() < 200 && !id.starts_with('-')); } }
     None
 }
+/// The remote scope a chat opened in a new window belongs to. A gateway only resumes a project,
+/// bot or group chat in its own scope, so the child window must start there, not in General.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct WindowScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<hermes_library::RosterAudience>,
+}
+impl WindowScope {
+    /// The child window's arguments for opening `id` here.
+    fn args(&self, id: &str) -> Vec<String> {
+        let mut args = vec!["--open-session".to_owned(), id.to_owned()];
+        if *self != Self::default() { args.extend(["--open-scope".to_owned(), serde_json::to_string(self).unwrap_or_default()]); }
+        args
+    }
+    fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--open-scope" { return args.next().and_then(|value| serde_json::from_str(&value).ok()).unwrap_or_default(); }
+        }
+        Self::default()
+    }
+}
 /// Separates a group-chat turn's visible text, the replying bot and its private instruction.
 const GROUP_MARK: char = '\u{2063}';
 /// (what the user typed, the bot replying) for a group-chat turn; plain turns pass through.
@@ -658,9 +682,25 @@ impl Hermes {
         }
         Ok(())
     }
-    /// Read a finished reply aloud when the user asked for that (auto-read or a voice conversation).
+    /// The remote scope of chat `id`, including rows outside the currently open scope.
+    fn window_scope(&self, id: &str) -> WindowScope {
+        if !self.chat.is_remote() { return WindowScope::default(); }
+        let summary = self.sessions.iter().find(|summary| summary.id == id);
+        let (project, roster) = summary.map_or_else(
+            || (self.chat.scope.clone(), self.chat.roster_audience.clone()),
+            |summary| (summary.project_id.clone(), summary.roster_audience.clone()),
+        );
+        WindowScope { project: project.filter(|_| roster.is_none()), roster }
+    }
+    /// Wake listening holds the microphone without speaking over dictation.
+    fn reads_replies_now(&self) -> bool {
+        let voice = &self.voice;
+        let dictating = !voice.wake_listening && (voice.recording || voice.authorizing);
+        (voice.preferences.auto_read || voice.conversation) && voice.speech_unavailable().is_none() && !dictating && !voice.finishing
+    }
+    /// Read a finished reply aloud during auto-read or a voice conversation.
     fn read_finished_reply(&mut self) -> Task<Message> {
-        if (self.voice.preferences.auto_read || self.voice.conversation) && self.voice.speech_unavailable().is_none() && !self.voice.recording && !self.voice.authorizing && !self.voice.finishing
+        if self.reads_replies_now()
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
             && turn.status==hermes_engine::Status::Complete
             && let Some((entry_index,Entry::Assistant{text,..}))=turn.entries.iter().enumerate().rev().find(|(_,entry)|matches!(entry,Entry::Assistant{text,..} if !text.trim().is_empty())) {
@@ -1052,13 +1092,39 @@ impl Hermes {
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::CliproxyApi(_)));
         let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
+        let remote_form = match &message {
+            Message::Models(models::Action::SaveOptions) => Some(false),
+            Message::Models(models::Action::ResetOptions) => Some(true),
+            _ => None,
+        };
         let alert=notifications::on_event(self,&message);
         if self.hud.on && matches!(&message, Message::Edit(_) | Message::Send | Message::Gateway(..)) { self.hud.touch(); }
         if matches!(&message,Message::Models(models::Action::Disconnected(_))|Message::PortalStart){self.billing.clear();}
         let work = self.update_inner(message);
-        let changed = before != (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let changed = before != after;
         if changed { self.chat.settings_explicit = true; }
-        let settings = if (changed && !draft_edit) || commit { self.sync_selected_settings() } else { Task::none() };
+        let settings = if self.chat.is_remote() {
+            if let Some(reset) = remote_form && !self.running && self.models.error.is_none() {
+                // The form edits user preferences. The remote model owns its provider group and
+                // the wire format flags that the local model form may recalculate when saving.
+                let mut edits: serde_json::Map<String, serde_json::Value> =
+                    ["temperature", "max_output_tokens", "reasoning_effort"].into_iter()
+                        .filter(|key| reset || before.5[*key] != after.5[*key])
+                        .map(|key| (key.to_owned(), after.5[key].clone()))
+                        .collect();
+                if reset {
+                    edits.insert("fast".into(), serde_json::Value::Bool(false));
+                }
+                self.sync_selected_settings(Some(edits))
+            } else {
+                Task::none()
+            }
+        } else if (changed && !draft_edit) || commit {
+            self.sync_selected_settings(None)
+        } else {
+            Task::none()
+        };
         let queued = std::mem::take(&mut self.chat.tasks);
         Task::batch([alert, work, settings, Task::batch(queued)])
     }
@@ -1660,10 +1726,14 @@ impl Hermes {
                 if self.pending_scroll_restore || is_hud != self.hud_transcript_active() {
                     return Task::none();
                 }
+                let resumed = bottom && !self.follow_stream;
                 self.follow_stream = bottom;
                 self.chat_scroll = Some(offset);
                 if bottom {
                     self.chat_anchor = None;
+                    // A drag or wheel leaves an absolute offset, which new lines grow past; snapping
+                    // anchors the view to the end again, as Jump to latest does.
+                    if resumed { return widget::operation::snap_to_end(chat_scroll::scroll_id(is_hud)); }
                 } else {
                     return chat_scroll::measure_anchor(is_hud, self.history.turns.len())
                         .map(move |anchor| Message::ChatAnchorMeasured(is_hud, anchor));
@@ -1958,7 +2028,8 @@ impl Hermes {
                     return Task::none();
                 }
                 self.session_menu = None;
-                match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--open-session").arg(&id).spawn()) {
+                let args = self.window_scope(&id).args(&id);
+                match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()) {
                     Ok(_) => self.note("Opened in a new window"),
                     Err(e) => self.error(format!("Could not open a new window: {e}")),
                 }
@@ -2049,6 +2120,8 @@ impl Hermes {
             }
             Message::QueueCurrent => {
                 if !self.running { return self.send(); }
+                // The admission carries only finished files, so a loading one would be left behind.
+                if self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before queueing."); return Task::none(); }
                 return self.submit_gateway(self.composer.text().trim().to_owned());
             }
             Message::QueueResume => {
