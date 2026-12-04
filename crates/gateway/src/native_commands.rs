@@ -12,6 +12,8 @@ pub(super) enum Action {
     Model,
     Archive,
     Compress,
+    Learn,
+    Refine,
     Queue,
     Steer,
     Stop,
@@ -220,6 +222,32 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         "",
         "Compress conversation history",
         "Context"
+    ),
+    def!(
+        "learn",
+        [],
+        Learn,
+        Private,
+        LocalChat,
+        Always,
+        Handler,
+        Required,
+        "[--skill <name>] <material>",
+        "Draft a managed skill from selected material",
+        "Skills"
+    ),
+    def!(
+        "refine",
+        [],
+        Refine,
+        Private,
+        LocalChat,
+        Always,
+        Handler,
+        Optional,
+        "[--skill <name>] [focus]",
+        "Draft a skill lesson from completed work",
+        "Skills"
     ),
     def!(
         "queue",

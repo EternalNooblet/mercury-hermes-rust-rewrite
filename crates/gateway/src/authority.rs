@@ -49,6 +49,8 @@ pub(super) struct Receipt {
     rewound_attachments_digest: Option<[u8; 32]>,
     pub(super) model: String,
     pub(super) options: GenerationOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) admitted_endpoint: Option<provider_catalog::ModelEndpoint>,
     sequence: u64,
     pub(super) generation: u64,
     #[serde(default = "initial_route_generation", skip_serializing_if = "is_initial_route_generation")]
@@ -93,6 +95,18 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    pub(super) fn bound_route(&self, home: &Path, mut current: Config) -> Result<hermes_engine::inference::ProviderRoute> {
+        if let Some(endpoint) = &self.admitted_endpoint {
+            current = endpoint.load(home, &current)?;
+        } else if self.channel.is_none()
+            && (self.options.provider_group.is_some() || current.kind == hermes_engine::ProviderKind::CliProxyApi)
+        {
+            anyhow::bail!("The older admission has no saved provider binding. Select a provider and submit it again.");
+        }
+        current.model.clone_from(&self.model);
+        Ok(hermes_engine::inference::ProviderRoute::new(current, self.options.provider_group.clone()))
+    }
+
     fn matches_submission(&self, candidate: &Receipt) -> bool {
         let text_matches = match self.original_text_digest {
             Some(original) => ring::digest::digest(&ring::digest::SHA256, candidate.text.as_bytes()).as_ref() == original,
@@ -226,6 +240,14 @@ impl Authority {
             .max(settings.execution_generation)
             .max(turns as u64);
         for receipt in &mut authority.receipts {
+            if receipt.admitted_endpoint.is_none()
+                && receipt.status != "terminal"
+                && receipt.channel.is_none()
+                && let Some(endpoint) = &settings.model_endpoint
+            {
+                receipt.admitted_endpoint = Some(endpoint.clone());
+                changed = true;
+            }
             // Older migration records stored an unverified desktop index in the committed slot.
             if receipt.admitted_ns == 0 && receipt.turn_index.is_some()
                 && receipt.input_id.as_deref().is_some_and(|id| id.starts_with("legacy-queue-v1-"))
@@ -285,6 +307,7 @@ impl Authority {
                 rewound_attachments_digest: None,
                 options: settings.generation_options.clone(),
                 model: settings.model.clone().unwrap_or_default(),
+                admitted_endpoint: settings.model_endpoint.clone(),
                 generation: if turn_index.is_some() {
                     self.generation
                 } else {
@@ -824,7 +847,7 @@ impl Shared {
             loop_occurrence: None,
             id: new_id(), input_id: Some(source), text: turn.prompt.clone(), original_text_digest: None, attachments: turn.attachments.clone(),
             rewound_attachments_digest: None,
-            model: turn.model.clone(), options: GenerationOptions::default(), sequence: authority.receipts.len() as u64 + 1,
+            model: turn.model.clone(), options: GenerationOptions::default(), admitted_endpoint: None, sequence: authority.receipts.len() as u64 + 1,
             generation: authority.generation, owner_epoch: Some(self.authority_epoch), status: "terminal".into(), outcome: Some("published".into()),
             route_generation: authority.route.generation, peer_admission: None,
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
@@ -919,6 +942,7 @@ impl Shared {
             rewound_attachments_digest: None,
             options,
             model: config.model.clone(),
+            admitted_endpoint: None,
             sequence: 0,
             generation: 0,
             route_generation: initial_route_generation(),
@@ -1047,6 +1071,13 @@ impl Shared {
             config
                 .validate()
                 .map_err(|e| RpcError::new(4001, "provider_configuration", e.to_string()))?;
+            if !channel {
+                candidate.admitted_endpoint = Some(match &settings.model_endpoint {
+                    Some(binding) => binding.clone(),
+                    None => provider_catalog::ModelEndpoint::new(None, &config)
+                        .map_err(|error| RpcError::new(4001, "provider_configuration", error.to_string()))?,
+                });
+            }
             for file in &candidate.attachments {
                 file.validate_snapshot(&session.dir)
                     .map_err(|e| RpcError::invalid(e.to_string()))?;
@@ -1099,6 +1130,7 @@ impl Shared {
                 .map_err(RpcError::internal)?;
             view.authority = next;
             view.revision += 1;
+            self.skill_curator.note_activity();
             if let Some(receipt) = claim {
                 if receipt.id == candidate.id {
                     candidate = receipt.clone();
@@ -1207,6 +1239,7 @@ impl Shared {
         next.persist(&session.writer, None)?;
         view.authority = next;
         view.revision += 1;
+        self.skill_curator.note_activity();
         Self::begin(&mut view, &claim, self.shutdown.child_token());
         Ok(Some(claim))
     }
@@ -1223,8 +1256,14 @@ impl Shared {
         tasks.push(tokio::spawn(async move {
             let mut admission = first;
             loop {
-                let config = admission.channel.as_ref().and_then(|channel| channel.provider.clone())
-                    .unwrap_or_else(|| lock(&session.config).clone());
+                let config = if let Some(provider) = admission.channel.as_ref().and_then(|channel| channel.provider.clone()) {
+                    provider
+                } else {
+                    let current = lock(&session.config).clone();
+                    admission.bound_route(owner.library.root(), current)
+                        .map(|route| route.config)
+                        .unwrap_or_else(|_| provider_catalog::changed_provider(admission.model.clone()))
+                };
                 let cancel = lock(&session.view)
                     .cancel
                     .clone()
@@ -1516,6 +1555,35 @@ impl Shared {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+
+    #[test]
+    fn queued_route_survives_a_model_edit_and_rejects_a_replaced_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            model: "current-model".into(),
+            base_url: "http://127.0.0.1:12345/v1".into(),
+            api_key: "first-fixture-key".into(),
+            ..Default::default()
+        };
+        let mut receipt: Receipt = serde_json::from_value(json!({
+            "id":"pending","input_id":"once","text":"work","attachments":[],
+            "model":"admitted-model","options":GenerationOptions::default(),
+            "sequence":1,"generation":0,"status":"queued","outcome":null,
+            "result":null,"turn_index":null,"admitted_ns":1,
+        })).unwrap();
+        receipt.admitted_endpoint = Some(provider_catalog::ModelEndpoint::new(None, &config).unwrap());
+        let restored: Receipt = serde_json::from_value(serde_json::to_value(&receipt).unwrap()).unwrap();
+        assert_eq!(restored.bound_route(dir.path(), config.clone()).unwrap().config.model, "admitted-model");
+        let mut changed = config.clone();
+        changed.api_key = "different-fixture-key".into();
+        assert!(restored.bound_route(dir.path(), changed).is_err());
+        config.base_url = "http://127.0.0.1:23456/v1".into();
+        assert!(restored.bound_route(dir.path(), config.clone()).is_err());
+
+        receipt.admitted_endpoint = None;
+        receipt.options.provider_group = Some("work".into());
+        assert!(receipt.bound_route(dir.path(), config).is_err());
+    }
 
     #[test]
     fn legacy_receipt_retry_identity_survives_edits() {

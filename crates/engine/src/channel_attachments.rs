@@ -124,6 +124,10 @@ pub(crate) fn spec() -> Value {
 }
 
 impl ChannelAttachments {
+    pub(crate) fn authorized(&self) -> bool {
+        (self.recheck)().is_ok()
+    }
+
     pub(crate) fn parse(&self, call: &ToolCall) -> Result<Read> {
         let read: Read =
             serde_json::from_str(&call.arguments).context("Invalid channel attachment read")?;
@@ -150,7 +154,7 @@ impl ChannelAttachments {
             .len()
             .checked_sub(current_entries)
             .context("Missing current attachment source")?;
-        let authorized = (self.recheck)().is_ok();
+        let authorized = self.authorized();
         if authorized {
             let user = messages
                 .get_mut(start.checked_sub(1).context("Missing attachment input")?)

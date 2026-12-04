@@ -1,5 +1,9 @@
-use anyhow::{Context, Result, ensure};
-use futures_util::{SinkExt, StreamExt};
+use anyhow::{Context, Result};
+#[cfg(windows)]
+use anyhow::ensure;
+#[cfg(windows)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use hermes_engine::Config;
 use hermes_gateway::{Gateway, GatewayConfig, RunningGateway};
 use serde_json::Value;
@@ -11,8 +15,10 @@ use tempfile::tempdir;
 mod fixture_host;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Error as WsError, Message, http::StatusCode},
+    tungstenite::{Error as WsError, http::StatusCode},
 };
+#[cfg(windows)]
+use tokio_tungstenite::tungstenite::Message;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 async fn ticket(g: &RunningGateway, scope: &str) -> Result<String> {
     let v = reqwest::Client::new()
@@ -48,6 +54,7 @@ async fn meta(ws: &mut Socket) -> Result<Value> {
             .context("meta prefix")?,
     )?)
 }
+#[cfg(windows)]
 async fn output(ws: &mut Socket, marker: &str) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(20), async {
         let mut buf = Vec::new();

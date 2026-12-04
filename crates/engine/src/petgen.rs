@@ -316,7 +316,7 @@ mod tests {
 mod live {
     use super::*;
     /// Network + Portal credits: one base draft. `cargo test -- --ignored live_draft`
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "spends Nous Portal credits"]
     async fn live_draft() {
         let config = portal_config().await.unwrap();
         let model = std::env::var("PET_MODEL").unwrap_or(DEFAULT_MODEL.into());
@@ -331,7 +331,7 @@ mod live {
 mod live_hatch {
     use super::*;
     /// Network + Portal credits: hatch a full sheet from a saved draft. `PET_BASE=... PET_OUT=... cargo test -- --ignored live_hatch`
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "spends Nous Portal credits and needs PET_BASE and PET_OUT"]
     async fn live_hatch() {
         let config = portal_config().await.unwrap();
         let base = std::fs::read(std::env::var("PET_BASE").unwrap()).unwrap();

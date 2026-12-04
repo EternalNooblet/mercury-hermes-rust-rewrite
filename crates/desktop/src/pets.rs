@@ -299,7 +299,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 mod tests {
     use super::*;
     /// Network: fetch the gallery, adopt one pet's sheet, cut its frames.
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "downloads the live pet gallery"]
     async fn live_adopt_a_petdex_pet() {
         let bytes = download(MANIFEST, 20 * 1024 * 1024).await.unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

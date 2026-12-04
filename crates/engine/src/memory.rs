@@ -1,7 +1,8 @@
 //! Native port of official Hermes v0.23.3 tools/memory_tool{,_store}.py.
 //!
-//! A profile owns MEMORY.md and USER.md. System-prompt snapshots are frozen at
-//! session open; approved writes update disk, never that session's prefix.
+//! A profile owns MEMORY.md and USER.md. Its notes projection opens with the
+//! session and is included as current-turn data while that provider is authorized.
+//! Approved writes update disk without altering the conversation's pinned prompt.
 //! Source: NousResearch/hermes-agent caafe5389ae585ef77387a962aee05b1bcf17029.
 
 mod persistence;

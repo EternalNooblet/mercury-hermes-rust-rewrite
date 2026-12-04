@@ -3265,7 +3265,11 @@ dependencies = [
  "anyhow",
  "hermes-cliproxyapi-plugin",
  "hermes-desktop",
+ "hermes-engine",
  "hermes-gateway",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
