@@ -944,6 +944,11 @@ impl Hermes {
                 }
                 self.accept_snapshot(history);
                 let plugin= self.chat.sid.clone().map(|sid|self.dispatch_pending_plugin(&sid)).unwrap_or_else(Task::none);
+                if was_running && !self.running && let Some(sid) = self.chat.sid.clone()
+                    && self.history.turns.last().is_some_and(|turn| turn.status == hermes_engine::Status::Complete
+                        && turn.entries.iter().any(|entry| matches!(entry, Entry::Assistant { text, .. } if !text.trim().is_empty()))) {
+                    super::starter::note_finished(self, &sid);
+                }
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
                 let scroll = if self.follow_stream { self.schedule_chat_scroll_restore() } else { Task::none() };
                 followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll]);

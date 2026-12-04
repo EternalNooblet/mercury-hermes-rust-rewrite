@@ -678,6 +678,172 @@ fn saved_json(directory: &std::path::Path) -> Value {
     hermes_engine::conversation_json(directory).unwrap().expect("a saved conversation")
 }
 
+#[tokio::test]
+async fn replay_cutoff_then_resume_warms_a_completed_turn_after_the_result() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut viewer = Client::native(&gateway).await;
+    let target = viewer.ok("session.create", json!({"title":"Replay target"})).await;
+    let sid = target["session_id"].as_str().unwrap().to_owned();
+    let sibling = viewer.ok("session.create", json!({"title":"Replay sibling"})).await["session_id"].as_str().unwrap().to_owned();
+    viewer.ok("session.resume", json!({"session_id":sibling,"detach_others":true})).await;
+    let cutoff = target["last_sequence"].clone();
+    let epoch = target["replay_epoch"].clone();
+    let since = viewer.ok("session.events.since", json!({"session_id":sid,"last_seen":cutoff,"replay_epoch":epoch})).await;
+    assert_eq!(since["events"], json!([]));
+    let mut producer = Client::native(&gateway).await;
+    producer.ok("session.resume", json!({"session_id":sid})).await;
+    producer.ok("prompt.submit", json!({"session_id":sid,"submission_id":"between-replay-and-resume","text":"hello"})).await;
+    let complete = producer.event("message.complete").await;
+    assert_eq!(complete["payload"]["status"], "complete");
+    assert_eq!(complete["payload"]["text"], "Hello 😀 world");
+    let completion_seq = complete["seq"].clone();
+    assert!(!viewer
+        .events
+        .iter()
+        .any(|event| event["type"] == "message.complete" && event["session_id"] == sid));
+    viewer
+        .socket
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","method":"session.resume","params":{"session_id":sid}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let notification_close = viewer
+        .call("session.close", json!({"session_id":sid}))
+        .await;
+    assert_eq!(notification_close["error"]["data"]["reason"], "not_attached");
+    let resumed = viewer.ok("session.resume", json!({"session_id":sid})).await;
+    assert_eq!(resumed["running"], false);
+    assert_eq!(resumed["replay_from_sequence"], cutoff);
+    assert_eq!(resumed["latest_receipt"]["outcome"], "complete");
+    let warmed = viewer.event("message.complete").await;
+    assert_eq!(warmed["session_id"], sid);
+    assert_eq!(warmed["payload"]["status"], "complete");
+    assert_eq!(warmed["payload"]["text"], "Hello 😀 world");
+    assert_eq!(warmed["replayed"], true);
+    assert_eq!(warmed["seq"], completion_seq);
+    viewer.ok("gateway.ping", json!({})).await;
+    viewer.socket.close(None).await.unwrap();
+    producer.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_stream_identity_is_fenced_after_close_and_reopen_with_overlapping_sequences() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut old = Client::native(&gateway).await;
+    let session = old.ok("session.create", json!({"title":"Recreated stream"})).await;
+    let sid = session["session_id"].as_str().unwrap().to_owned();
+    old.ok("prompt.submit", json!({"session_id":sid,"submission_id":"old-turn","text":"hello"})).await;
+    old.event("message.complete").await;
+    let old_snapshot = old.ok("session.resume", json!({"session_id":sid})).await;
+    let old_epoch = old_snapshot["replay_epoch"].clone();
+    let old_sequence = old_snapshot["last_sequence"].as_u64().unwrap();
+    old.ok("session.close", json!({"session_id":sid})).await;
+    old.socket.close(None).await.unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let fillers: Vec<_> = (0..64)
+        .map(|index| library.create_session(None, Some(&format!("Eviction filler {index}"))).unwrap().id)
+        .collect();
+    let mut holder = Client::native(&gateway).await;
+    for filler in &fillers {
+        holder.ok("session.resume", json!({"session_id":filler})).await;
+    }
+    holder.ok("session.close", json!({"session_id":fillers[0]})).await;
+    let mut reopened = Client::native(&gateway).await;
+    let fresh = reopened.ok("session.resume", json!({"session_id":sid})).await;
+    assert_ne!(fresh["replay_epoch"], old_epoch);
+    reopened.ok("prompt.submit", json!({"session_id":sid,"submission_id":"new-turn","text":"hello"})).await;
+    reopened.event("message.complete").await;
+    reopened.ok("prompt.submit", json!({"session_id":sid,"submission_id":"new-turn-2","text":"hello"})).await;
+    reopened.event("message.complete").await;
+    let new_sequence = reopened.ok("session.info", json!({"session_id":sid})).await["last_sequence"].as_u64().unwrap();
+    assert!(new_sequence > old_sequence);
+    let replay = reopened.ok("session.events.since", json!({"session_id":sid,"last_seen":old_sequence,"replay_epoch":old_epoch})).await;
+    assert_eq!(replay["snapshot_required"], true);
+    assert_eq!(replay["truncated"], true);
+    assert_eq!(replay["events"], json!([]));
+    reopened.socket.close(None).await.unwrap();
+    holder.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn detach_others_failures_preserve_the_original_attachment() {
+    let root = TempDir::new().unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let ids: Vec<_> = (0..65).map(|index| library.create_session(None, Some(&format!("Switch fixture {index}"))).unwrap().id).collect();
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(root.path(), config)).await.unwrap();
+    let mut holder = Client::native(&gateway).await;
+    let mut viewer = Client::native(&gateway).await;
+    viewer
+        .ok("session.resume", json!({"session_id":ids[0]}))
+        .await;
+    let missing = viewer
+        .call(
+            "session.resume",
+            json!({"session_id":"missing-switch-target","detach_others":true}),
+        )
+        .await;
+    assert_eq!(missing["error"]["data"]["reason"], "not_found");
+    viewer
+        .ok("session.close", json!({"session_id":ids[0]}))
+        .await;
+    for id in ids.iter().take(64) { holder.ok("session.resume", json!({"session_id":id})).await; }
+    viewer.ok("session.resume", json!({"session_id":ids[0]})).await;
+    let full = viewer.call("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
+    assert_eq!(full["error"]["data"]["reason"], "session_limit");
+    viewer.ok("session.close", json!({"session_id":ids[0]})).await;
+    viewer.ok("session.resume", json!({"session_id":ids[0]})).await;
+    holder.ok("session.close", json!({"session_id":ids[0]})).await;
+    let invalid_epoch = viewer
+        .call(
+            "session.resume",
+            json!({"session_id":ids[64],"detach_others":true,"last_seen":0,"replay_epoch":1}),
+        )
+        .await;
+    assert_eq!(invalid_epoch["error"]["code"], -32602);
+    let live = viewer.ok("session.list", json!({"scope":"live"})).await;
+    let live_sessions = live["sessions"].as_array().unwrap();
+    assert_eq!(live_sessions.len(), 64);
+    assert!(!live_sessions.iter().any(|row| row["id"] == ids[64]));
+    viewer.ok("session.resume", json!({"session_id":ids[64],"detach_others":true})).await;
+    let live = viewer.ok("session.list", json!({"scope":"live"})).await;
+    let live_sessions = live["sessions"].as_array().unwrap();
+    assert_eq!(live_sessions.len(), 64);
+    assert!(live_sessions.iter().any(|row| row["id"] == ids[64]));
+    assert!(!live_sessions.iter().any(|row| row["id"] == ids[0]));
+    viewer.ok("session.close", json!({"session_id":ids[64]})).await;
+    assert_eq!(viewer.call("session.close", json!({"session_id":ids[0]})).await["error"]["data"]["reason"], "not_attached");
+    holder.socket.close(None).await.unwrap();
+    viewer.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_detach_others_releases_the_old_session_only() {
+    let root = TempDir::new().unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let old = library.create_session(None, Some("Old switch target")).unwrap().id;
+    let new = library.create_session(None, Some("New switch target")).unwrap().id;
+    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let gateway = Gateway::start(GatewayConfig::new(root.path(), config)).await.unwrap();
+    let mut client = Client::native(&gateway).await;
+    client.ok("session.resume", json!({"session_id":old})).await;
+    client.ok("session.resume", json!({"session_id":new,"detach_others":true})).await;
+    assert_eq!(client.call("session.close", json!({"session_id":old})).await["error"]["data"]["reason"], "not_attached");
+    client.ok("session.close", json!({"session_id":new})).await;
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
 #[cfg(feature = "reliquary")]
 async fn memory_capture_receipt(
     record_path: &std::path::Path,
@@ -1752,6 +1918,43 @@ async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_oper
 }
 
 #[tokio::test]
+async fn native_slash_commands_preserve_busy_and_approval_controls() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let created = client.ok("slash.exec", json!({"command":"/new Command fixture"})).await;
+    let sid = created["result"]["session_id"].as_str().unwrap();
+    client.ok("prompt.submit", json!({"session_id":sid,"text":"Read the clock"})).await;
+    let approval = client.event("approval.request").await;
+    for command in ["/compact", "/model another-fixture"] {
+        let blocked = client.call("slash.exec", json!({"session_id":sid,"command":command})).await;
+        assert_eq!(blocked["error"]["data"]["reason"], "session_busy", "{blocked}");
+    }
+
+    let queued = client.ok("slash.exec", json!({"session_id":sid,"command":"/q Next question"})).await;
+    assert_eq!(queued["result"]["status"], "queued");
+    let cancel = client.ok("prompt.cancel", json!({
+        "session_id":sid,"admission_id":queued["result"]["admission_id"]
+    })).await;
+    assert_eq!(cancel["outcome"], "cancelled");
+
+    let stale = client.call("slash.exec", json!({
+        "session_id":sid,"command":"/deny","execution_generation":0
+    })).await;
+    assert_eq!(stale["error"]["data"]["reason"], "stale_generation", "{stale}");
+    let denied = client.ok("slash.exec", json!({"session_id":sid,"command":"/DENY"})).await;
+    assert_eq!(denied["result"]["status"], "resolved");
+    let settled = client.event("approval.settled").await;
+    assert_eq!(settled["payload"]["prompt_id"], approval["payload"]["prompt_id"]);
+    assert_eq!(client.event("message.complete").await["payload"]["text"], "Tool denied.");
+
+    let compacted = client.ok("slash.exec", json!({"session_id":sid,"command":"/compact"})).await;
+    assert!(compacted["result"]["compressed"].is_boolean());
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn denial_provider_errors_and_shutdown_persist_their_real_outcomes() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
@@ -2798,6 +3001,18 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
             !matches!(entry, hermes_engine::Entry::Assistant { text, .. } if text == "Rewound response")
         })
     }));
+
+    let visible = client
+        .ok("session.search", json!({"query":"Later surviving copy"}))
+        .await;
+    let hits = visible["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], sid);
+    assert_eq!(hits[0]["turn_index"], 0);
+    let removed = client
+        .ok("session.search", json!({"query":"Rewound prompt"}))
+        .await;
+    assert!(removed["hits"].as_array().unwrap().is_empty());
 
     client
         .ok(

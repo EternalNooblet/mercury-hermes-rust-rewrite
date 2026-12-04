@@ -89,7 +89,7 @@ impl canvas::Program<Message> for Map<'_> {
         let ring = bounds.width.min(bounds.height) * 0.33;
         // Time-axis rings and the core.
         for f in [0.5f32, 1.0, 1.5] {
-            frame.stroke(&canvas::Path::circle(center, ring * f), canvas::Stroke::default().with_color(Color { a: 0.07, ..p.foreground }).with_width(1.0));
+            frame.stroke(&canvas::Path::circle(center, ring * f), canvas::Stroke::default().with_color(p.ink(0.07)).with_width(1.0));
         }
         frame.fill(&canvas::Path::circle(center, 7.0), p.accent);
         frame.fill_text(canvas::Text { content: "Hermes".into(), position: center + Vector::new(0.0, 12.0), color: p.muted, size: 11.0.into(),
@@ -154,7 +154,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     }
     let mut body = column![header].spacing(10).padding([8, 24]);
     if let Some(e) = &state.error { body = body.push(text(e.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
-    body.push(row![container(map).width(Fill).height(Fill).style(move |_| ui::panel(Color { a: 0.02, ..p.foreground }, 8.0, Some(p.border))), scrollable(side).height(Fill)].spacing(16).height(Fill)).height(Fill).into()
+    body.push(row![container(map).width(Fill).height(Fill).style(move |_| ui::panel(p.ink(0.02), 8.0, Some(p.border))), scrollable(side).height(Fill)].spacing(16).height(Fill)).height(Fill).into()
 }
 
 fn detail<'a>(node: &'a Node, graph: &'a Graph, dark: bool) -> Element<'a, Message> {

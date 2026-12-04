@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path, time::Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Menu { Backend, Approval, Customize }
+pub(super) enum Menu { Backend, Approval, Customize, Context, Resources }
 
 #[derive(Debug, Clone)]
 pub(super) enum Action {
-    Backend, Approval, Customize, Close, ToggleVisible, ToggleItem(&'static str), Reset,
-    SetApproval(&'static str), Memory(Option<(u64, u64)>), Tick,
+    Backend, Approval, Customize, Context, Resources, /** Context › Compact conversation: runs /compress. */ Compact, Close, ToggleVisible, ToggleItem(&'static str), Reset,
+    SetApproval(&'static str), Memory(Option<(u64, u64)>), Gpu(Option<Gpu>), Tick,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +43,8 @@ pub(super) struct State {
     pub preferences: Preferences, pub menu: Option<Menu>,
     /// System memory `(used, total)` in bytes, sampled while the item is shown.
     pub memory: Option<(u64, u64)>,
+    /// The GPU, sampled while System resources is open.
+    pub gpu: Option<Gpu>,
     pub turn_started: Option<Instant>, stream_started: Option<Instant>, last_text: Option<Instant>, stream_bytes: usize,
     /// Output rate of the latest reply, estimated from streamed text (about 4 bytes per token).
     pub tokens_per_second: Option<f64>,
@@ -74,9 +76,10 @@ impl State {
     }
     pub fn update(&mut self, action: Action, root: Option<&Path>) -> Result<(), String> {
         let menu = match action {
-            Action::Backend => Some(Menu::Backend), Action::Approval => Some(Menu::Approval), Action::Customize => Some(Menu::Customize),
-            Action::Close | Action::SetApproval(_) => { self.menu = None; return Ok(()); }
+            Action::Backend => Some(Menu::Backend), Action::Approval => Some(Menu::Approval), Action::Customize => Some(Menu::Customize), Action::Context => Some(Menu::Context), Action::Resources => Some(Menu::Resources),
+            Action::Close | Action::SetApproval(_) | Action::Compact => { self.menu = None; return Ok(()); }
             Action::Memory(sample) => { self.memory = sample; return Ok(()); }
+            Action::Gpu(sample) => { self.gpu = sample; return Ok(()); }
             Action::Tick => return Ok(()),
             Action::ToggleVisible => { self.preferences.visible = !self.preferences.visible; self.menu = None; None }
             Action::ToggleItem(id) => { if !self.preferences.hidden.remove(id) { self.preferences.hidden.insert(id.into()); } None }
@@ -139,9 +142,41 @@ pub(super) fn sample_memory() -> Option<(u64, u64)> {
     None
 }
 
+/// GPU busy and the memory it holds (system-resources-statusbar.tsx's GPU and VRAM rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Gpu { pub percent: u8, pub memory_used: u64, pub memory_total: Option<u64> }
+
+/// macOS: the accelerator's PerformanceStatistics; its memory is the unified RAM it holds.
+fn parse_ioreg(output: &str) -> Option<Gpu> {
+    let field = |name: &str| output.split(&format!("\"{name}\"=")).nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok();
+    Some(Gpu { percent: field("Device Utilization %")?.min(100) as u8, memory_used: field("In use system memory").unwrap_or(0), memory_total: None })
+}
+
+/// Linux and Windows with an NVIDIA card: `utilization.gpu, memory.used, memory.total` in MiB.
+fn parse_nvidia(output: &str) -> Option<Gpu> {
+    let mut fields = output.lines().next()?.split(',').map(|v| v.trim().parse::<u64>().ok());
+    let (percent, used, total) = (fields.next()??, fields.next()??, fields.next()??);
+    Some(Gpu { percent: percent.min(100) as u8, memory_used: used << 20, memory_total: Some(total << 20) })
+}
+
+pub(super) fn sample_gpu() -> Option<Gpu> {
+    let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok());
+    if cfg!(target_os = "macos") { return parse_ioreg(&run("/usr/sbin/ioreg", &["-r", "-d", "1", "-c", "IOAccelerator"])?); }
+    parse_nvidia(&run("nvidia-smi", &["--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"])?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_gpu_reading_is_parsed_from_ioreg_or_nvidia_smi() {
+        let ioreg = r#"| |   "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=5601280000,"Device Utilization %"=22,"In use system memory"=824983552}"#;
+        assert_eq!(parse_ioreg(ioreg), Some(Gpu { percent: 22, memory_used: 824_983_552, memory_total: None }));
+        assert_eq!(parse_nvidia("37, 2048, 8192\n"), Some(Gpu { percent: 37, memory_used: 2048 << 20, memory_total: Some(8192 << 20) }));
+        assert_eq!(parse_nvidia("[N/A], 1, 2"), None);
+        assert_eq!(parse_ioreg("no gpu here"), None);
+    }
+
     #[test]
     fn metrics_and_formatting() {
         if let Some((used, total)) = sample_memory() { assert!(total > 0 && used <= total); }

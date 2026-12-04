@@ -19,7 +19,7 @@ pub use reliquary_memory::{
     GovernedClient, GovernedClientSession, GovernedContextId, GovernedContextOperation,
     GovernedRelOperation, GovernedRelTarget, GovernedSourceIdentity, HermesCopiedMessage,
     HermesCopiedRole, HostHandoffKey, MemoryContextDeliveryOutcome, MemoryContextFollowUp,
-    MemoryContextProjection, MemoryDeliveryOperation, OwnerId, ProductErrorKind,
+    MemoryContextProjection, MemoryDeliveryOperation, OwnerId, ProductError, ProductErrorKind,
 };
 
 #[cfg(feature = "test-support")]

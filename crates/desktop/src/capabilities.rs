@@ -29,6 +29,7 @@ pub(super) enum Action {
     Enable(String, bool), Remove(String), EnableAll(bool),
     PluginCategory(Facet), Toolset(&'static str, bool),
     PluginInstall(String), PluginInstalled(String, Result<String, String>), PluginEnable(String, bool), PluginRemove(String), PluginsInstalledOnly(bool),
+    PluginsCheck, PluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
     PluginOpen(String), PluginClose, PluginField(String, String), PluginSaveConfig, PluginSignIn(String), PluginSignedIn(String, Result<usize, String>),
     DiscoverSkills, SkillsReady(u64, Result<Value, String>), RuntimePlugins(Result<Value,String>),
     Url(String), Token(String), Save(bool), DiscoverTools, ToolsReady(u64, Result<Vec<String>, String>),
@@ -50,18 +51,14 @@ pub(super) struct State {
     source: Option<String>, category: Option<String>, installed_only: bool, sort: Sort, limit: usize, hero: usize,
     status: skill_catalog::Status, installing: BTreeSet<String>, detail: Option<String>, document: Option<String>,
     sources: Vec<Facet>, categories: Vec<Facet>, plugin_category: Option<String>,
-    plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
+    plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: hermes_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>, plugin_form: std::collections::BTreeMap<String, String>, gateway_plugins: Vec<Value>,
     local: Vec<Value>, url: String, saved_url: String, token: String, has_token: bool, environment: bool, tools: Vec<String>, busy: bool, revision: u64,
 }
 
 // ---------------------------------------------------------------- plugins snapshot
-struct Plugin { name: String, description: String, category: String, url: String, title: String, repo: String, sha: String, subdir: String }
-static PLUGINS: LazyLock<Vec<Plugin>> = LazyLock::new(|| {
-    let rows: Vec<Vec<Value>> = hermes_engine::skill_catalog::plugin_rows();
-    let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_owned();
-    rows.into_iter().map(|r| Plugin { name: s(r.first()), description: s(r.get(1)), category: s(r.get(2)), url: s(r.get(3)), title: s(r.get(4)), repo: s(r.get(5)), sha: s(r.get(6)), subdir: s(r.get(7)) }).collect()
-});
+/// A catalog row: the bundled catalog, or the newer one the daily update fetched.
+type Plugin = hermes_engine::plugins::updates::Row;
 
 // ---------------------------------------------------------------- artwork
 const ART_ONE: &[u8] = include_bytes!("../assets/catalog/official-art-card-one.jpg");
@@ -111,8 +108,15 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     Task::batch(tasks)
 }
 
+impl State {
+    /// Plugin pages of the enabled plugins: each adds a destination to the global rail.
+    pub(super) fn plugin_pages(&self) -> &[super::plugin_pages::Page] { &self.plugin_pages }
+}
+
 fn load_plugins(state: &mut State, root: &std::path::Path) {
     state.plugins_installed = hermes_engine::plugins::installed(root).unwrap_or_default();
+    state.plugin_catalog = hermes_engine::plugins::updates::catalog(root);
+    state.plugin_updates = hermes_engine::plugins::updates::status(root);
     state.plugin_pages = super::plugin_pages::discover(root, &state.plugins_installed);
 }
 
@@ -231,10 +235,10 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             match result { Ok(n) => { state.notice = Some(format!("Signed in to {n} server{}.", if n == 1 { "" } else { "s" })); state.error = None; } Err(e) => { state.notice = None; state.error = Some(e); } }
         }
         Action::PluginInstall(name) => {
-            let (Some(root), Some(plugin)) = (root, PLUGINS.iter().find(|p| p.name == name)) else { return Task::none() };
+            let (Some(root), Some(plugin)) = (root, state.plugin_catalog.iter().find(|p| p.name == name).cloned()) else { return Task::none() };
             if !state.plugin_busy.insert(name.clone()) { return Task::none(); }
-            state.error = None; state.notice = Some(format!("Installing {}…", display(plugin)));
-            let entry = hermes_engine::plugins::CatalogEntry { name: plugin.name.clone(), title: plugin.title.clone(), repo: plugin.repo.clone(), sha: plugin.sha.clone(), subdir: plugin.subdir.clone() };
+            state.error = None; state.notice = Some(format!("Installing {}…", display(&plugin)));
+            let entry = plugin.entry.clone();
             return Task::perform(async move {
                 tokio::task::spawn_blocking(move || hermes_engine::plugins::install(&root, &entry).map(|p| {
                     let parts = [(!p.servers.is_empty()).then(|| format!("{} MCP server{}", p.servers.len(), if p.servers.len() == 1 { "" } else { "s" })),
@@ -250,6 +254,25 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             match result { Ok(note) => { state.notice = Some(note); state.error = None; } Err(e) => { state.notice = None; state.error = Some(e); } }
             if let Some(root) = &root { load_plugins(state, root); }
             if succeeded{return refresh_runtime_plugins(app);}
+        }
+        Action::PluginsCheck => {
+            let Some(root) = root else { return Task::none() };
+            if state.plugin_checking { return Task::none(); }
+            state.plugin_checking = true; state.error = None; state.notice = Some("Checking for plugin updates…".into());
+            return Task::perform(async move { hermes_engine::plugins::updates::run(&root).await.map_err(|e| format!("{e:#}")) },
+                |result| pressed(Action::PluginsChecked(result)));
+        }
+        Action::PluginsChecked(result) => {
+            state.plugin_checking = false;
+            match result {
+                Ok(status) => {
+                    state.notice = Some(hermes_engine::plugins::updates::summary(&status.outcomes).unwrap_or_else(|| "Every installed plugin is up to date.".into()));
+                    let updated = status.outcomes.iter().any(|o| matches!(o, hermes_engine::plugins::updates::Outcome::Updated { .. }));
+                    if let Some(root) = &root { load_plugins(state, root); }
+                    if updated { return refresh_runtime_plugins(app); }
+                }
+                Err(e) => { state.notice = None; state.error = Some(e); }
+            }
         }
         Action::PluginEnable(name, on) => if let Some(root) = &root {
             if let Err(e) = hermes_engine::plugins::set_enabled(root, &name, on) { state.error = Some(format!("{e:#}")); }
@@ -344,16 +367,21 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     // The Tools page lists toolsets, so its badge counts the toolsets that are switched on.
     let saved = serde_json::to_value(&app.profile_settings.saved).unwrap_or_default();
     let tools_count = TOOLSETS.iter().filter(|(key, _, _)| saved[*key].as_bool().unwrap_or(false)).count();
+    let pages = [(Page::Skills, "Skills", Some(skills_count)), (Page::Plugins, "Plugins", None), (Page::Connectors, "Connectors", None), (Page::Toolsets, "Tools", Some(tools_count))];
     let mut tabs = row![].spacing(4).align_y(Alignment::Center);
-    for (page, name, meta) in [(Page::Skills, "Skills", Some(skills_count)), (Page::Plugins, "Plugins", None), (Page::Connectors, "Connectors", None), (Page::Toolsets, "Tools", Some(tools_count))] {
+    for (page, name, meta) in pages {
         let active = state.page == page;
         let mut label = row![text(name).size(13).font(ui::medium()).color(if active { p.foreground } else { p.muted })].spacing(6).align_y(Alignment::Center);
         if let Some(n) = meta { label = label.push(text(n.to_string()).size(11).color(p.muted)); }
         tabs = tabs.push(button(label).padding([5, 11]).on_press(pressed(Action::Show(page)))
-            .style(move |_, status| button::Style { background: (active || status == button::Status::Hovered).then_some(Color { a: if active { 0.09 } else { 0.05 }, ..p.foreground }.into()),
+            .style(move |_, status| button::Style { background: (active || status == button::Status::Hovered).then_some(p.ink(if active { 0.09 } else { 0.05 }).into()),
                 text_color: p.foreground, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }));
     }
     // PageHeader: the H1 in the display face, then the tab bar under it.
+    // The portal's PageTabs: equal-width tabs over a hairline, the brand underline on the open one.
+    let tabs: Element<'_, Message> = if app.artwork.is_some() {
+        super::portal_shell::page_tabs(pages.iter().map(|(page, name, meta)| (*name, meta.map(|n| n.to_string()), Some(pressed(Action::Show(*page))), state.page == *page)).collect(), app.dark)
+    } else { tabs.into() };
     let mut body = column![text("Capabilities").size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), tabs].spacing(20);
     if let Some(err) = &state.error { body = body.push(banner(err, p.accent, p)); }
     if let Some(note) = &state.notice { body = body.push(banner(note, p.muted, p)); }
@@ -573,16 +601,16 @@ fn detail<'a>(app: &'a Hermes, id: &'a str) -> Element<'a, Message> {
         .push(actions).push(rule::horizontal(1)).push(meta).push(doc).spacing(14).into()
 }
 
-fn display(plugin: &Plugin) -> String { if plugin.title.is_empty() { plugin.name.clone() } else { plugin.title.clone() } }
+fn display(plugin: &Plugin) -> String { if plugin.entry.title.is_empty() { plugin.name.clone() } else { plugin.entry.title.clone() } }
 
 fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let root = app.library.as_ref().map(|l| l.root().to_owned()).unwrap_or_default();
     let Some(record) = state.plugins_installed.iter().find(|i| i.name == name) else { return Space::new().into() };
-    let catalog = PLUGINS.iter().find(|p| p.name == name);
+    let catalog = state.plugin_catalog.iter().find(|p| p.name == name);
     let busy = state.plugin_busy.contains(name);
     let mut actions = row![].spacing(8).align_y(Alignment::Center);
-    if let Some(entry) = catalog && hermes_engine::plugins::update_available(record, &entry.sha) {
+    if let Some(entry) = catalog && hermes_engine::plugins::update_available(record, &entry.entry.sha) {
         actions = actions.push(button(text(if busy { "Updating…" } else { "Update" }).size(12)).padding([5, 12]).on_press_maybe((!busy).then(|| pressed(Action::PluginInstall(name.to_owned())))));
     }
     let http = hermes_engine::plugins::http_servers(&root, name).unwrap_or_default();
@@ -613,17 +641,36 @@ fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
     container(body).padding(16).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(Color { a: 0.4, ..p.accent }))).into()
 }
 
+/// "Plugins update daily · checked 3 hours ago  [Check now]" above the catalog.
+fn update_line(app: &Hermes, p: ui::Palette) -> Element<'_, Message> {
+    let state = &app.capabilities;
+    let auto = app.profile_settings.saved.plugin_auto_update;
+    let checked = state.plugin_updates.checked_at.map_or_else(|| "not checked yet".to_owned(), |at| format!("checked {}", ago(chrono::Utc::now().timestamp() - at)));
+    let mut line = format!("{} · {checked}", if auto { "Plugins update daily to the catalog’s reviewed versions" } else { "Daily plugin updates are off" });
+    if let Some(error) = &state.plugin_updates.catalog_error { line.push_str(&format!(" · newest catalog unavailable ({error})")); }
+    row![
+        text(line).size(12).color(p.muted).width(Fill),
+        button(text(if state.plugin_checking { "Checking…" } else { "Check now" }).size(12)).padding([4, 10]).style(ui::quiet_button)
+            .on_press_maybe((!state.plugin_checking).then_some(pressed(Action::PluginsCheck))),
+    ].spacing(10).align_y(Alignment::Center).into()
+}
+
+fn ago(seconds: i64) -> String {
+    let (n, unit) = match seconds.max(0) { s if s < 90 => return "just now".into(), s if s < 5400 => (s / 60, "minute"), s if s < 129_600 => (s / 3600, "hour"), s => (s / 86_400, "day") };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
 fn plugins(app: &Hermes) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-    for plugin in PLUGINS.iter() { *counts.entry(&plugin.category).or_default() += 1; }
+    for plugin in &state.plugin_catalog { *counts.entry(&plugin.category).or_default() += 1; }
     let stock = hermes_gateway::stock_plugins::has_memory_plugin();
     if stock { *counts.entry("Memory").or_default() += 1; }
     let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
     let selected = options.iter().find(|f| f.value == state.plugin_category).cloned();
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
     let installed = |name: &str| state.plugins_installed.iter().find(|i| i.name == name);
-    let rows: Vec<&Plugin> = PLUGINS.iter().filter(|plugin| state.plugin_category.as_deref().is_none_or(|c| plugin.category == c)
+    let rows: Vec<&Plugin> = state.plugin_catalog.iter().filter(|plugin| state.plugin_category.as_deref().is_none_or(|c| plugin.category == c)
         && (!state.plugins_installed_only || installed(&plugin.name).is_some())
         && terms.iter().all(|t| plugin.name.to_lowercase().contains(t) || plugin.description.to_lowercase().contains(t))).collect();
     let show_reliquary = stock
@@ -634,6 +681,7 @@ fn plugins(app: &Hermes) -> Element<'_, Message> {
         row![text(format!("{} plugins · {} installed · Agent Plugins packages run here; Python plugins run in the built-in Python.", fmt_count(rows.len() + usize::from(show_reliquary)), rows.iter().filter(|plugin| installed(&plugin.name).is_some()).count() + usize::from(show_reliquary))).size(12).color(p.muted).width(Fill),
             toggler(state.plugins_installed_only).label("Installed only").text_size(12).size(16).on_toggle(|v| pressed(Action::PluginsInstalledOnly(v)))].align_y(Alignment::Center),
     ].spacing(14);
+    col = col.push(update_line(app, p));
     if let Some(error) = &state.error { col = col.push(text(error.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
     else if let Some(notice) = &state.notice { col = col.push(text(notice.clone()).size(12).color(p.muted)); }
     if show_reliquary {
@@ -679,7 +727,7 @@ fn plugins(app: &Hermes) -> Element<'_, Message> {
                     button(text("Remove").size(11)).padding([2, 6]).style(ui::quiet_button).on_press(pressed(Action::PluginRemove(plugin.name.clone()))),
                 ].spacing(4).align_y(Alignment::Center).into(),
                 None if busy => text("Installing…").size(11).color(p.muted).into(),
-                None if plugin.sha.is_empty() => Space::new().into(),
+                None if plugin.entry.sha.is_empty() => Space::new().into(),
                 None => button(row![ui::icon("add", 11, p.foreground), text("Install").size(11)].spacing(3).align_y(Alignment::Center)).padding([2, 7])
                     .style(ui::quiet_button).on_press(pressed(Action::PluginInstall(plugin.name.clone()))).into(),
             };

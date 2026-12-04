@@ -1,0 +1,124 @@
+//! The Nous free tier in the desktop: the first launch reserves and claims the welcome trial, the
+//! rail carries the standing Sign in (portal-free-tier-sign-in.tsx), the availability notice shows
+//! once, and a browser check the account service asks for opens in the user's browser.
+//! The engine (`hermes_engine::free_tier`) owns the identity; this is only its chrome.
+use super::{Hermes, Message, Screen, settings};
+use hermes_engine::{Config, free_tier::{FreeTier, Install, Status}, portal};
+use iced::{Subscription, Task};
+use serde_json::{Value, json};
+use std::{fmt, time::Duration};
+
+const NOTICE: &str = "Free Nous inference is now available. Sign in with a Nous account to unlock more models and tools.";
+
+#[derive(Clone)]
+pub enum Action {
+    Claimed(Result<Status, String>),
+    Refresh,
+    SignIn,
+    /// While a free-tier turn runs: ask the gateway whether it is waiting on a browser check.
+    Poll,
+    Polled(Result<Value, String>),
+}
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Claimed(_) => "FreeTierClaimed", Self::Refresh => "FreeTierRefresh", Self::SignIn => "FreeTierSignIn",
+            Self::Poll => "FreeTierPoll", Self::Polled(_) => "FreeTierPolled",
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct State {
+    pub status: Option<Status>,
+    /// The check last put in front of the user, so each attempt opens once.
+    opened: Option<(String, u32)>,
+}
+
+impl State {
+    /// A signed-out user who should see the standing Sign in: the free tier carries inference, or an
+    /// identity exists without it.
+    pub fn sign_in_open(&self) -> bool { self.status.as_ref().is_some_and(|status| status.available || status.has_guest) }
+    pub fn subscription(&self, running: bool) -> Subscription<Message> {
+        if running && self.status.as_ref().is_some_and(|status| status.available) {
+            iced::time::every(Duration::from_secs(2)).map(|_| Message::FreeTier(Action::Poll))
+        } else {
+            Subscription::none()
+        }
+    }
+}
+
+/// What the free tier needs to know about this window's provider.
+pub fn install(config: &Config) -> Install {
+    Install { signed_in: portal::is_available(), provider_configured: !portal::is_portal(&config.base_url) || !config.api_key.is_empty() }
+}
+
+/// This OS user's first launch (an empty data directory): reserve the trial before the app writes
+/// anything there.
+pub fn reserve_on_first_launch() {
+    let Ok(dir) = hermes_engine::Session::default_dir() else { return };
+    if std::fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none())
+        && let Ok(tier) = FreeTier::local() {
+        let _ = tier.reserve();
+    }
+}
+
+/// Read the status, and claim the trial when nothing blocks it. The claim is a task, so it runs
+/// only in the real app (never in a scripted capture, which must not reach the account service).
+pub fn boot(config: &Config) -> (State, Task<Message>) {
+    let Ok(tier) = FreeTier::local() else { return (State::default(), Task::none()) };
+    let install = install(config);
+    let status = tier.status(install);
+    let captured = cfg!(feature = "ui-test") && std::env::var_os("HERMES_RUST_TEST_CAPTURE").is_some();
+    let claim = if status.enabled && !status.has_guest && !captured {
+        Task::perform(async move {
+            let tier = FreeTier::local().map_err(|error| error.to_string())?;
+            tier.claim(install, false).await.map_err(|error| error.to_string())
+        }, |result| Message::FreeTier(Action::Claimed(result)))
+    } else {
+        Task::none()
+    };
+    (State { status: Some(status), opened: None }, claim)
+}
+
+pub fn update(app: &mut Hermes, action: Action) -> Task<Message> {
+    match action {
+        Action::Claimed(Ok(status)) => settle(app, status),
+        // A refused claim is reported by `free_tier.status`; the chat shows the provider's own error.
+        Action::Claimed(Err(_)) => Task::none(),
+        Action::Refresh => match FreeTier::local() {
+            Ok(tier) => settle(app, tier.status(install(&app.config))),
+            Err(_) => Task::none(),
+        },
+        Action::SignIn => {
+            let _ = app.update(Message::Navigate(Screen::Provider));
+            app.update(Message::SettingsView(settings::View::Accounts))
+        }
+        Action::Poll => match app.chat_connection() {
+            Ok(conn) => Task::perform(async move { conn.request("free_tier.status", json!({})).await }, |result| Message::FreeTier(Action::Polled(result))),
+            Err(_) => Task::none(),
+        },
+        Action::Polled(Ok(status)) => {
+            let challenge = &status["challenge"];
+            if let (Some(url), Some(attempt)) = (challenge["url"].as_str(), challenge["attempt"].as_u64()) {
+                let key = (url.to_owned(), attempt as u32);
+                if app.free_tier.opened.as_ref() != Some(&key) {
+                    app.free_tier.opened = Some(key);
+                    app.note(challenge["message"].as_str().unwrap_or("Finish the quick check in your browser."));
+                    return app.update(Message::Link(url.to_owned()));
+                }
+            }
+            Task::none()
+        }
+        Action::Polled(Err(_)) => Task::none(),
+    }
+}
+
+/// Keep the answer, and show the availability notice once per identity.
+fn settle(app: &mut Hermes, status: Status) -> Task<Message> {
+    if status.notice_pending && FreeTier::local().and_then(|tier| tier.ack_notice()).unwrap_or(false) {
+        app.note(NOTICE);
+    }
+    app.free_tier.status = Some(Status { notice_pending: false, ..status });
+    Task::none()
+}

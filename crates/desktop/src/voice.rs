@@ -7,7 +7,7 @@ use iced::{
     widget::{Space, button, checkbox, column, container, pick_list, row, scrollable, text_input},
 };
 use serde::{Deserialize, Serialize};
-use std::{io::Write, time::Duration};
+use std::time::Duration;
 #[cfg(not(target_os = "macos"))]
 mod system;
 // Built on every platform so its conversion tests run everywhere.
@@ -196,18 +196,9 @@ impl State {
     pub fn events(&self) -> async_channel::Receiver<(u64, Signal)> {
         self.receiver.clone()
     }
-    fn save(&self) -> Result<(), String> {
+    fn save(edit: impl FnOnce(&mut Preferences)) -> Result<(), String> {
         let dir = Session::default_dir().map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join("voice-settings.json");
-        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err("Voice settings must not be a link".into());
-        }
-        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-        serde_json::to_writer_pretty(&mut file, &self.preferences).map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        file.persist(path).map_err(|e| e.error.to_string())?;
+        super::credential_files::update_json(&dir.join("voice-settings.json"), edit)?;
         Ok(())
     }
     pub fn stop_all(&mut self) {
@@ -342,7 +333,7 @@ impl Hermes {
         match action {
             Action::Wake(on) => {
                 self.voice.preferences.wake_word = on;
-                if let Err(e) = self.voice.save() { self.voice.error = Some(e.to_string()); }
+                if let Err(e) = State::save(|saved| saved.wake_word = on) { self.voice.error = Some(e); }
                 if on { self.note("Wake word on · say “hey Hermes”. Listening happens on this computer."); return self.voice_update(Action::WakeArm); }
                 self.note("Wake word off.");
                 if let Some(model) = self.voice.wake_model.take() { self.voice.wake_listening = false; return Task::future(async move { model.send("STOP").await }).discard(); }
@@ -571,19 +562,19 @@ impl Hermes {
             Action::SelectVoice(voice) => {
                 self.voice.preferences.voice_id = voice.id.clone();
                 self.voice.selected_voice = Some(voice);
-                if let Err(error) = self.voice.save() {
+                if let Err(error) = State::save(|saved| saved.voice_id.clone_from(&self.voice.preferences.voice_id)) {
                     self.voice.error = Some(error);
                 }
             }
             Action::Rate(speed) => {
                 self.voice.preferences.speed = speed.clamp(0.5, 2.0);
-                if let Err(error) = self.voice.save() {
+                if let Err(error) = State::save(|saved| saved.speed = self.voice.preferences.speed) {
                     self.voice.error = Some(error);
                 }
             }
             Action::AutoRead(value) => {
                 self.voice.preferences.auto_read = value;
-                if let Err(error) = self.voice.save() {
+                if let Err(error) = State::save(|saved| saved.auto_read = value) {
                     self.voice.error = Some(error);
                 }
             }
@@ -592,7 +583,7 @@ impl Hermes {
                     self.voice.preferences.locale = value;
                 }
             }
-            Action::Save => match self.voice.save() {
+            Action::Save => match State::save(|saved| saved.locale.clone_from(&self.voice.preferences.locale)) {
                 Ok(()) => self.note("Voice settings saved"),
                 Err(error) => self.voice.error = Some(error),
             },
