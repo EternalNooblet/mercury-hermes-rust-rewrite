@@ -279,9 +279,13 @@ jobs:
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - run: cargo install cargo-mutants --locked --version 27.1.0
+      # cargo-mutants tests each package in a copy without the workspace's other binaries. Build
+      # the host the engine tests spawn and point them at it from the copy.
+      - run: cargo build --locked -p hermes-python-host
       - name: Break each changed line and require a test to notice
         env:
           SHARD: ${{ matrix.shard }}
+          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host
         run: |
           # Match the line numbers in the PR merge commit checked out above.
           git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
