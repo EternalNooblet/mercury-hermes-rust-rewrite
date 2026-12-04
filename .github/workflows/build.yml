@@ -207,19 +207,74 @@ jobs:
             dist/*.deb
             dist/*-setup.exe
           if-no-files-found: error
+  # Green must mean the change is tested, not only that its tests pass. cargo-mutants breaks each
+  # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
+  # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
+  mutants:
+    name: Changed code is tested (${{ matrix.shard }}/4)
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup update stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mutants
+          lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
+      - run: >
+          sudo apt-get update && sudo apt-get install -y
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - run: cargo install cargo-mutants --locked --version 27.1.0
+      - name: Break each changed line and require a test to notice
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          git diff "$(git merge-base "$BASE" "$HEAD_SHA")" "$HEAD_SHA" -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          if [[ ! -s "$RUNNER_TEMP/pr.diff" ]]; then echo "No Rust source changed."; exit 0; fi
+          cargo mutants --locked --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle --timeout-multiplier 3 --jobs 2 --shard "$SHARD/4" --output "$RUNNER_TEMP"
+      - if: failure()
+        name: List the changes no test noticed
+        run: |
+          for kind in missed timeout; do
+            [[ -s "$RUNNER_TEMP/mutants.out/$kind.txt" ]] || continue
+            echo "### $kind" >> "$GITHUB_STEP_SUMMARY"
+            sed 's/^/- /' "$RUNNER_TEMP/mutants.out/$kind.txt" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: ${{ runner.temp }}/mutants.out
+          if-no-files-found: ignore
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
     name: Build passed
     if: always()
-    needs: [lint, build]
+    needs: [lint, build, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          MUTANTS: ${{ needs.mutants.result }}
+          PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           echo "Job results: $RESULTS"
+          # The mutation job runs only on pull requests, so it may be skipped elsewhere and nowhere else.
+          if [[ "$PULL_REQUEST" != true && "$MUTANTS" == skipped ]]; then RESULTS="${RESULTS/skipped/success}"; fi
           for result in $RESULTS; do [[ "$result" == success ]] || exit 1; done
   release:
     if: startsWith(github.ref, 'refs/tags/v')

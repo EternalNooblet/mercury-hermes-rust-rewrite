@@ -323,8 +323,10 @@ async fn capture_routines() {
 
 /// The HUD band takes clicks and typing like the main window's composer.
 #[tokio::test]
-#[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
 async fn model_id_remains_usable_when_settings_shrink() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
     use iced::{Event, Rectangle, keyboard, mouse};
     use iced_core::widget::{
         Id,
@@ -427,8 +429,10 @@ async fn model_id_remains_usable_when_settings_shrink() {
 }
 
 #[tokio::test]
-#[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
 async fn hud_band_takes_clicks_and_typing() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
     use iced::{Point, keyboard, mouse, Event as E};
     let (mut app, _) = Hermes::new();
     app.onboarding.open = false;
