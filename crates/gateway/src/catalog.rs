@@ -50,6 +50,15 @@ impl Shared {
         }
         let id = required_string(params, "session_id")?.to_owned();
         let selected = id.clone();
+        if method == "catalog.session.move_pin" {
+            // A drag in the pinned list: the order lives in the catalog, not on the session.
+            let before = optional_string(params, "before_session_id")?.map(str::to_owned);
+            tokio::task::spawn_blocking(move || library.move_pinned(&selected, before.as_deref()))
+                .await
+                .map_err(RpcError::internal)?
+                .map_err(|error| RpcError::invalid(format!("{error:#}")))?;
+            return Ok(json!({"moved": id}));
+        }
         match method {
             "catalog.session.set" => {
                 let flag = |key| {
@@ -159,8 +168,7 @@ mod bot_deletion_tests {
         let chat = gateway.shared.library.bot_chat(&ada.name).unwrap();
         let live = gateway.shared.session(&chat.id).await.unwrap();
         lock(&live.view).running = true;
-        let (tx, _rx) = mpsc::channel(8);
-        let peer = Peer { id: "bot-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let peer = Peer { id: "bot-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
 
         let refused = gateway.shared.dispatch("catalog.bot.delete", &json!({"name":ada.name}), &peer).await;
         assert!(refused.is_err());
@@ -188,11 +196,9 @@ mod bot_deletion_tests {
         let bot = gateway.shared.library.create_bot("Ada", "", "", "").unwrap();
         let chat = gateway.shared.library.bot_chat(&bot.name).unwrap();
         let live = gateway.shared.session(&chat.id).await.unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let viewer = Peer { id: "viewer".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
-        lock(&live.peers).insert(viewer.id.clone(), viewer.clone());
-        let (tx, _rx) = mpsc::channel(8);
-        let caller = Peer { id: "caller".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let viewer = Peer { id: "viewer".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        viewer.subscribe(&live, &chat.id);
+        let caller = Peer { id: "caller".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
         gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &caller).await.unwrap();
         assert!(!viewer.stop.is_cancelled(), "the viewer's connection still serves its other chats");
         assert!(lock(&live.peers).is_empty(), "the deleted bot's chat has no viewers left");
@@ -212,8 +218,7 @@ mod bot_deletion_tests {
         };
         let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
         let bot = gateway.shared.library.create_bot("Ada", "", "", "🤖").unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let mut peer = Peer { id: "remote-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: false, provider_admin: false, verified_identity: None, member: None };
+        let mut peer = Peer { id: "remote-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: false, provider_admin: false, verified_identity: None, member: None };
         assert!(gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &peer).await.is_err());
         assert!(gateway.shared.library.bots().unwrap().iter().any(|candidate| candidate.name == bot.name));
         peer.local_native = true;
@@ -246,8 +251,7 @@ mod bot_deletion_tests {
         // An invalid locator would fail any attempted plugin purge.
         std::fs::write(&locator, b"legacy data must be retained").unwrap();
         std::fs::write(profile.join("important.txt"), b"ordinary profile data").unwrap();
-        let (tx, _rx) = mpsc::channel(8);
-        let peer = Peer { id: "legacy-delete-test".into(), tx, stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let peer = Peer { id: "legacy-delete-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
 
         let reply = gateway.shared.dispatch("catalog.bot.delete", &json!({"name":bot.name}), &peer).await.unwrap();
         assert_eq!(reply["deleted"], true);
@@ -355,7 +359,10 @@ impl Shared {
         for session in evicted {
             if let Some(cancel) = lock(&session.view).cancel.take() { cancel.cancel(); }
             // Detach its viewers from this chat only: their connections serve other chats too.
-            lock(&session.peers).clear();
+            let sid = lock(&session.summary).id.clone();
+            for (_, peer) in lock(&session.peers).drain() {
+                peer.events.remove(&sid);
+            }
         }
         for session in groups_to_update {
             if let Ok(mut members) = session.member_engines.try_lock() { members.remove(name); }

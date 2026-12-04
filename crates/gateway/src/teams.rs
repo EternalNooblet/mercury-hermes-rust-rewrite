@@ -415,10 +415,10 @@ impl Shared {
     }
 
     pub(super) async fn detach_withdrawn_access(&self, peer: &Peer, actor: &PolicyActor) {
-        for session in self.sessions.lock().await.values() {
+        for (id, session) in self.sessions.lock().await.iter() {
             let summary = lock(&session.summary).clone();
             if !self.member_views_session(actor, &summary) {
-                lock(&session.peers).remove(&peer.id);
+                peer.unsubscribe(session, id);
             }
         }
     }
@@ -429,16 +429,18 @@ impl Shared {
         scope: Option<ScopeId>,
         frame: OutgoingFrame,
         send: impl FnOnce(&Value) -> Result<(), ()>,
-    ) -> Result<(), ()> {
+    ) -> Result<bool, ()> {
         let publish = |revision| {
             if frame.revision.is_some_and(|before| before != revision) {
                 let id = &frame.value["id"];
-                return send(&json!({
+                send(&json!({
                     "jsonrpc":"2.0","id":id,
                     "error":RpcError::new(4001, "policy_changed", "Refresh permission and retry").value(),
-                }));
+                }))?;
+                return Ok(false);
             }
-            send(&frame.value)
+            send(&frame.value)?;
+            Ok(true)
         };
         if let Some(scope) = scope {
             let mut requests = vec![AccessRequest::Scope {
@@ -447,13 +449,13 @@ impl Shared {
             }];
             if is_approval_event(&frame.value["params"]) {
                 let Ok(permission) = permission("view_approvals") else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 requests.push(AccessRequest::Scope { scope, permission });
             }
             match self.auth.teams.publish(actor, &requests, publish) {
                 Ok(sent) => sent,
-                Err(PolicyError::Denied) if self.auth.teams.current(actor).is_ok() => Ok(()),
+                Err(PolicyError::Denied) if self.auth.teams.current(actor).is_ok() => Ok(false),
                 Err(_) => Err(()),
             }
         } else {
@@ -1012,6 +1014,7 @@ fn member_profile_read(method: &str) -> bool {
             | "llm.oneshot"
             | "commands.catalog"
             | "command.resolve"
+            | "command.complete"
             | "tools.list"
             | "toolsets.list"
             | "memory.providers"
@@ -1066,7 +1069,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 111);
+        assert_eq!(methods.len(), 126);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
@@ -1183,10 +1186,9 @@ mod tests {
             )
             .unwrap();
         let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
-        let (tx, mut outgoing) = mpsc::channel(32);
         let peer = Peer {
             id: new_id(),
-            tx,
+            events: Arc::default(),
             stop: CancellationToken::new(),
             canonical: true,
             local_native: false,
@@ -1228,8 +1230,9 @@ mod tests {
                 .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(frame) = outgoing.recv().await {
-                let event = frame.value["params"]["type"]
+            loop {
+                let frame: Value = serde_json::from_str(&peer.events.next().await).unwrap();
+                let event = frame["params"]["type"]
                     .as_str()
                     .unwrap_or("")
                     .to_owned();

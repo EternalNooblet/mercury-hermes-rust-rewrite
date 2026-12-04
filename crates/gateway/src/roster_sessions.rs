@@ -228,9 +228,11 @@ impl Shared {
                     group()?;
                     self.library.delete_group(id).map_err(RpcError::internal)
                 })?;
-                self.sessions.lock().await.retain(|_, live| {
+                self.sessions.lock().await.retain(|session_id, live| {
                     if lock(&live.summary).bot.as_deref() == Some(key.as_str()) {
-                        lock(&live.peers).clear();
+                        for (_, peer) in lock(&live.peers).drain() {
+                            peer.events.remove(session_id);
+                        }
                         false
                     } else {
                         true
@@ -466,10 +468,9 @@ mod tests {
             )
             .unwrap();
         let actor = shared.auth.teams.admit(&identity.policy_binding()).unwrap();
-        let (tx, mut events) = mpsc::channel(64);
         let member = Peer {
             id: new_id(),
-            tx,
+            events: Arc::default(),
             stop: CancellationToken::new(),
             canonical: true,
             local_native: false,
@@ -477,10 +478,9 @@ mod tests {
             verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
             member: Some(actor),
         };
-        let (tx, _owner_rx) = mpsc::channel(32);
         let owner = Peer {
             id: new_id(),
-            tx,
+            events: Arc::default(),
             stop: CancellationToken::new(),
             canonical: true,
             local_native: true,
@@ -590,7 +590,7 @@ mod tests {
             let error = shared.dispatch(method, &params, &member).await.unwrap_err();
             assert_eq!(error.data["reason"], "permission_denied");
         }
-        shared
+        let snapshot = shared
             .dispatch(
                 "session.resume",
                 &json!({"session_id":old_group_chat.id}),
@@ -598,6 +598,44 @@ mod tests {
             )
             .await
             .unwrap();
+        // In this direct dispatch fixture, release the stream as the socket writer would.
+        let generation = member.events.paused_generation(&old_group_chat.id).unwrap();
+        member.events.unpause(&old_group_chat.id, generation);
+
+        let reconnect = Peer {
+            id: new_id(),
+            events: Arc::default(),
+            ..member.clone()
+        };
+        shared
+            .dispatch(
+                "session.events.since",
+                &json!({
+                    "session_id":old_group_chat.id,
+                    "last_sequence":snapshot["last_sequence"],
+                    "replay_epoch":snapshot["replay_epoch"],
+                }),
+                &reconnect,
+            )
+            .await
+            .unwrap();
+        let live = shared.session(&old_group_chat.id).await.unwrap();
+        shared.emit(&live, "approval.requested", json!({"prompt_id":"owner-only"}));
+        shared
+            .dispatch("session.resume", &json!({"session_id":old_group_chat.id}), &reconnect)
+            .await
+            .unwrap();
+        let generation = reconnect.events.paused_generation(&old_group_chat.id).unwrap();
+        reconnect.events.unpause(&old_group_chat.id, generation);
+        let frame = tokio::time::timeout(Duration::from_secs(3), reconnect.events.next())
+            .await
+            .unwrap();
+        let replayed: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(replayed["params"]["type"], "session.event_redacted");
+        assert_eq!(replayed["params"]["replayed"], true);
+        assert!(replayed["params"].get("payload").is_none());
+        reconnect.unsubscribe(&live, &old_group_chat.id);
+
         shared
             .dispatch(
                 "prompt.submit",
@@ -608,9 +646,10 @@ mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut replies = 0;
-            while let Some(frame) = events.recv().await {
-                if frame.value["params"]["type"] == "message.complete" {
-                    assert_eq!(frame.value["params"]["payload"]["status"], "complete");
+            loop {
+                let frame: Value = serde_json::from_str(&member.events.next().await).unwrap();
+                if frame["params"]["type"] == "message.complete" {
+                    assert_eq!(frame["params"]["payload"]["status"], "complete");
                     replies += 1;
                     if replies == 2 {
                         break;

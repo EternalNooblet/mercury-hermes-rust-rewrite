@@ -1,6 +1,8 @@
 //! Local session tabs. Geometry and verbs follow stock PaneTab/PaneTabStrip
 //! and tree/renderer/tree-group.tsx at 0284ce17. Closing a tab does not delete
 //! its session, draft, queued messages, or attachments.
+use super::Message;
+use iced::{Rectangle, Task, advanced::widget::{self, Id, Operation, operation::Outcome}};
 use hermes_library::{ArchiveFilter, Library, SessionQuery, SessionSource, SessionSummary};
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, fs, io::Write, path::Path};
@@ -11,7 +13,8 @@ pub(super) struct Tab { pub id: String, pub title: String, pub draft: bool }
 #[derive(Clone, Default)]
 pub(super) struct State {
     pub entries: Vec<Tab>, pub active: Option<String>, pub hover: Option<String>,
-    pub menu: Option<String>, pub dragging: Option<String>, pub scroll_x: f32, closed: Vec<String>,
+    pub menu: Option<String>, pub dragging: Option<String>, pub scroll_x: f32,
+    pub portal_scroll_x: f32, pub portal_menu_offset: Option<f32>, closed: Vec<String>,
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -21,6 +24,7 @@ struct Saved { order: Vec<String>, active: Option<String>, closed: Vec<String> }
 pub(super) enum Action {
     Press(String), Select(String), Close(String), CloseOthers(String), CloseToRight(String), CloseAll,
     Reopen, Next(bool), Menu(String), Hover(Option<String>), Scroll(f32), Release, Dismiss,
+    PortalScroll(f32), PortalMenuMeasured(String, Option<f32>),
 }
 
 impl State {
@@ -90,7 +94,45 @@ pub(super) fn pristine(summary:&SessionSummary)->bool {
 }
 
 pub(super) const MENU_WIDTH: f32 = 180.0;
-const HEADER_PADDING_X: f32 = 12.0;
+pub(super) const HEADER_PADDING_X: f32 = 12.0;
+pub(super) const PORTAL_HEADER_PADDING_X: f32 = 14.0;
+pub(super) const PORTAL_HEADER_ID: &str = "hermes-portal-chat-header";
+
+pub(super) fn portal_tab_id(id: &str) -> Id {
+    Id::from(format!("hermes-portal-session-tab-{id}"))
+}
+
+struct PortalMenuAnchor {
+    tab_id: Id,
+    tab: Option<Rectangle>,
+    header: Option<Rectangle>,
+}
+
+impl Operation<Option<f32>> for PortalMenuAnchor {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Option<f32>>)) {
+        operate(self)
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.tab_id) {
+            self.tab = Some(bounds);
+        } else if id == Some(&Id::new(PORTAL_HEADER_ID)) {
+            self.header = Some(bounds);
+        }
+    }
+
+    fn finish(&self) -> Outcome<Option<f32>> {
+        // Scrollable's widget operation visits the unshifted content layout.
+        Outcome::Some(self.tab.zip(self.header).map(|(tab, header)| {
+            tab.x - header.x - PORTAL_HEADER_PADDING_X
+        }))
+    }
+}
+
+pub(super) fn measure_portal_menu(id: String) -> Task<Message> {
+    let anchor = PortalMenuAnchor { tab_id: portal_tab_id(&id), tab: None, header: None };
+    widget::operate(anchor).map(move |x| Message::Tab(Action::PortalMenuMeasured(id.clone(), x)))
+}
 
 /// Uppercase 11px labels run ~7.6px a character, plus the status dot, close button and padding.
 pub(super) fn tab_width(tab:&Tab)->f32 {
@@ -106,12 +148,12 @@ pub(super) fn tab_offset(entries: &[Tab], index: usize) -> f32 {
 /// Computes `(left_padding, menu_width)` so the context menu opens directly under the
 /// right-clicked tab while staying within `available_width` even on narrow windows or
 /// horizontally scrolled tab strips.
-pub(super) fn menu_layout(tab_offset: f32, scroll_x: f32, available_width: f32) -> (f32, f32) {
-    let inner = (available_width - HEADER_PADDING_X * 2.0).max(0.0);
+pub(super) fn menu_layout(tab_offset: f32, scroll_x: f32, available_width: f32, inset: f32) -> (f32, f32) {
+    let inner = (available_width - inset * 2.0).max(0.0);
     let width = MENU_WIDTH.min(inner);
     let visible_x = (tab_offset - scroll_x).max(0.0);
     let max_offset = (inner - width).max(0.0);
-    (HEADER_PADDING_X + visible_x.min(max_offset), width)
+    (inset + visible_x.min(max_offset), width)
 }
 
 #[cfg(test)]
@@ -140,25 +182,26 @@ mod tests {
             Tab { id: "c".into(), title: "Third session".into(), draft: false },
         ];
         // First tab aligns at the header's left inset.
-        assert_eq!(menu_layout(tab_offset(&entries, 0), 0.0, 900.0), (12.0, 180.0));
+        assert_eq!(menu_layout(tab_offset(&entries, 0), 0.0, 900.0, HEADER_PADDING_X), (12.0, 180.0));
 
         // Third tab aligns directly under tab 2 in a wide window.
         let third_x = tab_offset(&entries, 2);
-        let (left, width) = menu_layout(third_x, 0.0, 900.0);
+        let (left, width) = menu_layout(third_x, 0.0, 900.0, HEADER_PADDING_X);
         assert_eq!((left, width), (12.0 + third_x, 180.0));
 
         // Horizontal tab scroll shifts the menu back under the tab's visible position.
-        let (scrolled_left, scrolled_width) = menu_layout(third_x, 120.0, 900.0);
+        let (scrolled_left, scrolled_width) = menu_layout(third_x, 120.0, 900.0, HEADER_PADDING_X);
         assert_eq!((scrolled_left, scrolled_width), (12.0 + third_x - 120.0, 180.0));
 
         // Narrow window clamps the left offset so the 180px menu never overflows the right edge.
-        let (narrow_left, narrow_width) = menu_layout(third_x, 0.0, 300.0);
+        let (narrow_left, narrow_width) = menu_layout(third_x, 0.0, 300.0, HEADER_PADDING_X);
         assert_eq!(narrow_width, 180.0);
         assert_eq!(narrow_left, 300.0 - 12.0 - 180.0);
         assert!(narrow_left + narrow_width <= 300.0 - 12.0);
 
         // Ultra-narrow window shrinks the menu width to fit within the header insets.
-        let (tiny_left, tiny_width) = menu_layout(third_x, 0.0, 160.0);
+        let (tiny_left, tiny_width) = menu_layout(third_x, 0.0, 160.0, HEADER_PADDING_X);
         assert_eq!((tiny_left, tiny_width), (12.0, 136.0));
+        assert_eq!(menu_layout(third_x, third_x + 20.0, 900.0, PORTAL_HEADER_PADDING_X), (14.0, 180.0));
     }
 }
