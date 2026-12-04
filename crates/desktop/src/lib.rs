@@ -122,6 +122,12 @@ struct WindowScope {
     roster: Option<hermes_library::RosterAudience>,
 }
 impl WindowScope {
+    /// The child window's arguments for opening `id` here.
+    fn args(&self, id: &str) -> Vec<String> {
+        let mut args = vec!["--open-session".to_owned(), id.to_owned()];
+        if *self != Self::default() { args.extend(["--open-scope".to_owned(), serde_json::to_string(self).unwrap_or_default()]); }
+        args
+    }
     fn from_args(args: impl IntoIterator<Item = String>) -> Self {
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -677,8 +683,22 @@ impl Hermes {
         Ok(())
     }
     /// Read a finished reply aloud when the user asked for that (auto-read or a voice conversation).
+    /// Whether a finished reply is read now: wake listening holds the microphone, but it is not
+    /// dictation that a reply would talk over.
+    /// The remote scope of chat `id`: a bot or group chat's audience, else the open project.
+    fn window_scope(&self, id: &str) -> WindowScope {
+        if !self.chat.is_remote() { return WindowScope::default(); }
+        let roster = self.sessions.iter().find(|summary| summary.id == id).and_then(|summary| summary.roster_audience.clone())
+            .or_else(|| self.chat.roster_audience.clone());
+        WindowScope { project: if roster.is_some() { None } else { self.chat.scope.clone() }, roster }
+    }
+    fn reads_replies_now(&self) -> bool {
+        let voice = &self.voice;
+        let dictating = !voice.wake_listening && (voice.recording || voice.authorizing);
+        (voice.preferences.auto_read || voice.conversation) && voice.speech_unavailable().is_none() && !dictating && !voice.finishing
+    }
     fn read_finished_reply(&mut self) -> Task<Message> {
-        if (self.voice.preferences.auto_read || self.voice.conversation) && self.voice.speech_unavailable().is_none() && (self.voice.wake_listening || (!self.voice.recording && !self.voice.authorizing)) && !self.voice.finishing
+        if self.reads_replies_now()
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
             && turn.status==hermes_engine::Status::Complete
             && let Some((entry_index,Entry::Assistant{text,..}))=turn.entries.iter().enumerate().rev().find(|(_,entry)|matches!(entry,Entry::Assistant{text,..} if !text.trim().is_empty())) {
@@ -1980,15 +2000,8 @@ impl Hermes {
                     return Task::none();
                 }
                 self.session_menu = None;
-                let scope = if self.chat.is_remote() {
-                    let roster = self.sessions.iter().find(|summary| summary.id == id).and_then(|summary| summary.roster_audience.clone())
-                        .or_else(|| self.chat.roster_audience.clone());
-                    WindowScope { project: if roster.is_some() { None } else { self.chat.scope.clone() }, roster }
-                } else { WindowScope::default() };
-                let mut command = match std::env::current_exe() { Ok(exe) => std::process::Command::new(exe), Err(e) => { self.error(format!("Could not open a new window: {e}")); return Task::none(); } };
-                command.arg("--open-session").arg(&id);
-                if scope != WindowScope::default() { command.arg("--open-scope").arg(serde_json::to_string(&scope).unwrap_or_default()); }
-                match command.spawn() {
+                let args = self.window_scope(&id).args(&id);
+                match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn()) {
                     Ok(_) => self.note("Opened in a new window"),
                     Err(e) => self.error(format!("Could not open a new window: {e}")),
                 }

@@ -1301,6 +1301,7 @@ mod tests {
             decorations: git::tree_decorations(&workspace.root),
         };
         let _ = files.update(Action::Ready(files.root_request, Ok(Arc::new(data))));
+        assert!(files.branches.contains_key(Path::new("")), "the fresh root listing stays");
         let _ = files.update(Action::ToggleDirectory("a".into()));
         let branch = &files.branches[Path::new("a")];
         assert!(branch.loading && branch.listing.is_none(), "the folder is listed again, not shown from the old listing");

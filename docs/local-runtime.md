@@ -17,7 +17,7 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Active account and model | Choose an account in **Settings → Providers → Accounts** and the model in the chat picker. For a headless owner, the [gateway startup reference](../crates/gateway/README.md#run) documents `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODEL`, `HERMES_RUST_API_KEY`, and `--token-file`. |
 | Profile root | Gateway `--data-dir` selects a catalog. `HERMES_RUST_DATA_DIR` overrides [the default data directory](../crates/engine/src/history.rs) for a test process. Share neither the gateway token nor account keys in a bug report. |
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
-| Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). |
+| Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
 ## Diagnose a gateway startup failure
 

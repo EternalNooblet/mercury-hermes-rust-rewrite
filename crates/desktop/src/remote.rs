@@ -284,23 +284,15 @@ impl Connection {
         &self, sid: &str, options: &hermes_engine::models::GenerationOptions,
     ) -> Result<Value, String> {
         let _configuration = self.configuration.lock().await;
-        for _ in 0..3 {
-            let snapshot = self.resume(sid, false).await?;
-            let mut desired = serde_json::to_value(options).map_err(|e| e.to_string())?;
-            desired["provider_group"] = snapshot["info"]["generation_options"]["provider_group"].clone();
-            if desired.get("provider_group").is_some_and(Value::is_null) { desired.as_object_mut().map(|map| map.remove("provider_group")); }
-            if snapshot["info"]["generation_options"] == desired { return Ok(snapshot); }
-            let mutation = json!({"session_id":sid,"operation":"model",
-                "payload":{"model":snapshot["info"]["model"],"generation_options":desired},
-                "request_id":uuid::Uuid::new_v4().to_string(),
-                "expected_revision":snapshot["revision"],"expected_generation":snapshot["execution_generation"]});
-            match self.client.request("session.mutate", mutation).await {
-                Ok(receipt) => return Ok(receipt),
-                Err(error) if matches!(error.reason(), Some("revision_conflict" | "stale_generation")) => continue,
-                Err(error) => return Err(format!("Could not apply chat settings: {error}")),
-            }
-        }
-        Err("Session settings changed in another client; retry your selection".into())
+        let snapshot = self.resume(sid, false).await?;
+        let mut desired = serde_json::to_value(options).map_err(|e| e.to_string())?;
+        desired["provider_group"] = snapshot["info"]["generation_options"]["provider_group"].clone();
+        if snapshot["info"]["generation_options"] == desired { return Ok(snapshot); }
+        let mutation = json!({"session_id":sid,"operation":"model",
+            "payload":{"model":snapshot["info"]["model"],"generation_options":desired},
+            "request_id":uuid::Uuid::new_v4().to_string(),
+            "expected_revision":snapshot["revision"],"expected_generation":snapshot["execution_generation"]});
+        self.client.request("session.mutate", mutation).await.map_err(|error| format!("Could not apply chat settings: {error}"))
     }
     pub async fn configure_session(
         &self, sid: &str, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,

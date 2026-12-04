@@ -698,7 +698,7 @@ model:
 }
 
 #[test]
-fn an_instance_from_config_yaml_is_told_apart_from_a_saved_endpoint() {
+fn choosing_a_model_for_a_config_yaml_instance_saves_without_editing_it() {
     hermes_cliproxyapi_plugin::register();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(".env"), "CPA_IMPORTED_KEY=imported-key\n").unwrap();
@@ -712,10 +712,12 @@ cliproxyapi:
     let vault = hermes_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
     let imported = vault.list().unwrap().into_iter().find(|endpoint| endpoint.id.starts_with("cpa-home"))
         .expect("the config.yaml instance is listed");
-    assert!(vault.is_configured(&imported.id).unwrap());
-    let saved = vault.save(None, "Saved", &Config {
-        base_url: "http://127.0.0.1:2/v1".into(), api_key: "saved-key".into(), model: "m".into(),
-        kind: hermes_engine::ProviderKind::CliProxyApi, ..Default::default()
-    }).unwrap();
-    assert!(!vault.is_configured(&saved.id).unwrap());
+    let mut config = vault.config(&imported.id).unwrap();
+    config.model = "another-model".into();
+    let saved = vault.save(Some(&imported.id), &imported.name, &config).unwrap();
+    assert_eq!((saved.id.as_str(), saved.model.as_str()), (imported.id.as_str(), "another-model"));
+    assert_eq!(vault.list().unwrap().iter().filter(|endpoint| endpoint.id == imported.id).count(), 1, "no saved copy shadows it");
+    config.base_url = "http://127.0.0.1:2/v1".into();
+    let error = vault.save(Some(&imported.id), &imported.name, &config).unwrap_err();
+    assert!(error.to_string().contains("config.yaml"), "{error}");
 }

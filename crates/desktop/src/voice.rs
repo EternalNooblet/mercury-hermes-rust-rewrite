@@ -975,6 +975,20 @@ mod wake_tests {
 mod conversation_tests {
     use super::*;
     #[test]
+    fn speaking_yields_the_wake_listener_and_keeps_finished_dictation() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.voice.voices = vec![Voice { id: "v".into(), name: "Fixture".into() }];
+            (app.voice.recording, app.voice.wake_listening, app.voice.transcript) = (true, true, "hey her".into());
+            let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
+            assert!(!app.voice.wake_listening && !app.voice.recording);
+            assert!(!app.composer.text().contains("hey her"), "the wake listener's words are not a draft");
+            (app.voice.recording, app.voice.transcript) = (true, "dictated words".into());
+            let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
+            assert!(app.composer.text().contains("dictated words"), "dictation is finished into the draft");
+        });
+    }
+    #[test]
     fn stopping_voice_for_a_chat_switch_lets_the_fallback_wake_listener_rearm() {
         let mut voice = State { wake_listening: true, recording: true, ..State::default() };
         voice.stop_all();
