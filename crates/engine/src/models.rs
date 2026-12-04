@@ -452,17 +452,22 @@ pub async fn opencode_go_usage(config: Config) -> Result<GoUsage> {
     provider.opencode_go_usage().await
 }
 
+const GO_LIMIT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn cached_go_limit_is_fresh(at: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(at) < GO_LIMIT_TTL
+}
+
 /// The catalog's `limit.output` for a Go model. The lookup is cached briefly so the
 /// per-turn output clamp does not add a catalog request to every message.
 pub(crate) async fn opencode_go_output_limit(config: &Config) -> Option<u64> {
     static LIMITS: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Option<u64>)>>,
     > = std::sync::LazyLock::new(Default::default);
-    const TTL: std::time::Duration = std::time::Duration::from_secs(300);
     let key = (config.base_url.clone(), config.model.clone());
     if let Ok(limits) = LIMITS.lock()
         && let Some((at, limit)) = limits.get(&key)
-        && at.elapsed() < TTL
+        && cached_go_limit_is_fresh(*at, std::time::Instant::now())
     {
         return *limit;
     }
@@ -1247,6 +1252,91 @@ mod opencode_go_usage_tests {
         assert_eq!(models[2].supports_reasoning, Some(true));
         assert_eq!(models[3].supports_reasoning, Some(true));
         assert_eq!(models[3].supported_parameters, ["max_tokens", "reasoning"]);
+    }
+
+    #[test]
+    fn filling_a_native_route_preserves_an_explicit_protocol() {
+        let mut options = GenerationOptions::default();
+        options.fill_native_route(&NativeRoute {
+            protocol: Some("responses".into()),
+            base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+        });
+        assert_eq!(options.api_protocol.as_deref(), Some("responses"));
+        assert_eq!(options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(options.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(options.reasoning_efforts, ["low", "high"]);
+
+        let mut same = GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        };
+        same.fill_native_route(&NativeRoute {
+            protocol: Some("responses".into()),
+            base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["max".into()],
+        });
+        assert_eq!(same.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(same.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(same.reasoning_efforts, ["max"]);
+
+        let mut different = GenerationOptions {
+            api_protocol: Some("messages".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
+            reasoning_field: Some("thinking".into()),
+            reasoning_efforts: vec!["low".into()],
+            ..Default::default()
+        };
+        different.fill_native_route(&NativeRoute {
+            protocol: Some("responses".into()),
+            base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["high".into()],
+        });
+        assert_eq!(different.api_protocol.as_deref(), Some("messages"));
+        assert_eq!(different.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/anthropic/v1"));
+        assert_eq!(different.reasoning_field.as_deref(), Some("thinking"));
+        assert_eq!(different.reasoning_efforts, ["low"]);
+
+        different.fill_native_route(&NativeRoute::default());
+        assert_eq!(different.api_protocol.as_deref(), Some("messages"));
+        assert_eq!(different.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/anthropic/v1"));
+        assert_eq!(different.reasoning_field.as_deref(), Some("thinking"));
+        assert_eq!(different.reasoning_efforts, ["low"]);
+    }
+
+    #[test]
+    fn the_go_limit_cache_expires_at_the_ttl_boundary() {
+        let now = std::time::Instant::now();
+        assert!(cached_go_limit_is_fresh(now, now));
+        assert!(cached_go_limit_is_fresh(now, now + GO_LIMIT_TTL - std::time::Duration::from_millis(1)));
+        assert!(!cached_go_limit_is_fresh(now, now + GO_LIMIT_TTL));
+    }
+
+    #[tokio::test]
+    async fn read_catalog_reads_an_authoritative_listing() {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route("/v1/models", get(|| async {
+            Json(json!({"data": [{"id": "model-a", "display_name": "Model A"}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = reqwest::Client::new().get(format!("http://{address}/v1/models"));
+        let models = read_catalog(request, |_, _| None).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "model-a");
+        assert_eq!(models[0].name, "Model A");
+
+        let empty = Router::new().route("/v1/models", get(|| async { Json(json!({"data": []})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, empty).await.unwrap() });
+        let request = reqwest::Client::new().get(format!("http://{address}/v1/models"));
+        assert!(read_catalog(request, |_, _| None).await.unwrap().is_empty());
+        server.abort();
     }
 
 }
