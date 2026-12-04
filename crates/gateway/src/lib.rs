@@ -1218,6 +1218,11 @@ impl Shared {
             RpcError::internal(error)
         })?;
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
+        // A chat's own workspace moves with its profile folder (a profile rename moves the whole
+        // folder), so a saved absolute path to it is rebased onto where the chat is now.
+        if settings.cwd.as_ref().is_some_and(|cwd| cwd.ends_with(Path::new("sessions").join(id).join("workspace"))) {
+            settings.cwd = Some(dir.join("workspace"));
+        }
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
             Some(selection) => selection.load(self.library.root(), &self.provider())
@@ -2433,7 +2438,7 @@ impl Shared {
                     "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);

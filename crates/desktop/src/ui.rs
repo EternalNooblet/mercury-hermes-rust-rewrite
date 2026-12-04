@@ -604,15 +604,32 @@ impl Hermes {
 
     /// The conversation's estimated context by kind (about four characters a token), for the
     /// status bar's gauge and its breakdown (context-usage-panel.tsx).
-    fn context_parts(&self) -> [(&'static str, u64); 3] {
+    /// The provider settings the composer describes: a remote chat runs the gateway session's own
+    /// model, not the one selected for this computer.
+    pub(super) fn composer_config(&self) -> std::borrow::Cow<'_, Config> {
+        match self.chat.remote_model.as_ref().filter(|_| self.chat.is_remote()) {
+            Some(model) => std::borrow::Cow::Owned(Config { model: model.clone(), ..self.config.clone() }),
+            None => std::borrow::Cow::Borrowed(&self.config),
+        }
+    }
+
+    /// Whether Send has something to send: text, or a finished attachment, which the gateway
+    /// accepts with an empty prompt.
+    pub(super) fn composer_has_payload(&self) -> bool {
+        !self.composer.text().trim().is_empty() || !self.draft_files.files.is_empty()
+    }
+
+    /// After compaction the next request carries the summary in place of the turns it covers.
+    pub(super) fn context_parts(&self) -> [(&'static str, u64); 4] {
         let (mut yours, mut replies, mut tools) = (0usize, 0usize, 0usize);
-        for turn in &self.history.turns {
+        let (through, summary) = self.history.active_summary().map_or((0, 0), |summary| (summary.through, summary.text.len()));
+        for turn in &self.history.turns[through..] {
             yours += turn.prompt.len();
             for entry in &turn.entries {
                 match entry { Entry::User { text } => yours += text.len(), Entry::Assistant { text, .. } => replies += text.len(), Entry::Tool { result, .. } => tools += result.len() }
             }
         }
-        [("Your messages", yours as u64 / 4), ("Replies", replies as u64 / 4), ("Tool results", tools as u64 / 4)]
+        [("Your messages", yours as u64 / 4), ("Replies", replies as u64 / 4), ("Tool results", tools as u64 / 4), ("Summary", summary as u64 / 4)]
     }
 
     fn statusbar_popup(&self, menu: statusbar::Menu) -> Element<'_, Message> {
@@ -659,7 +676,7 @@ impl Hermes {
                 let used: u64 = parts.iter().map(|(_, tokens)| tokens).sum();
                 let window = self.models.current_model(&self.config).and_then(|m| m.context_length).filter(|w| *w > 0);
                 let percent = window.map(|w| (used * 100 / w).min(100));
-                let colors = [Color::from_rgb8(0x60, 0x8b, 0xf6), Color::from_rgb8(0x2f, 0xb3, 0x80), Color::from_rgb8(0xe0, 0x9b, 0x3d)];
+                let colors = [Color::from_rgb8(0x60, 0x8b, 0xf6), Color::from_rgb8(0x2f, 0xb3, 0x80), Color::from_rgb8(0xe0, 0x9b, 0x3d), Color::from_rgb8(0x9b, 0x7b, 0xd8)];
                 let mut bar = row![].height(6).width(Fill);
                 let total = used.max(1);
                 for ((_, tokens), color) in parts.iter().zip(colors) {
@@ -678,6 +695,7 @@ impl Hermes {
                     container(bar).width(Fill).height(6).clip(true).style(move |_| panel(p.border, 3.0, None)),
                 ].spacing(10);
                 for ((label, tokens), color) in parts.iter().zip(colors) {
+                    if *label == "Summary" && *tokens == 0 { continue; }
                     panel_body = panel_body.push(row![container(Space::new().width(8).height(8)).style(move |_| panel(color, 2.0, None)),
                         text(*label).size(12).color(p.muted).width(Fill), text(format!("~{}", statusbar::tokens(*tokens))).size(12)].spacing(8).align_y(Alignment::Center));
                 }
@@ -969,15 +987,16 @@ impl Hermes {
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
                 else { text_editor::Binding::from_key_press(press) }
             }).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
-        let has_payload = !self.composer.text().trim().is_empty();
+        let has_payload = self.composer_has_payload();
         let show_stop = self.running && !has_payload;
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
         if show_stop { action = action.on_press(Message::Stop); }
         else if has_payload { action = action.on_press(Message::Send); }
-        let model = self.models.model_label(&self.config);
+        let shown = self.composer_config();
+        let model = self.models.model_label(&shown);
         let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
             .on_press_maybe((!self.running).then_some(Message::Models(models::Action::Open))).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
-        if self.models.current_model(&self.config).is_some_and(|model|model.supports("reasoning") || model.supports("reasoning_effort")) {
+        if self.models.current_model(&shown).is_some_and(|model|model.supports("reasoning") || model.supports("reasoning_effort")) {
             controls=controls.push(container(button(row![text(self.models.reasoning_label(self.config.kind)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
         if self.running && has_payload {

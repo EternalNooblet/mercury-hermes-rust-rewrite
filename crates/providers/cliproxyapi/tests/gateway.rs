@@ -696,3 +696,26 @@ model:
     assert_eq!(unexpected_admin.load(Ordering::SeqCst), 0);
     server.abort();
 }
+
+#[test]
+fn an_instance_from_config_yaml_is_told_apart_from_a_saved_endpoint() {
+    hermes_cliproxyapi_plugin::register();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "CPA_IMPORTED_KEY=imported-key\n").unwrap();
+    std::fs::write(dir.path().join("config.yaml"), r#"
+cliproxyapi:
+  instances:
+    home:
+      base_url: http://127.0.0.1:1
+      key_env: CPA_IMPORTED_KEY
+"#).unwrap();
+    let vault = hermes_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
+    let imported = vault.list().unwrap().into_iter().find(|endpoint| endpoint.id.starts_with("cpa-home"))
+        .expect("the config.yaml instance is listed");
+    assert!(vault.is_configured(&imported.id).unwrap());
+    let saved = vault.save(None, "Saved", &Config {
+        base_url: "http://127.0.0.1:2/v1".into(), api_key: "saved-key".into(), model: "m".into(),
+        kind: hermes_engine::ProviderKind::CliProxyApi, ..Default::default()
+    }).unwrap();
+    assert!(!vault.is_configured(&saved.id).unwrap());
+}

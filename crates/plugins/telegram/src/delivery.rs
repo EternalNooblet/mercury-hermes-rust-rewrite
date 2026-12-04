@@ -167,38 +167,92 @@ fn voice_for(ingress: &Ingress, intent: &DeliveryIntent) -> Result<bool, Gateway
     })
 }
 
+/// Each piece is sent, and rendered from Markdown, on its own. A piece that ends inside a fenced
+/// code block closes the fence and the next piece reopens it with the same opening line, so the
+/// rest of the block is still code there and its `*` and `_` stay literal.
 fn split(text: &str) -> Vec<String> {
-    fn add(out: &mut Vec<String>, part: &mut String, size: &mut usize, piece: &str, units: usize) {
-        if *size + units > MAX_TEXT {
-            out.push(std::mem::take(part));
-            *size = 0;
-        }
-        part.push_str(piece);
-        *size += units;
-    }
-    let mut out = Vec::new();
-    let mut part = String::new();
-    let mut size = 0;
+    let mut pieces = Pieces::default();
     for grapheme in text.graphemes(true) {
         let units = grapheme.encode_utf16().count();
         if units <= MAX_TEXT {
-            add(&mut out, &mut part, &mut size, grapheme, units);
+            pieces.add(grapheme, units);
         } else {
             for character in grapheme.chars() {
-                add(
-                    &mut out,
-                    &mut part,
-                    &mut size,
-                    character.encode_utf8(&mut [0; 4]),
-                    character.len_utf16(),
-                );
+                pieces.add(character.encode_utf8(&mut [0; 4]), character.len_utf16());
             }
         }
     }
-    if !part.is_empty() {
-        out.push(part);
+    pieces.finish()
+}
+
+#[derive(Default)]
+struct Pieces {
+    out: Vec<String>,
+    part: String,
+    size: usize,
+    line: String,
+    /// The open fenced block: its opening line and its fence (say, "```python" and "```").
+    fence: Option<(String, String)>,
+}
+
+impl Pieces {
+    fn add(&mut self, piece: &str, units: usize) {
+        // Room to close an open block before the limit: a newline and its fence.
+        let reserve = self.fence.as_ref().map_or(0, |(_, marker)| 1 + marker.len());
+        if self.size + units + reserve > MAX_TEXT && !self.part.is_empty() {
+            if let Some((opening, marker)) = self.fence.clone() {
+                if !self.part.ends_with('\n') {
+                    self.part.push('\n');
+                }
+                self.part.push_str(&marker);
+                self.out.push(std::mem::take(&mut self.part));
+                self.part = format!("{opening}\n");
+                self.size = self.part.encode_utf16().count();
+            } else {
+                self.out.push(std::mem::take(&mut self.part));
+                self.size = 0;
+            }
+        }
+        self.part.push_str(piece);
+        self.size += units;
+        if piece.ends_with('\n') {
+            self.end_line();
+        } else {
+            self.line.push_str(piece);
+        }
     }
-    out
+
+    fn end_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        let line = line.trim_end_matches('\r');
+        match (&self.fence, fence(line)) {
+            (None, Some(marker)) => self.fence = Some((line.trim_end().to_owned(), marker.to_owned())),
+            (Some((_, open)), Some(close))
+                if close.starts_with(&open[..1]) && close.len() >= open.len() && line.trim() == close =>
+            {
+                self.fence = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if !self.part.is_empty() {
+            self.out.push(self.part);
+        }
+        self.out
+    }
+}
+
+/// The run of three or more backticks or tildes that opens or closes a CommonMark fenced block.
+fn fence(line: &str) -> Option<&str> {
+    let text = line.trim_start_matches(' ');
+    if line.len() - text.len() > 3 {
+        return None;
+    }
+    let mark = text.chars().next().filter(|mark| matches!(mark, '`' | '~'))?;
+    let length = text.chars().take_while(|character| *character == mark).count();
+    (length >= 3).then(|| &text[..length])
 }
 
 fn bounded(text: &str, units: usize) -> &str {
@@ -847,6 +901,22 @@ pub(super) async fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_block_split_across_pieces_stays_code_in_each() {
+        let text = format!("```python\n{}pattern = \"*src*\"\nprint(pattern)\n```\nDone *now*.", "# comment\n".repeat(399));
+        let pieces = split(&text);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|part| part.encode_utf16().count() <= MAX_TEXT));
+        assert!(pieces[0].ends_with("\n```"), "the first piece closes its block");
+        assert!(pieces[1].starts_with("```python\n"), "the second reopens it: {:?}", &pieces[1][..40]);
+        let second = crate::format::html(&pieces[1], false).unwrap();
+        assert!(second.contains("pattern = &quot;*src*&quot;"), "{second}");
+        assert!(second.contains("<i>now</i>"), "text after the block is still Markdown: {second}");
+        // Text with no code block is cut exactly as before.
+        let plain = "word ".repeat(1_000);
+        assert_eq!(split(&plain).concat(), plain);
+    }
 
     #[test]
     fn splits_at_unicode_boundaries_and_preserves_content() {

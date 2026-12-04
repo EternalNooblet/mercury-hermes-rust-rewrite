@@ -100,6 +100,14 @@ impl EndpointStore {
         Ok(endpoints)
     }
 
+    /// Whether `id` names a CLIProxyAPI instance that `config.yaml` owns, so only that file can change it.
+    pub fn is_configured(&self, id: &str) -> Result<bool> {
+        let _guard = self.lock()?;
+        let saved = self.read()?.endpoints.iter().any(|record| record.id == id);
+        drop(_guard);
+        Ok(!saved && self.configured().iter().any(|entry| entry.id == id))
+    }
+
     fn configured(&self) -> Vec<crate::models::ConfiguredEndpoint> {
         self.dir.parent().map_or_else(Vec::new, crate::models::configured_cliproxyapi)
     }

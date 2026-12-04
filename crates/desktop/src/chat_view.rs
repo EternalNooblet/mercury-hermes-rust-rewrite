@@ -18,6 +18,8 @@ pub(super) struct View {
     pending: Option<PendingSubmission>,
     pub submitting: bool,
     pub settings_explicit: bool,
+    /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
+    pub remote_model: Option<String>,
     settings_revision: u64,
     creating: bool,
     create_params: Option<Value>,
@@ -133,7 +135,8 @@ impl Hermes {
     }
     pub(super) fn sync_selected_settings(&mut self) -> Task<Message> {
         self.chat.settings_explicit = true;
-        if self.connections.config.mode != connections::Mode::Local || self.chat.submitting {
+        let remote = self.chat.is_remote();
+        if (!remote && self.connections.config.mode != connections::Mode::Local) || self.chat.submitting {
             return Task::none();
         }
         let Some(sid) = self.chat.sid.clone() else { return Task::none(); };
@@ -143,6 +146,13 @@ impl Hermes {
         };
         self.chat.settings_revision = self.chat.settings_revision.wrapping_add(1);
         let revision = self.chat.settings_revision;
+        if remote {
+            let options = self.models.options.clone();
+            let epoch = self.run_id;
+            self.note("Applying chat settings…");
+            return Task::perform(async move { conn.configure_remote_options(&sid, &options).await },
+                move |result| Message::Gateway(epoch, remote::Update::Configured(revision, result)));
+        }
         let selection = conn.select_settings();
         let provider = self.config.clone();
         let options = self.models.options.clone();
@@ -172,9 +182,13 @@ impl Hermes {
             });
             self.tabs = tabs::State::default();
             self.sessions.clear();
-            if let Some(summary) = selected
+            let scope = if secondary_session().is_some() { super::WindowScope::from_args(std::env::args()) } else { super::WindowScope::default() };
+            if let Some(mut summary) = selected
                 .and_then(|id| remote::remote_summary(root, &view_key, &json!({"id":id})))
             {
+                self.chat.scope = scope.project;
+                if scope.roster.is_some() { summary.roster_audience = scope.roster; }
+                self.chat.roster_audience = summary.roster_audience.clone();
                 self.open_gateway_chat(summary);
             } else {
                 self.list_gateway_chats();
@@ -459,8 +473,12 @@ impl Hermes {
         self.tabs.activate(&summary, self.fresh_draft);
         self.current = Some(summary);
         self.save_tabs();
-        let _ = self.files.reset(None);
-        let _ = self.git.reset(None);
+        // An open Files or Review pane follows the chat to its project instead of going blank.
+        let workspace = self.workspace();
+        let files = self.files.reset(if self.right_pane == Some(RightPane::Files) { workspace.clone() } else { None });
+        if self.right_pane == Some(RightPane::Files) { self.chat.tasks.push(files.map(Message::Files)); }
+        let _ = self.git.reset(if self.right_pane == Some(RightPane::Review) { workspace } else { None });
+        if self.right_pane == Some(RightPane::Review) { self.chat.tasks.push(self.git.update(git::GitMessage::Refresh).map(Message::Git)); }
         self.sync_terminal_context();
         self.screen = Screen::Chat;
         let detach = CancellationToken::new();
@@ -868,13 +886,22 @@ impl Hermes {
                         return self.gateway_update(Update::PolicyChanged);
                     }
                 }
+                self.chat.remote_model = self.chat.is_remote().then(|| snapshot["info"]["model"].as_str())
+                    .flatten().filter(|model| !model.is_empty()).map(str::to_owned);
+                let mut keep_typed = false;
                 if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
-                    if let Some(current) = &self.current {
+                    // Text typed while the chat was connecting is newer than the saved draft, and
+                    // autosave skipped it, so it stays and is saved now.
+                    let typed = !self.composer.text().trim().is_empty();
+                    if let Some(current) = &self.current && !typed {
                         let draft = std::fs::read_to_string(current.directory.join("draft.txt")).unwrap_or_default();
                         self.composer = text_editor::Content::with_text(&draft);
+                    }
+                    if let Some(current) = &self.current {
                         self.draft_files = attachments::DraftFiles::load(&current.directory).unwrap_or_default();
                     }
                     self.chat.draft_loaded = true;
+                    keep_typed = typed;
                 }
                 let mut history = match remote::history(&snapshot) {
                     Ok(h) => h,
@@ -884,6 +911,7 @@ impl Hermes {
                     }
                 };
                 self.chat.ready = true;
+                if keep_typed && let Err(error) = self.save_draft() { self.error(error); }
                 if !was_ready { self.list_gateway_chats(); }
                 if !was_ready && self.bots.roster && self.chat.is_remote() {
                     let task=super::bots::update_remote(self,super::bots::Action::RemoteRefresh); self.chat.tasks.push(task);
@@ -1007,6 +1035,18 @@ impl Hermes {
                     "message.warning" => {
                         if let Some(message) = p["message"].as_str() {
                             self.note(message);
+                        }
+                    }
+                    // A steer or redirect closes the streamed segment; the engine records it as a user
+                    // entry, and the reply that follows restarts its offsets in a new assistant entry.
+                    "message.correction" => {
+                        if let Some(turn) = self.history.turns.last_mut()
+                            .filter(|t| t.status == hermes_engine::Status::Running)
+                        {
+                            turn.entries.push(Entry::User { text: p["text"].as_str().unwrap_or_default().into() });
+                            if let Some(items) = self.rendered.last_mut() {
+                                items.push(None);
+                            }
                         }
                     }
                     "message.delta" => {

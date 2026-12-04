@@ -491,13 +491,14 @@ impl Hermes {
         };
         let mode = self.profile_settings.saved.approval_mode.as_str();
         let approval = statusbar::APPROVAL_MODES.iter().find(|(v, _, _)| *v == mode).map_or("Smart", |(_, label, _)| *label);
+        let shown = self.composer_config();
         let mut top = row![
             button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))
                 .padding([2, 4]).style(quiet_button).on_press(Message::Statusbar(statusbar::Action::Approval)),
             Space::new().width(Fill),
-            pill(ui::short(self.models.model_label(&self.config), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
+            pill(ui::short(self.models.model_label(&shown), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
         ].spacing(6).align_y(Alignment::Center);
-        if self.models.current_model(&self.config).is_some_and(|m| m.supports("reasoning") || m.supports("reasoning_effort")) {
+        if self.models.current_model(&shown).is_some_and(|m| m.supports("reasoning") || m.supports("reasoning_effort")) {
             // The menu opens at the element carrying this id; without it the pill did nothing.
             top = top.push(container(pill(self.models.reasoning_label(self.config.kind).to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
         }

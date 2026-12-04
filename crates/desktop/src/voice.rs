@@ -203,6 +203,9 @@ impl State {
     }
     pub fn stop_all(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        // The fallback listener is the recognizer stopped here; clearing its flag lets WakeArm
+        // rearm it. The dedicated wake model runs on its own and keeps listening.
+        if self.wake_model.is_none() { self.wake_listening = false; }
         self.recording = false;
         self.authorizing = false;
         self.finishing = false;
@@ -474,6 +477,11 @@ impl Hermes {
                 if let Some(reason) = self.voice.speech_unavailable() {
                     self.voice.error = Some(reason.into());
                     return Task::none();
+                }
+                // Wake listening yields the microphone to speech; it is not dictation to finish.
+                if self.voice.wake_listening && self.voice.wake_model.is_none() {
+                    self.voice.wake_listening = false;
+                    let _ = self.voice_update(Action::CancelRecord);
                 }
                 if self.voice.recording || self.voice.finishing {
                     self.finish_dictation();
@@ -966,6 +974,12 @@ mod wake_tests {
 #[cfg(test)]
 mod conversation_tests {
     use super::*;
+    #[test]
+    fn stopping_voice_for_a_chat_switch_lets_the_fallback_wake_listener_rearm() {
+        let mut voice = State { wake_listening: true, recording: true, ..State::default() };
+        voice.stop_all();
+        assert!(!voice.wake_listening && !voice.recording, "WakeArm skips the microphone while the flag stays set");
+    }
     #[test]
     fn empty_speech_preserves_a_typed_draft_and_revised_speech_resets_the_timer() {
         crate::interaction_tests::isolated_ui_test(|| {

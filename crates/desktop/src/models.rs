@@ -502,7 +502,7 @@ impl Hermes {
                     self.models.load_options(&self.config);
                     self.models.options.provider_group = group;
                     let restore = self.close_model_picker();
-                    let result = self.persist_provider(false).and_then(|()| {
+                    let result = self.persist_model_choice().and_then(|()| {
                         if self.config.kind == ProviderKind::CliProxyApi {
                             self.models.save_options(&self.config)?;
                         }
@@ -757,6 +757,17 @@ impl Hermes {
             _ => {}
         }
         Task::none()
+    }
+    /// Keep a model or provider-group choice. An instance imported from config.yaml is edited
+    /// there, so only the choice is saved for it (preferences here, options by the caller).
+    fn persist_model_choice(&mut self) -> Result<(), String> {
+        let imported = match (self.models.vault.as_ref(), self.models.selected_endpoint.as_deref()) {
+            (Some(vault), Some(id)) => vault.is_configured(id).map_err(|e| e.to_string())?,
+            _ => false,
+        };
+        if !imported { return self.persist_provider(false); }
+        self.config.validate().map_err(|e| e.to_string())?;
+        Preferences::save(&self.config, self.models.selected_endpoint.as_deref())
     }
     fn persist_provider(&mut self, close: bool) -> Result<(), String> {
         self.config.validate().map_err(|e| e.to_string())?;

@@ -278,6 +278,30 @@ impl Connection {
         }
         Err("Session settings changed in another client; retry your selection".into())
     }
+    /// Apply generation options to a remote gateway's session, keeping the model and provider
+    /// group that session already runs (a member may not change either from here).
+    pub async fn configure_remote_options(
+        &self, sid: &str, options: &hermes_engine::models::GenerationOptions,
+    ) -> Result<Value, String> {
+        let _configuration = self.configuration.lock().await;
+        for _ in 0..3 {
+            let snapshot = self.resume(sid, false).await?;
+            let mut desired = serde_json::to_value(options).map_err(|e| e.to_string())?;
+            desired["provider_group"] = snapshot["info"]["generation_options"]["provider_group"].clone();
+            if desired.get("provider_group").is_some_and(Value::is_null) { desired.as_object_mut().map(|map| map.remove("provider_group")); }
+            if snapshot["info"]["generation_options"] == desired { return Ok(snapshot); }
+            let mutation = json!({"session_id":sid,"operation":"model",
+                "payload":{"model":snapshot["info"]["model"],"generation_options":desired},
+                "request_id":uuid::Uuid::new_v4().to_string(),
+                "expected_revision":snapshot["revision"],"expected_generation":snapshot["execution_generation"]});
+            match self.client.request("session.mutate", mutation).await {
+                Ok(receipt) => return Ok(receipt),
+                Err(error) if matches!(error.reason(), Some("revision_conflict" | "stale_generation")) => continue,
+                Err(error) => return Err(format!("Could not apply chat settings: {error}")),
+            }
+        }
+        Err("Session settings changed in another client; retry your selection".into())
+    }
     pub async fn configure_session(
         &self, sid: &str, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,
     ) -> Result<Value, String> {
@@ -376,6 +400,7 @@ impl Connection {
                                         && matches!(
                                             kind,
                                             "message.delta"
+                                                | "message.correction"
                                                 | "message.complete"
                                                 | "error"
                                                 | "message.error"
@@ -504,7 +529,7 @@ pub fn remote_summary(
         bot: None,
         source: hermes_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
-        pinned: false,
+        pinned: row["pinned"].as_bool().unwrap_or(false),
         member_readable: None,
         roster_audience: row.get("roster_audience").and_then(|value|serde_json::from_value(value.clone()).ok()),
     })
@@ -599,6 +624,14 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_remote_row_keeps_the_gateway_pin() {
+        let root = tempfile::tempdir().unwrap();
+        let row = |pinned| remote_summary(root.path(), "view", &json!({"id":"a","pinned":pinned})).unwrap().pinned;
+        assert!(row(json!(true)));
+        assert!(!row(json!(false)));
+        assert!(!remote_summary(root.path(), "view", &json!({"id":"a"})).unwrap().pinned, "an older gateway sends no flag");
+    }
     #[tokio::test]
     async fn two_gateway_connections_remain_independent() {
         use axum::{Router, Json, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, http::HeaderMap, routing::{get, post}};

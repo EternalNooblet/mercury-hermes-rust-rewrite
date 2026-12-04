@@ -112,6 +112,24 @@ fn secondary_session() -> Option<String> {
     while let Some(arg) = args.next() { if arg == "--open-session" { return args.next().filter(|id| !id.is_empty() && id.len() < 200 && !id.starts_with('-')); } }
     None
 }
+/// The remote scope a chat opened in a new window belongs to. A gateway only resumes a project,
+/// bot or group chat in its own scope, so the child window must start there, not in General.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct WindowScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster: Option<hermes_library::RosterAudience>,
+}
+impl WindowScope {
+    fn from_args(args: impl IntoIterator<Item = String>) -> Self {
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--open-scope" { return args.next().and_then(|value| serde_json::from_str(&value).ok()).unwrap_or_default(); }
+        }
+        Self::default()
+    }
+}
 /// Separates a group-chat turn's visible text, the replying bot and its private instruction.
 const GROUP_MARK: char = '\u{2063}';
 /// (what the user typed, the bot replying) for a group-chat turn; plain turns pass through.
@@ -660,7 +678,7 @@ impl Hermes {
     }
     /// Read a finished reply aloud when the user asked for that (auto-read or a voice conversation).
     fn read_finished_reply(&mut self) -> Task<Message> {
-        if (self.voice.preferences.auto_read || self.voice.conversation) && self.voice.speech_unavailable().is_none() && !self.voice.recording && !self.voice.authorizing && !self.voice.finishing
+        if (self.voice.preferences.auto_read || self.voice.conversation) && self.voice.speech_unavailable().is_none() && (self.voice.wake_listening || (!self.voice.recording && !self.voice.authorizing)) && !self.voice.finishing
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
             && turn.status==hermes_engine::Status::Complete
             && let Some((entry_index,Entry::Assistant{text,..}))=turn.entries.iter().enumerate().rev().find(|(_,entry)|matches!(entry,Entry::Assistant{text,..} if !text.trim().is_empty())) {
@@ -1660,10 +1678,14 @@ impl Hermes {
                 if self.pending_scroll_restore || is_hud != self.hud_transcript_active() {
                     return Task::none();
                 }
+                let resumed = bottom && !self.follow_stream;
                 self.follow_stream = bottom;
                 self.chat_scroll = Some(offset);
                 if bottom {
                     self.chat_anchor = None;
+                    // A drag or wheel leaves an absolute offset, which new lines grow past; snapping
+                    // anchors the view to the end again, as Jump to latest does.
+                    if resumed { return widget::operation::snap_to_end(chat_scroll::scroll_id(is_hud)); }
                 } else {
                     return chat_scroll::measure_anchor(is_hud, self.history.turns.len())
                         .map(move |anchor| Message::ChatAnchorMeasured(is_hud, anchor));
@@ -1958,7 +1980,15 @@ impl Hermes {
                     return Task::none();
                 }
                 self.session_menu = None;
-                match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--open-session").arg(&id).spawn()) {
+                let scope = if self.chat.is_remote() {
+                    let roster = self.sessions.iter().find(|summary| summary.id == id).and_then(|summary| summary.roster_audience.clone())
+                        .or_else(|| self.chat.roster_audience.clone());
+                    WindowScope { project: if roster.is_some() { None } else { self.chat.scope.clone() }, roster }
+                } else { WindowScope::default() };
+                let mut command = match std::env::current_exe() { Ok(exe) => std::process::Command::new(exe), Err(e) => { self.error(format!("Could not open a new window: {e}")); return Task::none(); } };
+                command.arg("--open-session").arg(&id);
+                if scope != WindowScope::default() { command.arg("--open-scope").arg(serde_json::to_string(&scope).unwrap_or_default()); }
+                match command.spawn() {
                     Ok(_) => self.note("Opened in a new window"),
                     Err(e) => self.error(format!("Could not open a new window: {e}")),
                 }
@@ -2049,6 +2079,8 @@ impl Hermes {
             }
             Message::QueueCurrent => {
                 if !self.running { return self.send(); }
+                // The admission carries only finished files, so a loading one would be left behind.
+                if self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before queueing."); return Task::none(); }
                 return self.submit_gateway(self.composer.text().trim().to_owned());
             }
             Message::QueueResume => {

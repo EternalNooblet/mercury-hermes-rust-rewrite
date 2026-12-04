@@ -1075,3 +1075,103 @@ async fn composer_context_menu_actions() {
 
     let _ = root;
 }
+
+#[test]
+fn a_redirected_remote_reply_streams_into_its_own_entry() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.history.turns.push(hermes_engine::Turn {
+            attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
+            entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
+            status: hermes_engine::Status::Running,
+        });
+        app.rebuild_markdown();
+        let event = |kind: &str, payload: Value| remote::Update::Event(json!({"type": kind, "payload": payload}));
+        let _ = app.gateway_update(event("message.correction", json!({"text": "Keep it short", "segment": 0})));
+        let _ = app.gateway_update(event("message.delta", json!({"text": "Short.", "segment": 1, "offset": 0})));
+        let entries = &app.history.turns[0].entries;
+        assert!(matches!(&entries[1], Entry::User { text } if text == "Keep it short"), "{entries:?}");
+        assert!(matches!(&entries[2], Entry::Assistant { text, .. } if text == "Short."), "{entries:?}");
+        assert_eq!(app.rendered[0].len(), entries.len());
+    });
+}
+
+#[test]
+fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let turn = |prompt: &str, reply: &str| hermes_engine::Turn {
+            attachments: vec![], prompt: prompt.into(), context: String::new(), model: "m".into(),
+            entries: vec![Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] }],
+            status: hermes_engine::Status::Complete,
+        };
+        app.history.turns = vec![turn(&"a".repeat(4000), &"b".repeat(4000)), turn("next", "done")];
+        let before: u64 = app.context_parts().iter().map(|(_, tokens)| tokens).sum();
+        let mut saved = serde_json::to_value(&app.history).unwrap();
+        saved["summary"] = json!({"through": 1, "text": "s".repeat(400)});
+        app.history = serde_json::from_value(saved).unwrap();
+        let parts = app.context_parts();
+        let after: u64 = parts.iter().map(|(_, tokens)| tokens).sum();
+        assert!(after < before / 10, "{before} -> {after}");
+        assert_eq!(parts.iter().find(|(label, _)| *label == "Summary").unwrap().1, 100);
+    });
+}
+
+#[test]
+fn a_prompt_is_not_queued_without_its_loading_attachment() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.running = true;
+        app.draft_files.pending = 1;
+        app.composer = text_editor::Content::with_text("What is in this file?");
+        let _task = app.update(Message::QueueCurrent);
+        assert_eq!(app.composer.text().trim(), "What is in this file?");
+        assert!(app.chat.pending_queue.is_empty() && !app.chat.submitting);
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("attachment")));
+    });
+}
+
+#[test]
+fn a_draft_with_only_a_finished_file_can_be_sent_from_the_button() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        assert!(!app.composer_has_payload());
+        let dir = tempfile::tempdir().unwrap();
+        let file = hermes_engine::Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"fixture notes").unwrap();
+        app.draft_files.files.push(file);
+        assert!(app.composer_has_payload());
+    });
+}
+
+#[test]
+fn a_new_window_starts_in_the_scope_of_the_chat_it_opens() {
+    let group = WindowScope { project: None, roster: Some(hermes_library::RosterAudience::Group { group_id: "g1".into() }) };
+    let project = WindowScope { project: Some("p1".into()), roster: None };
+    for scope in [group, project] {
+        let args = ["mercury", "--open-session", "s1", "--open-scope"].map(String::from).into_iter()
+            .chain([serde_json::to_string(&scope).unwrap()]);
+        assert_eq!(WindowScope::from_args(args), scope);
+    }
+    assert_eq!(WindowScope::from_args(["mercury", "--open-session", "s1"].map(String::from)), WindowScope::default());
+}
+
+#[test]
+fn an_open_files_pane_follows_a_switch_to_another_chat_in_the_project() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let library = app.library.as_ref().unwrap();
+        let workspace = library.root().join("files-pane-project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let project = library.add_project(&workspace).unwrap();
+        let a = library.create_session(Some(&project.id), Some("A")).unwrap();
+        let b = library.create_session(Some(&project.id), Some("B")).unwrap();
+        app.sessions = vec![a.clone(), b.clone()];
+        let _ = app.update(Message::SelectChat(a.id.clone()));
+        let _ = app.update(Message::Navigate(Screen::Files));
+        let root = app.files.root.clone();
+        assert!(root.is_some(), "Files opens on the project");
+        let _ = app.update(Message::SelectChat(b.id.clone()));
+        assert_eq!(app.current.as_ref().unwrap().id, b.id);
+        assert_eq!(app.files.root, root);
+    });
+}
