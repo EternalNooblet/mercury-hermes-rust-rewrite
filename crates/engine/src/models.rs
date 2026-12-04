@@ -805,6 +805,12 @@ fn catalog_entries(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_default_native_route_is_empty() {
+        assert!(NativeRoute::default().is_empty());
+        assert!(!NativeRoute { reasoning_efforts: vec!["low".into()], ..Default::default() }.is_empty());
+    }
+
     #[tokio::test]
     async fn discovery_reads_later_pages_and_returns_each_model_id_once() {
         use axum::{extract::Query, Json, Router, routing::get};

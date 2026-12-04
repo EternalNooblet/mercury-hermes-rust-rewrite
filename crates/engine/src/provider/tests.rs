@@ -1083,6 +1083,34 @@ async fn managed_portal_catalog_retries_authentication_with_the_same_grant() {
 }
 
 #[tokio::test]
+async fn managed_portal_catalog_renews_an_invalid_bearer_rejection() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/v1/models", axum::routing::get(move |headers: HeaderMap| {
+        let observed = observed.clone();
+        async move {
+            observed.fetch_add(1, Ordering::SeqCst);
+            if headers["authorization"] == format!("Bearer {OLD_KEY}") {
+                return (StatusCode::FORBIDDEN, [("www-authenticate", "Bearer error=\"invalid_token\"")], Json(json!({"error":{"message":"invalid token"}}))).into_response();
+            }
+            Json(json!({"data":[{"id":"fixture-model"}]})).into_response()
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let client = Client::new();
+    let catalog = format!("{base}/v1/models");
+    let request = |key: &str| client.get(&catalog).bearer_auth(key);
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let credential = managed_fixture(refreshes.clone())().await.unwrap();
+    let (response, key) = Provider::portal_catalog_request(credential, request).await.unwrap();
+    assert_eq!(key, NEW_KEY);
+    assert_eq!(response.json::<Value>().await.unwrap()["data"][0]["id"], "fixture-model");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn auth_recovery_preserves_chat_and_rebinds_continuation_to_the_sent_credential() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = requests.clone();
@@ -1663,6 +1691,25 @@ async fn opencode_go_rate_limits_keep_the_retry_path() {
 }
 
 #[tokio::test]
+async fn opencode_go_usage_authenticates_a_nonempty_key() {
+    use axum::routing::get;
+    let app = Router::new().route("/v1/usage", get(|| async {
+        (StatusCode::BAD_REQUEST, [("www-authenticate", "Bearer error=\"invalid_token\"")], Json(json!({"error":{"message":"invalid token"}})))
+    }));
+    let (base, server) = serve(app).await;
+    let provider = Provider::new(Config {
+        base_url: base,
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }).unwrap();
+    let error = provider.opencode_go_usage().await.unwrap_err();
+    assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Authentication);
+    server.abort();
+}
+
+#[tokio::test]
 async fn opencode_go_entitlement_failures_are_final_and_clear() {
     use std::sync::atomic::AtomicUsize;
     for (status, body, expected) in [
@@ -1687,6 +1734,24 @@ async fn opencode_go_entitlement_failures_are_final_and_clear() {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "entitlement errors are not retried");
         server.abort();
     }
+}
+
+#[test]
+fn every_entitlement_phrase_and_the_400_guard_is_recognised() {
+    for reason in [
+        "EntitlementError from the workspace",
+        "OpenCode Go subscription required",
+        "This model isn't included in the plan",
+        "This model is not included in the plan",
+        "This model is not included in OpenCode Go",
+    ] {
+        let error = opencode_go_entitlement_error(StatusCode::BAD_REQUEST, Some(reason), None)
+            .unwrap_or_else(|| panic!("{reason} must be an entitlement error"));
+        assert!(error.downcast_ref::<ProviderFailure>().is_none(), "{reason}");
+    }
+    assert!(opencode_go_entitlement_error(StatusCode::BAD_REQUEST, Some("bad request"), None).is_none());
+    assert!(opencode_go_entitlement_error(StatusCode::UNAUTHORIZED, Some("bad key"), None).is_some());
+    assert!(opencode_go_entitlement_error(StatusCode::FORBIDDEN, None, None).is_some());
 }
 
 const RESPONSES_TEXT: &str = concat!(
@@ -1798,6 +1863,53 @@ async fn opencode_go_clamps_explicit_output_to_the_catalog_limit() {
     server.abort();
 }
 
+#[tokio::test]
+async fn opencode_go_ignores_a_zero_catalog_output_limit() {
+    use axum::routing::get;
+    let seen = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let captured = seen.clone();
+    let app = Router::new()
+        .route("/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"kimi-k3","limit":{"output":0}}]}))
+        }))
+        .route("/openai/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            *captured.lock().unwrap() = Some(body);
+            async move { sse(OPENAI_TEXT) }
+        }));
+    let (base, server) = serve(app).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base,
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        max_output_tokens: Some(4_096),
+        ..Default::default()
+    }).unwrap().with_model_route().await.unwrap();
+    provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(seen.lock().unwrap().as_ref().unwrap()["max_tokens"], 4_096);
+    server.abort();
+}
+
+#[test]
+fn reserved_tool_aliases_apply_only_to_opencode_go_responses() {
+    let provider = |kind: ProviderKind, protocol: &str| Provider::new_with_options(Config {
+        base_url: "http://127.0.0.1:9/proxy".into(),
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        api_protocol: Some(protocol.into()),
+        ..Default::default()
+    }).unwrap();
+    assert!(provider(ProviderKind::OpenCodeGo, "responses").aliases_reserved_tools());
+    assert!(!provider(ProviderKind::OpenCodeGo, "chat-completions").aliases_reserved_tools());
+    assert!(!provider(ProviderKind::OpenCodeGo, "messages").aliases_reserved_tools());
+    assert!(!provider(ProviderKind::Auto, "responses").aliases_reserved_tools());
+}
+
 #[test]
 fn opencode_go_unknown_protocols_fall_back_to_chat_completions() {
     for (protocol, api_base) in [
@@ -1905,6 +2017,50 @@ fn opencode_go_reasoning_field_is_configurable() {
     let mut default = OpenAiStream::default();
     default.accept(r#"{"choices":[{"index":0,"delta":{"reasoning_content":"standard"},"finish_reason":null}]}"#, &mut |_| Ok(())).unwrap();
     assert_eq!(default.reasoning_content.as_deref(), Some("standard"));
+}
+
+#[tokio::test]
+async fn the_configured_reasoning_field_is_read_from_the_wire() {
+    let router = Router::new().route("/v1/chat/completions", post(|| async {
+        sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\"private\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new_with_options(config(format!("{base}/v1")), crate::models::GenerationOptions {
+        reasoning_field: Some("reasoning_text".into()),
+        ..Default::default()
+    }).unwrap();
+    let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(output.continuation.unwrap().reasoning_content, "private");
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_responses_stream_restores_aliased_tool_names() {
+    let router = Router::new().route("/openai/v1/responses", post(|| async {
+        sse(concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"mercury_search_files\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"mercury_search_files\",\"arguments\":\"{}\"}]}}\n\n",
+        ))
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base.clone(),
+        model: "gpt-6-luna".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        api_protocol: Some("responses".into()),
+        api_base_url: Some(format!("{base}/openai/v1")),
+        ..Default::default()
+    }).unwrap();
+    let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(output.calls[0].name, "search_files");
+    server.abort();
 }
 
 #[test]

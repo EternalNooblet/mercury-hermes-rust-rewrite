@@ -213,17 +213,22 @@ pub async fn compress_history_with_options(
     if options.session_id.is_empty() {
         options.session_id = crate::opencode_conversation_session(profile, session);
     }
+    let route = utility_route(config, options);
+    let provider = open_utility_route(route).await?;
+    let budget = turn_tokens(&history.turns[latest]).max(1_000);
+    compress(history, latest, &provider, budget, settings.redact_secrets, session).await
+}
+
+/// The provider, group and session a utility call inherits from the chat.
+fn utility_route(config: Config, mut options: models::GenerationOptions) -> ProviderRoute {
     let native = options.native_route();
-    let route = ProviderRoute {
+    ProviderRoute {
         config,
         group: options.provider_group.take(),
         native,
         session_id: options.session_id,
         ..Default::default()
-    };
-    let provider = open_utility_route(route).await?;
-    let budget = turn_tokens(&history.turns[latest]).max(1_000);
-    compress(history, latest, &provider, budget, settings.redact_secrets, session).await
+    }
 }
 
 /// One answer without tools, history or a saved conversation.
@@ -503,6 +508,42 @@ mod tests {
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (Provider::new(Config { kind: Default::default(), cliproxyapi: None, base_url, model: "m".into(), api_key: String::new() }).unwrap(), seen)
+    }
+
+    #[test]
+    fn a_utility_route_keeps_the_provider_group_and_session() {
+        let route = utility_route(Config::default(), models::GenerationOptions {
+            provider_group: Some("team".into()),
+            session_id: "ses_fixture".into(),
+            ..Default::default()
+        });
+        assert_eq!(route.group.as_deref(), Some("team"));
+        assert_eq!(route.session_id, "ses_fixture");
+    }
+
+    #[tokio::test]
+    async fn a_utility_provider_keeps_the_provider_group() {
+        let config = Config {
+            kind: crate::ProviderKind::OpenCodeGo,
+            base_url: crate::provider::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            ..Default::default()
+        };
+        let provider = open_utility_route(ProviderRoute::new(config, Some("team".into()))).await.unwrap();
+        assert_eq!(provider.options().provider_group.as_deref(), Some("team"));
+    }
+
+    #[tokio::test]
+    async fn oneshot_with_group_reports_a_provider_failure() {
+        let config = Config {
+            kind: crate::ProviderKind::OpenCodeGo,
+            base_url: "http://127.0.0.1:1/proxy".into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            ..Default::default()
+        };
+        assert!(oneshot_with_group(config, "system", "input", None).await.is_err());
     }
 
     #[test]
