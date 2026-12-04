@@ -613,7 +613,9 @@ impl Shared {
                 if input.is_empty() || input.len() + instructions.len() > 256 * 1024 {
                     return Err(RpcError::invalid("Enter up to 256 KiB of input"));
                 }
-                let text = hermes_engine::oneshot(self.provider(), &instructions, &input).await.map_err(RpcError::internal)?;
+                let text = hermes_engine::oneshot_with_options(
+                    self.provider(), self.provider_options(), &instructions, &input,
+                ).await.map_err(RpcError::internal)?;
                 Ok(json!({"text":text}))
             }
             "cron.manage" => self.manage_cron(params).await,
@@ -723,9 +725,19 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
-        let provider_group = lock(&session.settings).generation_options.provider_group.clone();
-        let changed = hermes_engine::compress_history_with_group(&mut history, config, self.library.root(), &session.dir, provider_group)
-            .await.map_err(RpcError::internal)?;
+        // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
+        // generic Chat Completions fallback with a new identity. Only the route travels:
+        // temperature and output limits stay the summarizer's own.
+        let mut options = hermes_engine::models::GenerationOptions::default();
+        {
+            let settings = lock(&session.settings);
+            options.provider_group.clone_from(&settings.generation_options.provider_group);
+            options.fill_native_route(&settings.generation_options.native_route());
+        }
+        options.session_id = engine.opencode_session_id();
+        let changed = hermes_engine::compress_history_with_options(
+            &mut history, config, self.library.root(), &session.dir, options,
+        ).await.map_err(RpcError::internal)?;
         if changed {
             let mut view = lock(&session.view);
             if view.running || view.history.turns != history.turns {

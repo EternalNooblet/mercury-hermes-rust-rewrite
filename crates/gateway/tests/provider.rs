@@ -562,12 +562,17 @@ async fn opencode_go_remote_native_protocol_routes_to_responses() {
                 "api_key": "go-remote-key",
                 "kind": "opencode_go",
                 "protocol": "responses",
+                "api_base_url": format!("http://{}/openai/v1", provider.address),
+                "reasoning_field": "reasoning_content",
+                "reasoning_efforts": ["low", "high"],
             }),
         )
         .await
         .unwrap();
     let current = gateway_client.request("provider.get", json!({})).await.unwrap();
     assert_eq!(current["protocol"], "responses");
+    assert_eq!(current["reasoning_field"], "reasoning_content");
+    assert_eq!(current["reasoning_efforts"], json!(["low", "high"]));
 
     let mut events = gateway_client.subscribe();
     let sid = gateway_client

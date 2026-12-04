@@ -1,6 +1,5 @@
 //! Route embedded plugin inference through the bound Hermes profile.
 use crate::{
-    Config,
     inference::{CompletionInference, EmbeddingInference, InferenceTarget, ModelIdentity},
     models::GenerationOptions,
     settings::ProfileSettings,
@@ -11,7 +10,7 @@ use std::{path::Path, time::Duration};
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 
-pub(crate) async fn serve(home: &Path, chat: Option<&Config>, params: &Value) -> Result<Value> {
+pub(crate) async fn serve(home: &Path, chat: Option<&crate::inference::ChatRoute>, params: &Value) -> Result<Value> {
     let kwargs = params.get("kwargs").filter(|value| value.is_object())
         .context("Expected plugin inference options")?;
     let timeout = kwargs["timeout"].as_f64().unwrap_or(30.0);
@@ -56,7 +55,7 @@ async fn embed(home: &Path, args: &Value, kwargs: &Value) -> Result<Value> {
     }))
 }
 
-async fn complete(home: &Path, chat: Option<&Config>, kwargs: &Value) -> Result<Value> {
+async fn complete(home: &Path, chat: Option<&crate::inference::ChatRoute>, kwargs: &Value) -> Result<Value> {
     let chat = chat.context("inference_unavailable")?;
     let instructions = kwargs["instructions"].as_str().context("Expected inference instructions")?;
     let system = match kwargs["system_prompt"].as_str() {
@@ -77,12 +76,18 @@ async fn complete(home: &Path, chat: Option<&Config>, kwargs: &Value) -> Result<
         "Structured inference request exceeds bounds");
     let name = kwargs["schema_name"].as_str().filter(|name| !name.is_empty() && name.len() <= 128)
         .context("Expected a schema name")?;
-    let options = GenerationOptions {
+    let mut options = GenerationOptions {
         temperature: kwargs["temperature"].as_f64(),
         max_output_tokens: kwargs["max_tokens"].as_u64().map(u32::try_from).transpose()?,
         ..Default::default()
     };
-    let inference = CompletionInference::with_options(home, chat, &InferenceTarget::Chat, None, options)
+    // A plugin call inherits the chat's native route and conversation session instead of
+    // silently sending a Responses/Messages model to Chat Completions under a new identity.
+    options.fill_native_route(&chat.native);
+    if options.session_id.is_empty() {
+        options.session_id.clone_from(&chat.session_id);
+    }
+    let inference = CompletionInference::with_options(home, &chat.config, &InferenceTarget::Chat, None, options)
         .await.map_err(|_| anyhow::anyhow!("inference_unavailable"))?;
     let parsed = inference.complete_json(&system, &input, name, schema).await
         .map_err(|_| anyhow::anyhow!("inference_failed"))?;

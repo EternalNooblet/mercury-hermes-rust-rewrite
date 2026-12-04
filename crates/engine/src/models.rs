@@ -230,6 +230,61 @@ impl ModelMetadata {
     }
 }
 
+/// The provider-native route chosen for one model: the wire protocol, the catalog's base URL,
+/// and the reasoning field/efforts the catalog declares for that protocol. It is persisted with
+/// the saved endpoint so sessions created without desktop options still route natively.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeRoute {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+}
+
+impl NativeRoute {
+    pub fn is_empty(&self) -> bool {
+        self.protocol.is_none()
+            && self.base_url.is_none()
+            && self.reasoning_field.is_none()
+            && self.reasoning_efforts.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(protocol) = &self.protocol {
+            ensure!(
+                !protocol.is_empty()
+                    && protocol.len() <= 64
+                    && protocol.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
+                "Unsupported provider protocol"
+            );
+        }
+        if let Some(url) = &self.base_url {
+            ensure!(!url.chars().any(char::is_control) && url.len() <= 2048, "Invalid provider base URL");
+        }
+        if let Some(field) = &self.reasoning_field {
+            ensure!(
+                !field.is_empty()
+                    && field.len() <= 64
+                    && field.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
+                "Invalid reasoning field"
+            );
+        }
+        ensure!(self.reasoning_efforts.len() <= 32, "Too many reasoning efforts");
+        for effort in &self.reasoning_efforts {
+            ensure!(
+                ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&effort.as_str()),
+                "Unsupported reasoning effort"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationOptions {
@@ -287,34 +342,50 @@ impl GenerationOptions {
                 "Unsupported reasoning effort"
             );
         }
-        if let Some(protocol) = &self.api_protocol {
-            ensure!(
-                !protocol.is_empty()
-                    && protocol.len() <= 64
-                    && protocol.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
-                "Unsupported provider protocol"
-            );
-        }
-        if let Some(url) = &self.api_base_url {
-            ensure!(!url.chars().any(char::is_control) && url.len() <= 2048, "Invalid provider base URL");
-        }
-        if let Some(field) = &self.reasoning_field {
-            ensure!(
-                !field.is_empty()
-                    && field.len() <= 64
-                    && field.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-')),
-                "Invalid reasoning field"
-            );
-        }
-        ensure!(self.reasoning_efforts.len() <= 32, "Too many reasoning efforts");
-        for effort in &self.reasoning_efforts {
-            ensure!(
-                ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&effort.as_str()),
-                "Unsupported reasoning effort"
-            );
-        }
-        Ok(())
+        self.native_route().validate()
     }
+
+    /// The native route this option set applies to the selected model.
+    pub fn native_route(&self) -> NativeRoute {
+        NativeRoute {
+            protocol: self.api_protocol.clone(),
+            base_url: self.api_base_url.clone(),
+            reasoning_field: self.reasoning_field.clone(),
+            reasoning_efforts: self.reasoning_efforts.clone(),
+        }
+    }
+
+    /// Replace the native route fields as one unit.
+    pub fn set_native_route(&mut self, route: &NativeRoute) {
+        self.api_protocol.clone_from(&route.protocol);
+        self.api_base_url.clone_from(&route.base_url);
+        self.reasoning_field.clone_from(&route.reasoning_field);
+        self.reasoning_efforts.clone_from(&route.reasoning_efforts);
+    }
+
+    /// Fill native route fields that are absent, keeping an explicit per-session choice.
+    /// A route for a different protocol never overwrites the session's selected protocol.
+    pub fn fill_native_route(&mut self, route: &NativeRoute) {
+        if route.is_empty() {
+            return;
+        }
+        if self.api_protocol.is_none() {
+            self.set_native_route(route);
+            return;
+        }
+        if self.api_protocol == route.protocol {
+            if self.api_base_url.is_none() {
+                self.api_base_url.clone_from(&route.base_url);
+            }
+            if self.reasoning_field.is_none() {
+                self.reasoning_field.clone_from(&route.reasoning_field);
+            }
+            if self.reasoning_efforts.is_empty() {
+                self.reasoning_efforts.clone_from(&route.reasoning_efforts);
+            }
+        }
+    }
+
     pub(crate) fn apply(&self, body: &mut Value, anthropic: bool) -> Result<()> {
         self.validate()?;
         if self.fast && !anthropic{body["service_tier"]=json!("priority");}
@@ -460,6 +531,20 @@ pub async fn read_catalog(
     read_catalog_response(ProviderKind::Auto, request, &group, true).await
 }
 
+/// A model-catalog request failed. Discovery is a read-only capability check rather than an
+/// inference attempt, so an HTTP 401 from a catalog must never make the inference fallback path
+/// treat the selected provider as unavailable and switch models.
+#[derive(Debug)]
+pub(crate) struct CatalogFailure(anyhow::Error);
+
+impl std::fmt::Display for CatalogFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for CatalogFailure {}
+
 async fn read_catalog_response(
     kind: ProviderKind,
     request: reqwest::RequestBuilder,
@@ -480,7 +565,7 @@ async fn read_catalog_response(
         if !response.status().is_success() {
             // Use the same entitlement mapping as inference so Discover models reports an
             // uncovered key or plan verbatim instead of a generic credential hint.
-            return Err(crate::provider::http_error(kind, response).await);
+            return Err(CatalogFailure(crate::provider::http_error(kind, response).await).into());
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
@@ -983,6 +1068,25 @@ mod opencode_go_catalog_tests {
             assert!(error.contains(expected), "{error}");
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_auth_failure_never_enters_the_inference_fallback_path() {
+        use axum::{Router, http::StatusCode, routing::get};
+        let app = Router::new().route("/v1/models", get(|| async { StatusCode::UNAUTHORIZED }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = discover(Config {
+            base_url: format!("http://{address}/v1"),
+            model: "m".into(),
+            api_key: "fixture-key".into(),
+            ..Default::default()
+        }).await.unwrap_err();
+        assert!(format!("{error:#}").contains("HTTP 401"));
+        assert!(!crate::provider::can_fallback(&error),
+            "discovery auth failure must not make inference switch models");
+        server.abort();
     }
 
     #[tokio::test]

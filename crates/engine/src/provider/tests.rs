@@ -90,7 +90,8 @@ async fn structured_plugin_call_sets_the_reasoning_model_completion_limit() {
     let (base, server) = serve(router).await;
     let config = Config { model:"o3-mini".into(), ..config(format!("{base}/v1")) };
     let home = tempfile::tempdir().unwrap();
-    let response = crate::plugin_inference::serve(home.path(), Some(&config), &json!({
+    let route = crate::inference::ChatRoute { config, ..Default::default() };
+    let response = crate::plugin_inference::serve(home.path(), Some(&route), &json!({
         "operation":"acomplete_structured","kwargs":{"instructions":"Return JSON","input":[{"type":"text","text":"check"}],
         "max_tokens":125,"schema_name":"fixture","json_schema":{"type":"object"}}
     })).await.unwrap();

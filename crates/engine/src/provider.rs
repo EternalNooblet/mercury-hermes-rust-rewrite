@@ -1024,7 +1024,10 @@ impl std::fmt::Display for ProviderUnavailable {
 impl std::error::Error for ProviderUnavailable {}
 
 pub(crate) fn can_fallback(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ProviderUnavailable>().is_some()
+    // A catalog failure is a discovery result, not a failed inference attempt. Its 401 maps to
+    // ProviderUnavailable for display, but switching inference models cannot fix discovery.
+    error.downcast_ref::<crate::models::CatalogFailure>().is_none()
+        && error.downcast_ref::<ProviderUnavailable>().is_some()
 }
 
 pub(crate) fn retry_until(error: &anyhow::Error) -> Option<std::time::Instant> {
@@ -1393,6 +1396,15 @@ impl Provider {
     /// so it is renewed like this turn's, never frozen at this turn's token.
     pub(crate) fn turn_config(&self) -> Config {
         self.unresolved.clone().unwrap_or_else(|| self.config.clone())
+    }
+
+    /// The route metadata a plugin service call must inherit from this chat turn.
+    pub(crate) fn chat_route(&self) -> crate::inference::ChatRoute {
+        crate::inference::ChatRoute {
+            config: self.turn_config(),
+            native: self.options.native_route(),
+            session_id: self.options.session_id.clone(),
+        }
     }
 
     pub(crate) fn with_renewal(mut self, renew: Option<Renew>) -> Self {

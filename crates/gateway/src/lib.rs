@@ -45,7 +45,7 @@ mod telegram_host;
 use hermes_engine::{
     Attachment, ConversationWriter,
     memory_capture::{CaptureBinding, PendingMemoryCapture},
-    models::GenerationOptions,
+    models::{GenerationOptions, NativeRoute},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -371,8 +371,8 @@ impl Gateway {
         } else {
             provider::Source::Environment
         };
-        let (provider_config, provider_protocol) =
-            saved_provider.unwrap_or_else(|| (config.provider.clone(), None));
+        let (provider_config, provider_route) =
+            saved_provider.unwrap_or_else(|| (config.provider.clone(), Default::default()));
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
         let listener = TcpListener::bind(config.bind)
@@ -416,7 +416,7 @@ impl Gateway {
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
-            protocol: provider_protocol,
+            route: provider_route,
             source: provider_source,
         }));
         let shared = Arc::new(Shared {
@@ -1081,10 +1081,17 @@ impl Shared {
                 route.config
             }
         };
-        // A Go session that carries no explicit protocol (an older or non-desktop remote
-        // client) uses the protocol saved with the active endpoint rule.
-        if config.kind.is_opencode_go() && settings.generation_options.api_protocol.is_none() {
-            settings.generation_options.api_protocol = self.provider_protocol();
+        // A Go session that carries no explicit selection (an older or non-desktop remote
+        // client) takes the complete route saved with the active endpoint: protocol, catalog
+        // base URL, reasoning field and reasoning efforts. A desktop-owned selection keeps its
+        // protocol and only gains metadata it did not save.
+        if config.kind.is_opencode_go() {
+            let route = self.provider_route();
+            if settings.generation_options.api_protocol.is_none() {
+                settings.generation_options.set_native_route(&route);
+            } else {
+                settings.generation_options.fill_native_route(&route);
+            }
         }
         // A scheduled job names its own working directory; a project the chat belongs to must not
         // move its tools somewhere else.
@@ -3246,15 +3253,25 @@ impl Shared {
     fn provider(&self) -> Config {
         lock(&self.provider).config.clone()
     }
+    #[cfg(test)]
     fn provider_protocol(&self) -> Option<String> {
-        lock(&self.provider).protocol.clone()
+        lock(&self.provider).route.protocol.clone()
     }
-    fn replace_provider(&self, config: Config, protocol: Option<String>) -> (Config, Option<String>) {
+    fn provider_route(&self) -> NativeRoute {
+        lock(&self.provider).route.clone()
+    }
+    /// The generation options that follow the active provider's saved native route.
+    fn provider_options(&self) -> GenerationOptions {
+        let mut options = GenerationOptions::default();
+        options.set_native_route(&self.provider_route());
+        options
+    }
+    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute) {
         let mut state = lock(&self.provider);
         let old = std::mem::replace(&mut state.config, config);
-        let old_protocol = std::mem::replace(&mut state.protocol, protocol);
+        let old_route = std::mem::replace(&mut state.route, route);
         state.source = provider::Source::Profile;
-        (old, old_protocol)
+        (old, old_route)
     }
 }
 

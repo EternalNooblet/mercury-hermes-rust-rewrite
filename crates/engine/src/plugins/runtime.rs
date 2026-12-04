@@ -55,7 +55,7 @@ struct Registration {
 }
 
 #[derive(Clone)]
-pub struct PythonPlugin(Arc<Activation>, Option<Config>);
+pub struct PythonPlugin(Arc<Activation>, Option<crate::inference::ChatRoute>);
 
 impl PythonPlugin {
     pub fn id(&self) -> &str {
@@ -66,7 +66,9 @@ impl PythonPlugin {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub fn for_chat(&self, chat: Config) -> Self { Self(self.0.clone(), Some(chat)) }
+    pub fn for_chat(&self, chat: Config) -> Self {
+        Self(self.0.clone(), Some(crate::inference::ChatRoute { config: chat, ..Default::default() }))
+    }
 
     /// Associate nested inference with the session that issued a callback.
     pub async fn request_for_chat(&self, chat: Config, method: &str, params: Value) -> Result<Value> {

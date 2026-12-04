@@ -163,17 +163,25 @@ impl Chain {
             let Ok(target) = InferenceTarget::parse(&route.provider) else {
                 continue;
             };
-            let resolved = if matches!(target, InferenceTarget::Endpoint(_)) && route.provider.starts_with("endpoint:") {
-                crate::credentials::EndpointStore::open(&profile.join("providers"))
-                    .and_then(|store| store.model_route(&route.provider))
-                    .map(|(_, mut config, group)| {
-                        config.model.clone_from(&route.model);
-                        (config, group)
-                    })
-            } else {
-                target.model_route(profile, Some(&self.primary), Some(&route.model))
+            let mut native = matches!(target, InferenceTarget::Chat)
+                .then(|| self.options.native_route());
+            let saved_native = match &target {
+                InferenceTarget::Endpoint(id) => crate::credentials::EndpointStore::open(&profile.join("providers"))
+                    .ok().and_then(|store| store.native_route(id).ok().flatten()),
+                _ => None,
             };
-            let Ok((mut config, named_group)) = resolved else {
+            native = saved_native.or(native);
+            let resolved = if matches!(target, InferenceTarget::Endpoint(_)) && route.provider.starts_with("endpoint:") {
+                (|| -> Result<(Config, Option<String>)> {
+                    let store = crate::credentials::EndpointStore::open(&profile.join("providers"))?;
+                    let (_, mut config, group) = store.model_route(&route.provider)?;
+                    config.model.clone_from(&route.model);
+                    Ok((config, group))
+                })().ok()
+            } else {
+                target.model_route(profile, Some(&self.primary), Some(&route.model)).ok()
+            };
+            let Some((mut config, named_group)) = resolved else {
                 continue;
             };
             let proxy = config.kind == ProviderKind::CliProxyApi;
@@ -184,7 +192,7 @@ impl Chain {
             if proxy && configure_selection(&mut config, group.clone(), route.base_url).is_err() {
                 continue;
             }
-            let options = GenerationOptions {
+            let mut options = GenerationOptions {
                 provider_group: group,
                 max_output_tokens: self.options.max_output_tokens,
                 reasoning_effort: proxy
@@ -193,6 +201,9 @@ impl Chain {
                 session_id: self.options.session_id.clone(),
                 ..Default::default()
             };
+            if !proxy && let Some(native) = &native {
+                options.fill_native_route(native);
+            }
             let Ok(resolved) = Provider::resolve_config(config.clone()).await else {
                 continue;
             };

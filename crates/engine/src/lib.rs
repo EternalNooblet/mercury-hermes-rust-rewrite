@@ -27,7 +27,7 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
-pub use context::{compress_history, compress_history_in, compress_history_with_group, endpoint_window, oneshot, window_for as context_window};
+pub use context::{compress_history, compress_history_in, compress_history_with_group, compress_history_with_options, endpoint_window, oneshot, oneshot_with_options, window_for as context_window};
 pub mod settings;
 mod privacy;
 mod processes;
@@ -311,7 +311,7 @@ impl Session {
     /// OpenCode Go's `x-opencode-session`, stable for this conversation. It hashes the profile
     /// root and conversation directory, so compaction cannot change it and delegated children
     /// inherit the parent's value through `GenerationOptions`.
-    pub(crate) fn opencode_session_id(&self) -> String {
+    pub fn opencode_session_id(&self) -> String {
         opencode_conversation_session(&self.profile_root, &self.directory)
     }
 
@@ -439,7 +439,7 @@ impl Session {
                 self.history.turns[index].model = provider.config().model.clone();
                 tried.insert(provider.route_identity());
                 plugin_worker::CHAT_ROUTE.scope(
-                    provider.turn_config(),
+                    provider.chat_route(),
                     self.run_model(index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls),
                 ).await
             } => match result {

@@ -5,6 +5,7 @@
 //! it is stored in the profile's credential store and never returned.
 use super::*;
 use hermes_engine::credentials::{EndpointStore, scope_for};
+use hermes_engine::models::NativeRoute;
 use hermes_engine::ProviderKind;
 
 const ACTIVE: &str = "active";
@@ -22,8 +23,8 @@ pub(super) enum Source {
 #[derive(Clone)]
 pub(super) struct ProviderState {
     pub config: Config,
-    /// The native protocol saved for the active Go endpoint, if one was chosen.
-    pub protocol: Option<String>,
+    /// The native route saved for the active Go endpoint, if one was chosen.
+    pub route: NativeRoute,
     pub source: Source,
 }
 
@@ -32,12 +33,12 @@ fn store(root: &Path) -> Result<EndpointStore> {
 }
 
 /// The saved provider for this profile, if one was configured.
-pub(super) fn load(root: &Path) -> Result<Option<(Config, Option<String>)>> {
+pub(super) fn load(root: &Path) -> Result<Option<(Config, NativeRoute)>> {
     let store = store(root)?;
     let Some(profile) = store.list()?.into_iter().find(|endpoint| endpoint.id == ACTIVE) else {
         return Ok(None);
     };
-    Ok(Some((store.config(ACTIVE)?, profile.protocol)))
+    Ok(Some((store.config(ACTIVE)?, profile.native.unwrap_or_default())))
 }
 
 fn value(shared: &Shared) -> Value {
@@ -47,7 +48,10 @@ fn value(shared: &Shared) -> Value {
         "model": state.config.model,
         "has_key": !state.config.api_key.is_empty(),
         "kind": state.config.kind,
-        "protocol": state.protocol,
+        "protocol": state.route.protocol,
+        "api_base_url": state.route.base_url,
+        "reasoning_field": state.route.reasoning_field,
+        "reasoning_efforts": state.route.reasoning_efforts,
         "source": state.source,
     })
 }
@@ -104,14 +108,19 @@ pub(super) struct Configure {
     /// The native protocol chosen for the selected Go model. Absent or null clears it.
     #[serde(default)]
     protocol: Option<String>,
+    /// The catalog's native base URL for that protocol. Absent clears it.
+    #[serde(default)]
+    api_base_url: Option<String>,
+    /// The catalog's reasoning field for that protocol. Absent clears it.
+    #[serde(default)]
+    reasoning_field: Option<String>,
+    /// The catalog's reasoning efforts for the selected model. Absent clears them.
+    #[serde(default)]
+    reasoning_efforts: Vec<String>,
 }
 
-fn valid_protocol(protocol: &str) -> bool {
-    !protocol.is_empty()
-        && protocol.len() <= 64
-        && protocol
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+fn optional_text(value: Option<String>) -> Option<String> {
+    value.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
 }
 
 pub(super) async fn set(shared: &Shared, params: &Value) -> RpcResult {
@@ -137,14 +146,18 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     if supplied.len() > 4096 {
         return Err(invalid("Enter an API key up to 4096 characters"));
     }
-    let protocol = body.protocol.map(|protocol| protocol.trim().to_owned())
-        .filter(|protocol| !protocol.is_empty());
-    if let Some(protocol) = &protocol
-        && (!body.kind.is_opencode_go() || !valid_protocol(protocol))
-    {
+    let protocol = optional_text(body.protocol);
+    if protocol.is_some() && !body.kind.is_opencode_go() {
         return Err(invalid("Unsupported provider protocol"));
     }
     let protocol = body.kind.is_opencode_go().then_some(protocol).flatten();
+    let route = body.kind.is_opencode_go().then(|| NativeRoute {
+        protocol,
+        base_url: optional_text(body.api_base_url),
+        reasoning_field: optional_text(body.reasoning_field),
+        reasoning_efforts: body.reasoning_efforts,
+    }).unwrap_or_default();
+    route.validate().map_err(invalid)?;
     let sessions = shared.sessions.lock().await;
     let _admissions = lock(&shared.admissions);
     let current = shared.provider();
@@ -226,9 +239,9 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         .save(Some(ACTIVE), ACTIVE_NAME, &config)
         .map_err(invalid)?;
     vault
-        .set_protocol(ACTIVE, protocol.as_deref())
+        .set_route(ACTIVE, (!route.is_empty()).then_some(&route))
         .map_err(invalid)?;
-    let (old, _) = shared.replace_provider(config.clone(), protocol.clone());
+    let (old, _) = shared.replace_provider(config.clone(), route.clone());
     for session in sessions.values() {
         // Match the lock order used by info(): settings, config, view.
         let mut settings = lock(&session.settings);
@@ -251,9 +264,11 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
             settings.model = Some(config.model.clone());
         }
         if config.kind.is_opencode_go() {
-            settings.generation_options.api_protocol.clone_from(&protocol);
+            // Every remaining session follows the gateway-wide provider (a per-session endpoint
+            // was skipped above), so it takes the new route exactly, including clearing it.
+            settings.generation_options.set_native_route(&route);
         } else {
-            settings.generation_options.api_protocol = None;
+            settings.generation_options.set_native_route(&NativeRoute::default());
         }
         *session_config = Config {
             model: settings
@@ -303,6 +318,9 @@ mod tests {
             api_key: api_key.map(str::to_owned),
             kind: ProviderKind::Auto,
             protocol: None,
+            api_base_url: None,
+            reasoning_field: None,
+            reasoning_efforts: Vec::new(),
         }
     }
 
@@ -399,6 +417,9 @@ mod tests {
                 api_key: Some("go-fixture-key".into()),
                 kind: ProviderKind::OpenCodeGo,
                 protocol: Some("responses".into()),
+                api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+                reasoning_field: Some("reasoning_content".into()),
+                reasoning_efforts: vec!["low".into(), "high".into()],
             },
         )
         .await
@@ -407,6 +428,9 @@ mod tests {
         assert_eq!(shown["base_url"], hermes_engine::OPENCODE_GO);
         assert_eq!(shown["kind"], "opencode_go");
         assert_eq!(shown["protocol"], "responses");
+        assert_eq!(shown["api_base_url"], "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(shown["reasoning_field"], "reasoning_content");
+        assert_eq!(shown["reasoning_efforts"], json!(["low", "high"]));
         assert!(!shown.to_string().contains("go-fixture-key"));
         gateway.shutdown().await.unwrap();
 
@@ -417,6 +441,83 @@ mod tests {
         assert_eq!(provider.model, "kimi-k3");
         assert_eq!(provider.api_key, "go-fixture-key");
         assert_eq!(gateway.shared.provider_protocol().as_deref(), Some("responses"));
+        assert_eq!(gateway.shared.provider_route().base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(gateway.shared.provider_route().reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(gateway.shared.provider_route().reasoning_efforts, ["low", "high"]);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_go_session_inherits_the_whole_saved_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        apply(&gateway.shared, Configure {
+            base_url: hermes_engine::OPENCODE_GO.into(),
+            model: "claude-sonnet-5-5".into(),
+            api_key: Some("go-fixture-key".into()),
+            kind: ProviderKind::OpenCodeGo,
+            protocol: Some("messages".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+        }).await.unwrap();
+        // The session is created after the provider: it has no options of its own.
+        let summary = gateway.shared.library.create_session(None, None).unwrap();
+        let session = gateway.shared.session(&summary.id).await.unwrap();
+        let settings = lock(&session.settings);
+        assert_eq!(settings.generation_options.api_protocol.as_deref(), Some("messages"));
+        assert_eq!(settings.generation_options.api_base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/anthropic/v1"));
+        assert_eq!(settings.generation_options.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(settings.generation_options.reasoning_efforts, ["low", "high"]);
+        drop(settings);
+        drop(session);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_idle_open_go_session_takes_protocol_and_route_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::start(gateway_config(dir.path())).await.unwrap();
+        let summary = gateway.shared.library.create_session(None, None).unwrap();
+        let session = gateway.shared.session(&summary.id).await.unwrap();
+        assert_eq!(
+            lock(&session.settings).generation_options.api_protocol,
+            None
+        );
+
+        let go = |protocol: &str, base: &str| Configure {
+            base_url: hermes_engine::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: Some("go-fixture-key".into()),
+            kind: ProviderKind::OpenCodeGo,
+            protocol: Some(protocol.into()),
+            api_base_url: Some(base.into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+        };
+        apply(&gateway.shared, go("messages", "https://opencode.ai/inference/go/anthropic/v1")).await.unwrap();
+        {
+            let settings = lock(&session.settings);
+            assert_eq!(settings.generation_options.api_protocol.as_deref(), Some("messages"));
+            assert_eq!(
+                settings.generation_options.api_base_url.as_deref(),
+                Some("https://opencode.ai/inference/go/anthropic/v1")
+            );
+            assert_eq!(settings.generation_options.reasoning_field.as_deref(), Some("reasoning_content"));
+            assert_eq!(settings.generation_options.reasoning_efforts, ["low", "high"]);
+        }
+
+        // The same already-open idle session follows a later protocol change.
+        apply(&gateway.shared, go("responses", "https://opencode.ai/inference/go/openai/v1")).await.unwrap();
+        let settings = lock(&session.settings);
+        assert_eq!(settings.generation_options.api_protocol.as_deref(), Some("responses"));
+        assert_eq!(
+            settings.generation_options.api_base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/openai/v1")
+        );
+        drop(settings);
+        drop(session);
         gateway.shutdown().await.unwrap();
     }
 
@@ -444,6 +545,9 @@ mod tests {
                 api_key: Some("go-fixture-key".into()),
                 kind: ProviderKind::OpenCodeGo,
                 protocol: None,
+                api_base_url: None,
+                reasoning_field: None,
+                reasoning_efforts: Vec::new(),
             },
         )
         .await

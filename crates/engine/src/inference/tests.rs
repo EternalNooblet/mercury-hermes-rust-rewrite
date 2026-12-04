@@ -292,3 +292,72 @@ async fn chat_and_managed_account_targets_use_hermes_defaults_without_auth_at_bi
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn a_saved_go_endpoint_route_drives_structured_inference() {
+    let (tx, rx) = mpsc::channel();
+    let router = Router::new().route(
+        "/anthropic/v1/messages",
+        post(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                tx.send((headers, body)).unwrap();
+                Json(json!({
+                    "stop_reason":"end_turn",
+                    "content":[{"type":"text","text":"{\"accepted\":true}"}]
+                }))
+            },
+        ),
+    );
+    let (base, server) = serve(router).await;
+    let profile = tempfile::tempdir().unwrap();
+    let endpoints = EndpointStore::open(&profile.path().join("providers")).unwrap();
+    let saved = endpoints
+        .save(
+            None,
+            "OpenCode Go",
+            &Config {
+                kind: crate::ProviderKind::OpenCodeGo,
+                cliproxyapi: None,
+                base_url: base.clone(),
+                model: "claude-sonnet-5-5".into(),
+                api_key: "go-fixture-key".into(),
+            },
+        )
+        .unwrap();
+    endpoints
+        .set_route(
+            &saved.id,
+            Some(&NativeRoute {
+                protocol: Some("messages".into()),
+                base_url: Some(format!("{base}/anthropic/v1")),
+                reasoning_field: Some("reasoning_content".into()),
+                reasoning_efforts: vec!["low".into(), "high".into()],
+            }),
+        )
+        .unwrap();
+
+    let chat = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
+        base_url: format!("{base}/unused/v1"),
+        model: "unused".into(),
+        api_key: String::new(),
+    };
+    let target = InferenceTarget::Endpoint(saved.id.clone());
+    let completion = CompletionInference::with_options(
+        profile.path(), &chat, &target, None, GenerationOptions::default(),
+    )
+    .await
+    .unwrap();
+    let parsed = completion
+        .complete_json("system", "input", "result", &json!({"type":"object"}))
+        .await
+        .unwrap();
+    assert_eq!(parsed["accepted"], true);
+    let (headers, body) = rx.recv().unwrap();
+    assert_eq!(headers["authorization"], "Bearer go-fixture-key");
+    assert_eq!(headers["anthropic-version"], "2023-06-01");
+    assert!(headers["x-opencode-session"].to_str().unwrap().starts_with("ses_"));
+    assert_eq!(body["model"], "claude-sonnet-5-5");
+    server.abort();
+}

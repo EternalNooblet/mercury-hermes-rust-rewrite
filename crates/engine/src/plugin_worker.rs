@@ -20,7 +20,7 @@ const ABANDONED_CHECK: Duration = Duration::from_millis(250);
 const MAX_REQUESTS: usize = 32;
 const MAX_SERVICES: usize = 4;
 
-tokio::task_local! { pub(crate) static CHAT_ROUTE: Config; }
+tokio::task_local! { pub(crate) static CHAT_ROUTE: crate::inference::ChatRoute; }
 
 #[derive(Clone)]
 pub(crate) struct Worker {
@@ -52,7 +52,7 @@ impl WorkerAdmission {
 
 struct Request {
     method: String,
-    chat: Option<Config>,
+    chat: Option<crate::inference::ChatRoute>,
     params: Value,
     reply: oneshot::Sender<Result<Value>>,
     unloading: bool,
@@ -60,7 +60,7 @@ struct Request {
 
 struct Pending {
     tool: bool,
-    chat: Option<Config>,
+    chat: Option<crate::inference::ChatRoute>,
     /// When the host started on it. Tools start at once; other requests run one at a time in
     /// order, and those waiting must not use up their own time.
     since: Option<Instant>,
@@ -256,9 +256,15 @@ async fn exchange(
                                 send(&mut input, service_response(&id, Err(anyhow::anyhow!("Plugin caller has ended"))), stop).await?;
                                 continue;
                             };
-                            request.chat.clone().or_else(|| config.clone())
+                            request.chat.clone().or_else(|| config.clone().map(|config| crate::inference::ChatRoute {
+                                config,
+                                ..Default::default()
+                            }))
                         }
-                        None => config.clone(),
+                        None => config.clone().map(|config| crate::inference::ChatRoute {
+                            config,
+                            ..Default::default()
+                        }),
                     };
                     services.spawn(async move {
                         let response = async {
@@ -435,10 +441,11 @@ mod tests {
                 plugin_output.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
             }
         });
+        let route = |model: &str| crate::inference::ChatRoute { config: config(model), ..Default::default() };
         let (one,two) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
-                CHAT_ROUTE.scope(config("chat-one"),worker.request("tools/call",json!({}))),
-                CHAT_ROUTE.scope(config("chat-two"),worker.request("tools/call",json!({}))),
+                CHAT_ROUTE.scope(route("chat-one"),worker.request("tools/call",json!({}))),
+                CHAT_ROUTE.scope(route("chat-two"),worker.request("tools/call",json!({}))),
             )
         }).await.expect("both nested service calls must complete");
         assert_eq!(one.unwrap(),"chat-one");

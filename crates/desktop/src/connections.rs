@@ -44,6 +44,9 @@ pub(super) struct ProviderForm {
     api_key: String,
     kind: hermes_engine::ProviderKind,
     protocol: Option<String>,
+    api_base_url: Option<String>,
+    reasoning_field: Option<String>,
+    reasoning_efforts: Vec<String>,
     has_key: bool,
     source: String,
     loading: bool,
@@ -283,6 +286,11 @@ fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &st
     form.model = value["model"].as_str().unwrap_or_default().to_owned();
     form.kind = serde_json::from_value(value["kind"].clone()).unwrap_or_default();
     form.protocol = value["protocol"].as_str().map(str::to_owned);
+    form.api_base_url = value["api_base_url"].as_str().map(str::to_owned);
+    form.reasoning_field = value["reasoning_field"].as_str().map(str::to_owned);
+    form.reasoning_efforts = value["reasoning_efforts"].as_array()
+        .map(|efforts| efforts.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
     form.has_key = value["has_key"].as_bool().unwrap_or(false);
     form.source = value["source"].as_str().unwrap_or_default().to_owned();
     form.api_key.clear();
@@ -579,8 +587,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             }
         }
         Action::ProviderLoaded(..) => {}
-        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.protocol = None; state.provider.result = None; }
-        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.protocol = None; state.provider.result = None; }
+        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.protocol = None; state.provider.api_base_url = None; state.provider.reasoning_field = None; state.provider.reasoning_efforts.clear(); state.provider.result = None; }
+        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.protocol = None; state.provider.api_base_url = None; state.provider.reasoning_field = None; state.provider.reasoning_efforts.clear(); state.provider.result = None; }
         Action::ProviderApiKey(value) => { changed = false; state.provider.api_key = value; }
         Action::ProviderSave => {
             let conn = match provider_connection {
@@ -595,8 +603,19 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 return Task::none();
             }
             let mut body = serde_json::json!({"base_url": base_url, "model": model, "kind": state.provider.kind});
-            if let Some(protocol) = state.provider.protocol.as_deref() {
-                body["protocol"] = serde_json::json!(protocol);
+            if state.provider.kind.is_opencode_go() {
+                if let Some(protocol) = state.provider.protocol.as_deref() {
+                    body["protocol"] = serde_json::json!(protocol);
+                }
+                if let Some(api_base_url) = state.provider.api_base_url.as_deref() {
+                    body["api_base_url"] = serde_json::json!(api_base_url);
+                }
+                if let Some(reasoning_field) = state.provider.reasoning_field.as_deref() {
+                    body["reasoning_field"] = serde_json::json!(reasoning_field);
+                }
+                if !state.provider.reasoning_efforts.is_empty() {
+                    body["reasoning_efforts"] = serde_json::json!(state.provider.reasoning_efforts);
+                }
             }
             if !state.provider.api_key.trim().is_empty() {
                 body["api_key"] = serde_json::json!(state.provider.api_key.trim());

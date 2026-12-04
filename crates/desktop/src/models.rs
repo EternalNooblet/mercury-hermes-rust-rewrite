@@ -166,6 +166,34 @@ impl Default for State {
 /// How preferences name a chosen account sign-in, beside saved endpoint IDs.
 pub(super) fn account_choice(id: &str) -> String { format!("account:{id}") }
 
+/// The `provider.set` body for a remote gateway. An OpenCode Go selection carries the whole
+/// native route so sessions created without desktop options keep the catalog's base URL and
+/// reasoning metadata, not just the protocol.
+fn remote_provider_payload(config: &Config, options: &GenerationOptions) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "base_url": config.base_url.clone(),
+        "model": config.model.clone(),
+        "api_key": config.api_key.clone(),
+        "kind": config.kind,
+    });
+    if config.kind == ProviderKind::OpenCodeGo {
+        let route = options.native_route();
+        if let Some(protocol) = route.protocol {
+            body["protocol"] = serde_json::json!(protocol);
+        }
+        if let Some(base_url) = route.base_url {
+            body["api_base_url"] = serde_json::json!(base_url);
+        }
+        if let Some(reasoning_field) = route.reasoning_field {
+            body["reasoning_field"] = serde_json::json!(reasoning_field);
+        }
+        if !route.reasoning_efforts.is_empty() {
+            body["reasoning_efforts"] = serde_json::json!(route.reasoning_efforts);
+        }
+    }
+    body
+}
+
 fn restore_endpoint(vault: &EndpointStore, endpoints: &[EndpointProfile], config: &mut Config, endpoint: Option<&str>)
     -> anyhow::Result<Option<EndpointProfile>> {
     // A chosen account sign-in for this URL keeps authenticating with the account, not with a
@@ -230,11 +258,15 @@ impl State {
         }
         state.restore_catalog(config);
         state.load_options(config);
-        if config.kind == ProviderKind::OpenCodeGo && state.options.api_protocol.is_none()
+        if config.kind == ProviderKind::OpenCodeGo
             && let Some(profile) = state.selected_endpoint.as_ref()
                 .and_then(|id| state.endpoints.iter().find(|profile| &profile.id == id))
         {
-            state.options.api_protocol.clone_from(&profile.protocol);
+            let route = profile.native.clone().unwrap_or_else(|| hermes_engine::models::NativeRoute {
+                protocol: profile.protocol.clone(),
+                ..Default::default()
+            });
+            state.options.fill_native_route(&route);
         }
         state
     }
@@ -438,17 +470,7 @@ impl Hermes {
                 return Task::none();
             }
         };
-        let mut body = serde_json::json!({
-            "base_url": self.config.base_url.clone(),
-            "model": self.config.model.clone(),
-            "api_key": self.config.api_key.clone(),
-            "kind": self.config.kind,
-        });
-        if self.config.kind == ProviderKind::OpenCodeGo
-            && let Some(protocol) = self.models.options.api_protocol.as_deref()
-        {
-            body["protocol"] = serde_json::json!(protocol);
-        }
+        let body = remote_provider_payload(&self.config, &self.models.options);
         Task::perform(
             async move { conn.request("provider.set", body).await },
             |result| Message::Models(Action::ProviderPushed(result)),
@@ -573,6 +595,7 @@ impl Hermes {
                         self.models.error = None;
                         self.portal_connected = portal::is_available();
                         if self.config.kind == ProviderKind::OpenCodeGo {
+                            let mut route_changed = false;
                             if let Some(model) = self.models.catalog.iter().find(|model| model.id == self.config.model) {
                                 let protocol = model.recommended_api.clone();
                                 self.models.options.api_protocol.clone_from(&protocol);
@@ -587,15 +610,24 @@ impl Hermes {
                                     self.models.error = Some(error);
                                 }
                                 if let Some(id) = self.models.selected_endpoint.clone() {
+                                    let route = self.models.options.native_route();
                                     let vault = self.models.vault.clone();
                                     if let Some(vault) = vault
-                                        && let Err(error) = vault.set_protocol(&id, self.models.options.api_protocol.as_deref())
+                                        && let Err(error) = vault.set_route(&id, (!route.is_empty()).then_some(&route))
                                     {
                                         self.models.error = Some(error.to_string());
                                     }
                                 }
+                                route_changed = true;
                             }
-                            return self.refresh_opencode_usage();
+                            let usage = self.refresh_opencode_usage();
+                            // A refreshed catalog can change `recommended_api`; push the new
+                            // route so the gateway's endpoint record is not left stale.
+                            if route_changed && self.models.selected_endpoint.is_some() {
+                                let push = self.push_provider_to_remote();
+                                return Task::batch([usage, push]);
+                            }
+                            return usage;
                         }
                     }
                     Err(error) => {
@@ -723,10 +755,13 @@ impl Hermes {
                         self.models.restore_catalog(&self.config);
                         self.models.load_options(&self.config);
                         if self.config.kind == ProviderKind::OpenCodeGo
-                            && self.models.options.api_protocol.is_none()
                             && let Some(profile) = self.models.endpoints.iter().find(|profile| profile.id == id)
                         {
-                            self.models.options.api_protocol.clone_from(&profile.protocol);
+                            let route = profile.native.clone().unwrap_or_else(|| hermes_engine::models::NativeRoute {
+                                protocol: profile.protocol.clone(),
+                                ..Default::default()
+                            });
+                            self.models.options.fill_native_route(&route);
                         }
                         if let Err(error) = Preferences::save(&self.config, Some(&id)) {
                             self.models.error = Some(error);
@@ -942,10 +977,10 @@ impl Hermes {
             let saved = vault
                 .save(self.models.selected_endpoint.as_deref(), name, &self.config)
                 .map_err(|e| e.to_string())?;
-            let protocol = (self.config.kind == ProviderKind::OpenCodeGo)
-                .then(|| self.models.options.api_protocol.as_deref())
-                .flatten();
-            vault.set_protocol(&saved.id, protocol).map_err(|e| e.to_string())?;
+            let route = (self.config.kind == ProviderKind::OpenCodeGo)
+                .then(|| self.models.options.native_route())
+                .unwrap_or_default();
+            vault.set_route(&saved.id, (!route.is_empty()).then_some(&route)).map_err(|e| e.to_string())?;
             self.models.selected_endpoint = Some(saved.id);
             self.models.reload_endpoints();
         }
@@ -1620,12 +1655,58 @@ mod tests {
             cliproxyapi: None,
         };
         let saved = vault.save(None, "OpenCode Go", &config).unwrap();
-        vault.set_protocol(&saved.id, Some("responses")).unwrap();
+        vault.set_route(&saved.id, Some(&hermes_engine::models::NativeRoute {
+            protocol: Some("messages".into()),
+            base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+        })).unwrap();
         let profile = vault.list().unwrap().into_iter().find(|profile| profile.id == saved.id).unwrap();
-        assert_eq!(profile.protocol.as_deref(), Some("responses"));
+        assert_eq!(profile.protocol.as_deref(), Some("messages"));
+        let native = profile.native.expect("native route");
+        assert_eq!(native.base_url.as_deref(), Some("https://opencode.ai/inference/go/anthropic/v1"));
+        assert_eq!(native.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(native.reasoning_efforts, ["low", "high"]);
+        assert_eq!(
+            vault.native_route(&saved.id).unwrap().unwrap().protocol.as_deref(),
+            Some("messages")
+        );
         let loaded = vault.config(&saved.id).unwrap();
         assert_eq!(loaded.kind, ProviderKind::OpenCodeGo);
         assert_eq!(scope_for(&loaded.base_url, loaded.kind).unwrap(), "https://opencode.ai/inference/go");
+    }
+
+    #[test]
+    fn remote_provider_payload_carries_the_whole_go_native_route() {
+        let config = Config {
+            base_url: OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            cliproxyapi: None,
+        };
+        let options = GenerationOptions {
+            api_protocol: Some("messages".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        };
+        let body = remote_provider_payload(&config, &options);
+        assert_eq!(body["kind"], "opencode_go");
+        assert_eq!(body["protocol"], "messages");
+        assert_eq!(body["api_base_url"], "https://opencode.ai/inference/go/anthropic/v1");
+        assert_eq!(body["reasoning_field"], "reasoning_content");
+        assert_eq!(body["reasoning_efforts"], serde_json::json!(["low", "high"]));
+
+        let generic = remote_provider_payload(
+            &Config { kind: ProviderKind::Auto, ..config },
+            &options,
+        );
+        assert!(generic.get("protocol").is_none());
+        assert!(generic.get("api_base_url").is_none());
+        assert!(generic.get("reasoning_field").is_none());
+        assert!(generic.get("reasoning_efforts").is_none());
     }
 
 }

@@ -3,13 +3,22 @@
 use crate::{
     Config, accounts,
     credentials::{EndpointStore, scope_for},
-    models::GenerationOptions,
+    models::{GenerationOptions, NativeRoute},
     portal,
     provider::Provider,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::Path;
+
+/// The chat identity carried into plugin service inference: the selected provider route, its
+/// native protocol metadata, and the conversation's OpenCode session.
+#[derive(Clone, Default)]
+pub(crate) struct ChatRoute {
+    pub config: Config,
+    pub native: NativeRoute,
+    pub session_id: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelIdentity {
@@ -175,6 +184,18 @@ impl CompletionInference {
         mut options: GenerationOptions,
     ) -> Result<Self> {
         let config = target.config(home, Some(chat), model)?;
+        // A saved endpoint carries its complete native route. Structured plugin inference must
+        // use the same protocol and catalog metadata as the chat that selected the endpoint.
+        // The Chat target falls back to the route saved for the same endpoint and model.
+        if let Ok(store) = EndpointStore::open(&home.join("providers")) {
+            let route = match target {
+                InferenceTarget::Endpoint(id) => store.native_route(id).ok().flatten(),
+                _ => store.native_route_for_config(&config).ok().flatten(),
+            };
+            if let Some(route) = route {
+                options.fill_native_route(&route);
+            }
+        }
         options.reasoning_object =
             reqwest::Url::parse(&config.base_url)?.host_str() == Some("openrouter.ai");
         options.validate()?;
