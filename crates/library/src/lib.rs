@@ -13,7 +13,7 @@ mod native_backup;
 
 pub use import::{HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportReport};
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
-pub use lifecycle::{ArchiveFilter, MemoryDeletionSource, SessionQuery};
+pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -456,6 +456,17 @@ impl Library {
                 .context("Workspace does not exist in this library")?;
             project.name = name.to_owned();
             Ok(project.clone())
+        })
+    }
+
+    /// Move a workspace one place up or down the list; at either end it stays where it is.
+    pub fn move_project(&self, id: &str, up: bool) -> Result<Vec<Project>> {
+        self.with_catalog(true, |catalog| {
+            let index = catalog.projects.iter().position(|project| project.id == id)
+                .context("Workspace does not exist in this library")?;
+            let target = if up { index.checked_sub(1) } else { Some(index + 1).filter(|next| *next < catalog.projects.len()) };
+            if let Some(target) = target { catalog.projects.swap(index, target); }
+            Ok(catalog.projects.clone())
         })
     }
 

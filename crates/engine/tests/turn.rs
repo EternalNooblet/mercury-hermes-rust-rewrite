@@ -507,7 +507,10 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
             .expect("memory remains available")["function"]["description"]
             .as_str().expect("memory has a description");
 
-        assert!(!description.contains("skill_manage"));
+        // Managed skills (#125) offer skill_manage on attended native turns; the memory guidance
+        // names it exactly when it is offered.
+        let manages_skills = tools.iter().any(|tool| tool["function"]["name"] == "skill_manage");
+        assert_eq!(description.matches("skill_manage").count(), usize::from(manages_skills));
         assert!(!description.contains("session_search"));
         let expected_hint_count = if skills_enabled { 1 } else { 0 };
         for hint in ["skills_list", "skill_view"] {
@@ -614,6 +617,7 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert_eq!(text, "answer for alpha | answer for beta");
     let requests = seen.lock().unwrap();
     assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")), "children cannot delegate");
+    assert!(requests.iter().filter(|r| r["child"] == true).all(|r| !r["tools"].as_array().unwrap().iter().any(|t| t == "skill_manage")), "children cannot stage managed skills");
     assert!(requests.iter().any(|r| r["child"] == false && r["tools"].as_array().unwrap().iter().any(|t| t == "delegate_task")));
     assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
 }
@@ -803,4 +807,77 @@ async fn a_channel_turn_does_not_delegate_past_its_limits() {
     assert_eq!(requests[0]["input"], "Split this work");
     assert!(!requests[1]["system"].as_str().unwrap().contains("Authorized room instructions"));
     assert!(requests[1]["tools"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
+    async fn model(State(requests): State<Requests>, Json(body): Json<Value>)
+        -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let (delta, finish_reason) = if last["role"] == "tool" {
+            (json!({"content":"Finished"}), "stop")
+        } else {
+            let arguments = json!({
+                "action":"propose",
+                "operations":[{
+                    "name":"fixture", "action":"create",
+                    "files":[{"action":"put","path":"SKILL.md","content":"---\nname: fixture\ndescription: Example\n---\n# Test procedure\n"}]
+                }]
+            });
+            (json!({"tool_calls":[{"index":0,"id":"managed-draft","type":"function","function":{
+                "name":"skill_manage","arguments":arguments.to_string()
+            }}]}), "tool_calls")
+        };
+        requests.lock().unwrap().push(body);
+        let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]});
+        Sse::new(stream::iter([
+            Ok(SseEvent::default().data(frame.to_string())),
+            Ok(SseEvent::default().data("[DONE]")),
+        ]))
+    }
+
+    let requests = Requests::default();
+    let app = Router::new().route("/v1/chat/completions", post(model)).with_state(requests.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        kind: Default::default(),
+        cliproxyapi: None,
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "fixture".into(),
+        api_key: String::new(),
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    for mode in ["unattended", "scheduled", "channel", "disabled"] {
+        let profile = tempdir().unwrap();
+        let chat = tempdir().unwrap();
+        let settings = json!({"approval_mode":"off","skill_tools":mode != "disabled"});
+        hermes_engine::settings::ProfileSettings::update(profile.path(), settings.as_object().unwrap()).unwrap();
+        let mut session = match mode {
+            "scheduled" => Session::open_scheduled(chat.path(), chat.path(), profile.path()),
+            "channel" => Session::open_channel(chat.path(), profile.path()),
+            _ => Session::open_for_profile(chat.path(), None, profile.path()),
+        }.unwrap();
+        let controls = hermes_engine::TurnControls {
+            unattended: mode == "unattended",
+            channel_tools: mode == "channel",
+            ..Default::default()
+        };
+        let (tx, _rx) = async_channel::unbounded();
+        session.run_controlled_turn(
+            config.clone(), Default::default(), mode.into(), vec![], tx, CancellationToken::new(), controls,
+        ).await.unwrap();
+        let turn = &session.history().turns[0];
+        assert_eq!(turn.status, Status::Complete, "{mode}");
+        assert!(turn.entries.iter().any(|entry| {
+            matches!(entry, Entry::Tool { name, approved: false, .. } if name == "skill_manage")
+        }), "{mode}: forced proposal should be refused");
+        assert!(hermes_engine::managed_skills::Store::new(profile.path()).reviews().unwrap().is_empty());
+    }
+    assert!(requests.lock().unwrap().iter().all(|request| {
+        request["tools"].as_array().is_none_or(|tools| {
+            tools.iter().all(|tool| tool["function"]["name"] != "skill_manage")
+        })
+    }));
+    server.abort();
 }

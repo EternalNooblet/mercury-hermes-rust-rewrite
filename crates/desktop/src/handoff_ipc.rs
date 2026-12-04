@@ -2,11 +2,20 @@
 use fs2::FileExt;
 use std::{fs::{self, File, OpenOptions}, io::Write, path::Path};
 
-pub(super) fn acquire(root: &Path) -> Option<File> {
+pub(super) struct HandoffLock(File);
+
+impl Drop for HandoffLock {
+    fn drop(&mut self) {
+        // A duplicate descriptor can keep the file open after this guard is dropped.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+pub(super) fn acquire(root: &Path) -> Option<HandoffLock> {
     fs::create_dir_all(root).ok()?;
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join("mercury-handoff.lock")).ok()?;
     file.try_lock_exclusive().ok()?;
-    Some(file)
+    Some(HandoffLock(file))
 }
 
 pub(super) fn send(root: &Path, uri: &str) -> Result<(), String> {
@@ -45,7 +54,9 @@ mod tests {
         send(root.path(), link).unwrap();
         assert_eq!(receive(root.path()).as_deref(), Some(link));
         assert!(receive(root.path()).is_none());
+        let duplicate = guard.0.try_clone().unwrap();
         drop(guard);
         assert!(acquire(root.path()).is_some());
+        drop(duplicate);
     }
 }

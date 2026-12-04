@@ -4,6 +4,7 @@
 //! Indexing reads conversation records only. Local file reads and browser
 //! navigation happen exclusively in response to the corresponding user action.
 mod model;
+mod portal;
 
 use crate::appearance::text;
 use base64::Engine;
@@ -17,7 +18,10 @@ use iced::{
         text_input, tooltip,
     },
 };
-use model::{Artifact, Filter, Index, Kind};
+use model::{Artifact, Index, Kind};
+pub(super) use model::Filter;
+#[cfg(test)]
+pub(super) use portal::Msg as PortalMsg;
 use std::{
     fmt,
     fs::File,
@@ -47,6 +51,8 @@ pub(super) enum Message {
     OpenInBrowser,
     /// Open the link the guest page tried to follow (offered in the header).
     OpenOffered(String),
+    /// The redesign's Library page (portal.rs).
+    Portal(portal::Msg),
 }
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -60,7 +66,7 @@ impl fmt::Debug for Message {
             Self::Previewed(..) => "ArtifactPreviewed",
             Self::OpenSession(_) => "OpenArtifactSession",
             Self::Copy(_) => "CopyArtifactLocation",
-            Self::ClosePreview => "CloseArtifactPreview", Self::OpenInBrowser => "OpenArtifactInBrowser", Self::OpenOffered(_) => "OpenOfferedLink",
+            Self::ClosePreview => "CloseArtifactPreview", Self::OpenInBrowser => "OpenArtifactInBrowser", Self::OpenOffered(_) => "OpenOfferedLink", Self::Portal(_) => "LibraryPage",
         })
     }
 }
@@ -70,6 +76,8 @@ pub(super) enum Effect {
     OpenLink(String),
     OpenFile(std::path::PathBuf),
     Copy(String),
+    /// A line for the window's banner (true: an error).
+    Notice(String, bool),
 }
 
 pub(super) enum Preview {
@@ -107,9 +115,12 @@ pub(super) struct Artifacts {
     preview_id: Option<String>,
     preview: Option<Arc<Preview>>,
     preview_loading: bool,
+    portal: portal::State,
 }
 
 impl Artifacts {
+    /// The Library's item count once a check has read it.
+    pub(super) fn count(&self) -> Option<usize> { self.index.as_ref().filter(|_| !self.refreshing).map(|index| index.artifacts.len()) }
     pub(super) fn refresh(
         &mut self,
         library: Option<Library>,
@@ -138,6 +149,13 @@ impl Artifacts {
         )
     }
 
+    /// Index the library now, for the screenshot harness.
+    #[cfg(test)]
+    pub(super) fn load_now(&mut self, library: &Library) {
+        let index = model::load(library, None).map(Arc::new);
+        let _ = self.update(Message::Loaded(self.generation, index), None, None);
+    }
+
     pub(super) fn update(
         &mut self,
         message: Message,
@@ -150,8 +168,11 @@ impl Artifacts {
                 self.refreshing = false;
                 self.image_page = 1;
                 self.file_page = 1;
+                self.portal.reload();
+                self.portal.failed = result.is_err();
                 match result {
                     Ok(index) => {
+                        self.portal.checked = Some(Local::now());
                         // Test-only (ui-test builds): open the first HTML artifact to verify the native preview.
                         #[cfg(feature = "ui-test")]
                         let first_html = std::env::var_os("HERMES_RUST_OPEN_ARTIFACT").and_then(|_| index.artifacts.iter()
@@ -245,6 +266,7 @@ impl Artifacts {
             Message::ClosePreview => self.close_preview(),
             Message::OpenInBrowser => if let Some(path) = self.html_preview() { return (Task::none(), Some(Effect::OpenFile(path))); },
             Message::OpenOffered(url) => return (Task::none(), Some(Effect::OpenLink(url))),
+            Message::Portal(message) => return portal::update(self, message),
             _ => {}
         }
         (Task::none(), None)
@@ -270,14 +292,28 @@ impl Artifacts {
     }
     pub(super) fn preview_generation(&self) -> u64 { self.preview_generation }
 
+    // The redesign's Library page (portal.rs).
+    pub(super) fn portal_sync(&mut self) -> Task<Message> { portal::sync(self) }
+    #[cfg(test)]
+    pub(super) fn portal_settle(&mut self) { portal::settle(self) }
+    #[cfg(test)]
+    pub(super) fn first_image(&self) -> Option<String> { self.index.as_ref()?.artifacts.iter().find(|item| item.kind == Kind::Image).map(|item| item.id.clone()) }
+    pub(super) fn portal_key(&self, event: &iced::keyboard::Event) -> Option<Message> { portal::key(self, event) }
+    pub(super) fn portal_summary(&self) -> String { portal::summary(self) }
+    pub(super) fn portal_panel(&self, dark: bool) -> Element<'_, Message> { portal::panel(self, dark) }
+    pub(super) fn portal_search(dark: bool) -> Element<'static, Message> { portal::panel_search(dark) }
+    pub(super) fn portal_stage(&self, dark: bool) -> Element<'_, Message> { portal::stage(self, dark) }
+    pub(super) fn portal_lightbox(&self) -> Option<Element<'_, Message>> { portal::lightbox(self) }
+
     /// The HTML file the preview pane is showing, if any.
     pub(super) fn html_preview(&self) -> Option<std::path::PathBuf> {
         match self.preview.as_deref() { Some(Preview::Html { path, .. }) if self.preview_id.is_some() => Some(path.clone()), _ => None }
     }
-    pub(super) fn view(&self, dark: bool, running: bool, offered: Option<String>) -> Element<'_, Message> {
+    pub(super) fn view(&self, dark: bool, portal: bool, running: bool, offered: Option<String>) -> Element<'_, Message> {
         responsive(move |size| {
             self.page(
                 dark,
+                portal,
                 running,
                 ((size.width - 24.0) / 184.0).floor().max(1.0) as usize,
                 offered.clone(),
@@ -286,7 +322,7 @@ impl Artifacts {
         .into()
     }
 
-    fn page(&self, dark: bool, running: bool, columns: usize, offered: Option<String>) -> Element<'_, Message> {
+    fn page(&self, dark: bool, portal: bool, running: bool, columns: usize, offered: Option<String>) -> Element<'_, Message> {
         let p = super::ui::palette(dark);
         let all = self
             .index
@@ -374,22 +410,36 @@ impl Artifacts {
             .size(11),
             tooltip::Position::Bottom,
         );
-        let header = row![
-            container(search).width(Length::FillPortion(1)),
-            tabs,
-            container(refresh)
-                .width(Length::FillPortion(1))
-                .align_right(Fill)
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
-        let mut page = column![container(header).padding(Padding {
-            top: 8.0,
-            right: 12.0,
-            bottom: 8.0,
-            left: 12.0
-        })]
-        .height(Fill);
+        let header: Element<'_, Message> = if portal {
+            // The portal page: PageTabs with each filter's count, refresh at the row's end, then
+            // the boxed search field (the Capabilities layout).
+            let counted = Filter::ALL.iter().map(|filter| {
+                let count = self.index.is_some().then(|| all.iter().filter(|artifact| filter.accepts(artifact.kind)).count().to_string());
+                (filter.label(), Some(count.unwrap_or_else(|| "–".into())), Some(Message::Filter(*filter)), *filter == self.filter)
+            }).collect();
+            let mut header = column![row![container(super::portal_shell::page_tabs(counted, dark)).width(Fill), refresh].spacing(12).align_y(Alignment::Center)].spacing(16);
+            if !all.is_empty() {
+                header = header.push(container(search).padding([8, 12]).width(Fill)
+                    .style(move |_| super::ui::panel(p.ink(0.04), 6.0, Some(p.ink(0.08)))));
+            }
+            header.into()
+        } else {
+            container(row![
+                container(search).width(Length::FillPortion(1)),
+                tabs,
+                container(refresh)
+                    .width(Length::FillPortion(1))
+                    .align_right(Fill)
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)).padding(Padding {
+                top: 8.0,
+                right: 12.0,
+                bottom: 8.0,
+                left: 12.0
+            }).into()
+        };
+        let mut page = column![header].height(Fill);
         if let Some(error) = &self.error {
             page = page.push(
                 container(text(error).size(12).style(|theme: &iced::Theme| {
@@ -636,10 +686,10 @@ impl Artifacts {
                 .spacing(8)
                 .align_x(Alignment::Center),
             )
-            .width(Fill)
-            .height(160)
+            // center_y sets the height too: centring in Fill inside the page's scrollable
+            // collapsed every card to nothing.
             .center_x(Fill)
-            .center_y(Fill),
+            .center_y(160),
         )
         .on_press(Message::Open(artifact.id.clone()))
         .padding(0)

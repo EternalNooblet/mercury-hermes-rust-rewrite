@@ -1014,6 +1014,7 @@ fn member_profile_read(method: &str) -> bool {
             | "llm.oneshot"
             | "commands.catalog"
             | "command.resolve"
+            | "command.complete"
             | "tools.list"
             | "toolsets.list"
             | "memory.providers"
@@ -1068,7 +1069,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 107);
+        assert_eq!(methods.len(), 127);
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {

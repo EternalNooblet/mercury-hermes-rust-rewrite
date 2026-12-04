@@ -324,6 +324,7 @@ fn command(text: &str, username: &str) -> Option<InboundBody> {
                 input: input.trim().to_owned(),
             }
         }
+        "mute" => Command::Mute { change: hermes_gateway_core::messaging::MuteChange::parse(argument) },
         "voice" => Command::SpokenReplies {
             change: match argument {
                 "on" => SpokenReplyChange::Set(SpokenReplyMode::Always),
