@@ -36,7 +36,7 @@ pub(super) fn imports(app: &Hermes) -> Element<'_, Message> {
     responsive(move |size| shell(app, size.width, true)).into()
 }
 
-fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
+pub(super) fn page(app: &Hermes, view: View, compact: bool) -> (&'static str, Element<'_, Message>) {
     match view {
         View::Models => (
             "Model",
@@ -240,7 +240,7 @@ fn navigation<'a>(app: &'a Hermes, view: View, importing: bool) -> Element<'a, M
     ].spacing(14);
     let nav = scrollable(nav).height(Fill).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(3).scroller_width(3).margin(0)))
         .style(move |theme, status| { let mut style = scrollable::default(theme, status);
-            style.vertical_rail.scroller.background = Color { a: 0.12, ..p.foreground }.into(); style.vertical_rail.background = None; style });
+            style.vertical_rail.scroller.background = p.ink(0.12).into(); style.vertical_rail.background = None; style });
     container(column![head, Space::new().height(20), nav])
         .padding(Padding { top: 30.0, right: 20.0, bottom: 16.0, left: 20.0 })
         .width(Fill)
@@ -497,18 +497,18 @@ pub(super) fn card<'a>(rows: Vec<Element<'a, Message>>, dark: bool) -> Element<'
     let p = ui::palette(dark);
     let mut body = column![];
     for (index, row_element) in rows.into_iter().enumerate() {
-        if index > 0 { body = body.push(container(Space::new().height(1).width(Fill)).style(move |_| container::Style { background: Some(Color { a: 0.03, ..p.foreground }.into()), ..Default::default() })); }
+        if index > 0 { body = body.push(container(Space::new().height(1).width(Fill)).style(move |_| container::Style { background: Some(p.ink(0.03).into()), ..Default::default() })); }
         body = body.push(row_element);
     }
     container(body).width(Fill).style(move |_| container::Style {
-        background: Some(Color { a: 0.02, ..p.foreground }.into()),
-        border: Border { color: Color { a: 0.05, ..p.foreground }, width: 1.0, radius: 4.0.into() }, ..Default::default() }).into()
+        background: Some(p.ink(0.02).into()),
+        border: Border { color: p.ink(0.05), width: 1.0, radius: 4.0.into() }, ..Default::default() }).into()
 }
 /// One settings row: 14px Medium title, 14px tertiary description, the control at the end.
 pub(super) fn card_row<'a>(title: &'a str, description: &'a str, control: Element<'a, Message>, dark: bool) -> Element<'a, Message> {
     let p = ui::palette(dark);
     let mut label = column![text(title).size(14).font(medium())].spacing(2).width(Fill);
-    if !description.is_empty() { label = label.push(text(description).size(13).color(Color { a: 0.6, ..p.foreground }).line_height(1.4)); }
+    if !description.is_empty() { label = label.push(text(description).size(13).color(p.ink(0.6)).line_height(1.4)); }
     container(row![label, control].spacing(24).align_y(Alignment::Center)).padding([12, 16]).width(Fill).height(Length::Shrink)
         .style(|_| container::Style::default()).into()
 }
@@ -517,20 +517,20 @@ pub(super) fn card_row<'a>(title: &'a str, description: &'a str, control: Elemen
 pub(super) fn card_row_stacked<'a>(title: &'a str, description: &'a str, control: Element<'a, Message>, dark: bool) -> Element<'a, Message> {
     let p = ui::palette(dark);
     let mut label = column![text(title).size(14).font(medium())].spacing(2).width(Fill);
-    if !description.is_empty() { label = label.push(text(description).size(13).color(Color { a: 0.6, ..p.foreground }).line_height(1.4)); }
+    if !description.is_empty() { label = label.push(text(description).size(13).color(p.ink(0.6)).line_height(1.4)); }
     container(column![label, row![Space::new().width(Fill), control]].spacing(10)).padding([12, 16]).width(Fill).into()
 }
 /// `card_row` for titles built at runtime (saved connection names and details).
 pub(super) fn card_row_owned<'a>(title: String, description: String, control: Element<'a, Message>, dark: bool) -> Element<'a, Message> {
     let p = ui::palette(dark);
     let mut label = column![text(title).size(14).font(medium())].spacing(2).width(Fill);
-    if !description.is_empty() { label = label.push(text(description).size(13).color(Color { a: 0.6, ..p.foreground })); }
+    if !description.is_empty() { label = label.push(text(description).size(13).color(p.ink(0.6))); }
     container(row![label, control].spacing(24).align_y(Alignment::Center)).padding([12, 16]).width(Fill).into()
 }
 /// Section head above a card: 14px at .8 ink.
 pub(super) fn section_title<'a>(title: &'a str, dark: bool) -> Element<'a, Message> {
     let p = ui::palette(dark);
-    container(text(title).size(14).font(medium()).color(Color { a: 0.8, ..p.foreground })).padding(Padding { bottom: 4.0, ..Padding::ZERO }).into()
+    container(text(title).size(14).font(medium()).color(p.ink(0.8))).padding(Padding { bottom: 4.0, ..Padding::ZERO }).into()
 }
 /// Portal switch: the brand fill when on.
 pub(super) fn switch<'a>(on: bool, message: impl Fn(bool) -> Message + 'a, dark: bool) -> Element<'a, Message> {
@@ -538,7 +538,7 @@ pub(super) fn switch<'a>(on: bool, message: impl Fn(bool) -> Message + 'a, dark:
     iced::widget::toggler(on).on_toggle(message).size(18).style(move |theme, status| {
         let mut style = iced::widget::toggler::default(theme, status);
         let toggled = matches!(status, iced::widget::toggler::Status::Active { is_toggled: true } | iced::widget::toggler::Status::Hovered { is_toggled: true });
-        style.background = if toggled || on { super::shell_art::accent().fill().into() } else { Color { a: 0.12, ..p.foreground }.into() };
+        style.background = if toggled || on { super::shell_art::accent().fill().into() } else { p.ink(0.12).into() };
         style.foreground = if toggled || on { super::shell_art::accent().on().into() } else { Color::WHITE.into() };
         style
     }).into()
@@ -548,9 +548,9 @@ pub(super) fn field_style(dark: bool) -> impl Fn(&iced::Theme, text_input::Statu
     let p = ui::palette(dark);
     move |theme, status| {
         let mut style = text_input::default(theme, status);
-        style.background = Color { a: 0.04, ..p.foreground }.into();
-        style.border = Border { color: if matches!(status, text_input::Status::Focused { .. }) { p.accent } else { Color { a: 0.1, ..p.foreground } }, width: 1.0, radius: 3.0.into() };
-        style.value = p.foreground; style.placeholder = Color { a: 0.4, ..p.foreground };
+        style.background = p.ink(0.04).into();
+        style.border = Border { color: if matches!(status, text_input::Status::Focused { .. }) { p.accent } else { p.ink(0.1) }, width: 1.0, radius: 3.0.into() };
+        style.value = p.foreground; style.placeholder = p.ink(0.4);
         style
     }
 }
@@ -591,7 +591,7 @@ fn nav_item<'a>(
 ) -> Element<'a, Message> {
     let p = ui::palette(dark);
     // Top-level rows read at full ink with icons at .4; nested sub-pages stay quieter.
-    let glyph = Color { a: if active { 1.0 } else { 0.4 }, ..p.foreground };
+    let glyph = p.ink(if active { 1.0 } else { 0.4 });
     let label = if nested && !active { p.muted } else { p.foreground };
     button(
         // A fixed-height button keeps its content at the top: center the row in it.
@@ -603,8 +603,8 @@ fn nav_item<'a>(
     .width(Fill)
     .padding([0, if nested { 24 } else { 12 }])
     .style(move |_, status| button::Style {
-        background: if active { Some(Color { a: 0.05, ..p.foreground }.into()) }
-            else if status == button::Status::Hovered { Some(Color { a: 0.03, ..p.foreground }.into()) } else { None },
+        background: if active { Some(p.ink(0.05).into()) }
+            else if status == button::Status::Hovered { Some(p.ink(0.03).into()) } else { None },
         text_color: label,
         border: Border { radius: 3.0.into(), ..Default::default() },
         ..Default::default()
@@ -679,7 +679,7 @@ pub(super) fn icon(name: &str, size: f32, color: Color) -> Element<'static, Mess
 fn about(app:&Hermes)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let revision=option_env!("HERMES_DESKTOP_SOURCE_REVISION").unwrap_or("0284ce17d9bf9ed2f1832ad8950dfac2394d45ab");
-    let version=env!("CARGO_PKG_VERSION");
+    let version=crate::updates::current();
     let brand=iced::widget::image(ui::static_image(if app.dark {include_bytes!("../assets/nous-girl-dark.png").as_slice()} else {include_bytes!("../assets/nous-girl.png").as_slice()}))
         .width(Length::Fixed(64.0)).height(Length::Fixed(64.0));
     let hero=column![brand,
@@ -726,6 +726,10 @@ fn about(app:&Hermes)->Element<'_,Message>{
             row![heading("Version details","info"),Space::new().width(Fill),
                 button(row![icon("copy",13.0,p.muted),text("Copy").size(12)].spacing(5).align_y(Alignment::Center)).padding([4,8]).style(ui::quiet_button).on_press(Message::Copy(copy))].align_y(Alignment::Center),
             card(details.into()),
+            heading("Usage stats","graph-line"),
+            card(row![column![text("Share usage stats").size(13).font(ui::medium()),
+                text("Once a day: a random ID, your OS, the app version and that Hermes was used. Never chats or files.").size(12).color(p.muted)].spacing(3).width(Fill),
+                switch(app.usage_stats.sharing(),|on|Message::UsageStats(super::usage_stats::Action::Toggle(on)),app.dark)].spacing(12).align_y(Alignment::Center).into()),
         ].spacing(12).max_width(672),
     ].spacing(16).align_x(Alignment::Center).width(Fill);
     settings_content(body.into())

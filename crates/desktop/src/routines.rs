@@ -14,6 +14,33 @@ pub(super) struct Template { #[cfg_attr(not(test), allow(dead_code))] pub key: S
 pub(super) static TEMPLATES: LazyLock<Vec<Template>> = LazyLock::new(|| serde_json::from_slice(include_bytes!("../assets/routine-templates.json")).unwrap_or_default());
 
 /// The values a template starts with.
+/// The catalog's own categories first, in this order; any other follows by name.
+const CATEGORY_ORDER: [&str; 4] = ["daily", "weekly", "email", "general"];
+
+/// A category's heading: the catalog's own by name, any other capitalised as it is named.
+pub(super) fn category_label(category: &str) -> String {
+    let mut chars = category.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// Template indexes by category (routine-templates.tsx templateGroups), each matching every word of
+/// the search in its title, description or category.
+pub(super) fn groups(templates: &[Template], query: &str) -> Vec<(String, Vec<usize>)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, template) in templates.iter().enumerate() {
+        let haystack = format!("{} {} {}", template.title, template.description, template.category).to_lowercase();
+        if !words.iter().all(|word| haystack.contains(word.as_str())) { continue; }
+        match groups.iter_mut().find(|(category, _)| *category == template.category) {
+            Some((_, items)) => items.push(index),
+            None => groups.push((template.category.clone(), vec![index])),
+        }
+    }
+    let rank = |category: &str| CATEGORY_ORDER.iter().position(|known| *known == category).unwrap_or(CATEGORY_ORDER.len());
+    groups.sort_by(|(a, _), (b, _)| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+    groups
+}
+
 pub(super) fn defaults(t: &Template) -> BTreeMap<String, String> { t.slots.iter().map(|s| (s.name.clone(), s.default.clone())).collect() }
 
 fn day_number(day: &str) -> Option<&'static str> {
@@ -100,6 +127,18 @@ mod tests {
     }
 
     use super::*;
+    #[test]
+    fn templates_group_in_catalog_order_and_a_search_must_match_every_word() {
+        let order: Vec<String> = groups(&TEMPLATES, "").into_iter().map(|(category, _)| category).collect();
+        assert_eq!(order, ["daily", "weekly", "email", "general"]);
+        let brief = groups(&TEMPLATES, "  MORNING brief ");
+        assert_eq!(brief.len(), 1);
+        assert!(brief[0].1.iter().all(|i| TEMPLATES[*i].title.to_lowercase().contains("brief") || TEMPLATES[*i].description.to_lowercase().contains("brief")));
+        assert!(groups(&TEMPLATES, "weekly").iter().any(|(category, _)| category == "weekly"));
+        assert!(groups(&TEMPLATES, "zzzz nothing").is_empty());
+        assert_eq!(category_label("general"), "General");
+    }
+
     #[test]
     fn every_template_fills_with_its_defaults_into_a_valid_schedule() {
         assert_eq!(TEMPLATES.len(), 16);

@@ -160,6 +160,16 @@ A session's `replay_epoch` changes whenever its in-memory event stream is recrea
 
 Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","session_id":"…","seq":3,"replay_epoch":"…","execution_generation":1,"payload":{"text":"hello","turn_id":"…","segment":0,"offset":0}}}`. Delta offsets count UTF-16 code units, matching the first-party renderer; interim segments have independent offsets. Complete events use upstream statuses `complete`, `error` or `interrupted`. Approval events expose both canonical `prompt_id` and legacy `request_id`.
 
+## Native slash commands
+
+Use `commands.catalog` to discover commands, aliases and argument hints for the current connection. `command.complete` accepts a `prefix` such as `"/cron "`. `command.resolve` accepts an exact `name` and returns its canonical name and metadata. All three accept an optional `session_id` to filter commands by the socket’s current attachment and session source.
+
+Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to describe one action. Pass `session_id` to run a chat command against an attached session. Use `/new` to create and attach a conversation. Chat commands include `/title`, `/model [name] [--provider <provider>]`, `/queue`, `/steer`, `/stop`, and `/approve [id]` or `/deny [id]`. With no ID, approval commands require exactly one pending tool request. Edits with a caller-supplied `request_id` also use the original `expected_revision` and, for model changes, `expected_generation` on retries.
+
+`/cron list` is available to native callers. Adding a routine with `/cron add <schedule> -- <prompt>` and changing routines require the private profile connection, as do changes to `/approvals`. Checkpoint commands require the profile’s checkpoint setting. Restoring checkpoints and compressing history require an idle chat. `/cpa` and `/identity` require their profile features and a private connection with an active local chat. Existing plugin commands use that same attachment policy.
+
+`/heartbeat` and `/hb` return a migration hint for `/loop … --later --forever`. Check the catalog for commands available in this build.
+
 ## Persistence and limits
 
 Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
@@ -183,6 +193,24 @@ Check [native operations](#supported-operations) and the [parity inventory](../.
 The gateway commits a successful script or agent result to run history before publishing it to the saved channel. The scheduler can resume publication after restart from that record and reuse its outbox intent by run ID.
 
 Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
+
+## Managed skills
+
+The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
+
+Review changes from the CLI while the profile gateway is running. `show` prints the exact changes and the revision to pass to `approve` or `reject`.
+
+```sh
+hermes-gateway gateway skills list --data-dir /path/to/profile
+hermes-gateway gateway skills show PROPOSAL --data-dir /path/to/profile
+hermes-gateway gateway skills approve PROPOSAL REVISION --data-dir /path/to/profile
+```
+
+Run `hermes-gateway gateway skills --help` for rejection and protection commands. Pass `--bot NAME` to review changes for a bot in the current profile.
+
+Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
+
+`skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
 ## Headless Telegram
 
@@ -284,6 +312,30 @@ To enroll a new Group owner, create the Group Chat and register its scope in Tea
 A member or OAuth owner must have an admitted, verified login and the operation's current policy grants. The gateway hands the verified identity to the local service, which resolves the registered PHY and authorizes each operation. Scoped recall, ranked hints, and first-party Context use the service. The native host keeps sealed Context receipts and confirms consumption only after the receiving model responds. Authenticated `plugins.memory.source_read` accepts `session_id` and `admission_id`; it derives the exact copied range and current source head from the committed transcript, and requires Archive and Echo read access in the destination. Governed `plugins.memory.archive_search` accepts `session_id`, `query`, and optional `include_related`. It checks the REL's Archive search grant before searching and checks current source bindings and authorization before returning excerpts.
 
 Mercury enqueues protected source capture after committing the verified transcript. Migrated captures keep the saved native profile and principal namespace. When a turn can attribute its user row, Mercury supplies that copy principal and Reliquary binds the admitted login's registered PHY. If another chat is using that PHY, the gateway keeps the accepted receipt pending and replays the capture until Reliquary confirms completion. Only then can the next turn extend that source head. Rewind and deletion retain their scoped source records until the service acknowledges the change. A revoked or unavailable publisher leaves its durable work waiting until an authorized login can resume it. Archive preserves accepted knowledge.
+
+## Nous free tier
+
+A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
+
+## Search saved session history
+
+Use `session.search` on a native WebSocket with profile-wide access to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
+
+```text
+session.search {"query":"amber checklist","limit":20}
+```
+
+- `project_id` limits search to one project in the current profile. `archive` takes `active` (default), `archived` or `all`.
+- The default roles are `user` and `assistant`. Pass `roles: ["tool"]` to search saved tool results.
+- Results follow session activity, then newest matching turn, with messages in transcript order within each turn. A response contains `hits` and `next_offset`. Use the latter as `offset` to request the next page with the same query and filters. Queries are capped at 512 bytes, pages at 100 results and offsets at 10,000.
+
+The index is derived from saved transcript text. Opening a profile adds a missing index and backfills it from the transcript, including for profiles created by the version 2 skill preview. The index follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
+
+## Bot screen
+
+On a Linux profile host, `display.status` reports whether the bot desktop is installed and running and who holds its input lease. The private profile client also receives the host display, PID, and socket when it is running. Profile-wide access is required.
+
+The private profile client can start or stop the screen, fetch a thumbnail, and acquire or release its input lease. Stopping a screen returns control to the agent. Use `display.install` to get the package command for the host. [Bot desktop runtime](../engine/src/bot_desktop.rs)
 
 ## Verification
 

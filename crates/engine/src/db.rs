@@ -18,7 +18,7 @@ use std::{
 pub const FILE: &str = "mercury.db";
 /// Appended to a JSON file whose contents are now in the database.
 pub const MIGRATED: &str = "before-sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -64,7 +64,6 @@ pub(crate) fn place(directory: &Path) -> (PathBuf, String) {
     }
     (directory.to_path_buf(), ".".into())
 }
-
 fn exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -75,7 +74,6 @@ fn exists(path: &Path) -> Result<bool> {
         Err(error) => Err(error).context("Could not open the chat database"),
     }
 }
-
 /// The profile's database, if it has one yet.
 pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
     let path = root.join(FILE);
@@ -118,7 +116,7 @@ fn connect(path: &Path) -> Result<Connection> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // A database from a newer version is refused before anything is written to it.
     let found = version(&db)?;
-    ensure!(found <= SCHEMA_VERSION, "The chat database was made by a newer version of Hermes (format {found})");
+    ensure!((0..=SCHEMA_VERSION).contains(&found), "The chat database was made by a newer version of Hermes (format {found})");
     // A copy made with VACUUM INTO, such as a restored profile's, starts in the rollback journal.
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     if found != SCHEMA_VERSION || !journal.eq_ignore_ascii_case("wal") {
@@ -133,16 +131,41 @@ fn connect(path: &Path) -> Result<Connection> {
                 change.execute_batch(SCHEMA).context("Could not set up the chat database")?;
                 change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            1 | 2 => {
+                change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
             SCHEMA_VERSION => {}
             newer => anyhow::bail!("The chat database was made by a newer version of Hermes (format {newer})"),
         }
         change.commit()?;
     }
+    crate::history_search::install(&mut db).context("Could not set up transcript search")?;
     Ok(db)
 }
 
 fn version(db: &Connection) -> Result<i64> {
     db.query_row("PRAGMA user_version", [], |row| row.get(0)).context("Could not read the chat database")
+}
+
+/// Install an additive schema once, independently of the profile format number.
+pub(crate) fn ensure_extension(db: &mut Connection, marker: &str, schema: &str) -> Result<()> {
+    let installed = |db: &Connection| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [marker],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if installed(db)? {
+        return Ok(());
+    }
+
+    let change = writing(db)?;
+    if !installed(&change)? {
+        change.execute_batch(schema)?;
+    }
+    change.commit()?;
+    Ok(())
 }
 
 /// Remove what was deleted from the log too.
@@ -215,8 +238,12 @@ fn document_body(db: &Connection, name: &str) -> Result<Option<String>> {
 
 pub fn read_document(db: &mut Connection, name: &str) -> Result<Option<Document>> {
     let read = db.transaction()?;
-    let Some(body) = document_body(&read, name)? else { return Ok(None) };
-    let records = read
+    read_document_in(&read, name)
+}
+
+fn read_document_in(db: &Connection, name: &str) -> Result<Option<Document>> {
+    let Some(body) = document_body(db, name)? else { return Ok(None) };
+    let records = db
         .prepare("SELECT kind, id, body FROM records WHERE document = ?1 ORDER BY kind, position")?
         .query_map([name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -225,6 +252,15 @@ pub fn read_document(db: &mut Connection, name: &str) -> Result<Option<Document>
 
 /// Write what differs from `before`, which the caller read under its own lock.
 pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
+    if before == Some(after) {
+        return Ok(());
+    }
+    let change = writing(db)?;
+    write_document_in(&change, name, before, after)?;
+    change.commit().context("Could not save to the chat database")
+}
+
+fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
     if before == Some(after) {
         return Ok(());
     }
@@ -239,7 +275,6 @@ pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>
     let old = before.map(positioned).unwrap_or_default();
     let new = positioned(after);
     ensure!(new.len() == after.records.len(), "Duplicate record in {name}");
-    let change = writing(db)?;
     change.execute(
         "INSERT INTO documents (name, revision, body) VALUES (?1, 1, ?2)
          ON CONFLICT (name) DO UPDATE SET revision = revision + 1, body = excluded.body",
@@ -260,7 +295,25 @@ pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>
             }
         }
     }
-    change.commit().context("Could not save to the chat database")
+    Ok(())
+}
+
+/// Read, change and save one document while holding one immediate SQLite transaction.
+///
+/// The callback sees the document from the same transaction. Returning an error rolls back the
+/// complete operation, including any attempted record changes.
+pub(crate) fn edit_document<T>(
+    root: &Path,
+    name: &str,
+    edit: impl FnOnce(Option<&Document>) -> Result<(Document, T)>,
+) -> Result<T> {
+    let mut db = open(root)?;
+    let change = writing(&mut db)?;
+    let before = read_document_in(&change, name)?;
+    let (after, result) = edit(before.as_ref())?;
+    write_document_in(&change, name, before.as_ref(), &after)?;
+    change.commit().context("Could not save to the chat database")?;
+    Ok(result)
 }
 
 #[cfg(test)]
