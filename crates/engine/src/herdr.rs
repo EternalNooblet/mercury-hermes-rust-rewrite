@@ -463,7 +463,7 @@ done
             let mut registry = Registry::new(profile.path(), profile.path())
                 .with_terminals(Some((core.clone(), "chat".into())));
             let request = Request::parse("terminal", json!({"command":"sleep 30","pty":true,"background":true}))?;
-            let task = tokio::spawn(async move { registry.invoke(request, 7, "call").await });
+            let task = tokio::spawn(async move { registry.invoke(request, 7, "call", None).await });
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !home.join("attaching").exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;

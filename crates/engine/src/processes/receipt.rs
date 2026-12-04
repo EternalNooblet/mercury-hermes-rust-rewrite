@@ -32,6 +32,7 @@ fn hex(bytes: &[u8]) -> String {
 impl Receipt {
     pub fn claim(
         dir: &Path,
+        rewind_epoch: u64,
         turn: usize,
         call: &str,
         request: &super::Launch,
@@ -45,7 +46,12 @@ impl Receipt {
         fs::create_dir_all(&claims)?;
         fs::create_dir_all(&results)?;
         let key = hex(digest(&SHA256, call.as_bytes()).as_ref());
-        let path = claims.join(format!("{turn}-{key}.json"));
+        let name = if rewind_epoch == 0 {
+            format!("{turn}-{key}.json")
+        } else {
+            format!("rewind-{rewind_epoch}-{turn}-{key}.json")
+        };
+        let path = claims.join(name);
         let fingerprint = hex(digest(&SHA256, &serde_json::to_vec(request)?).as_ref());
         let mut nonce = [0; 12];
         SystemRandom::new()

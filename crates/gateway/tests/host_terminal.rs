@@ -9,7 +9,10 @@ use tempfile::tempdir;
 #[cfg(windows)]
 #[path = "../../engine/test_support/terminal_host.rs"]
 mod fixture_host;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Error as WsError, Message, http::StatusCode},
+};
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 async fn ticket(g: &RunningGateway, scope: &str) -> Result<String> {
     let v = reqwest::Client::new()
@@ -25,6 +28,7 @@ async fn ticket(g: &RunningGateway, scope: &str) -> Result<String> {
         .await?;
     Ok(v["ticket"].as_str().context("ticket")?.into())
 }
+#[cfg(windows)]
 async fn connect(g: &RunningGateway, extra: &str) -> Result<Socket> {
     let mut url = reqwest::Url::parse(&g.http_url())?;
     url.set_scheme("ws").unwrap();
@@ -96,13 +100,14 @@ async fn host_ticket_is_scoped_single_use_and_requires_auth() -> Result<()> {
             .await
             .is_err()
     );
-    let url = format!(
+    let wrong_profile = format!(
         "ws://{}/api/host-terminal?ticket={t}&profile=other",
         g.address()
     );
-    let (mut ws, _) = connect_async(&url).await?;
-    assert!(matches!(ws.next().await,Some(Ok(Message::Close(Some(f)))) if u16::from(f.code)==4403));
-    assert!(connect_async(&url).await.is_err());
+    assert!(matches!(
+        connect_async(&wrong_profile).await,
+        Err(WsError::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+    ));
     let gateway_ticket = ticket(&g, "gateway").await?;
     assert!(
         connect_async(format!(
@@ -112,9 +117,14 @@ async fn host_ticket_is_scoped_single_use_and_requires_auth() -> Result<()> {
         .await
         .is_err()
     );
+    // Rejections leave the terminal ticket available to its own profile.
     // A cancellation may arrive before the request it cancels.
     let key = uuid::Uuid::new_v4().to_string();
-    let mut cancel = connect(&g, &format!("launch_key={key}&action=close")).await?;
+    let url = format!(
+        "ws://{}/api/host-terminal?ticket={t}&launch_key={key}&action=close",
+        g.address()
+    );
+    let (mut cancel, _) = connect_async(&url).await?;
     let core = hermes_engine::herdr::Core::new(dir.path())?;
     let id = core.shell_launch_id(&key);
     let reply = meta(&mut cancel).await?;
@@ -127,6 +137,10 @@ async fn host_ticket_is_scoped_single_use_and_requires_auth() -> Result<()> {
             .join(format!("{id}.json"))
             .is_file()
     );
+    assert!(matches!(
+        connect_async(&url).await,
+        Err(WsError::Http(response)) if response.status() == StatusCode::UNAUTHORIZED
+    ));
     g.shutdown().await
 }
 /// Set HERMES_HERDR_CORE to the verified executable from scripts/prepare-herdr.ps1.

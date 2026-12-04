@@ -40,7 +40,7 @@ pub(super) async fn ticket(
         "host-terminal" => return StatusCode::FORBIDDEN.into_response(),
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    tickets.mint(access)
+    tickets.mint(access, &shared.profile_id)
 }
 #[derive(Deserialize)]
 pub(super) struct Request {
@@ -64,7 +64,10 @@ pub(super) async fn upgrade(
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
-    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience)
+    if !rest::profile_matches(&shared, req.profile.as_deref(), false) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(ticket) = shared.terminal.tickets.redeem(&req.ticket, audience, &shared.profile_id, false)
         .filter(|ticket| ticket.member().is_none() && shared.auth.permits_ticket(ticket))
     else {
         return StatusCode::UNAUTHORIZED.into_response();

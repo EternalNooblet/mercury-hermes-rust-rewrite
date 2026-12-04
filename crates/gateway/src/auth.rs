@@ -443,6 +443,10 @@ impl Auth {
         })
     }
 
+    pub(super) fn use_local_origin(&mut self) {
+        self.published = None;
+    }
+
     pub(super) fn audience(
         &self,
         local_address: SocketAddr,
@@ -1454,6 +1458,7 @@ pub(super) struct Ticket {
     audience: Audience,
     local_native: bool,
     provider_admin: bool,
+    principal: Option<Principal>,
     revoked: Option<CancellationToken>,
     expires: Option<Instant>,
     verified: Option<mercury::VerifiedLogin>,
@@ -1463,8 +1468,18 @@ pub(super) struct Ticket {
 #[derive(Default)]
 pub(super) struct Tickets(StdMutex<HashMap<String, Ticket>>);
 impl Tickets {
+    #[cfg(test)]
     pub(super) fn issue_native(&self) -> Option<String> {
-        self.issue(Audience::Local, true, true, None, None, None, None)
+        self.issue(Audience::Local, true, true, None, None, None, None, None)
+    }
+
+    pub(super) fn issue_owner(&self, profile: &str) -> Option<String> {
+        let principal = Principal::full(profile.to_owned(), "owner".into());
+        self.issue(Audience::Local, true, true, None, None, None, None, Some(principal))
+    }
+
+    pub(super) fn issue_scoped(&self, principal: Principal) -> Option<String> {
+        self.issue(Audience::Local, false, false, None, None, None, None, Some(principal))
     }
 
     fn issue(
@@ -1476,6 +1491,7 @@ impl Tickets {
         expires: Option<Instant>,
         verified: Option<mercury::VerifiedLogin>,
         member: Option<PolicyActor>,
+        principal: Option<Principal>,
     ) -> Option<String> {
         let mut tickets = lock(&self.0);
         tickets.retain(|_, ticket| ticket.valid());
@@ -1490,6 +1506,7 @@ impl Tickets {
                 audience,
                 local_native,
                 provider_admin,
+                principal,
                 revoked,
                 expires,
                 verified,
@@ -1499,15 +1516,23 @@ impl Tickets {
         Some(id)
     }
 
-    pub(super) fn redeem(&self, token: &str, audience: Audience) -> Option<Ticket> {
+    pub(super) fn redeem(&self, token: &str, audience: Audience, profile: &str, scoped_native: bool) -> Option<Ticket> {
         let mut tickets = lock(&self.0);
-        if tickets.get(token)?.audience != audience {
+        let ticket = tickets.get(token)?;
+        if ticket.audience != audience || !ticket.valid() {
             return None;
         }
-        tickets.remove(token).filter(Ticket::valid)
+        match &ticket.principal {
+            Some(principal) if principal.profile == profile && (principal.grant.is_none() || scoped_native) => {},
+            // Only old in-process fixtures issue a ticket without a principal.
+            None if cfg!(test) => {},
+            _ => return None,
+        }
+        tickets.remove(token)
     }
 
-    pub(super) fn mint(&self, access: Access) -> Response {
+    pub(super) fn mint(&self, access: Access, profile: &str) -> Response {
+        let actor = format!("{}:{}", access.identity.provider, access.identity.user);
         let provider_admin = access.provider_admin();
         let verified = access.verified_identity().cloned();
         let member = access.member();
@@ -1519,6 +1544,7 @@ impl Tickets {
             access.expires,
             verified,
             member,
+            Some(Principal::full(profile.to_owned(), actor)),
         ) {
             Some(ticket) => protected(json!({"ticket":ticket,"ttl_seconds":TICKET_TTL.as_secs()})),
             None => StatusCode::TOO_MANY_REQUESTS.into_response(),
@@ -1535,6 +1561,8 @@ impl Ticket {
                 .as_ref()
                 .is_none_or(|token| !token.is_cancelled())
     }
+
+    pub(super) fn principal(&self) -> Option<Principal> { self.principal.clone() }
 
     pub(super) fn local_native(&self) -> bool {
         self.local_native
@@ -1823,16 +1851,16 @@ mod remote_tests {
         let native = tickets.issue_native().unwrap();
         assert!(
             tickets
-                .redeem(&native, Audience::Local)
+                .redeem(&native, Audience::Local, "fixture", false)
                 .unwrap()
                 .provider_admin()
         );
         let read_only = tickets
-            .issue(Audience::Remote, false, false, None, None, None, None)
+            .issue(Audience::Remote, false, false, None, None, None, None, None)
             .unwrap();
         assert!(
             !tickets
-                .redeem(&read_only, Audience::Remote)
+                .redeem(&read_only, Audience::Remote, "fixture", false)
                 .unwrap()
                 .provider_admin()
         );
@@ -1850,5 +1878,27 @@ mod remote_tests {
             .err()
             .expect("no published authority is configured");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod scoped_ticket_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn scoped_ticket_checks_context_before_consuming() {
+        let tickets = Tickets::default();
+        let grant = SessionGrant {
+            actor: "fixture".into(),
+            sessions: BTreeSet::from(["session-a".into()]),
+            operations: BTreeSet::from([SessionOperation::Read]),
+        };
+        let id = tickets.issue_scoped(Principal::scoped("profile-a".into(), grant)).unwrap();
+        assert!(tickets.redeem(&id, Audience::Remote, "profile-a", true).is_none());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-b", true).is_none());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-a", false).is_none());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-a", true).is_some());
+        assert!(tickets.redeem(&id, Audience::Local, "profile-a", true).is_none());
     }
 }

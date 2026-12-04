@@ -124,6 +124,14 @@ impl Context {
         &self.root
     }
 
+    pub(crate) fn terminal_checkpoint_store(&self) -> Result<&crate::checkpoint::Store> {
+        let store = self.checkpoints.as_ref().context("Workspace checkpoints are disabled")?;
+        let current = Dir::open_ambient_dir(&self.root, ambient_authority())
+            .context("Workspace is unavailable")?;
+        ensure!(same_directory(&self.dir, &current)?, "The original workspace was replaced");
+        Ok(store)
+    }
+
     /// Use on a short-lived clone for the specific call approved by the engine.
     /// Passing false also revokes an approval on an already approved clone.
     pub fn with_write_approval(&self, approved: bool) -> Self {
@@ -133,20 +141,8 @@ impl Context {
     }
 }
 
-#[cfg(windows)]
 fn same_directory(a: &Dir, b: &Dir) -> Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
-    };
-    fn identity(dir: &Dir) -> Result<(u32, u32, u32)> {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // The borrowed handle remains valid for the duration of the call.
-        unsafe { GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info)?; }
-        Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
-    }
-    Ok(identity(a)? == identity(b)?)
+    Ok(crate::checkpoint::identity(a)? == crate::checkpoint::identity(b)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

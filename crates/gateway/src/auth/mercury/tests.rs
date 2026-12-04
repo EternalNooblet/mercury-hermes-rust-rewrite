@@ -718,6 +718,8 @@ async fn exercise_admitted_member(disable_teams: bool) {
         provider_admin: true,
         verified_identity: None,
         member: None,
+        principal: None,
+        allow_unattached: false,
     };
     let initialized = gateway
         .shared
