@@ -990,7 +990,10 @@ impl Inner {
                         .await;
                 });
             }
-            let actions = lock(&self.replay).live(frame["params"].clone());
+            // `frame` is owned and not used again, so hand the event over instead of cloning it.
+            let mut frame = frame;
+            let event = frame.get_mut("params").map(Value::take).unwrap_or(Value::Null);
+            let actions = lock(&self.replay).live(event);
             self.apply(actions);
             return;
         }
