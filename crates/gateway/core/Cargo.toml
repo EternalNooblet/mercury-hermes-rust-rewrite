@@ -9,11 +9,13 @@ path = "../src/lib.rs"
 
 [features]
 default = []
-test-support = []
+test-support = ["hermes-reliquary-plugin?/test-support"]
 voice-codec = ["dep:ogg", "dep:opus2"]
-reliquary = ["dep:hermes-reliquary-plugin", "hermes-reliquary-plugin/native"]
+reliquary = ["dep:hermes-reliquary-plugin", "hermes-reliquary-plugin/native", "dep:zeroize"]
 
 [dependencies]
+blake3 = "1"
+reliquary-governance.workspace = true
 hermes-reliquary-plugin = { path = "../../plugins/reliquary", optional = true }
 anyhow.workspace = true
 hermes-engine = { path = "../../engine" }
@@ -23,6 +25,7 @@ async-channel.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "io-util"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 axum = { version = "0.8", features = ["ws", "multipart"] }
+axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 tower = { version = "0.5", features = ["util"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
@@ -39,9 +42,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", optional = true }
 
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+hermes-teams-plugin = { path = "../../plugins/teams" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

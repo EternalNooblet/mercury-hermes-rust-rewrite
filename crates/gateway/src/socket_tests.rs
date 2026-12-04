@@ -8,6 +8,51 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
+#[tokio::test]
+async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
+    use super::client::{ClientOptions, GatewayClient};
+    use hermes_engine::plugins::{CatalogEntry, Installed, PluginPolicy, PluginProvenance, PluginSource, Revocation, write_policy};
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let checkout = root.join("plugins/portable-fixture");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(checkout.join("plugin.json"), r#"{"name":"portable-fixture"}"#).unwrap();
+    fs::write(checkout.join("mcp.json"), r#"{"mcpServers":{"fixture":{"type":"streamable-http","url":"http://127.0.0.1:1/mcp"}}}"#).unwrap();
+    let source = PluginSource::from_catalog(&CatalogEntry {
+        repo: "https://example.test/fixtures/portable".into(),
+        sha: "f".repeat(40),
+        ..Default::default()
+    }).unwrap();
+    let record = Installed {
+        name: "portable-fixture".into(), sha: source.commit.clone(), enabled: true,
+        servers: vec!["fixture".into()],
+        provenance: Some(PluginProvenance::capture(source, &checkout, &[], None).unwrap()),
+        ..Default::default()
+    };
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[record]).unwrap()).unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(root, Config::from_env())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let list = client.request("plugins.list", json!({})).await.unwrap();
+    assert_eq!(list["plugins"][0]["provenance"]["state"], "trusted");
+    assert_eq!(list["portable_mcp_servers"], json!(["fixture"]));
+
+    write_policy(root, &PluginPolicy {
+        revocations: vec![Revocation::Plugin { name: "portable-fixture".into() }],
+        ..Default::default()
+    }).unwrap();
+    let list = client.request("plugins.list", json!({})).await.unwrap();
+    assert_eq!(list["plugins"][0]["enabled"], true);
+    assert_eq!(list["plugins"][0]["provenance"]["state"], "revoked");
+    assert_eq!(list["portable_mcp_servers"], json!([]));
+    let mcp = client.request("mcp.servers.list", json!({})).await.unwrap();
+    let row = mcp["servers"].as_array().unwrap().iter()
+        .find(|row| row["plugin"] == "portable-fixture").unwrap();
+    assert_eq!(row["enabled"], false);
+    assert_eq!(row["provenance"]["state"], "revoked");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn deleting_a_bot_releases_its_embedded_python_file_lock() {
@@ -44,18 +89,13 @@ def register(ctx):
 "#,
     )
     .unwrap();
-    let installed = Installed {
+    super::install_python_fixture(&home, Installed {
         name: "hold-file".into(),
         title: "Hold file".into(),
         enabled: true,
         servers: vec!["python".into()],
         ..Default::default()
-    };
-    fs::write(
-        plugins.join("installed.json"),
-        serde_json::to_vec(&[installed]).unwrap(),
-    )
-    .unwrap();
+    });
 
     let runtime = gateway.shared.plugin_runtime(&home).await;
     let statuses = runtime.inventory().await;
@@ -238,5 +278,89 @@ async fn keepalives_are_serviced_during_ordered_shell_capture() {
     .await
     .unwrap();
     socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_backed_up_subscription_gets_a_recoverable_gap_while_its_sibling_continues() {
+    use super::client::{ClientMessage, ClientOptions, GatewayClient};
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(
+        profile.path(),
+        Config {
+            kind: Default::default(),
+            cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            api_key: String::new(),
+        },
+    ))
+    .await
+    .unwrap();
+    let a = gateway
+        .shared
+        .library
+        .create_session(None, Some("Backed-up A"))
+        .unwrap()
+        .id;
+    let b = gateway
+        .shared
+        .library
+        .create_session(None, Some("Sibling B"))
+        .unwrap()
+        .id;
+    let client = GatewayClient::new(ClientOptions {
+        heartbeat_interval: Duration::ZERO,
+        heartbeat_deadline: Duration::ZERO,
+        ..ClientOptions::default()
+    });
+    let mut events = client.subscribe();
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    client.request("session.resume", json!({"session_id":a})).await.unwrap();
+    client.request("session.resume", json!({"session_id":b})).await.unwrap();
+
+    let session_a = gateway.shared.session(&a).await.unwrap();
+    let session_b = gateway.shared.session(&b).await.unwrap();
+    for index in 0..300 {
+        gateway.shared.emit(&session_a, "message.delta", json!({"text":"a","offset":index}));
+    }
+    gateway.shared.emit(&session_b, "message.complete", json!({"status":"complete","text":"Sibling B"}));
+
+    let mut gap = None;
+    let mut sibling = None;
+    while gap.is_none() || sibling.is_none() {
+        let message = timeout(Duration::from_secs(5), events.recv()).await.expect("gateway event timed out").expect("gateway event stream closed");
+        let ClientMessage::Event(event) = message else { continue };
+        if event["type"] == "session.replay_gap" && event["session_id"] == a {
+            gap = Some(event);
+        } else if event["type"] == "message.complete" && event["session_id"] == b {
+            sibling = Some(event);
+        }
+    }
+    let gap = gap.unwrap();
+    assert_eq!(gap["session_id"], a);
+    assert!(gap.get("seq").is_none() || gap["seq"].is_null());
+    assert_eq!(gap["payload"]["snapshot_required"], true);
+    assert_eq!(gap["payload"]["reason"], "backpressure");
+    assert!(gap["payload"]["latest_seq"].as_u64().unwrap() >= 257);
+    assert!(gap["payload"]["replay_epoch"].is_string());
+    assert_eq!(sibling.unwrap()["payload"]["text"], "Sibling B");
+    assert_eq!(client.request("gateway.ping", json!({})).await.unwrap()["ok"], true);
+
+    let resumed = client.request("session.resume", json!({"session_id":a})).await.unwrap();
+    assert_eq!(resumed["session_id"], a);
+    assert_eq!(resumed["snapshot_required"], true);
+    gateway.shared.emit(&session_a, "message.complete", json!({"status":"complete","text":"A after gap"}));
+    loop {
+        let message = timeout(Duration::from_secs(5), events.recv()).await.expect("post-resume event timed out").expect("post-resume event stream closed");
+        let ClientMessage::Event(event) = message else { continue };
+        if event["type"] == "message.complete" && event["session_id"] == a {
+            assert_eq!(event["payload"]["text"], "A after gap");
+            break;
+        }
+    }
+    client.close();
     gateway.shutdown().await.unwrap();
 }

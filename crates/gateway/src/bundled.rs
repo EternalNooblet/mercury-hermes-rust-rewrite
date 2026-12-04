@@ -1,7 +1,7 @@
-//! The gateway executable and native clients bundle the stock messaging adapters.
+//! The gateway executable and native clients bundle the stock plugins.
 
 pub use hermes_gateway_core::{
-    GatewayConfig, METHODS, RunningGateway, SessionGrant, SessionOperation, client, messaging,
+    GatewayConfig, METHODS, RunningGateway, SessionGrant, SessionOperation, TlsConfig, client, messaging,
     replay, stock_plugins,
 };
 use std::{net::SocketAddr, path::Path};
@@ -16,9 +16,17 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     hermes_whatsapp_plugin::CLOUD_ADAPTER,
 ];
 
+fn configure_stock_plugins(config: &mut GatewayConfig) {
+    config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+    config.teams_plugin = Some(stock_plugins::TeamsPlugin {
+        load: hermes_teams_plugin::load,
+        initialize: hermes_teams_plugin::initialize,
+    });
+}
+
 impl Gateway {
     pub async fn start(mut config: GatewayConfig) -> anyhow::Result<RunningGateway> {
-        config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+        configure_stock_plugins(&mut config);
         hermes_gateway_core::Gateway::start(config).await
     }
 }
@@ -56,7 +64,7 @@ pub mod owner {
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
-        hermes_gateway_core::owner::serve(args, super::STOCK_MESSENGERS.to_vec()).await
+        hermes_gateway_core::owner::serve(args, super::configure_stock_plugins).await
     }
 }
 

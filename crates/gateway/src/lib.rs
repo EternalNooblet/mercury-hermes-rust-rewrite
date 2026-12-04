@@ -10,29 +10,41 @@ pub mod replay;
 pub mod stock_plugins;
 mod memory_capture;
 mod profile_memory;
+mod governed_memory;
 mod python_history;
 mod python_memory;
 mod slash_commands;
+mod native_commands;
+mod native_command_runner;
 mod cpa_status;
 mod ego_commands;
 mod methods;
 mod permissions;
 pub use permissions::{SessionGrant, SessionOperation};
 use permissions::Principal;
+mod provider;
 mod provider_catalog;
+mod skill_reviews;
+mod tls;
+
+pub use tls::TlsConfig;
 
 mod auth;
+mod teams;
 mod rest;
+mod roster_sessions;
 mod shell_exec;
 mod upload;
 mod webhooks;
 mod terminal;
 mod authority;
+mod plugin_updates;
 mod scheduler;
 mod catalog;
 mod drain;
 mod host;
 mod readiness;
+mod socket_events;
 mod turn_control;
 use authority::{Authority, Receipt};
 pub use host::GatewayHost;
@@ -53,7 +65,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use hermes_engine::{CancellationToken, Config, Entry, Event, History, Session, Status};
 use hermes_library::{Library, SessionSummary};
 use serde::{Deserialize, Serialize};
@@ -62,7 +74,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs::{self, File},
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
@@ -119,6 +131,7 @@ pub const METHODS: &[&str] = &[
     "session.redirect",
     "clarify.respond",
     "catalog.session.set",
+    "catalog.session.move_pin",
     "catalog.session.delete",
     "catalog.bot.delete",
     "catalog.archive_inactive",
@@ -128,6 +141,8 @@ pub const METHODS: &[&str] = &[
     "slash.exec",
     "memory.providers",
     "memory.provider.set",
+    "provider.get",
+    "provider.set",
     "process.list",
     "process.kill",
     "process.stop",
@@ -166,12 +181,19 @@ pub struct GatewayConfig {
     pub library_root: PathBuf,
     /// Empty generates a random 256-bit token. Supply a saved token for native clients.
     pub token: String,
+    /// Explicit opt-in to serve non-loopback peers. A remote credential is required.
+    pub allow_remote: bool,
+    /// TLS certificate and key. Required for every non-loopback bind.
+    pub tls: Option<TlsConfig>,
     pub provider: Config,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
+    pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn hermes_telegram::Transport>>,
+    #[cfg(test)]
+    oauth_fixture: Option<String>,
 }
 
 impl GatewayConfig {
@@ -180,12 +202,17 @@ impl GatewayConfig {
             bind: ([127, 0, 0, 1], 0).into(),
             library_root: library_root.into(),
             token: String::new(),
+            allow_remote: false,
+            tls: None,
             provider,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
+            teams_plugin: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
+            #[cfg(test)]
+            oauth_fixture: None,
         }
     }
 }
@@ -195,6 +222,7 @@ pub struct Gateway;
 /// A running listener. Drop cancels its listener and active turns.
 pub struct RunningGateway {
     address: SocketAddr,
+    tls: bool,
     shared: Arc<Shared>,
     task: Option<JoinHandle<Result<()>>>,
     scheduler_task: Option<JoinHandle<()>>,
@@ -210,10 +238,10 @@ impl RunningGateway {
         &self.shared.token
     }
     pub fn http_url(&self) -> String {
-        format!("http://{}", self.address)
+        format!("{}://{}", if self.tls { "https" } else { "http" }, self.address)
     }
     pub fn websocket_url(&self) -> String {
-        format!("ws://{}/api/ws", self.address)
+        format!("{}://{}/api/ws", if self.tls { "wss" } else { "ws" }, self.address)
     }
     pub async fn configure_adapter(&self, config: messaging::AdapterConfig) -> Result<()> {
         self.shared.messaging.configure(&self.shared, config).await
@@ -320,14 +348,59 @@ impl Gateway {
         profile_name: String,
         owner_lock: owner::ProfileLock,
     ) -> Result<RunningGateway> {
-        let listener = bind_listener(config.bind).await?;
+        ensure!(
+            config.bind.ip().is_loopback() || config.allow_remote,
+            "The Rust gateway only binds to a loopback address unless remote mode is explicitly enabled"
+        );
+        ensure!(
+            config.bind.ip().is_loopback() || config.tls.is_some(),
+            "Remote mode requires TLS: pass --tls-cert and --tls-key"
+        );
+        let tls_config = match config.tls.as_ref() {
+            Some(tls) => Some(tls::config(tls).await?),
+            None => None,
+        };
+        let listener = TcpListener::bind(config.bind)
+            .await
+            .context("Could not bind gateway")?;
+        let bound = listener.local_addr()?;
         let (mut runtime, router) = Self::build_profile(
-            config, profile_id, profile_name, owner_lock, listener.local_addr()?, String::new(),
+            config, profile_id, profile_name, owner_lock, bound, String::new(),
         ).await?;
         let stop = runtime.shared.shutdown.clone();
         runtime.task = Some(tokio::spawn(async move {
             let _cancel_profile = stop.clone().drop_guard();
-            serve_listener(listener, router, stop).await
+            match tls_config {
+                Some(tls) => {
+                    let handle: axum_server::Handle<SocketAddr> = axum_server::Handle::new();
+                    let shutdown = handle.clone();
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        stop.cancelled().await;
+                        shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
+                    });
+                    match listener.into_std().and_then(|listener| {
+                        axum_server::tls_rustls::from_tcp_rustls(listener, tls)
+                    }) {
+                        Ok(server) => {
+                            server
+                                .handle(handle)
+                                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+                }
+            }
+            .context("Gateway listener failed")
         }));
         Ok(runtime)
     }
@@ -337,9 +410,12 @@ impl Gateway {
         profile_id: String,
         profile_name: String,
         owner_lock: owner::ProfileLock,
-        address: SocketAddr,
+        bound: SocketAddr,
         mount: String,
     ) -> Result<(RunningGateway, Router)> {
+        ensure!(mount.is_empty() || (!config.allow_remote && config.tls.is_none()),
+            "Hosted profiles use the shared loopback listener");
+        let tls_enabled = config.tls.is_some();
         if config.token.is_empty() {
             config.token = format!("{}{}", new_id(), new_id());
         }
@@ -355,9 +431,47 @@ impl Gateway {
             ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
         }
         let library = Library::open(&config.library_root)?;
+        let saved_provider = if config.allow_remote {
+            provider::load(library.root())?
+        } else {
+            None
+        };
+        let provider_source = if saved_provider.is_some() {
+            provider::Source::Profile
+        } else {
+            provider::Source::Environment
+        };
+        let provider_config = saved_provider.unwrap_or_else(|| config.provider.clone());
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
-        let auth = auth::Auth::load(library.root(), &config.token, address)?;
+        // A wildcard bind serves remote peers, but the local control plane and
+        // native clients still address loopback.
+        let address = if bound.ip().is_unspecified() {
+            let ip = if bound.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            };
+            SocketAddr::new(ip, bound.port())
+        } else {
+            bound
+        };
+        let mut auth = auth::Auth::load(
+            library.root(),
+            &config.token,
+            address,
+            config.allow_remote,
+            config.teams_plugin,
+            #[cfg(test)]
+            config.oauth_fixture.as_deref(),
+        )?;
+        if !mount.is_empty() {
+            auth.use_local_origin();
+        }
+        ensure!(
+            bound.ip().is_loopback() || auth.has_remote_credential(),
+            "Remote mode requires HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
+        );
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
         #[cfg(not(any(test, feature = "test-support")))]
@@ -368,24 +482,29 @@ impl Gateway {
             None => telegram_host::Host::new(library.root(), shutdown.clone()),
         };
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
+        let provider = Arc::new(StdMutex::new(provider::ProviderState {
+            config: provider_config.clone(),
+            source: provider_source,
+        }));
         let shared = Arc::new(Shared {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
             profile_id,
-            memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, config.provider.clone()),
+            memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider.clone()),
             plugins: hermes_engine::plugins::PluginRuntime::for_profile(
-                library.root().to_owned(), profile_name.clone(), Some(config.provider.clone()),
+                library.root().to_owned(), profile_name.clone(), Some(provider_config),
             ),
             other_plugin_profiles: Mutex::new(HashMap::new()),
             python_memory: python_memory::PythonSlot::default(),
             profile_name,
             memory_task: Mutex::new(None),
             library,
-            provider: config.provider,
+            provider,
             token: config.token,
             address,
             mount,
+            tls: tls_enabled,
             epoch: new_id(),
             instance_id: new_id(),
             shutdown,
@@ -429,10 +548,12 @@ impl Gateway {
             return Err(error);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
+        plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
             shared.selected_memory().await;
+            shared.memory.wake.notify_one();
         }
         readiness::Readiness::start(&shared).await;
         let router = profile_router(shared.clone());
@@ -444,6 +565,7 @@ impl Gateway {
         });
         Ok((RunningGateway {
             address,
+            tls: tls_enabled,
             shared,
             task: None,
             scheduler_task: Some(scheduler_task),
@@ -479,6 +601,12 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/auth/native/authorize", get(auth::native_authorize))
             .route("/auth/native/token", post(auth::native_token).layer(axum::extract::DefaultBodyLimit::max(16_384)))
             .route("/auth/native/refresh", post(auth::native_refresh).layer(axum::extract::DefaultBodyLimit::max(16_384)))
+            .route("/auth/mercury/start", post(auth::mercury::start).layer(axum::extract::DefaultBodyLimit::max(16_384)))
+            .route("/auth/mercury/token", post(auth::mercury::token).layer(axum::extract::DefaultBodyLimit::max(16_384)))
+            .route("/auth/mercury/revoke", post(auth::mercury::revoke).layer(axum::extract::DefaultBodyLimit::max(16_384)))
+            .route("/auth/mercury/handoff/start", post(auth::mercury::handoff_start).layer(axum::extract::DefaultBodyLimit::max(1024)))
+            .route("/auth/mercury/handoff/approve", post(auth::mercury::handoff_approve).layer(axum::extract::DefaultBodyLimit::max(1024)))
+            .route("/auth/mercury/handoff/redeem", post(auth::mercury::handoff_redeem).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route("/auth/logout", post(auth::logout))
             .route("/api/profiles", get(rest::profiles))
             .route("/api/profiles/active", get(rest::active))
@@ -491,7 +619,23 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/host-terminal", get(terminal::upgrade))
             .route("/webhooks/{name}", post(webhooks::receive))
             .route("/api/messaging/webhooks/{key}", get(messaging::webhook_receiver::challenge).post(messaging::webhook_receiver::receive))
+            .layer(axum::middleware::from_fn(restore_authority_host))
             .with_state(shared)
+}
+
+/// HTTP/2 carries the requested authority in `:authority`, not a `Host`
+/// header. Authentication and origin checks use `Host`, so put it back.
+async fn restore_authority_host(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !request.headers().contains_key(header::HOST)
+        && let Some(authority) = request.uri().authority()
+        && let Ok(value) = axum::http::HeaderValue::from_str(authority.as_str())
+    {
+        request.headers_mut().insert(header::HOST, value);
+    }
+    next.run(request).await
 }
 
 fn new_id() -> String {
@@ -538,10 +682,11 @@ struct Shared {
     python_memory: python_memory::PythonSlot,
     memory_task: Mutex<Option<JoinHandle<()>>>,
     library: Library,
-    provider: Config,
+    provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
     address: SocketAddr,
     mount: String,
+    tls: bool,
     epoch: String,
     instance_id: String,
     shutdown: CancellationToken,
@@ -572,16 +717,31 @@ struct Shared {
     _signal_profile_release: tokio_util::sync::DropGuard,
 }
 
+struct OutgoingFrame {
+    value: Value,
+    revision: Option<reliquary_governance::PolicyRevision>,
+}
+
+impl From<Value> for OutgoingFrame {
+    fn from(value: Value) -> Self {
+        Self { value, revision: None }
+    }
+}
+
 #[derive(Clone)]
 struct Peer {
     id: String,
-    tx: mpsc::Sender<Value>,
+    events: Arc<socket_events::SocketEvents>,
     stop: CancellationToken,
     canonical: bool,
     // A private local control-socket grant establishes native caller provenance.
     pub(crate) local_native: bool,
     principal: Option<Principal>,
     allow_unattached: bool,
+    verified_identity: Option<auth::mercury::VerifiedLogin>,
+    member: Option<teams::PolicyActor>,
+    // The credential that opened this socket may change gateway settings.
+    provider_admin: bool,
 }
 
 impl Peer {
@@ -591,6 +751,19 @@ impl Peer {
 
     fn scoped(&self) -> bool {
         self.grant().is_some()
+    }
+
+    fn subscribe(&self, session: &LiveSession, sid: &str) {
+        let mut peers = lock(&session.peers);
+        self.events.ensure_attached(sid);
+        peers.insert(self.id.clone(), self.clone());
+    }
+
+    fn unsubscribe(&self, session: &LiveSession, sid: &str) {
+        let mut peers = lock(&session.peers);
+        if peers.remove(&self.id).is_some() {
+            self.events.remove(sid);
+        }
     }
 }
 
@@ -637,6 +810,8 @@ struct Settings {
     generation_options: GenerationOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory_binding: Option<CaptureBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    governed_memory: Option<governed_memory::ProtectedRoute>,
     #[serde(default)]
     shell_policy: Option<shell_exec::Policy>,
 }
@@ -663,7 +838,7 @@ impl Settings {
         serde_json::to_writer_pretty(&mut file, self)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
-        file.persist(dir.join("gateway.json"))
+        hermes_engine::persist_with_retry(file, &dir.join("gateway.json"))
             .context("Could not save gateway settings")?;
         Ok(())
     }
@@ -675,7 +850,7 @@ struct LiveSession {
     profile_root: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
-    engine: Mutex<Session>,
+    engine: Arc<Mutex<Session>>,
     processes: hermes_engine::ProcessControls,
     member_engines: Mutex<HashMap<String, Session>>,
     member_controls: StdMutex<HashMap<String, hermes_engine::ProcessControls>>,
@@ -704,6 +879,9 @@ fn with_approval_mode(mut info: Value, view: &View, configured: &str) -> Value {
 }
 
 struct View {
+    /// Identifies this in-memory event buffer, rather than the gateway process.
+    /// Reopening an evicted conversation starts a new sequence space.
+    replay_epoch: String,
     history: History,
     running: bool,
     generation: u64,
@@ -722,6 +900,21 @@ struct View {
     replay_bytes: usize,
     evicted_through: u64,
     mutations: VecDeque<(String, String, Value)>,
+}
+
+impl View {
+    fn replay_requires_snapshot(&self, cursor: u64, epoch: Option<&str>) -> bool {
+        epoch.is_some_and(|epoch| epoch != self.replay_epoch)
+            || (cursor != 0 && epoch.is_none())
+            || cursor > self.sequence
+            || cursor < self.evicted_through
+    }
+
+    fn replay_after(&self, cursor: u64) -> impl Iterator<Item = &Value> {
+        self.replay.iter().filter(move |event| {
+            event["seq"].as_u64().is_some_and(|seq| seq > cursor)
+        })
+    }
 }
 
 struct Clarification {
@@ -884,7 +1077,7 @@ impl Shared {
             return self.plugins.clone();
         }
         self.other_plugin_profiles.lock().await.entry(profile.to_owned()).or_insert_with(|| {
-            hermes_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider.clone()))
+            hermes_engine::plugins::PluginRuntime::new(profile.to_owned(), Some(self.provider()))
         }).clone()
     }
 
@@ -900,8 +1093,30 @@ impl Shared {
             && !lock(&session.member_controls).values().any(|controls| controls.has_running_jobs())
     }
 
+    fn staged_switch_slot(session: &Arc<LiveSession>, peer: &Peer) -> bool {
+        if Arc::strong_count(session) != 1 || lock(&session.view).running || session.processes.has_running_jobs() {
+            return false;
+        }
+        let peers = lock(&session.peers);
+        let sole_peer = peers.len() == 1 && peers.contains_key(&peer.id);
+        drop(peers);
+        sole_peer
+            && !lock(&session.member_controls)
+                .values()
+                .any(|controls| controls.has_running_jobs())
+    }
+
     async fn session(&self, id: &str) -> std::result::Result<Arc<LiveSession>, RpcError> {
         let mut sessions = self.sessions.lock().await;
+        self.open_session_locked(&mut sessions, id, None).await.map(|(session, _)| session)
+    }
+
+    async fn open_session_locked(
+        &self,
+        sessions: &mut HashMap<String, Arc<LiveSession>>,
+        id: &str,
+        staged_peer: Option<&Peer>,
+    ) -> std::result::Result<(Arc<LiveSession>, Option<String>), RpcError> {
         if let Some(session) = sessions.get(id) {
             let bot = lock(&session.summary).bot.clone().filter(|name| !name.starts_with("group:"));
             let _bot_guard = if let Some(name) = bot.as_deref() {
@@ -909,9 +1124,19 @@ impl Shared {
                     4001, "bot_deleting", "This bot is being deleted; retry after the operation completes",
                 ))?)
             } else { None };
-            return Ok(session.clone());
+            return Ok((session.clone(), None));
         }
-        if !Self::has_session_capacity(&mut sessions) {
+        let staged_slot = if !Self::has_session_capacity(sessions) && sessions.len() == MAX_SESSIONS {
+            staged_peer.and_then(|peer| {
+                sessions
+                    .iter()
+                    .find(|(_, session)| Self::staged_switch_slot(session, peer))
+                    .map(|(id, _)| id.clone())
+            })
+        } else {
+            None
+        };
+        if sessions.len() >= MAX_SESSIONS && staged_slot.is_none() {
             return Err(RpcError::new(
                 4001,
                 "session_limit",
@@ -939,7 +1164,7 @@ impl Shared {
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
-            Some(selection) => selection.load(self.library.root(), &self.provider)
+            Some(selection) => selection.load(self.library.root(), &self.provider())
                 .unwrap_or_else(|_| changed()),
             // Older grouped choices have no proof of their original billing scope.
             None if settings.generation_options.provider_group.is_some() => changed(),
@@ -970,7 +1195,7 @@ impl Shared {
         } else if settings.source == "scheduled" {
             Session::open_scheduled(&dir, &actual_workspace, &profile)
         } else {
-            let enrolled = profile == self.library.root() && self.selected_memory().await.native();
+            let enrolled = self.selected_memory_for(&summary).await.native();
             Session::open_for_profile_with_enrollment(&dir, workspace.as_deref(), &profile, enrolled)
         };
         let mut engine = engine.map_err(|e| {
@@ -1002,7 +1227,7 @@ impl Shared {
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
             writer,
-            engine: Mutex::new(engine),
+            engine: Arc::new(Mutex::new(engine)),
             processes,
             member_engines: Mutex::new(HashMap::new()),
             member_controls: StdMutex::new(HashMap::new()),
@@ -1021,6 +1246,7 @@ impl Shared {
                 clarifications: BTreeMap::new(),
                 approvals: BTreeMap::new(),
                 authority,
+                replay_epoch: new_id(),
                 sequence: 0,
                 replay: VecDeque::new(),
                 replay_bytes: 0,
@@ -1029,7 +1255,7 @@ impl Shared {
             }),
         });
         sessions.insert(id.into(), session.clone());
-        Ok(session)
+        Ok((session, staged_slot))
     }
 
     fn emit(&self, session: &LiveSession, kind: &str, payload: Value) {
@@ -1049,7 +1275,7 @@ impl Shared {
         self.messaging.close_requests(id, &ended);
         view.sequence += 1;
         let mut params = json!({"type":kind,"session_id":id,"payload":payload,
-            "seq":view.sequence,"replay_epoch":self.epoch,"authority_epoch":self.authority_epoch,"execution_generation":view.generation});
+            "seq":view.sequence,"replay_epoch":view.replay_epoch,"authority_epoch":self.authority_epoch,"execution_generation":view.generation});
         if let Some(admission) = &view.current_admission {
             params["admission_id"] = json!(admission);
         }
@@ -1066,16 +1292,37 @@ impl Shared {
                 view.evicted_through = view.evicted_through.max(event["seq"].as_u64().unwrap_or(0));
             }
         }
-        // Keep the view lock until queued, preserving sequence order across concurrent controls.
-        lock(&session.peers).retain(|_, peer| {
-            let frame = json!({"jsonrpc":"2.0","method":"event","params":project_event(&params, peer.scoped())});
-            if peer.tx.try_send(frame).is_err() {
-                peer.stop.cancel();
-                false
+        let frame: Arc<str> = json!({"jsonrpc":"2.0","method":"event","params":params}).to_string().into();
+        // Queueing is synchronous and ordered with the view.  A lagging subscription
+        // is isolated by SocketEvents; it must not close the whole peer connection.
+        for peer in lock(&session.peers).values() {
+            let frame = if peer.scoped() {
+                json!({"jsonrpc":"2.0","method":"event","params":project_event(&params, true)}).to_string().into()
             } else {
-                true
-            }
-        });
+                frame.clone()
+            };
+            peer.events.publish(id, frame, || {
+                json!({"jsonrpc":"2.0","method":"event","params":{
+                    "type":"session.replay_gap","session_id":id,
+                    "payload":{"latest_seq":view.sequence,"replay_epoch":view.replay_epoch,
+                        "snapshot_required":true,"reason":"backpressure"}
+                }}).to_string().into()
+            });
+        }
+    }
+
+    fn session_audience(&self, summary: &SessionSummary) -> Value {
+        if summary.member_readable == Some(false) {
+            return json!({"kind":"retired"});
+        }
+        match self.library.active_roster_audience(summary) {
+            Ok(Some(audience)) => json!(audience),
+            Err(_) => json!({"kind":"retired"}),
+            Ok(None) => match &summary.project_id {
+                Some(project) => json!({"kind":"project","project_id":project}),
+                None => json!({"kind":"general"}),
+            },
+        }
     }
 
     fn info(&self, session: &LiveSession) -> Value {
@@ -1109,7 +1356,7 @@ impl Shared {
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
             "yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
-            "terminal_backend":"rust","replay_epoch":self.epoch,"last_sequence":view.sequence,
+            "terminal_backend":"rust","replay_epoch":view.replay_epoch,"last_sequence":view.sequence,
             "credential_warning": if provider_changed {
                 Some(provider_catalog::PROVIDER_CHANGED)
             } else if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") {
@@ -1124,21 +1371,44 @@ impl Shared {
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        let info = self.session_info(&summary, &settings, &config, &view);
-        let info = with_approval_mode(info, &view, &configured_approval_mode);
+        self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view)
+    }
+
+    /// The resume path already owns the locks through `view`; do not reacquire
+    /// them between choosing a replay cut and registering the subscription. The saved
+    /// approval mode is read before those locks are taken.
+    fn snapshot_locked(
+        &self,
+        peer: &Peer,
+        omit: bool,
+        configured_approval_mode: &str,
+        summary: &SessionSummary,
+        settings: &Settings,
+        config: &Config,
+        view: &View,
+    ) -> Value {
+        let info = self.session_info(summary, settings, config, view);
+        let info = with_approval_mode(info, view, configured_approval_mode);
         let id = summary.id.clone();
         let messages = transcript(&id, &view.history, Some(&view.authority));
+        let can_view_requests = self.can_view_replay_approvals(peer, summary);
         let prompts: Vec<_> = view.approvals.values()
-            .filter(|approval| !peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. }))
+            .filter(|approval| can_view_requests && (!peer.scoped() || !matches!(&approval.action, ApprovalAction::Identity { .. })))
             .map(|approval| approval.payload.clone()).collect();
-        let pending = live_tool_approvals(&view.approvals).next().map(|(_, approval)| &approval.payload);
+        let pending = can_view_requests.then(|| live_tool_approvals(&view.approvals).next().map(|(_, approval)| &approval.payload)).flatten();
         let mut result = json!({"session_id":id,"stored_session_id":id,"message_count":messages.len(),
             "messages":if omit {vec![]} else {messages},"info":info,"running":view.running,
-            "messages_omitted":omit,"open_requests":view.clarifications.values().map(|question|&question.payload).collect::<Vec<_>>(),"pending_approval":pending,
+            "messages_omitted":omit,"open_requests":view.clarifications.values().filter(|_| can_view_requests).map(|question|&question.payload).collect::<Vec<_>>(),"pending_approval":pending,
             "turn_started_at":view.started});
         if peer.canonical {
             result["authority_epoch"] = json!(self.authority_epoch);
-            result["replay_epoch"] = json!(self.epoch);
+            result["project_id"] = json!(summary.project_id);
+            result["audience"] = self.session_audience(&summary);
+            result["roster_audience"] = json!(summary.roster_audience);
+            if let Some(actor) = peer.member {
+                result["scope_id"] = json!(self.member_session_scope(actor.profile(), &summary).ok());
+            }
+            result["replay_epoch"] = json!(view.replay_epoch);
             result["last_sequence"] = json!(view.sequence);
             result["subscription_id"] = json!(format!("{}:{id}", peer.id));
             result["revision"] = json!(view.revision);
@@ -1171,6 +1441,13 @@ impl Shared {
         if !bound_profile || !self.allows_method(peer, method) {
             return Err(denied());
         }
+        if teams::METHODS.contains(&method) {
+            return self.teams_method(method, params, peer).await;
+        }
+        let roster = roster_sessions::METHODS.contains(&method);
+        if let Some(actor) = peer.member && !roster {
+            self.authorize_member_rpc(&actor, method, params)?;
+        }
         params
             .as_object()
             .ok_or_else(|| RpcError::invalid("params must be an object"))?;
@@ -1196,6 +1473,9 @@ impl Shared {
         let peer = scoped_peer.as_ref().unwrap_or(peer);
         let _operation = drain::starts_operation(method, params["action"].as_str())
             .then(|| self.admit_operation()).transpose()?;
+        if roster {
+            return self.roster_method(method, params, peer).await;
+        }
         if method == "shell.exec" {
             return shell_exec::exec(self, params, peer).await;
         }
@@ -1211,8 +1491,11 @@ impl Shared {
             },
             "rpc.discover" => {
                 let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
-                let methods: Vec<_> = METHODS.iter().chain(methods::METHODS)
-                    .map(|method| (*method).to_owned()).chain(self.messaging.stock_methods())
+                let methods: Vec<_> = METHODS.iter().chain(methods::METHODS).chain(teams::METHODS)
+                    .chain(roster_sessions::METHODS).chain(governed_memory::METHODS)
+                    .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
+                    .map(|method| (*method).to_owned())
+                    .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
                     .filter(|method| self.allows_method(peer, method)).collect();
                 Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
@@ -1255,23 +1538,7 @@ impl Shared {
                 self.list(params, peer, method == "session.active_list")
                     .await
             }
-            "session.resume" | "session.activate" => {
-                let id = required_string(params, "session_id")?;
-                if params["detach_others"] == true {
-                    for (previous, session) in self.sessions.lock().await.iter() {
-                        if previous != id {
-                            lock(&session.peers).remove(&peer.id);
-                        }
-                    }
-                }
-                let session = self.session(id).await?;
-                lock(&session.peers).insert(peer.id.clone(), peer.clone());
-                Ok(self.snapshot(
-                    &session,
-                    peer,
-                    params["omit_messages"].as_bool().unwrap_or(false),
-                ))
-            }
+            "session.resume" | "session.activate" => self.resume(params, peer).await,
             "session.history" => {
                 let session = self.resolve(params).await?;
                 let sid = lock(&session.summary).id.clone();
@@ -1306,7 +1573,8 @@ impl Shared {
                 let mut value = receipt.value(&self.profile_id, &sid, self.authority_epoch, include);
                 if include && let Some(retention) = receipt.memory_retention {
                     let status = if let Some(capture) = receipt.capture.as_ref().filter(|capture| capture.memory_retention == Some(retention)) {
-                        let selected = self.selected_memory().await;
+                        let summary = lock(&session.summary).clone();
+                        let selected = self.selected_memory_for(&summary).await;
                         selected.memory_retention_status(&capture.binding, &sid, retention.request_id)
                             .unwrap_or(Some(json!({"status":"unavailable","reason":"source_unavailable"})))
                             .unwrap_or_else(|| json!({"status":"pending_source"}))
@@ -1323,13 +1591,26 @@ impl Shared {
                 self.interrupt(params, peer, method == "prompt.cancel")
                     .await
             }
-            "catalog.session.set" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
+            "catalog.session.set" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
             "plugins.memory.sync" => self.sync_memory_plugin(peer).await,
             "plugins.memory.archive_search" => self.user_archive_search(params, peer).await,
+            #[cfg(feature = "reliquary")]
+            "plugins.memory.source_read" => self.read_protected_source(params, peer).await,
             "commands.catalog" => self.commands_catalog(params, peer).await,
             "slash.exec" => self.slash_exec(params, peer).await,
             "memory.providers" => self.python_memory_providers(peer).await,
             "memory.provider.set" => self.set_python_memory_provider(params, peer).await,
+            "provider.get" => Ok(provider::get(self)),
+            "provider.set" => {
+                if !peer.provider_admin {
+                    return Err(RpcError::new(
+                        4403,
+                        "permission_denied",
+                        "Provider changes require the deployment token",
+                    ));
+                }
+                provider::set(self, params).await
+            }
             "process.list" | "process.kill" | "process.stop" => {
                 let session = self.attached(params, peer).await?;
                 let mut controls = vec![session.processes.clone()];
@@ -1536,7 +1817,7 @@ impl Shared {
                 let id = required_string(params, "session_id")?;
                 let session = self.attached(params, peer).await?;
                 let mut sessions = self.sessions.lock().await;
-                lock(&session.peers).remove(&peer.id);
+                peer.unsubscribe(&session, id);
                 if Arc::strong_count(&session) == 2 && Self::detached_idle(&session) {
                     sessions.remove(id);
                 }
@@ -1576,6 +1857,81 @@ impl Shared {
         let id = required_string(params, "session_id")?;
         self.session(id).await
     }
+
+    async fn resume(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let id = required_string(params, "session_id")?;
+        let supplied_cursor = params["last_sequence"]
+            .as_u64()
+            .or_else(|| params["last_seen"].as_u64());
+        let supplied_epoch = optional_string(params, "replay_epoch")?;
+        let omit = params["omit_messages"].as_bool().unwrap_or(false);
+        let detach_others = params["detach_others"] == true;
+        // The table stays locked while the destination and any reclaimed slot
+        // change ownership. Request validation is complete before opening either.
+        let mut sessions = self.sessions.lock().await;
+        let (session, staged_slot) = self
+            .open_session_locked(&mut sessions, id, detach_others.then_some(peer))
+            .await?;
+        let configured_approval_mode = session.configured_approval_mode();
+        let snapshot = {
+            let summary = lock(&session.summary);
+            if let Some(actor) = peer.member {
+                self.authorize_member_session(&actor, &summary, &["view_session"])?;
+            }
+            let can_view_requests = self.can_view_replay_approvals(peer, &summary);
+            let settings = lock(&session.settings);
+            let config = lock(&session.config);
+            let view = lock(&session.view);
+            let already_live = peer.events.is_live(id);
+            let (remembered, missing_cutoff) = peer.events.take_replay(id);
+            let (cursor, epoch, gap) = match (supplied_cursor, remembered.as_ref()) {
+                (Some(cursor), _) => (Some(cursor), supplied_epoch, false),
+                (None, _) if already_live => (None, None, false),
+                (None, Some(position)) => (
+                    Some(position.sequence), Some(position.epoch.as_str()), position.snapshot_required,
+                ),
+                (None, None) => (None, None, missing_cutoff || peer.events.has_gap(id)),
+            };
+            let mut snapshot_required = gap
+                || cursor.is_some_and(|cursor| view.replay_requires_snapshot(cursor, epoch));
+            let mut snapshot = self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view);
+            if !already_live {
+                let frames = match cursor {
+                    Some(cursor) if !snapshot_required => view.replay_after(cursor).map(|event| {
+                        let mut event = project_event(&visible_replay_event(event, can_view_requests), peer.scoped());
+                        event["replayed"] = json!(true);
+                        json!({"jsonrpc":"2.0","method":"event","params":event}).to_string().into()
+                    }).collect::<Vec<Arc<str>>>(),
+                    _ => Vec::new(),
+                };
+                let has_tail = !frames.is_empty();
+                // Publication takes the same view lock. The writer releases
+                // the new lane only after it sends the snapshot response.
+                peer.subscribe(&session, id);
+                if !peer.events.attach(id, frames) {
+                    snapshot_required = true;
+                } else if has_tail {
+                    snapshot["replay_from_sequence"] = json!(cursor);
+                }
+            }
+            if snapshot_required {
+                snapshot["snapshot_required"] = json!(true);
+                snapshot["truncated"] = json!(true);
+            }
+            snapshot
+        };
+
+        if detach_others {
+            for (previous, other) in sessions.iter().filter(|(previous, _)| previous.as_str() != id) {
+                peer.unsubscribe(other, previous);
+            }
+            if let Some(staged) = staged_slot {
+                sessions.remove(&staged);
+            }
+        }
+        Ok(snapshot)
+    }
+
     async fn attached(
         &self,
         params: &Value,
@@ -1664,6 +2020,9 @@ impl Shared {
         } else {
             "desktop"
         });
+        if peer.member.is_some() && !matches!(source, "gui" | "desktop" | "webui" | "cli" | "tui") {
+            return Err(teams::denied());
+        }
         if source.len() > 64 {
             return Err(RpcError::invalid("source is limited to 64 bytes"));
         }
@@ -1685,6 +2044,9 @@ impl Shared {
             return Err(RpcError::invalid("Telegram route identities are owned by the connector"));
         }
         let project = optional_string(params, "project_id")?;
+        let key = peer.member.zip(key.as_deref()).map_or(key.clone(), |(actor, key)| {
+            Some(format!("teams:{}:{key}", actor.member()))
+        });
         let mut options: GenerationOptions = match params.get("generation_options") {
             Some(value) => serde_json::from_value(value.clone()).map_err(|e| RpcError::invalid(e.to_string()))?,
             None => GenerationOptions::default(),
@@ -1762,25 +2124,30 @@ impl Shared {
             let mut prepared = Settings {
                 source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
-                execution_generation: 0, generation_options: options, memory_binding: None, shell_policy: None,
+                execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
-            let default_project = if project.is_none() {
+            let default_project = if project.is_none() && peer.member.is_none() {
                 self.library.default_project().map_err(RpcError::internal)?
             } else {
                 None
             };
             let project = project.or_else(|| default_project.as_ref().map(|project| project.id.as_str()));
-            let selected_memory = self.refresh_memory().await.map_err(RpcError::internal)?;
+            let selected_memory = if peer.member.is_none() {
+                Some(self.refresh_memory().await.map_err(RpcError::internal)?)
+            } else {
+                None
+            };
             let local_backend = (peer.local_native && matches!(source, "cli" | "tui" | "gui"))
                 .then(|| shell_exec::backend(self.library.root()));
-            let summary = self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
+            let summary = self.member_create_publication(peer.member, project, || {
+                self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
                     ensure!(existing.creation_key == prepared.creation_key && existing.creation_fingerprint == prepared.creation_fingerprint,
                         "Creation identity was previously used with different options");
                 } else {
-                    if prepared.accepts_profile_memory() {
-                        prepared.memory_binding = selected_memory.binding(summary)?;
+                    if prepared.accepts_profile_memory() && let Some(memory) = &selected_memory {
+                        prepared.memory_binding = memory.binding(summary)?;
                     }
                     if let Some(backend) = local_backend {
                         let cwd = project_workspace.map(Path::to_owned)
@@ -1791,7 +2158,7 @@ impl Shared {
                     prepared.save(&summary.directory)?;
                 }
                 Ok(())
-            }).map_err(RpcError::internal)?;
+            }).map_err(RpcError::internal) })?;
             summary.id
         };
         if let Some(key) = key {
@@ -1801,8 +2168,20 @@ impl Shared {
             creates.insert(key, (fingerprint, id.clone()));
         }
         let session = self.session(&id).await?;
-        lock(&session.peers).insert(peer.id.clone(), peer.clone());
-        Ok(self.snapshot(&session, peer, false))
+        // Keep registry membership through the first subscription. A concurrent
+        // catalog eviction must not leave a new lane on an orphaned Arc.
+        let sessions = self.sessions.lock().await;
+        if !sessions.get(&id).is_some_and(|live| Arc::ptr_eq(live, &session)) {
+            return Err(RpcError::new(4004, "not_found", "The conversation was removed while opening it"));
+        }
+        if let Some(actor) = peer.member {
+            let summary = lock(&session.summary).clone();
+            self.authorize_member_session(&actor, &summary, &["view_session"])?;
+        }
+        peer.subscribe(&session, &id);
+        let snapshot = self.snapshot(&session, peer, false);
+        drop(sessions);
+        Ok(snapshot)
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {
@@ -1843,11 +2222,12 @@ impl Shared {
         // Snapshot the live table so disk reads never hold the gateway-wide session lock.
         let sessions: HashMap<String, Arc<LiveSession>> = self.sessions.lock().await.clone();
         let shared = Arc::clone(self);
-        let rows = tokio::task::spawn_blocking(move || shared.list_rows(&sessions, &filter))
+        let member = peer.member;
+        let rows = tokio::task::spawn_blocking(move || shared.list_rows(&sessions, &filter, member.as_ref()))
             .await
             .map_err(RpcError::internal)??;
         if peer.canonical {
-            Ok(json!({"sessions":rows,"scope":scope,"next_cursor":null}))
+            Ok(json!({"sessions":rows,"scope":scope,"next_cursor":null,"project_scope_available":true,"audience_available":true}))
         } else {
             Ok(json!({"sessions":rows}))
         }
@@ -1858,6 +2238,7 @@ impl Shared {
         &self,
         sessions: &HashMap<String, Arc<LiveSession>>,
         filter: &ListFilter,
+        member: Option<&teams::PolicyActor>,
     ) -> Result<Vec<Value>, RpcError> {
         let mut rows = Vec::new();
         for summary in self
@@ -1871,6 +2252,9 @@ impl Shared {
             if filter.scoped_sessions.as_ref().is_some_and(|ids| !ids.contains(&summary.id)) { continue; }
             if rows.len() >= filter.limit {
                 break;
+            }
+            if member.is_some_and(|actor| !self.member_views_session(actor, &summary)) {
+                continue;
             }
             if filter.live_only && !sessions.contains_key(&summary.id) {
                 continue;
@@ -1918,7 +2302,7 @@ impl Shared {
             let messages = transcript(&summary.id, &history, None);
             let model = settings
                 .model
-                .unwrap_or_else(|| self.provider.model.clone());
+                .unwrap_or_else(|| self.provider().model.clone());
             let preview = history
                 .turns
                 .first()
@@ -1938,6 +2322,12 @@ impl Shared {
                 let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
+                    row["project_id"] = json!(summary.project_id);
+                    row["audience"] = self.session_audience(&summary);
+                    row["roster_audience"] = json!(summary.roster_audience);
+                    if let Some(actor) = member {
+                        row["scope_id"] = json!(self.member_session_scope(actor.profile(), &summary).ok());
+                    }
                     row["running"] = json!(running);
                     row["model"] = json!(model);
                     row["last_reply"] = json!(last_reply);
@@ -1951,43 +2341,53 @@ impl Shared {
         Ok(rows)
     }
 
+    fn can_view_replay_approvals(&self, peer: &Peer, summary: &SessionSummary) -> bool {
+        peer.member.is_none_or(|actor| {
+            self.authorize_member_session(&actor, summary, &["view_approvals"]).is_ok()
+        })
+    }
     async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;
+        let id = lock(&session.summary).id.clone();
         let cursor = params["last_sequence"]
             .as_u64()
             .or_else(|| params["last_seen"].as_u64())
             .unwrap_or(0);
-        let mismatch =
-            optional_string(params, "replay_epoch")?.is_some_and(|epoch| epoch != self.epoch);
+        let cursor_epoch = optional_string(params, "replay_epoch")?;
+        let summary = lock(&session.summary).clone();
+        let can_view_requests = self.can_view_replay_approvals(peer, &summary);
         let view = lock(&session.view);
-        let first = view
-            .replay
-            .front()
-            .and_then(|e| e["seq"].as_u64())
-            .unwrap_or(view.sequence + 1);
-        let truncated = mismatch
-            || cursor > view.sequence
-            || cursor < view.evicted_through
-            || (cursor < view.sequence && cursor + 1 < first);
-        let events: Vec<_> = if mismatch {
-            vec![]
+        let truncated = view.replay_requires_snapshot(cursor, cursor_epoch);
+        let events = if truncated {
+            Vec::new()
         } else {
-            view.replay
-                .iter()
-                .filter(|e| e["seq"].as_u64().unwrap_or(0) > cursor)
-                .map(|event| project_event(event, peer.scoped()))
-                .collect()
+            view.replay_after(cursor)
+                .map(|event| project_event(&visible_replay_event(event, can_view_requests), peer.scoped()))
+                .collect::<Vec<_>>()
         };
+        // A later resume can bridge events published beyond this reply's cutoff.
+        if !peer.events.is_live(&id) {
+            peer.events.remember_replay(
+                &id,
+                socket_events::ReplayPosition {
+                    epoch: view.replay_epoch.clone(),
+                    sequence: view.sequence,
+                    snapshot_required: truncated,
+                },
+            );
+        }
         Ok(
             json!({"count":events.len(),"events":events,"latest_seq":view.sequence,"last_sequence":view.sequence,
-            "truncated":truncated,"snapshot_required":truncated,"epoch":self.epoch,"replay_epoch":self.epoch,"open_requests":[]}),
+            "truncated":truncated,"snapshot_required":truncated,"epoch":self.epoch,"replay_epoch":view.replay_epoch,"open_requests":[]}),
         )
     }
 
     async fn interrupt(self: &Arc<Self>, params: &Value, peer: &Peer, admission: bool) -> RpcResult {
         let session = self.attached(params, peer).await?;
-        let id = lock(&session.summary).id.clone();
+        let summary = lock(&session.summary).clone();
+        let id = summary.id.clone();
+        let action = if admission { "cancel_turn" } else { "interrupt_turn" };
         let mut view = lock(&session.view);
         if admission {
             let admission_id = required_string(params, "admission_id")?;
@@ -2007,7 +2407,9 @@ impl Shared {
                 let result = pending.value(&self.profile_id, &id, self.authority_epoch, false);
                 let round = pending.group.as_ref().map(|group| group.round.clone());
                 if let Some(round) = round { next.cancel_group(&round); }
-                next.persist(&session.writer,None).map_err(RpcError::internal)?;
+                self.member_session_publication(peer.member, &summary, &[action], || {
+                    next.persist(&session.writer, None).map_err(RpcError::internal)
+                })?;
                 view.authority = next;
                 view.revision += 1;
                 drop(view);
@@ -2037,7 +2439,9 @@ impl Shared {
             }
         }
         let interrupted = view.running;
-        Self::stop_active_turn(&session, &mut view, !admission)?;
+        self.member_session_publication(peer.member, &summary, &[action], || {
+            Self::stop_active_turn(&session, &mut view, !admission)
+        })?;
         if admission {
             let receipt = view.authority
                 .receipts
@@ -2231,93 +2635,106 @@ impl Shared {
                 ));
             }
         }
-        if operation == "model" {
-            if view.running {
-                return Err(RpcError::fenced(
-                    "session_busy",
-                    "Change the model after the turn finishes",
-                    &view,
-                ));
-            }
-            let expected = params["expected_generation"]
-                .as_u64()
-                .ok_or_else(|| RpcError::invalid("expected_generation is required"))?;
-            if expected != view.generation {
-                return Err(RpcError::fenced(
-                    "stale_generation",
-                    "Session execution changed",
-                    &view,
-                ));
-            }
-            let provider_name = optional_string(payload, "provider")?;
-            let selected = provider_name.map(|provider| {
-                self.select_model_provider(provider, peer.local_native)
-            }).transpose()?;
-            reject_options(payload, &["reasoning", "confirm"])?;
-            let model = required_string(payload, "model")?;
-            if model.trim().is_empty() || model.len() > 256 {
-                return Err(RpcError::invalid("model must contain 1-256 bytes"));
-            }
-            let mut saved = settings.clone();
-            if config.model != model {
-                saved.generation_options.provider_group = None;
-            }
-            if let Some(route) = &selected {
-                saved.model_endpoint.clone_from(&route.endpoint);
-                saved.generation_options.provider_group.clone_from(&route.group);
-            }
-            saved.model = Some(model.into());
-            if let Some(value) = payload.get("generation_options") {
-                saved.generation_options = serde_json::from_value(value.clone()).map_err(|e| RpcError::invalid(e.to_string()))?;
-                saved.generation_options.validate().map_err(|e| RpcError::invalid(e.to_string()))?;
-            }
-            if let Some(group) = selected.as_ref().and_then(|route| route.group.as_ref()) {
-                saved.generation_options.provider_group = Some(group.clone());
-            }
-            let target = selected.as_ref().map_or(&*config, |route| &route.config);
-            let group = saved.generation_options.provider_group.as_deref();
-            if target.kind == hermes_engine::ProviderKind::CliProxyApi {
-                let mut target = target.clone();
-                target.model = model.into();
-                target.validate_model_route(group)
-                    .map_err(|error| RpcError::invalid(error.to_string()))?;
-                if saved.model_endpoint.is_none()
-                    && (provider_name.is_some_and(|name| !name.is_empty()) || group.is_some())
-                {
-                    saved.model_endpoint = Some(provider_catalog::ModelEndpoint::new(None, &target).map_err(RpcError::internal)?);
+        let action = if operation == "model" { "set_session_model" } else { "rename_session" };
+        let authorized_summary = summary.clone();
+        self.member_session_publication(peer.member, &authorized_summary, &[action], || {
+            if operation == "model" {
+                if view.running {
+                    return Err(RpcError::fenced(
+                        "session_busy",
+                        "Change the model after the turn finishes",
+                        &view,
+                    ));
                 }
-            } else if group.is_some() {
-                return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
+                let expected = params["expected_generation"]
+                    .as_u64()
+                    .ok_or_else(|| RpcError::invalid("expected_generation is required"))?;
+                if expected != view.generation {
+                    return Err(RpcError::fenced(
+                        "stale_generation",
+                        "Session execution changed",
+                        &view,
+                    ));
+                }
+                let provider_name = optional_string(payload, "provider")?;
+                if peer.member.is_some() && provider_name.is_some_and(|name| {
+                    !matches!(name, "" | "current") && name != provider_label(&self.provider())
+                }) {
+                    return Err(RpcError::unsupported("Only the gateway’s configured provider is available"));
+                }
+                let selected = provider_name.map(|provider| {
+                    self.select_model_provider(provider, peer.local_native)
+                }).transpose()?;
+                reject_options(payload, &["reasoning", "confirm"])?;
+                let model = required_string(payload, "model")?;
+                if model.trim().is_empty() || model.len() > 256 {
+                    return Err(RpcError::invalid("model must contain 1-256 bytes"));
+                }
+                let mut saved = settings.clone();
+                if config.model != model {
+                    saved.generation_options.provider_group = None;
+                }
+                if let Some(route) = &selected {
+                    saved.model_endpoint.clone_from(&route.endpoint);
+                    saved.generation_options.provider_group.clone_from(&route.group);
+                }
+                saved.model = Some(model.into());
+                if let Some(value) = payload.get("generation_options") {
+                    saved.generation_options = serde_json::from_value(value.clone()).map_err(|e| RpcError::invalid(e.to_string()))?;
+                    saved.generation_options.validate().map_err(|e| RpcError::invalid(e.to_string()))?;
+                }
+                if let Some(group) = selected.as_ref().and_then(|route| route.group.as_ref()) {
+                    saved.generation_options.provider_group = Some(group.clone());
+                }
+                let target = selected.as_ref().map_or(&*config, |route| &route.config);
+                let group = saved.generation_options.provider_group.as_deref();
+                if peer.member.is_some() && group != settings.generation_options.provider_group.as_deref() && group.is_some() {
+                    return Err(RpcError::unsupported("Provider group changes require the private profile client"));
+                }
+                if target.kind == hermes_engine::ProviderKind::CliProxyApi {
+                    let mut target = target.clone();
+                    target.model = model.into();
+                    target.validate_model_route(group)
+                        .map_err(|error| RpcError::invalid(error.to_string()))?;
+                    if saved.model_endpoint.is_none()
+                        && (provider_name.is_some_and(|name| !name.is_empty()) || group.is_some())
+                    {
+                        saved.model_endpoint = Some(provider_catalog::ModelEndpoint::new(None, &target).map_err(RpcError::internal)?);
+                    }
+                } else if group.is_some() {
+                    return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
+                }
+                if saved.model_endpoint != settings.model_endpoint
+                    && view.authority.receipts.iter().any(|receipt| receipt.status != "terminal")
+                {
+                    return Err(RpcError::fenced("session_busy", "Settle queued turns before changing providers", &view));
+                }
+                saved.metadata_revision += 1;
+                saved.save(&session.dir).map_err(RpcError::internal)?;
+                *settings = saved;
+                if let Some(route) = selected { *config = route.config; }
+                config.model = model.into();
+            } else {
+                let title = required_string(payload, "title")?;
+                if title.trim().is_empty() || title.chars().count() > 200 {
+                    return Err(RpcError::invalid("title must contain 1-200 characters"));
+                }
+                let mut saved = settings.clone();
+                saved.metadata_revision += 1;
+                if saved.model_endpoint.is_none() && saved.generation_options.provider_group.is_some() {
+                    // An unbound chat can inherit a group on reopen. Keep its stored choice on rename.
+                    saved.generation_options.provider_group =
+                        Settings::read(&session.dir).map_err(RpcError::internal)?.generation_options.provider_group;
+                }
+                saved.save(&session.dir).map_err(RpcError::internal)?;
+                settings.metadata_revision = saved.metadata_revision;
+                *summary = self
+                    .library
+                    .rename_session(&id, title)
+                    .map_err(RpcError::internal)?;
             }
-            if saved.model_endpoint != settings.model_endpoint
-                && view.authority.receipts.iter().any(|receipt| receipt.status != "terminal")
-            {
-                return Err(RpcError::fenced("session_busy", "Settle queued turns before changing providers", &view));
-            }
-            saved.metadata_revision += 1;
-            saved.save(&session.dir).map_err(RpcError::internal)?;
-            *settings = saved;
-            if let Some(route) = selected { *config = route.config; }
-            config.model = model.into();
-        } else {
-            let title = required_string(payload, "title")?;
-            if title.trim().is_empty() || title.chars().count() > 200 {
-                return Err(RpcError::invalid("title must contain 1-200 characters"));
-            }
-            let mut saved = settings.clone();
-            saved.metadata_revision += 1;
-            if saved.model_endpoint.is_none() && saved.generation_options.provider_group.is_some() {
-                // An unbound chat can inherit a group on reopen. Keep its stored choice on rename.
-                saved.generation_options.provider_group =
-                    Settings::read(&session.dir).map_err(RpcError::internal)?.generation_options.provider_group;
-            }
-            saved.save(&session.dir).map_err(RpcError::internal)?;
-            settings.metadata_revision = saved.metadata_revision;
-            *summary = self
-                .library
-                .rename_session(&id, title)
-                .map_err(RpcError::internal)?;
-        }
+            Ok(())
+        })?;
         view.revision += 1;
         let receipt = json!({"session_id":id,"operation":operation,"revision":view.revision,"execution_generation":view.generation,"ok":true});
         if let Some(request_id) = request_id {
@@ -2343,9 +2760,44 @@ impl Shared {
         mut admission: Receipt,
         cancel: CancellationToken,
     ) -> bool {
+        let governed = self.governed_memory_selected().unwrap_or(true);
+        let restricted = admission.member_turn.is_some() || governed;
+        if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
+            let mut view = lock(&session.view);
+            let mut authority = view.authority.clone();
+            if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
+                receipt.status = "parked".into();
+                receipt.turn_index = None;
+                if let Some(group) = &admission.group {
+                    authority.cancel_group(&group.round);
+                }
+                if authority.persist(&session.writer, None).is_ok() {
+                    view.authority = authority;
+                    view.revision += 1;
+                }
+            }
+            view.running = false;
+            view.current_admission = None;
+            view.cancel = None;
+            view.started = None;
+            view.corrections = None;
+            return false;
+        }
         config.model.clone_from(&admission.model);
-        let id = lock(&session.summary).id.clone();
+        let summary = lock(&session.summary).clone();
+        let id = summary.id.clone();
+        let selected_memory = if restricted {
+            profile_memory::Selected::default()
+        } else {
+            self.selected_memory_for(&summary).await
+        };
+        #[cfg(feature = "reliquary")]
+        let governed_query = governed.then(|| governed_memory::turn_query(&self, &session, &admission)).flatten();
+        #[cfg(feature = "reliquary")]
+        let governed_revision = governed_query.as_ref().map(|(_, revision)| *revision);
         let controls = hermes_engine::TurnControls {
+            unattended: admission.unattended,
+            restricted,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
@@ -2388,13 +2840,13 @@ impl Shared {
         self.emit(&session, "message.start", json!({"turn_id":stream.id}));
         self.emit(&session, "session.info", self.info(&session));
         let (tx, rx) = async_channel::bounded(1024);
-        let python = tokio::select! {
+        let python = if restricted { None } else { tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             memory = self.prepare_python_memory(&session, &admission) => memory,
             // The provider may be busy in another chat. Run this turn without recall.
             _ = tokio::time::sleep(Duration::from_secs(60)) => None,
-        };
+        }};
         let mut engine = session.engine.lock().await;
         let initial_count = engine.history().turns.len();
         let mut members = session.member_engines.lock().await;
@@ -2417,29 +2869,56 @@ impl Shared {
             target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
         let prior = engine.history().clone();
-        let (result, history, reasoning_summaries) = if let Err(error) = preparation {
-            (Err(error), prior, Vec::new())
+        let (result, mut history, reasoning_summaries) = if let Err(error) = preparation {
+            (Err(error), prior.clone(), Vec::new())
         } else {
             let target = if let Some(member) = &admission.group {
                 let target = members.get_mut(&member.name).expect("prepared member");
-                target.accept_committed_history(prior);
+                target.accept_committed_history(prior.clone());
                 target
             } else { &mut *engine };
             let prompt = match &admission.group {
                 Some(member) if member.first => format!("{}\u{2063}{}\u{2063}\n\n(Group chat \"{}\": you are {}. Reply in your own voice; the other members answer after you.)", admission.text, member.display, member.title, member.display),
                 _ => admission.text.clone(),
             };
-            if !lock(&session.settings).is_telegram_session() {
-                self.selected_memory().await.configure_turn(target, &self.library, &session, &mut admission);
+            if restricted {
+                let mut visible = prior.clone();
+                visible.restrict_to_text();
+                target.accept_committed_history(visible);
+                target.clear_native_query();
+                target.set_python_memory(None);
+                #[cfg(feature = "reliquary")]
+                if let Some((query, _)) = &governed_query {
+                    target.set_native_memory(true, Some(query.clone()));
+                }
+            }
+            if !restricted && !lock(&session.settings).is_telegram_session() {
+                selected_memory.configure_turn(target, &self.library, &session, &mut admission);
                 target.set_python_memory(python.clone());
             }
             let result = {
                 let future = target.run_controlled_turn(config, admission.options.clone(), prompt, admission.attachments.clone(), tx, cancel.clone(), controls);
                 tokio::pin!(future);
+                let mut recheck = tokio::time::interval(Duration::from_millis(200));
                 loop {
                     tokio::select! {
                         result=&mut future => break result,
-                        event=rx.recv() => if let Ok(event)=event {self.handle_event(&session,event,&mut stream,&cancel);},
+                        _=recheck.tick(), if restricted => {
+                            if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
+                                cancel.cancel();
+                            }
+                            #[cfg(feature = "reliquary")]
+                            if admission.member_turn.is_none()
+                                && let (Some(route), Some(login), Some(revision)) = (
+                                    admission.governed_memory.as_ref(), admission.verified_login.as_ref(), governed_revision
+                                )
+                                && self.check_protected(route, login, reliquary_governance::Permission::Recall).ok()
+                                    != Some(revision)
+                            {
+                                cancel.cancel();
+                            }
+                        },
+                        event=rx.recv() => if !restricted && let Ok(event)=event {self.handle_event(&session,event,&mut stream,&cancel);},
                     }
                 }
             };
@@ -2447,16 +2926,23 @@ impl Shared {
             target.set_python_memory(None);
             let abandoned = result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
                 matches!(turn.status, Status::Interrupted | Status::Failed(_)));
-            if abandoned && !self.shutdown.is_cancelled() && let Err(error) = target.release_abandoned_turn(initial_count).await {
+            if !restricted && abandoned && !self.shutdown.is_cancelled() && let Err(error) = target.release_abandoned_turn(initial_count).await {
                 self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
             }
             (result, target.history().clone(), target.take_reasoning_summaries())
         };
         feedback_stop.cancel();
         while let Ok(event) = rx.try_recv() {
-            self.handle_event(&session, event, &mut stream, &cancel);
+            if !restricted { self.handle_event(&session, event, &mut stream, &cancel); }
         }
-        if admission.group.is_some() { engine.accept_committed_history(history.clone()); }
+        if restricted {
+            let turn = history.turns.get(initial_count).cloned();
+            history = prior.clone();
+            history.turns.extend(turn);
+            engine.accept_committed_history(prior.clone());
+        } else if admission.group.is_some() {
+            engine.accept_committed_history(history.clone());
+        }
         drop(members);
         drop(engine);
         let (status, error) = match result {
@@ -2482,9 +2968,14 @@ impl Shared {
                 })
             })
             .unwrap_or_default();
-        let payload =
+        let error = if restricted {
+            error.map(|_| "The configured model did not complete this turn".to_owned())
+        } else {
+            error
+        };
+        let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
-        let mut capture = if admission.ordinary_chat && self.selected_memory().await.native() {
+        let mut capture = if admission.ordinary_chat && (selected_memory.native() || admission.governed_memory.is_some()) {
             self.pending_memory_capture(&session, &admission, initial_count, &history, reasoning_summaries)
         } else { None };
         if status != "complete" && let Some(capture) = capture.as_mut() {
@@ -2521,7 +3012,37 @@ impl Shared {
                 receipt.python_delivery = python_capture;
             }
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
-            if let Err(error) = authority.persist(&session.writer, Some(&history)) {
+            let publish = || authority.persist(&session.writer, Some(&history));
+            #[cfg(feature = "reliquary")]
+            let publication = if admission.member_turn.is_none()
+                && let (Some(route), Some(login), Some(revision)) = (
+                    admission.governed_memory.as_ref(), admission.verified_login.as_ref(), governed_revision
+                )
+            {
+                self.publish_protected_turn(route, login, revision, publish)
+            } else {
+                self.publish_member_turn(admission.member_turn.as_ref(), publish).map_err(anyhow::Error::from)
+            };
+            #[cfg(not(feature = "reliquary"))]
+            let publication = self.publish_member_turn(admission.member_turn.as_ref(), publish).map_err(anyhow::Error::from);
+            let commit = match publication {
+                Ok(result) => result,
+                Err(_) => {
+                    payload = json!({"text":"","status":"interrupted","error":"Teams access changed","partial":true});
+                    if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
+                        receipt.outcome = Some("interrupted".into());
+                        receipt.turn_index = None;
+                        receipt.committed_ns = None;
+                        receipt.capture = None;
+                        receipt.python_delivery = None;
+                        receipt.result = Some(payload.clone());
+                    }
+                    if let Some(group) = &admission.group { authority.cancel_group(&group.round); }
+                    history = prior;
+                    authority.persist(&session.writer, None)
+                }
+            };
+            if let Err(error) = commit {
                 // A failed commit leaves the on-disk claim uncertain. Fence this
                 // session until the owner reopens and reconciles it.
                 view.running = false;
@@ -2530,7 +3051,7 @@ impl Shared {
                 self.emit(&session, "error", json!({"message":format!("Could not commit turn: {error:#}")}));
                 return false;
             }
-            view.history = history;
+            view.history = history.clone();
             view.authority = authority;
             let questions: Vec<_> = std::mem::take(&mut view.clarifications).into_keys().collect();
             self.messaging.close_requests(&id, &questions);
@@ -2557,6 +3078,7 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
+        if restricted { session.engine.lock().await.accept_committed_history(history); }
         if has_capture { self.memory.wake.notify_one(); }
         if has_python_capture { self.schedule_python_delivery(&id); }
         match self.library.touch_session(&id) {
@@ -2826,17 +3348,7 @@ fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Ve
     messages
 }
 
-// HTTP/upgrade auth. No proxy or forwarded headers can widen the loopback boundary.
-fn boundary(
-    shared: &Shared,
-    headers: &HeaderMap,
-    remote: SocketAddr,
-) -> std::result::Result<(), StatusCode> {
-    if shared.auth.audience(shared, headers, remote)? != auth::Audience::Local {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(())
-}
+// HTTP/upgrade auth. No proxy or forwarded headers can widen the local authority.
 fn header_token(headers: &HeaderMap) -> Option<&str> {
     let bearer = headers
         .get(header::AUTHORIZATION)
@@ -2856,8 +3368,18 @@ async fn health(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(status) = boundary(&shared, &headers, remote) {
-        return status.into_response();
+    match shared.auth.audience(shared.address, &headers, remote) {
+        Ok(auth::Audience::Local) => {}
+        Ok(auth::Audience::Remote) => {
+            if let Err(response) =
+                shared
+                    .auth
+                    .authorize(&shared.token, shared.address, &headers, remote)
+            {
+                return response;
+            }
+        }
+        Err(status) => return status.into_response(),
     }
     let state = shared.readiness_snapshot().state;
     let (code, status) = if state == readiness::State::Ready {
@@ -2876,6 +3398,15 @@ impl Shared {
     pub(crate) fn issue_scoped_ticket(&self, grant: SessionGrant) -> Option<String> {
         if grant.validate().is_err() { return None; }
         self.tickets.issue_scoped(Principal::scoped(self.profile_id.clone(), grant))
+    }
+    fn provider(&self) -> Config {
+        lock(&self.provider).config.clone()
+    }
+    fn replace_provider(&self, config: Config) -> Config {
+        let mut state = lock(&self.provider);
+        let old = std::mem::replace(&mut state.config, config);
+        state.source = provider::Source::Profile;
+        old
     }
 }
 
@@ -2909,7 +3440,7 @@ async fn upgrade(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(&shared, &headers, remote) {
+    let audience = match shared.auth.audience(shared.address, &headers, remote) {
         Ok(audience) => audience,
         Err(status) => return status.into_response(),
     };
@@ -2949,17 +3480,16 @@ async fn upgrade(
     if sources != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let (revoked, local_native, principal) = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
-        let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)) else {
+    let ticket = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
+        let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)).filter(|ticket| shared.auth.permits_ticket(ticket)) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        let principal = ticket.principal().unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "owner".into()));
-        (ticket.revocation(), canonical && ticket.local_native(), principal)
+        Some(ticket)
     } else if audience == auth::Audience::Local && !canonical
         && query.token.as_deref().or_else(|| header_token(&headers))
             .is_some_and(|token| same_secret(token, &shared.token))
     {
-        (CancellationToken::new(), false, Principal::full(shared.profile_id.clone(), "legacy".into()))
+        None
     } else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -2980,7 +3510,11 @@ async fn upgrade(
             if let Some(shared) = failed.upgrade() { shared.connections.fetch_sub(1, Ordering::AcqRel); }
         })
         .on_upgrade(move |socket| async move {
-            serve_socket(shared, socket, canonical, local_native, revoked, principal).await;
+            let (revoked, _finished) = ticket.as_ref().map_or_else(|| {
+                let cancelled = CancellationToken::new();
+                (cancelled.clone(), cancelled.drop_guard())
+            }, auth::Ticket::watch_session);
+            serve_socket(shared, socket, canonical, ticket.as_ref(), revoked).await;
             drop(handler);
         })
         .into_response()
@@ -2997,43 +3531,91 @@ where
     let _ = tokio::time::timeout(SOCKET_CLOSE_TIMEOUT, sink.close()).await;
 }
 
-async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, local_native: bool, revoked: CancellationToken, principal: Principal) {
+async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, ticket: Option<&auth::Ticket>, revoked: CancellationToken) {
     let (mut sink, mut source) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Value>(256);
+    let (tx, mut rx) = mpsc::channel::<SocketReply>(256);
     let stop = shared.shutdown.child_token();
     let peer = Peer {
         id: new_id(),
-        tx,
+        events: Arc::default(),
         stop: stop.clone(),
         canonical,
-        local_native,
-        principal: Some(principal),
+        local_native: canonical && ticket.is_some_and(auth::Ticket::local_native),
+        provider_admin: ticket.is_none_or(auth::Ticket::provider_admin),
+        verified_identity: ticket.and_then(auth::Ticket::verified_identity).cloned(),
+        member: ticket.and_then(auth::Ticket::member),
+        principal: Some(ticket.and_then(auth::Ticket::principal).unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()))),
         allow_unattached: false,
     };
-    let ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
+    let mut ready = json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{
         "skin":{},"change_events":false,"heartbeat":true,"replay_epoch":shared.epoch,"session_authority":canonical,
         "instance_id":shared.instance_id,"profile_id":shared.profile_id,"authority_epoch":shared.authority_epoch,
         "actor_id":peer.principal.as_ref().map(|principal| &principal.actor)}}});
-    let _ = peer.tx.try_send(ready);
+    if let Some(identity) = &peer.verified_identity {
+        ready["params"]["payload"]["identity"] = json!(identity.identity());
+    }
+    if let Some(actor) = peer.member {
+        ready["params"]["payload"]["member_id"] = json!(actor.member());
+        ready["params"]["payload"]["policy_profile_id"] = json!(actor.profile());
+    }
+    let _ = tx.try_send(SocketReply { frame: ready.into(), resume: None });
     let writer_stop = stop.clone();
+    let writer_revoked = revoked.clone();
+    let writer_shared = Arc::clone(&shared);
+    let writer_peer = peer.clone();
+    let events = peer.events.clone();
     let writer = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        let mut observed = writer_peer.member.and_then(|actor| writer_shared.auth.teams.current(&actor).ok());
         loop {
             tokio::select! {
-                _=writer_stop.cancelled()=>break,
-                frame=rx.recv()=>match frame {
-                    Some(frame) => {
-                        let sent = tokio::select! {
-                            _ = writer_stop.cancelled() => false,
-                            result = tokio::time::timeout(Duration::from_secs(10), sink.send(Message::Text(frame.to_string().into()))) => matches!(result, Ok(Ok(()))),
-                        };
-                        if !sent { break; }
+                _ = writer_revoked.cancelled() => break,
+                _ = writer_stop.cancelled() => break,
+                _ = tick.tick(), if writer_peer.member.is_some() => {
+                    let actor = writer_peer.member.expect("member timer is enabled");
+                    let Ok(revision) = writer_shared.auth.teams.current(&actor) else { break };
+                    if observed != Some(revision) {
+                        observed = Some(revision);
+                        writer_shared.detach_withdrawn_access(&writer_peer, &actor).await;
+                        let notice = json!({"jsonrpc":"2.0","method":"event","params":{
+                            "type":"teams.policy.changed","payload":{"revision":revision}
+                        }});
+                        if publish_socket_frame(
+                            &writer_shared, &mut sink, &writer_peer, notice.into(), &writer_revoked,
+                        ).await.is_err() {
+                            break;
+                        }
                     }
-                    None=>break,
-                },
+                }
+                reply = rx.recv() => {
+                    let Some(reply) = reply else { break };
+                    let delivered = publish_socket_frame(
+                        &writer_shared, &mut sink, &writer_peer, reply.frame, &writer_revoked,
+                    ).await;
+                    let Ok(delivered) = delivered else { break };
+                    // A reply superseded by a policy change cannot release its stream.
+                    if delivered && let Some((sid, generation)) = reply.resume {
+                        events.unpause(&sid, generation);
+                    }
+                }
+                event = events.next() => {
+                    if publish_socket_event(
+                        &writer_shared, &mut sink, &writer_peer, &event, &writer_revoked,
+                    ).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
         rx.close();
         writer_stop.cancel();
+        if writer_peer.member.is_some_and(|actor| matches!(
+            writer_shared.auth.teams.current(&actor),
+            Err(reliquary_governance::PolicyError::Denied)
+        )) {
+            let close = axum::extract::ws::CloseFrame { code: 4403, reason: "teams_membership_withdrawn".into() };
+            let _ = tokio::time::timeout(SOCKET_CLOSE_TIMEOUT, sink.send(Message::Close(Some(close)))).await;
+        }
         close_websocket(&mut sink).await;
     });
     // Keep dispatch ordered while the reader continues polling WebSocket
@@ -3057,7 +3639,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
                             frame["jsonrpc"] == "2.0" && frame["method"] == "gateway.ping"
                         }) {
                             match socket_reply(&shared, &peer, parsed).await {
-                                Some(reply) => peer.tx.send(reply).await.is_ok(),
+                                Some(reply) => tx.send(reply).await.is_ok(),
                                 None => true,
                             }
                         } else {
@@ -3089,7 +3671,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
             };
             let Some(request) = request else { break };
             if let Some(reply) = socket_reply(&shared, &peer, request).await
-                && peer.tx.send(reply).await.is_err()
+                && tx.send(reply).await.is_err()
             {
                 break;
             }
@@ -3097,22 +3679,122 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, l
     };
     tokio::join!(read, dispatch);
     stop.cancel();
-    for session in shared.sessions.lock().await.values() {
-        lock(&session.peers).remove(&peer.id);
+    for (sid, session) in shared.sessions.lock().await.iter() {
+        peer.unsubscribe(session, sid);
     }
     let _ = writer.await;
     shared.connections.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn visible_replay_event(event: &Value, can_view_requests: bool) -> Value {
+    if can_view_requests || !teams::is_approval_event(event) {
+        return event.clone();
+    }
+    json!({
+        "type":"session.event_redacted",
+        "seq":event["seq"],
+        "session_id":event["session_id"],
+        "replay_epoch":event["replay_epoch"],
+        "authority_epoch":event["authority_epoch"],
+    })
+}
+
+struct SocketReply {
+    frame: OutgoingFrame,
+    resume: Option<(String, u64)>,
+}
+
+async fn publish_socket_event<S>(
+    shared: &Shared,
+    sink: &mut S,
+    peer: &Peer,
+    event: &str,
+    revoked: &CancellationToken,
+) -> Result<(), ()>
+where
+    S: Sink<Message> + Unpin,
+{
+    if peer.member.is_some() {
+        let value: Value = serde_json::from_str(event).map_err(|_| ())?;
+        return publish_socket_frame(shared, sink, peer, value.into(), revoked)
+            .await
+            .map(|_| ());
+    }
+    // Native and verified-owner sessions can send the shared, already encoded event.
+    tokio::select! {
+        biased;
+        _ = revoked.cancelled() => Err(()),
+        _ = peer.stop.cancelled() => Err(()),
+        result = tokio::time::timeout(Duration::from_secs(10), sink.send(Message::Text(event.into()))) => {
+            result.map_err(|_| ())?.map_err(|_| ())
+        }
+    }
+}
+
+async fn publish_socket_frame<S>(
+    shared: &Shared,
+    sink: &mut S,
+    peer: &Peer,
+    frame: OutgoingFrame,
+    revoked: &CancellationToken,
+) -> Result<bool, ()>
+where
+    S: Sink<Message> + Unpin,
+{
+    let publish = async {
+        futures_util::future::poll_fn(|cx| std::pin::Pin::new(&mut *sink).poll_ready(cx))
+            .await.map_err(|_| ())?;
+        let send = |sink: &mut S, value: &Value| {
+            std::pin::Pin::new(sink).start_send(Message::Text(value.to_string().into())).map_err(|_| ())
+        };
+        let delivered = if let Some(actor) = peer.member {
+            let scope = match frame.value["params"]["session_id"].as_str() {
+                Some(id) => {
+                    let Ok(summary) = shared.library.session(id) else { return Ok(false) };
+                    let Ok(scope) = shared.member_session_scope(actor.profile(), &summary) else { return Ok(false) };
+                    Some(scope)
+                }
+                None => None,
+            };
+            shared.publish_member_frame(&actor, scope, frame, |value| send(sink, value))?
+        } else {
+            #[cfg(feature = "reliquary")]
+            let delivered = if frame.revision.is_some() {
+                let actor = peer.verified_identity.as_ref().and_then(|login| shared.protected_reply_actor(login)).ok_or(())?;
+                shared.publish_member_frame(&actor, None, frame, |value| send(sink, value))?
+            } else {
+                send(sink, &frame.value)?;
+                true
+            };
+            #[cfg(not(feature = "reliquary"))]
+            let delivered = {
+                send(sink, &frame.value)?;
+                true
+            };
+            delivered
+        };
+        sink.flush().await.map_err(|_| ())?;
+        Ok(delivered)
+    };
+    tokio::select! {
+        biased;
+        _ = revoked.cancelled() => Err(()),
+        _ = peer.stop.cancelled() => Err(()),
+        result = tokio::time::timeout(Duration::from_secs(10), publish) => result.unwrap_or(Err(())),
+    }
 }
 
 async fn socket_reply(
     shared: &Arc<Shared>,
     peer: &Peer,
     parsed: serde_json::Result<Value>,
-) -> Option<Value> {
-    let (id, result) = match parsed {
+) -> Option<SocketReply> {
+    let mut revision = None;
+    let (id, result, resume) = match parsed {
         Err(_) => (
             Value::Null,
             Err(RpcError::new(-32700, "parse_error", "Invalid JSON")),
+            None,
         ),
         Ok(frame) => {
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
@@ -3130,20 +3812,60 @@ async fn socket_reply(
                         "invalid_request",
                         "Expected a JSON-RPC 2.0 method request",
                     )),
+                    None,
                 )
             } else {
                 let method = frame["method"].as_str().unwrap_or("");
+                if frame.get("id").is_none()
+                    && matches!(method, "session.resume" | "session.activate" | "session.events.since")
+                {
+                    return None;
+                }
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
-                let result = shared.dispatch(method, &params, peer).await;
+                let protected_read = governed_memory::METHODS.contains(&method)
+                    || (method == "plugins.memory.archive_search"
+                        && shared.requires_governed_memory().unwrap_or(true));
+                let before = peer.member.and_then(|actor| shared.auth.teams.current(&actor).ok());
+                #[cfg(feature = "reliquary")]
+                let before = if protected_read && peer.member.is_none() {
+                    peer.verified_identity.as_ref().and_then(|login| shared.protected_reply_actor(login))
+                        .and_then(|actor| shared.auth.teams.current(&actor).ok())
+                } else { before };
+                let result = if (peer.member.is_some() || protected_read) && before.is_none() {
+                    Err(teams::denied())
+                } else {
+                    shared.dispatch(method, &params, peer).await.map_err(|error| {
+                        if peer.member.is_some() && error.code == -32603 {
+                            RpcError::internal("The gateway could not complete this operation")
+                        } else {
+                            error
+                        }
+                    })
+                };
+                if result.is_ok() {
+                    revision = if method == "teams.apply" {
+                        peer.member.and_then(|_| serde_json::from_value(result.as_ref().ok()?["revision"].clone()).ok())
+                    } else {
+                        before
+                    };
+                }
+                let resume = if result.is_ok() && matches!(method, "session.resume" | "session.activate") {
+                    params["session_id"].as_str().and_then(|sid| {
+                        peer.events.paused_generation(sid).map(|generation| (sid.to_owned(), generation))
+                    })
+                } else {
+                    None
+                };
                 frame.get("id")?;
-                (id, result)
+                (id, result, resume)
             }
         }
     };
-    Some(match result {
+    let value = match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
         Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error.value()}),
-    })
+    };
+    Some(SocketReply { frame: OutgoingFrame { value, revision }, resume })
 }
 
 #[cfg(test)]
@@ -3168,4 +3890,22 @@ mod scoped_projection_tests {
         let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
         assert_eq!(project_event(&ordinary, true), ordinary);
     }
+}
+
+#[cfg(test)]
+fn install_python_fixture(root: &Path, mut record: hermes_engine::plugins::Installed) {
+    use hermes_engine::plugins::{CatalogEntry, PluginProvenance, PluginSource};
+    let generation = "generation-0000000000000000";
+    let packages = root.join("plugin-data").join(&record.name)
+        .join("python-package-generations").join(generation);
+    fs::create_dir_all(&packages).unwrap();
+    let source = PluginSource::from_catalog(&CatalogEntry {
+        repo: "https://example.test/fixtures/plugins".into(), sha: "f".repeat(40), ..Default::default()
+    }).unwrap();
+    record.sha = source.commit.clone();
+    record.python_package_generation = Some(generation.into());
+    record.provenance = Some(PluginProvenance::capture(
+        source, &root.join("plugins").join(&record.name), &[], Some(&packages),
+    ).unwrap());
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[record]).unwrap()).unwrap();
 }

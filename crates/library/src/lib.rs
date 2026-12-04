@@ -12,8 +12,8 @@ mod lifecycle;
 mod native_backup;
 
 pub use import::{HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportReport};
-pub use bots::{Bot, BotDeletion, Group, BOT_CHAT_TITLE};
-pub use lifecycle::{ArchiveFilter, SessionQuery};
+pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
+pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -22,7 +22,7 @@ use fs2::FileExt;
 use hermes_engine::{History, db};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -65,6 +65,12 @@ pub struct SessionSummary {
     /// The bot whose canonical "Bot Chat" this is. Bot chats stay out of the Sessions list.
     #[serde(default)]
     pub bot: Option<String>,
+    /// Retained host ownership of detached or reconstructed transcripts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_readable: Option<bool>,
+    /// The original roster owner remains bound after the transcript is archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster_audience: Option<RosterAudience>,
     pub source: SessionSource,
     #[serde(default)]
     pub archived: bool,
@@ -99,6 +105,10 @@ struct SessionRecord {
     last_active: Option<String>,
     #[serde(default)]
     bot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member_readable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster_audience: Option<RosterAudience>,
     source: SessionSource,
     #[serde(default)]
     archived: bool,
@@ -119,6 +129,8 @@ struct Catalog {
     pending_deletion: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_memory_deletions: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memory_deletion_sources: BTreeMap<String, lifecycle::MemoryDeletionSource>,
     /// Set once `last_active` has been backfilled for pre-existing sessions.
     #[serde(default)]
     activity_migrated: bool,
@@ -136,7 +148,7 @@ impl Default for Catalog {
             sessions: vec![],
             selected_project: None,
             active_session: None,
-            pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], activity_migrated: true,
+            pinned_order: vec![], pending_deletion:vec![], pending_memory_deletions: vec![], memory_deletion_sources: BTreeMap::new(), activity_migrated: true,
             unavailable: vec![],
         }
     }
@@ -447,6 +459,17 @@ impl Library {
         })
     }
 
+    /// Move a workspace one place up or down the list; at either end it stays where it is.
+    pub fn move_project(&self, id: &str, up: bool) -> Result<Vec<Project>> {
+        self.with_catalog(true, |catalog| {
+            let index = catalog.projects.iter().position(|project| project.id == id)
+                .context("Workspace does not exist in this library")?;
+            let target = if up { index.checked_sub(1) } else { Some(index + 1).filter(|next| *next < catalog.projects.len()) };
+            if let Some(target) = target { catalog.projects.swap(index, target); }
+            Ok(catalog.projects.clone())
+        })
+    }
+
     /// Materialize the default workspace before preparing a new session.
     pub fn default_project(&self) -> Result<Option<Project>> {
         hermes_engine::settings::ProfileSettings::load(&self.root)?.default_directory
@@ -491,6 +514,8 @@ impl Library {
             created_at: timestamp.clone(),
             last_active: (!matches!(source, SessionSource::Native)).then(|| timestamp.clone()),
             bot: None,
+            member_readable: Some(true),
+            roster_audience: None,
             updated_at: timestamp,
             source,
             archived: false,
@@ -537,6 +562,8 @@ impl Library {
             updated_at: record.updated_at.clone(),
             last_active: record.last_active.clone(),
             bot: record.bot.clone(),
+            member_readable: record.member_readable,
+            roster_audience: record.roster_audience.clone(),
             source: record.source.clone(),
             archived: record.archived,
             pinned: record.pinned,
