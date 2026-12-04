@@ -19,8 +19,18 @@ name = "hermes-cliproxyapi-desktop"
 path = "src/bin/desktop.rs"
 required-features = ["desktop"]
 
+[[test]]
+name = "gateway"
+required-features = ["gateway"]
+
 [dependencies]
 anyhow.workspace = true
 hermes-cliproxyapi-plugin = { path = "../cliproxyapi" }
 hermes-gateway = { path = "../../gateway", optional = true }
 hermes-desktop = { path = "../../desktop", optional = true }
+
+[dev-dependencies]
+hermes-engine = { path = "../../engine" }
+serde_json = "1"
+tempfile = "3"
+tokio = { workspace = true, features = ["process"] }

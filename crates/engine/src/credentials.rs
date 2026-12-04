@@ -212,9 +212,11 @@ impl EndpointStore {
             // config.yaml owns the instance. Choosing one of its models is not an edit: the caller
             // keeps that choice with its own preferences, so nothing is written here.
             ensure!(
-                entry.config.kind == config.kind
+                entry.name == name.trim()
+                    && entry.config.kind == config.kind
                     && scope_for(&entry.config.base_url, entry.config.kind)? == scope
-                    && entry.config.api_key.trim() == config.api_key.trim(),
+                    && entry.config.api_key.trim() == config.api_key.trim()
+                    && entry.config.cliproxyapi == config.cliproxyapi,
                 "Edit this CLIProxyAPI instance in config.yaml",
             );
             return Ok(EndpointProfile {

@@ -9,34 +9,47 @@ pub(super) enum Action{Open,Anchor(String,Option<Rectangle>),Close,Pick(&'static
 #[derive(Default)]
 pub(super) struct State{pub anchor:Option<Rectangle>,cursor:usize}
 pub(super) fn effective(app:&Hermes)->&str{
-    app.models.options.reasoning_effort.as_deref().unwrap_or(
-        if app.config.kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+    app.composer_options().reasoning_effort.as_deref().unwrap_or(
+        if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
     )
 }
 pub(super) fn short(effort:Option<&str>)->&'static str{
     match effort.unwrap_or("medium"){"default"=>"Default","none"=>"Off","minimal"=>"Min","low"=>"Low","medium"=>"Med","high"=>"High","xhigh"=>"XHigh","max"=>"Max","ultra"=>"Ultra→Max",_=>"Med"}
 }
-fn supports(app:&Hermes)->bool{app.models.current_model(&app.config).is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
-fn fast(app:&Hermes)->bool{app.models.current_model(&app.config).is_some_and(|m|m.supports("service_tier"))}
+pub(super) fn label(app: &Hermes) -> &str {
+    if !app.chat.is_remote() { return app.models.reasoning_label(app.config.kind); }
+    let effort = effective(app);
+    if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi && effort == "ultra" {
+        "Ultra"
+    } else {
+        short(Some(effort))
+    }
+}
+pub(super) fn supports(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
+fn fast(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
 fn allows_off(app:&Hermes)->bool{
-    if let Some(model) = app.models.current_model(&app.config)
+    if let Some(model) = app.composer_model()
         && !model.reasoning_efforts.is_empty() {
         return model.reasoning_efforts.iter().any(|level| level == "none");
     }
-    !app.config.model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
+    !app.composer_config().model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
 }
 fn levels(app:&Hermes)->Vec<(&'static str, &'static str)> {
-    let model = app.models.current_model(&app.config);
+    let model = app.composer_model();
     let advertised = model.as_deref().map(|model| model.reasoning_efforts.as_slice()).unwrap_or_default();
     let mut levels = Vec::new();
-    if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
+    if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi {
         levels.push(("default", "Default"));
     }
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
     levels
 }
 /// Which model the open menu belongs to: a pick made for another model or group is dropped.
-pub(super) fn key(app:&Hermes)->String{format!("{}\n{}\n{}",app.config.base_url,app.config.model,app.models.options.provider_group.as_deref().unwrap_or_default())}
+pub(super) fn key(app: &Hermes) -> String {
+    let config = app.composer_config();
+    format!("{}\n{}\n{}\n{}", app.run_id, config.base_url, config.model,
+        app.composer_options().provider_group.as_deref().unwrap_or_default())
+}
 struct FindTrigger(Option<Rectangle>);
 impl Operation<Option<Rectangle>> for FindTrigger{
     fn traverse(&mut self,f:&mut dyn FnMut(&mut dyn Operation<Option<Rectangle>>)){f(self)}
@@ -56,19 +69,34 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
         Action::Close=>{app.reasoning.anchor=None;return iced::widget::operation::focus(super::COMPOSER_ID);}
         Action::Toggle if allows_off(app)=>{
             let value=if effective(app)=="none"{
-                if app.config.kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
+                if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
             }else{"none"};
             return update(app,Action::Pick(value));
         }
         action @ (Action::Pick(_)|Action::Fast) if supports(app) && !app.running && app.reasoning.anchor.is_some()=>{
-            let old=app.models.options.clone();
-            if let Action::Pick(level)=action{
-                let choices=levels(app);
-                if !(level=="none" && allows_off(app)) && !choices.iter().any(|(v,_)|*v==level){return Task::none();}
-                app.models.options.reasoning_effort=(level!="default").then(||level.into());
-                app.models.options.reasoning_object=app.models.current_model(&app.config).is_some_and(|m|m.supports("reasoning"));
-                app.reasoning.cursor=choices.iter().position(|(v,_)|*v==level).unwrap_or(0);
-            }else if fast(app){app.models.options.fast = !old.fast;}else{return Task::none();}
+            let mut desired = app.composer_options().clone();
+            let changes = if let Action::Pick(level) = action {
+                let choices = levels(app);
+                if !(level == "none" && allows_off(app)) && !choices.iter().any(|(value, _)| *value == level) {
+                    return Task::none();
+                }
+                desired.reasoning_effort = (level != "default").then(|| level.into());
+                desired.reasoning_object = app.composer_model().is_some_and(|model| model.supports("reasoning"));
+                app.reasoning.cursor = choices.iter().position(|(value, _)| *value == level).unwrap_or(0);
+                serde_json::json!({
+                    "reasoning_effort": desired.reasoning_effort,
+                    "reasoning_object": desired.reasoning_object,
+                })
+            } else if fast(app) {
+                desired.fast = !desired.fast;
+                serde_json::json!({ "fast": desired.fast })
+            } else {
+                return Task::none();
+            };
+            if app.chat.is_remote() {
+                return app.sync_selected_settings(changes.as_object().cloned());
+            }
+            let old = std::mem::replace(&mut app.models.options, desired);
             if let Err(error)=app.models.save_options(&app.config){
                 app.models.options=old;app.error(error);
             }else{app.models.reasoning=app.models.options.reasoning_effort.clone().unwrap_or_default();}
@@ -100,13 +128,13 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
         items=items.push(row![text("Thinking").size(13).width(Fill),toggler(picked!="none").size(17).on_toggle(|_|Message::Reasoning(Action::Toggle))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     if fast(app){
-        items=items.push(row![text("Fast").size(13).width(Fill),toggler(app.models.options.fast).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
+        items=items.push(row![text("Fast").size(13).width(Fill),toggler(app.composer_options().fast).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     items=items.push(rule::horizontal(1)).push(text("Effort").size(11).color(p.muted));
     let choices=levels(app);
     for (index,(id,label)) in choices.iter().enumerate(){
         let selected=picked==*id;let hovered=index==app.reasoning.cursor;
-        let title=if selected && *id=="ultra" && app.config.kind != hermes_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
+        let title=if selected && *id=="ultra" && app.composer_config().kind != hermes_engine::ProviderKind::CliProxyApi{"Ultra (sends Max on this route)"}else{label};
         let item=row![text(if selected{"●"}else{""}).size(9).width(13),text(title).size(13),Space::new().width(Fill)].align_y(Alignment::Center);
         items=items.push(button(item).height(26).width(Fill).padding([2,5]).on_press(Message::Reasoning(Action::Pick(id))).style(move|_,status|{
             button::Style{background:(matches!(status,button::Status::Hovered|button::Status::Pressed)||hovered).then_some(p.secondary.into()),text_color:p.foreground,border:Border{radius:3.into(),..Default::default()},..Default::default()}

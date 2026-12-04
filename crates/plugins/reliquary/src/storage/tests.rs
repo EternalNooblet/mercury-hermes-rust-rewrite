@@ -642,6 +642,16 @@ async fn check_native_ego_request(persistent_agent: bool) {
     fs::write(notes.join("USER.md"), "Legacy Mercury user sentinel.").unwrap();
 
     let memory = Arc::new(open(&library, "work", false).unwrap().unwrap());
+    assert_eq!(memory.persistent_agent, persistent_agent);
+    if persistent_agent {
+        // The durable topology remains an agent even if the current toggle is off.
+        ProfileSettings::update(
+            &home,
+            json!({"memory_persistent_agent":false}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(!ProfileSettings::load(&home).unwrap().memory_persistent_agent);
+    }
     let binding = CaptureBinding {
         profile_id: "work".into(),
         principal_id: "legacy-principal".into(),
@@ -688,7 +698,7 @@ async fn check_native_ego_request(persistent_agent: bool) {
     assert_eq!(pending.review["text"], draft);
     assert!(ego.identity().unwrap().is_none());
 
-    let (config, requests) = mock_ego_chat(2);
+    let (config, requests) = mock_ego_chat(3);
     let mut session =
         Session::open_for_profile_with_enrollment(&temp.path().join("chat"), None, &home, true)
             .unwrap();
@@ -712,8 +722,24 @@ async fn check_native_ego_request(persistent_agent: bool) {
     session.set_native_ego(Some(ego.clone()));
     session
         .turn(
-            config,
+            config.clone(),
             "After approval.".into(),
+            events.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        session.history().turns.last().unwrap().status,
+        Status::Complete
+    );
+
+    assert!(session.writer().clear_prompt_snapshots().unwrap());
+    session.set_native_ego(Some(ego.clone()));
+    session
+        .turn(
+            config,
+            "After refresh.".into(),
             events,
             CancellationToken::new(),
         )
@@ -728,26 +754,39 @@ async fn check_native_ego_request(persistent_agent: bool) {
     let prompt = |index: usize| requests[index]["messages"][0]["content"].as_str().unwrap();
     assert!(prompt(0).contains("Mercury fallback persona."));
     assert!(!prompt(0).contains(draft));
+    assert_eq!(prompt(1), prompt(0), "approval alone must not replace the pinned prompt");
+    assert!(!prompt(1).contains(draft));
     if persistent_agent {
-        assert!(prompt(1).contains("Mercury fallback persona."));
-        assert!(!prompt(1).contains(draft));
+        assert!(prompt(2).contains("Mercury fallback persona."));
+        assert!(!prompt(2).contains(draft));
     } else {
-        assert!(!prompt(1).contains("Mercury fallback persona."));
-        assert_eq!(prompt(1).matches(draft).count(), 1);
-        assert!(prompt(1).find(draft).unwrap() < prompt(1).find("User timezone: UTC.").unwrap());
+        assert!(!prompt(2).contains("Mercury fallback persona."));
+        assert_eq!(prompt(2).matches(draft).count(), 1);
+        assert!(prompt(2).find(draft).unwrap() < prompt(2).find("User timezone: UTC.").unwrap());
     }
-    assert!(prompt(1).contains("You are Hermes, a helpful desktop agent."));
-    for marker in ["Profile pin alpha sentinel.", "Project pin beta sentinel."] {
-        assert_eq!(prompt(1).matches(marker).count(), 1);
-    }
-    for index in [0, 1] {
+    for index in 0..3 {
+        assert!(prompt(index).contains("You are Hermes, a helpful desktop agent."));
         assert!(!prompt(index).contains("Legacy Mercury memory sentinel."));
         assert!(!prompt(index).contains("Legacy Mercury user sentinel."));
+        let messages = requests[index]["messages"].as_array().unwrap();
+        let current = messages.last().unwrap();
+        assert_eq!(current["role"], "user");
+        let current_text = current["content"].as_str().unwrap();
+        for marker in ["Profile pin alpha sentinel.", "Project pin beta sentinel."] {
+            assert!(!prompt(index).contains(marker));
+            assert_eq!(current_text.matches(marker).count(), 1);
+        }
     }
-    let current = requests[1]["messages"].as_array().unwrap();
-    assert_eq!(current[1]["content"], "Before approval.");
-    assert_eq!(current[2]["content"], "Fixture reply");
-    assert_eq!(current[3]["content"], "After approval.");
+    let second = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(second[1]["content"], "Before approval.");
+    assert_eq!(second[2]["content"], "Fixture reply");
+    assert!(second[3]["content"].as_str().unwrap().starts_with("After approval."));
+    let third = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(third[1]["content"], "Before approval.");
+    assert_eq!(third[2]["content"], "Fixture reply");
+    assert_eq!(third[3]["content"], "After approval.");
+    assert_eq!(third[4]["content"], "Fixture reply");
+    assert!(third[5]["content"].as_str().unwrap().starts_with("After refresh."));
     for name in ["list_pins", "pin_anchor", "modify_anchor", "delete_anchor"] {
         assert_eq!(
             requests[1]["tools"]

@@ -20,6 +20,8 @@ pub(super) struct View {
     pub settings_explicit: bool,
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
     pub remote_model: Option<String>,
+    pub remote_provider_kind: Option<hermes_engine::ProviderKind>,
+    pub remote_options: hermes_engine::models::GenerationOptions,
     settings_revision: u64,
     creating: bool,
     create_params: Option<Value>,
@@ -133,10 +135,13 @@ impl Hermes {
         }
         Task::none()
     }
-    pub(super) fn sync_selected_settings(&mut self) -> Task<Message> {
+    pub(super) fn sync_selected_settings(&mut self, remote_changes: Option<serde_json::Map<String, Value>>) -> Task<Message> {
         self.chat.settings_explicit = true;
         let remote = self.chat.is_remote();
-        if (!remote && self.connections.config.mode != connections::Mode::Local) || self.chat.submitting {
+        if self.chat.submitting
+            || (remote && remote_changes.as_ref().is_none_or(serde_json::Map::is_empty))
+            || (!remote && self.connections.config.mode != connections::Mode::Local)
+        {
             return Task::none();
         }
         let Some(sid) = self.chat.sid.clone() else { return Task::none(); };
@@ -146,11 +151,10 @@ impl Hermes {
         };
         self.chat.settings_revision = self.chat.settings_revision.wrapping_add(1);
         let revision = self.chat.settings_revision;
-        if remote {
-            let options = self.models.options.clone();
+        if let Some(changes) = remote_changes.filter(|_| remote) {
             let epoch = self.run_id;
             self.note("Applying chat settings…");
-            return Task::perform(async move { conn.configure_remote_options(&sid, &options).await },
+            return Task::perform(async move { conn.configure_remote_options(&sid, &changes).await },
                 move |result| Message::Gateway(epoch, remote::Update::Configured(revision, result)));
         }
         let selection = conn.select_settings();
@@ -796,7 +800,14 @@ impl Hermes {
             Update::Configured(revision, result) => {
                 if revision != self.chat.settings_revision { return Task::none(); }
                 match result {
-                    Ok(_) => self.note("Chat settings applied"),
+                    Ok(snapshot) => {
+                        if self.chat.is_remote()
+                            && let Ok(options) = serde_json::from_value(snapshot["info"]["generation_options"].clone())
+                        {
+                            self.chat.remote_options = options;
+                        }
+                        self.note("Chat settings applied");
+                    }
                     Err(error) => self.error(error),
                 }
             }
@@ -885,8 +896,12 @@ impl Hermes {
                         return self.gateway_update(Update::PolicyChanged);
                     }
                 }
-                self.chat.remote_model = self.chat.is_remote().then(|| snapshot["info"]["model"].as_str())
-                    .flatten().filter(|model| !model.is_empty()).map(str::to_owned);
+                if self.chat.is_remote() {
+                    self.chat.remote_model = snapshot["info"]["model"].as_str()
+                        .filter(|model| !model.is_empty()).map(str::to_owned);
+                    self.chat.remote_provider_kind = serde_json::from_value(snapshot["info"]["provider_kind"].clone()).ok();
+                    self.chat.remote_options = serde_json::from_value(snapshot["info"]["generation_options"].clone()).unwrap_or_default();
+                }
                 let mut keep_typed = false;
                 if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
                     // Text typed while the chat was connecting is newer than the saved draft, and
@@ -1318,18 +1333,27 @@ mod remote_settings_tests {
                 app.chat.sid = Some(id.clone());
                 app.chat.draft_loaded = true;
                 let resume = || connection.request("session.resume", json!({"session_id": id}));
+                let initial = resume().await.unwrap();
+                connection.request("session.mutate", json!({
+                    "session_id": id, "operation": "model",
+                    "request_id": "configure-remote-fixture",
+                    "expected_revision": initial["revision"],
+                    "expected_generation": initial["execution_generation"],
+                    "payload": {"model":"remote-model","generation_options":{"temperature":0.25,"fast":true}},
+                })).await.unwrap();
                 let _ = app.gateway_update(remote::Update::Snapshot(resume().await.unwrap()));
                 assert_eq!(app.chat.remote_model.as_deref(), Some("remote-model"));
                 assert_eq!(app.composer_config().model, "remote-model", "the composer names the model the gateway runs");
                 assert_eq!(app.composer_config().base_url, app.config.base_url);
 
-                app.models.options.max_output_tokens = Some(77);
+                let changes = || json!({"max_output_tokens":77}).as_object().unwrap().clone();
                 app.chat.submitting = true;
                 app.banner = None;
-                let _ = app.sync_selected_settings();
+                let _ = app.sync_selected_settings(Some(changes()));
                 assert!(app.banner.is_none(), "nothing is applied while a prompt is being acknowledged");
                 app.chat.submitting = false;
-                let task = app.sync_selected_settings();
+                assert!(iced_runtime::task::into_stream(app.sync_selected_settings(None)).is_none());
+                let task = app.sync_selected_settings(Some(changes()));
                 let mut stream = iced_runtime::task::into_stream(task).expect("the change goes to the gateway");
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
@@ -1337,7 +1361,28 @@ mod remote_settings_tests {
                 assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("Chat settings applied"));
                 let info = &resume().await.unwrap()["info"];
                 assert_eq!(info["generation_options"]["max_output_tokens"], 77);
+                assert_eq!(info["generation_options"]["temperature"], 0.25);
+                assert_eq!(info["generation_options"]["fast"], true);
                 assert_eq!(info["model"], "remote-model", "the remote session keeps its own model");
+
+                app.models.catalog = vec![hermes_engine::models::Model {
+                    id: "remote-model".into(), name: "Gateway model".into(),
+                    supported_parameters: vec!["reasoning".into()],
+                    ..Default::default()
+                }];
+                app.reasoning.anchor = Some(iced::Rectangle::default());
+                let task = reasoning::update(&mut app, reasoning::Action::Pick("high"));
+                let mut stream = iced_runtime::task::into_stream(task).expect("the remote reasoning menu applies a setting");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                let info = &resume().await.unwrap()["info"];
+                assert_eq!(info["generation_options"]["reasoning_effort"], "high");
+                assert_eq!(info["generation_options"]["reasoning_object"], true);
+                assert_eq!(info["generation_options"]["temperature"], 0.25);
+                assert_eq!(info["generation_options"]["max_output_tokens"], 77);
+                assert!(app.models.options.reasoning_effort.is_none());
+                assert_eq!(reasoning::label(&app), "High");
                 connection.close();
                 gateway.shutdown().await.unwrap();
 
@@ -1345,7 +1390,7 @@ mod remote_settings_tests {
                 app.chat.connection = None;
                 app.connections.config.mode = connections::Mode::Local;
                 app.banner = None;
-                let _ = app.sync_selected_settings();
+                let _ = app.sync_selected_settings(None);
                 assert!(app.banner.is_some());
             });
         });

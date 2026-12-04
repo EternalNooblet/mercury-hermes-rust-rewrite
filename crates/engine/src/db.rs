@@ -53,6 +53,59 @@ CREATE TABLE records (
 );
 ";
 
+const SKILL_SCHEMA: &str = "
+CREATE TABLE skill_proposal_sources (
+    review_id TEXT PRIMARY KEY NOT NULL,
+    origin TEXT NOT NULL,
+    session_id TEXT
+);
+CREATE TABLE skill_revision_history (
+    name TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    preceding_revision TEXT,
+    action TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    changed_ms INTEGER,
+    review_id TEXT,
+    session_id TEXT,
+    reason TEXT,
+    PRIMARY KEY (name, revision)
+);
+CREATE INDEX skill_revision_history_order ON skill_revision_history (name, length(revision), revision);
+CREATE TABLE skill_curation (
+    name TEXT PRIMARY KEY NOT NULL,
+    origin TEXT NOT NULL,
+    content_changed_ms INTEGER,
+    stale_since_ms INTEGER,
+    pinned INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE skill_usage (
+    source TEXT NOT NULL,
+    id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    name TEXT NOT NULL,
+    read_count INTEGER NOT NULL,
+    first_used_ms INTEGER NOT NULL,
+    last_used_ms INTEGER NOT NULL,
+    PRIMARY KEY (source, id, revision)
+);
+CREATE INDEX skill_usage_by_id_and_time ON skill_usage (source, id, last_used_ms DESC, revision);
+CREATE INDEX skill_usage_by_name ON skill_usage (name, source, id);
+CREATE TABLE skill_curator (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    paused INTEGER NOT NULL,
+    idle_seconds INTEGER NOT NULL,
+    interval_seconds INTEGER NOT NULL,
+    stale_days INTEGER NOT NULL,
+    archive_days INTEGER NOT NULL,
+    next_run_ms INTEGER NOT NULL,
+    last_run_ms INTEGER,
+    last_marked_stale INTEGER NOT NULL DEFAULT 0,
+    last_archived INTEGER NOT NULL DEFAULT 0
+);
+";
+
 /// The profile a chat directory belongs to, and the chat's name in that profile's database.
 pub(crate) fn place(directory: &Path) -> (PathBuf, String) {
     if let (Some(parent), Some(name)) = (directory.parent(), directory.file_name())
@@ -80,7 +133,10 @@ pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
     if !exists(&path)? {
         return Ok(None);
     }
-    Ok(Some(connect(&path)?))
+    let mut db = connect(&path)?;
+    ensure_extension(&mut db, "skill_proposal_sources", SKILL_SCHEMA)
+        .context("Could not set up managed skill history")?;
+    Ok(Some(db))
 }
 
 /// The profile's database, created if needed.
@@ -96,7 +152,10 @@ pub fn open(root: &Path) -> Result<Connection> {
         }
         options.open(&path).context("Could not create the chat database")?;
     }
-    connect(&path)
+    let mut db = connect(&path)?;
+    ensure_extension(&mut db, "skill_proposal_sources", SKILL_SCHEMA)
+        .context("Could not set up managed skill history")?;
+    Ok(db)
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -241,7 +300,7 @@ pub fn read_document(db: &mut Connection, name: &str) -> Result<Option<Document>
     read_document_in(&read, name)
 }
 
-fn read_document_in(db: &Connection, name: &str) -> Result<Option<Document>> {
+pub(crate) fn read_document_in(db: &Connection, name: &str) -> Result<Option<Document>> {
     let Some(body) = document_body(db, name)? else { return Ok(None) };
     let records = db
         .prepare("SELECT kind, id, body FROM records WHERE document = ?1 ORDER BY kind, position")?
@@ -260,7 +319,7 @@ pub fn write_document(db: &mut Connection, name: &str, before: Option<&Document>
     change.commit().context("Could not save to the chat database")
 }
 
-fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
+pub(crate) fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Document>, after: &Document) -> Result<()> {
     if before == Some(after) {
         return Ok(());
     }
@@ -305,12 +364,12 @@ fn write_document_in(change: &Transaction<'_>, name: &str, before: Option<&Docum
 pub(crate) fn edit_document<T>(
     root: &Path,
     name: &str,
-    edit: impl FnOnce(Option<&Document>) -> Result<(Document, T)>,
+    edit: impl FnOnce(&Transaction<'_>, Option<&Document>) -> Result<(Document, T)>,
 ) -> Result<T> {
     let mut db = open(root)?;
     let change = writing(&mut db)?;
     let before = read_document_in(&change, name)?;
-    let (after, result) = edit(before.as_ref())?;
+    let (after, result) = edit(&change, before.as_ref())?;
     write_document_in(&change, name, before.as_ref(), &after)?;
     change.commit().context("Could not save to the chat database")?;
     Ok(result)
@@ -340,6 +399,39 @@ mod tests {
         let twice = Document { body: "{}".into(), records: vec![row("a", "1", "x"), row("a", "1", "x")] };
         assert!(write_document(&mut db, "d", Some(&second), &twice).is_err());
         assert_eq!(read_document(&mut db, "d").unwrap(), Some(second));
+    }
+
+    #[test]
+    fn installs_skill_history_in_a_version_two_profile_without_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 2;
+             INSERT INTO conversations (id, format) VALUES ('sessions/example', 1);",
+        )
+        .unwrap();
+        drop(db);
+
+        let db = open_existing(dir.path()).unwrap().unwrap();
+        db.execute("INSERT INTO skill_proposal_sources VALUES ('review', 'agent_authored', NULL)", []).unwrap();
+        drop(db);
+
+        let db = open(dir.path()).unwrap();
+        assert_eq!(version(&db).unwrap(), SCHEMA_VERSION);
+        let origin: String = db.query_row(
+            "SELECT origin FROM skill_proposal_sources WHERE review_id = 'review'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(origin, "agent_authored");
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM conversations WHERE id = 'sessions/example'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

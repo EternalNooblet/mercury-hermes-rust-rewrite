@@ -140,7 +140,10 @@ impl Store {
             }
         }
     }
-    fn save(&self, id: &str, state: Value) -> Result<()> { self.edit(|store| { store.insert(id.into(), state); Ok(()) }) }
+    fn save(&self, id: &str, mut state: Value) -> Result<()> {
+        state["grant"] = json!(crate::provider::new_grant_identity());
+        self.edit(|store| { store.insert(id.into(), state); Ok(()) })
+    }
     /// A provider the Hermes CLI signed in to (~/.hermes/auth.json), read-only.
     fn cli_state(&self, id: &str) -> Option<Value> {
         let store: Value = serde_json::from_slice(&std::fs::read(self.cli_home.as_ref()?.join("auth.json")).ok()?).ok()?;
@@ -334,22 +337,83 @@ where
     F: FnOnce(String, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
+    Ok(credential_from(store, id, refresh).await?.0)
+}
+
+pub(crate) async fn request_credential(id: &'static str) -> Result<crate::provider::RequestCredential> {
+    use crate::provider::RequestCredential;
+    if id == "qwen-oauth" { return Ok(RequestCredential::borrowed(qwen_token().await?)); }
+    let store = Store::live()?;
+    let (key, grant) = credential_from(&store, id, |id, state| async move { refresh(&id, state).await }).await?;
+    Ok(match grant {
+        Some(grant) => RequestCredential::managed(key, grant.clone(), move |failed| Box::pin(async move {
+            recover_credential(&store, id, &grant, &failed, |id, state| async move { refresh(&id, state).await }).await
+        })),
+        None => RequestCredential::borrowed(key),
+    })
+}
+
+pub(crate) fn grant_for_token(id: &str, key: &str) -> Option<String> {
+    let state = Store::live().ok()?.read().ok()?.remove(id)?;
+    (state["access_token"].as_str() == Some(key)).then(|| grant(&state))
+}
+
+fn grant(state: &Value) -> String {
+    crate::provider::grant_identity(
+        state["grant"].as_str(),
+        state["access_token"].as_str().unwrap_or_default(),
+        state["refresh_token"].as_str(),
+    )
+}
+
+async fn credential_from<F, Fut>(store: &Store, id: &str, refresh: F) -> Result<(String, Option<String>)>
+where
+    F: FnOnce(String, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
     let Some(state) = store.read()?.get(id).cloned() else {
         // The Hermes CLI owns a grant it signed in with: refreshing it here would spend the CLI's
         // rotating refresh token and leave the CLI signed out, so only a current token is borrowed.
         let cli = store.cli_state(id).with_context(|| format!("Sign in to {} in Settings › Accounts", name(id)))?;
         let cli = if cli.get("tokens").is_some() { cli["tokens"].clone() } else { cli };
-        return current(&cli).with_context(|| format!("The Hermes CLI sign-in for {} has expired. Run the Hermes CLI once to renew it, or sign in here in Settings › Accounts", name(id)));
+        let key = current(&cli).with_context(|| format!("The Hermes CLI sign-in for {} has expired. Run the Hermes CLI once to renew it, or sign in here in Settings › Accounts", name(id)))?;
+        return Ok((key, None));
     };
-    if let Some(token) = current(&state) { return Ok(token); }
+    if let Some(token) = current(&state) { return Ok((token, Some(grant(&state)))); }
     let _refreshing = store.refreshing().await?;
     // Another request may have renewed the session, or it was signed out, while this one waited.
     let state = store.read()?.get(id).cloned().with_context(|| format!("Sign in to {} in Settings › Accounts", name(id)))?;
-    if let Some(token) = current(&state) { return Ok(token); }
+    let grant = grant(&state);
+    if let Some(token) = current(&state) { return Ok((token, Some(grant))); }
+    let token = replace_token(store, id, &state, &grant, refresh(id.to_owned(), state.clone()).await?)?;
+    Ok((token, Some(grant)))
+}
+
+async fn recover_credential<F, Fut>(store: &Store, id: &str, expected_grant: &str, failed: &str, refresh: F) -> Result<Option<String>>
+where
+    F: FnOnce(String, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let _refreshing = store.refreshing().await?;
+    let Some(state) = store.read()?.remove(id).filter(|state| grant(state) == expected_grant) else {
+        return Ok(None);
+    };
+    if state["access_token"].as_str() != Some(failed) {
+        return Ok(current(&state));
+    }
+    if state["refresh_token"].as_str().is_none_or(str::is_empty) {
+        return Ok(None);
+    }
     let renewed = refresh(id.to_owned(), state.clone()).await?;
+    let token = replace_token(store, id, &state, expected_grant, renewed)?;
+    Ok((token != failed).then_some(token))
+}
+
+fn replace_token(store: &Store, id: &str, state: &Value, grant: &str, mut renewed: Value) -> Result<String> {
     let token = renewed["access_token"].as_str().filter(|t| !t.is_empty()).map(str::to_owned).context("Missing access token")?;
+    renewed["grant"] = json!(grant);
     store.edit(|saved| {
-        ensure!(saved.get(id).is_some_and(|now| now["refresh_token"] == state["refresh_token"]),
+        ensure!(saved.get(id) == Some(state),
             "{} was signed out while its session was being renewed", name(id));
         saved.insert(id.into(), renewed);
         Ok(())
@@ -510,6 +574,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_unexpired_credentials_reuse_one_serialized_refresh() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let id = "openai-codex";
+        // A legacy sign-in has no saved grant ID. Its first rotation preserves its identity.
+        store.edit(|saved| {
+            saved.insert(id.into(), json!({"access_token":"old","refresh_token":"r-1","expires_at":now() + 3600}));
+            Ok(())
+        }).unwrap();
+        let before = store.read().unwrap();
+        let grant = grant(&before[id]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let refresh = |calls: Arc<AtomicUsize>| move |_: String, state: Value| async move {
+            assert_eq!(state["refresh_token"], "r-1");
+            calls.fetch_add(1, Ordering::SeqCst);
+            sleep(Duration::from_millis(20)).await;
+            Ok(renewed())
+        };
+        let (first, second) = tokio::join!(
+            recover_credential(&store, id, &grant, "old", refresh(calls.clone())),
+            recover_credential(&store, id, &grant, "old", refresh(calls.clone())),
+        );
+        assert_eq!(first.unwrap().as_deref(), Some("new"));
+        assert_eq!(second.unwrap().as_deref(), Some("new"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.read().unwrap()[id]["grant"], grant);
+    }
+
+    #[tokio::test]
+    async fn forced_recovery_ignores_a_different_sign_in_and_borrowed_cli_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = temp_store(dir.path());
+        let id = "openai-codex";
+        let original = json!({"access_token":"old","refresh_token":"r-1","expires_at":now() + 3600});
+        store.save(id, original.clone()).unwrap();
+        let expected = grant(&store.read().unwrap()[id]);
+        // Replacing the sign-in invalidates the recovery even if its token strings happen to match.
+        store.save(id, original).unwrap();
+        let unexpected = |_: String, _: Value| async { panic!("refreshed a different sign-in") };
+        assert_eq!(recover_credential(&store, id, &expected, "old", unexpected).await.unwrap(), None);
+        store.edit(|saved| Ok(saved.remove(id))).unwrap();
+        cli_sign_in(dir.path(), now() + 3600);
+        let (key, grant) = credential_from(&store, id, unexpected).await.unwrap();
+        assert_eq!(key, "cli-token");
+        assert_eq!(grant, None);
+        assert_eq!(recover_credential(&store, id, &expected, "cli-token", unexpected).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn a_refresh_finishing_after_sign_out_does_not_restore_the_account() {
         let dir = tempfile::tempdir().unwrap();
         let store = temp_store(dir.path());
@@ -537,7 +651,7 @@ mod tests {
     }
 
     /// Network: each device-code provider issues a user code. `cargo test -- --ignored live_begin`
-    #[tokio::test] #[ignore]
+    #[tokio::test] #[ignore = "starts real device logins with OpenAI, xAI and MiniMax"]
     async fn live_begin_each_device_login() {
         for id in ["openai-codex", "xai-oauth", "minimax-oauth"] {
             match begin(id).await { Ok(l) => eprintln!("{id}: {} code={}", l.verification_url, l.user_code.len()), Err(e) => eprintln!("{id}: ERROR {e:#}") }

@@ -3,7 +3,7 @@ use super::{Message, connections};
 use hermes_engine::{CancellationToken, Config, Entry, History, Status, ToolCall, Turn};
 use hermes_gateway::client::{ClientError, ClientMessage, ClientOptions, ConnectionState, GatewayClient};
 use iced::{Task, futures::SinkExt};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
@@ -278,21 +278,37 @@ impl Connection {
         }
         Err("Session settings changed in another client; retry your selection".into())
     }
-    /// Apply generation options to a remote gateway's session, keeping the model and provider
-    /// group that session already runs (a member may not change either from here).
+    /// Apply only the chosen fields to the gateway's current settings. A fenced retry
+    /// rereads those settings so it preserves edits made to other fields in another window.
     pub async fn configure_remote_options(
-        &self, sid: &str, options: &hermes_engine::models::GenerationOptions,
+        &self, sid: &str, changes: &Map<String, Value>,
     ) -> Result<Value, String> {
         let _configuration = self.configuration.lock().await;
-        let snapshot = self.resume(sid, false).await?;
-        let mut desired = serde_json::to_value(options).map_err(|e| e.to_string())?;
-        desired["provider_group"] = snapshot["info"]["generation_options"]["provider_group"].clone();
-        if snapshot["info"]["generation_options"] == desired { return Ok(snapshot); }
-        let mutation = json!({"session_id":sid,"operation":"model",
-            "payload":{"model":snapshot["info"]["model"],"generation_options":desired},
-            "request_id":uuid::Uuid::new_v4().to_string(),
-            "expected_revision":snapshot["revision"],"expected_generation":snapshot["execution_generation"]});
-        self.client.request("session.mutate", mutation).await.map_err(|error| format!("Could not apply chat settings: {error}"))
+        for _ in 0..3 {
+            let mut snapshot = self.resume(sid, false).await?;
+            let current = &snapshot["info"]["generation_options"];
+            let mut desired = current.clone();
+            desired.as_object_mut().ok_or("The gateway did not provide generation options")?.extend(changes.clone());
+            if *current == desired {
+                return Ok(snapshot);
+            }
+            let mutation = json!({
+                "session_id":sid, "operation":"model",
+                "payload":{"model":snapshot["info"]["model"],"generation_options":desired},
+                "request_id":uuid::Uuid::new_v4().to_string(),
+                "expected_revision":snapshot["revision"],
+                "expected_generation":snapshot["execution_generation"],
+            });
+            match self.client.request("session.mutate", mutation).await {
+                Ok(_) => {
+                    snapshot["info"]["generation_options"] = desired;
+                    return Ok(snapshot);
+                }
+                Err(error) if matches!(error.reason(), Some("revision_conflict" | "stale_generation")) => continue,
+                Err(error) => return Err(format!("Could not apply chat settings: {error}")),
+            }
+        }
+        Err("Session settings changed in another client; retry your selection".into())
     }
     pub async fn configure_session(
         &self, sid: &str, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,

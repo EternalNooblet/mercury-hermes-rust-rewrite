@@ -16,7 +16,9 @@ cargo run -p hermes-gateway -- gateway run --host 0.0.0.0 --allow-remote \
 
 `--data-dir PATH` selects the catalog; otherwise it uses `Session::default_dir()` (including `HERMES_RUST_DATA_DIR`). `--host` accepts a loopback IP, or a non-loopback address when `--allow-remote` and `--tls-cert`/`--tls-key` are present. Remote mode requires TLS, `HERMES_DASHBOARD_SESSION_TOKEN` or dashboard basic auth, and keeps the local owner token separate. Port `0` chooses a free port. The single startup JSON line contains the HTTP or HTTPS origin, the WS or WSS URL and the token file path. Ctrl-C or SIGTERM interrupts active turns, saves their terminal state, closes clients and stops the listener. The certificate must cover every hostname or IP clients use; include the loopback address if the local control plane connects over TLS.
 
-Provider configuration starts from the engine's `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODEL` and `HERMES_RUST_API_KEY` environment configuration. The default Nous endpoint can use the desktop's valid Portal login. A custom endpoint receives only its explicitly configured key. An authenticated client can read or replace the active provider with the `provider.get` and `provider.set` JSON-RPC methods. The API key is write-only and never appears in RPC snapshots, responses or events. A saved provider takes precedence over the environment on the next start; a local-only gateway continues to use the environment exactly as before. The saved key lives in the profile's provider store with a 0700 directory and private file permissions; on a host without a usable OS credential store it is not sealed, so treat that profile directory as a secret.
+For a standalone gateway, a preferred saved profile endpoint takes precedence over `HERMES_RUST_BASE_URL`, `HERMES_RUST_MODEL` and `HERMES_RUST_API_KEY`. An explicitly provisioned gateway owner starts with the provider supplied by its launcher. A native model choice can select a saved endpoint and group. The default Nous endpoint can use the profile's valid Portal login. A custom endpoint receives only its explicitly configured key. RPC snapshots keep credentials private.
+
+Use the JSON-RPC methods `provider.get` and `provider.set` to read or replace the active provider. The API key is write-only. The provider store uses private file permissions. On a host without a usable OS credential store, treat the profile directory as a secret.
 
 The CLI creates a random, private `gateway.token` in the selected data directory. On Unix it requires mode `0600` for an existing token file. `--token-file PATH` selects another file; `HERMES_RUST_GATEWAY_TOKEN` supplies a token without writing it. Tokens must contain 32–512 printable ASCII characters without spaces. The secret is never printed by the server.
 
@@ -183,6 +185,7 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `session.interrupt` | Cancel streaming/model/tool approval work and persist interruption. Native controls require the current execution generation, so an older control cannot stop a newer turn. |
 | `session.events.since` | Read-only bounded replay with sequence and session `replay_epoch`. A gap, stale epoch or nonzero cursor without an epoch requests a fresh snapshot. |
 | `session.title`, `session.mutate` | Rename; canonical `session.mutate` also changes the model at an idle boundary. Canonical edits require revision fences and request IDs. Model changes and the private profile client's `rewind` also require execution generation. Rewind keeps `payload.keep_turns` committed turns and stores its retry receipt with the shortened transcript. Rename and model retries are deduplicated within retained process state. |
+| `session.context.refresh` | Schedule a fresh system prompt and tool snapshot for the next model request. Requires the private profile client attached to an idle, unarchived conversation. |
 | `shell.exec` | Capture local composer commands from a private native attachment to a locally created session with a frozen local backend. See the supported command forms below. |
 | `session.close` | Detach this socket from an idle session; release its engine lock when its last attachment closes it. It never deletes history. |
 | `session.rewind.preview`, `session.mutate` with `operation: "rewind"` | Review and rewind an idle, owned native conversation. The shortened transcript and rewind receipt commit together. |
@@ -226,6 +229,16 @@ A session's `replay_epoch` changes whenever its in-memory event stream is recrea
 
 Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","session_id":"…","seq":3,"replay_epoch":"…","execution_generation":1,"payload":{"text":"hello","turn_id":"…","segment":0,"offset":0}}}`. Delta offsets count UTF-16 code units, matching the first-party renderer; interim segments have independent offsets. Complete events use upstream statuses `complete`, `error` or `interrupted`. Approval events expose both canonical `prompt_id` and legacy `request_id`.
 
+When a turn reaches inference, `message.complete` and its durable receipt include a `route` object with the effective `provider` scope and `model`. CLIProxyAPI routes also report their group and wire when applicable. The reported route can reflect a fallback from the saved primary selection.
+
+## Provider routing and recovery
+
+The active conversation, its Python callbacks, and native memory queries carry the selected route together with its group and transport. A saved endpoint ID and credential scope fence queued turns and background copy work. An older CLIProxyAPI submission whose provider binding cannot be recovered needs a fresh submission after the operator selects a provider. Switchboard slots with explicit saved endpoints keep their own bindings.
+
+Mercury can refresh a rejected managed sign-in once. Brief transient failures can retry the pending request once. Rate limits and quota errors can advance to configured fallback routes while Mercury honors the supplied retry deadline. Mercury checks the fallback context window and can summarize earlier turns before sending the conversation to it.
+
+A failure after assistant output preserves the partial reply and settles the turn with an error. Structured continuations retain local tool results when a pending provider request is retried. Embedding work stays within its selected embedding route and dimensions.
+
 ## Native slash commands
 
 Use `commands.catalog` to discover commands, aliases and argument hints for the current connection. `command.complete` accepts a `prefix` such as `"/cron "`. `command.resolve` accepts an exact `name` and returns its canonical name and metadata. All three accept an optional `session_id` to filter commands by the socket’s current attachment and session source.
@@ -247,6 +260,10 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 ## Persistence and limits
 
 Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
+
+The engine stores the active system instructions and ordered tool definitions as conversation metadata. They survive a reconnect and a gateway restart. Native backups carry the snapshot. A new or older conversation without a saved snapshot creates one on its first eligible model request. Tool execution continues to check current availability and permissions.
+
+After editing profile instructions or changing tool availability, an attached private client can call `session.context.refresh` with `session_id`. A response with `status: "refresh_pending"` means that the next eligible request will adopt the new configuration. Finish or settle running and queued work before requesting refresh. If the private client uses `session.compress` to summarize earlier turns in an unarchived conversation, a successful summary also starts a fresh snapshot on the next request. Automatic compaction and a compression response with `status: "noop"` keep the current snapshot.
 
 Native `prompt.submit` admissions are stored with the transcript in `mercury.db`. A retry with the same submission ID and original payload returns the saved admission even after a queue edit or restart. Reusing that ID with a different payload returns `admission_conflict`. A started admission with an unproven outcome reopens as `unknown` and holds the queue until it is resolved. [Chat lifecycle](../../docs/architecture.md#reconnect-and-recover) · [Queued edit and restart fixture](tests/websocket.rs)
 
@@ -272,7 +289,15 @@ Run history and native `cron.trigger` results expose `delivery` separately from 
 
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
+In a private native conversation, `/learn <material>` drafts a skill from supplied text and native `@` references on the first line. `/refine [focus]` drafts a lesson from recent completed prompts and replies. Add `--skill <name>` before the material or focus to propose an edit to an active managed skill. The command returns the pending review ID and revision for the existing approval flow.
+
+`gateway skills graph` shows managed revision history, proposal origins, and skill reads. `gateway skills curator status` shows the owner profile’s next pass and last outcome. `curator pause` and `curator resume` control background maintenance. Pin or protect a skill with its current revision to keep it eligible for normal discovery as it ages. `gateway skills restore <name> <revision>` recovers an archived skill with its saved files.
+
+Use `gateway skills curator consolidate <target> <member>...` to request a model-assisted consolidation of selected eligible skills. Review and approve the pending target edit and any recoverable member archives through the managed skill review flow. The regular idle curator uses deterministic rules.
+
 Review changes from the CLI while the profile gateway is running. `show` prints the exact changes and the revision to pass to `approve` or `reject`.
+
+Profiles created by the version 2 history-search preview gain the skill history tables on open. Existing transcripts and search data are preserved.
 
 ```sh
 hermes-gateway gateway skills list --data-dir /path/to/profile
@@ -335,7 +360,7 @@ Managed owners live outside profile exports. An imported profile gets independen
 
 Open **Capabilities → Plugins → Reliquary → Configure** to edit the profile’s Reliquary Switchboard routes in **Settings → Memory & Context**. Switchboard selects models for General, Memory Context, Insomnia, Insomnia Metadata, Entity Extraction, General Decision, Entity Resolution Decision, Memory Retrieval Decision, Entity Resolution, Dream, and Embedding. General and Entity Resolution initially follow the Hermes chat model. Memory Context, Insomnia and Dream fall back to General. Ownership metadata falls back to Insomnia. Perception uses the configured General Decision endpoint and model for its choice calls. Completed-turn processing also requires Entity Resolution and Embedding.
 
-Save provider endpoints in Hermes’ Models settings or sign in under Providers → Accounts. A Switchboard route can reference an existing Hermes endpoint or supported account and specify a model override. Embedding needs a saved OpenAI-compatible endpoint, the model’s output dimensions, and its normalization setting. Structured completions, decisions, and embeddings all use Hermes’ provider transport and credential resolution. The profile’s `reliquary.cfg` stores Switchboard route selections in CVCFG and contains no provider credentials.
+Save provider endpoints in Hermes’ Models settings or sign in under Providers → Accounts. A Switchboard route can reference an existing Hermes endpoint or supported account and specify a model override. A grouped CLIProxyAPI endpoint can use `endpoint:<id>:<group>`. Embedding needs a saved OpenAI-compatible endpoint, the model’s output dimensions, and its normalization setting. Embedding identity follows the effective destination and group so saved vectors can be checked against the active embedding route. The profile’s `reliquary.cfg` stores Switchboard route selections in CVCFG and contains no provider credentials.
 
 At first use, any existing `memory_embedding` selection in `agent-settings.json` supplies the initial Embedding route. Saving Switchboard settings establishes the profile’s `reliquary.cfg` as its route configuration, including when a route has been cleared. Gateway-only hosts can configure the same slots with `hermes_reliquary_plugin::save_switchboard_config`. The running gateway picks up saved General Decision changes through its normal profile refresh. Perception waits when the slot is cleared. An incompatible stored embedding identity or an unavailable route pauses processing while chat remains available.
 
@@ -349,7 +374,7 @@ Set `memory_persistent_agent` to `true` in the trusted profile's `agent-settings
 
 Enable **Reliquary Ego** in the persistent memory settings for a Reliquary profile. The profile gateway mounts that profile's active PHY with write authority and holds the Ego worker with the native memory mount. General and Embedding support automatic summary updates. Identity review and Pin controls also work when a summary route is unavailable.
 
-Mercury requests the authorized Ego package after assembling the native request and reserving model output room. Mercury uses a conservative UTF-8 byte bound for the Ego package and the same fixed counter for the PHY cap and its compression tool. The approved Identity replaces the `SOUL.md` persona slot for that request. Pins and verified summaries are appended once as standing context. Native Reliquary selection excludes the built-in `MEMORY.md` and `USER.md` notes. Current-chat compaction, transcript storage, and explicit Memory, Archive and Echo tools continue through their existing paths.
+Mercury reserves model output room and uses a conservative UTF-8 byte bound for the authorized Ego package. The active approved Identity occupies the `SOUL.md` persona slot when the session creates its prompt snapshot. Replacing the approved Identity or revoking Ego access restores the saved host persona. Use a session context refresh to adopt a newly approved Identity. Mercury adds authorized Pins and verified summaries to the current user input as standing context. Native Reliquary selection excludes the built-in `MEMORY.md` and `USER.md` notes. Current-chat compaction, transcript storage, and explicit Memory, Archive and Echo tools continue through their existing paths.
 
 For an enrolled persistent agent, request assembly keeps `SOUL.md` and includes the authorized Pins and summaries. The Ego budget excludes the stored PHY Identity.
 

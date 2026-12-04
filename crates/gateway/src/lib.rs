@@ -26,6 +26,9 @@ pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::Principal;
 mod provider;
 mod provider_catalog;
+mod skill_commands;
+mod skill_consolidation;
+mod skill_curator;
 mod skill_reviews;
 mod tls;
 
@@ -543,6 +546,7 @@ impl Gateway {
             gateway_tasks: tokio_util::task::TaskTracker::new(),
             scheduler: scheduler_store.clone(),
             scheduler_notify: tokio::sync::Notify::new(),
+            skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
         });
         let restored: Result<()> = async {
@@ -564,6 +568,8 @@ impl Gateway {
             return Err(error);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
+        shared.skill_curator.note_activity();
+        shared.gateway_tasks.spawn(skill_curator::run(shared.clone()));
         plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
@@ -721,13 +727,14 @@ struct Shared {
     messaging: messaging::Host,
     creates: Mutex<HashMap<String, (String, String)>>,
     catalog_edits: Mutex<()>,
-    // Serialize final admission with the start of drain and provider restart.
+    // Serialize admission with drain, provider restart, and idle-only profile operations.
     admissions: StdMutex<()>,
     turns: StdMutex<Vec<JoinHandle<()>>>,
     connections: AtomicUsize,
     gateway_tasks: tokio_util::task::TaskTracker,
     scheduler: hermes_engine::cron::Store,
     scheduler_notify: tokio::sync::Notify,
+    skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
@@ -1076,6 +1083,7 @@ impl Shared {
     }
 
     async fn stop_services(&self) {
+        self.shutdown.cancel();
         self.telegram.shutdown().await;
         self.messaging.shutdown().await;
         self.stop_turns().await;
@@ -1220,7 +1228,9 @@ impl Shared {
         let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
         // A chat's own workspace moves with its profile folder (a profile rename moves the whole
         // folder), so a saved absolute path to it is rebased onto where the chat is now.
-        if settings.cwd.as_ref().is_some_and(|cwd| cwd.ends_with(Path::new("sessions").join(id).join("workspace"))) {
+        if settings.cwd.as_ref().is_some_and(|cwd| {
+            cwd.is_absolute() && !cwd.exists() && cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
+        }) {
             settings.cwd = Some(dir.join("workspace"));
         }
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
@@ -1430,7 +1440,7 @@ impl Shared {
             .and_then(|options| options.imported.as_ref())
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
-            "model":config.model,"provider":provider,"profile_id":self.profile_id,"profile_name":self.profile_name,
+            "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
@@ -3074,8 +3084,8 @@ impl Shared {
             target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
         let prior = engine.history().clone();
-        let (result, mut history, reasoning_summaries) = if let Err(error) = preparation {
-            (Err(error), prior.clone(), Vec::new())
+        let (result, mut history, reasoning_summaries, effective_route) = if let Err(error) = preparation {
+            (Err(error), prior.clone(), Vec::new(), None)
         } else {
             let target = if let Some(member) = &admission.group {
                 let target = members.get_mut(&member.name).expect("prepared member");
@@ -3156,7 +3166,12 @@ impl Shared {
                     self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
                 }
             }
-            (result, target.history().clone(), target.take_reasoning_summaries())
+            (
+                result,
+                target.history().clone(),
+                target.take_reasoning_summaries(),
+                target.effective_route().cloned(),
+            )
         };
         feedback_stop.cancel();
         while let Ok(event) = rx.try_recv() {
@@ -3214,6 +3229,9 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
+        if !restricted && let Some(route) = effective_route {
+            payload["route"] = json!(route);
+        }
         let mut capture = if admission.ordinary_chat && (selected_memory.native() || admission.governed_memory.is_some()) {
             self.pending_memory_capture(&session, &admission, initial_count, &history, reasoning_summaries)
         } else { None };
@@ -3349,6 +3367,7 @@ impl Shared {
                 self.emit_locked(&session, &id, &mut view, "approval.cancelled",
                     json!({"session_id":id,"stored_session_id":id,"reason":status,"cancelled_count":cancelled.len(),"request_ids":cancelled}));
             }
+            self.skill_curator.note_activity();
             view.running = false;
             view.cancel = None;
             view.started = None;

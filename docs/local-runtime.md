@@ -29,6 +29,8 @@ Run the [gateway command](../crates/gateway/README.md#run) against a disposable 
 
 Reconnect to the same profile and open the existing chat. If replay reports a gap, fetch the saved history again. Native clients can look up an accepted request with `prompt.receipt` using the original admission ID. If the outcome is `unknown`, reconcile possible external effects before settling the receipt. Use the current execution generation with `prompt.resolve_unknown` to settle the admission and let queued work proceed. [Gateway recovery contract](../crates/gateway/README.md#persistence-and-limits)
 
+A moved profile can reopen a chat whose private workspace path no longer exists. An existing external working directory remains attached. In a remote chat, edits to reasoning and generation options apply to the gateway session. The gateway retains its model, provider group, and unrelated options.
+
 If the gateway reports `session_busy`, identify the process still holding the conversation, then close it gracefully. Protect the existing profile and try a disposable profile to distinguish setup problems from corrupt or unreadable saved state.
 
 ## Related docs

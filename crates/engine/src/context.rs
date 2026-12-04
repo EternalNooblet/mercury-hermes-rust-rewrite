@@ -7,6 +7,7 @@
 use crate::{
     Config, Entry, History, Status, Turn,
     history::Summary,
+    inference::{self, ModelIdentity, ProviderRoute},
     models, privacy,
     provider::Provider,
 };
@@ -149,6 +150,9 @@ pub(crate) fn ego_budget(provider: &Provider, used: usize) -> usize {
 }
 
 pub(crate) fn is_overflow(error: &anyhow::Error) -> bool {
+    if let Some(classified) = crate::provider::is_overflow(error) {
+        return classified;
+    }
     let text = format!("{error:#}").to_ascii_lowercase();
     ["context length", "context_length", "context window", "context_window", "maximum context", "prompt is too long", "too many tokens", "input is too long", "input token count"]
         .iter()
@@ -177,9 +181,7 @@ pub async fn compress_history_with_group(
 ) -> Result<bool> {
     let settings = crate::settings::ProfileSettings::load(profile)?;
     let Some(latest) = history.turns.len().checked_sub(1) else { return Ok(false) };
-    let provider = Provider::new_with_options(Provider::resolve_config(config).await?,
-        models::GenerationOptions { provider_group, ..Default::default() })?
-        .with_model_route().await?;
+    let provider = open_utility_route(ProviderRoute::new(config, provider_group)).await?;
     let budget = turn_tokens(&history.turns[latest]).max(1_000);
     compress(history, latest, &provider, budget, settings.redact_secrets, session).await
 }
@@ -191,16 +193,54 @@ pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<
 
 /// One answer on the chosen provider group, without tools or conversation writes.
 pub async fn oneshot_with_group(config: Config, instructions: &str, input: &str, provider_group: Option<String>) -> Result<String> {
-    let options = models::GenerationOptions { provider_group, ..Default::default() };
-    let provider = Provider::new_with_options(Provider::resolve_config(config).await?, options)?
-        .with_model_route().await?;
+    oneshot_on_route(ProviderRoute::new(config, provider_group), instructions, input)
+        .await
+        .map(|(text, _)| text)
+}
+
+/// One tool-free answer on an explicit model route, optionally bounded by response bytes.
+pub async fn oneshot_with_options(
+    config: Config,
+    instructions: &str,
+    input: &str,
+    options: models::GenerationOptions,
+    response_byte_limit: Option<usize>,
+) -> Result<String> {
+    let resolved = Provider::resolve_config(config.clone()).await?;
+    let provider = Provider::new_with_options(resolved, options)?
+        .with_model_route().await?
+        .renewing(&config);
+    collect_oneshot(&provider, instructions, input, response_byte_limit).await
+}
+
+pub async fn oneshot_on_route(route: ProviderRoute, instructions: &str, input: &str) -> Result<(String, ModelIdentity)> {
+    let provider = open_utility_route(route).await?;
+    let text = collect_oneshot(&provider, instructions, input, None).await?;
+    Ok((text, inference::effective_identity(&provider)))
+}
+
+async fn collect_oneshot(
+    provider: &Provider, instructions: &str, input: &str, response_byte_limit: Option<usize>,
+) -> Result<String> {
     let messages = vec![json!({"role":"system","content":instructions}), json!({"role":"user","content":input})];
     let mut text = String::new();
     provider.stream_with_evidence(messages, &[], |delta| {
+        if let Some(limit) = response_byte_limit {
+            anyhow::ensure!(delta.len() <= limit.saturating_sub(text.len()), "Model response exceeds the byte limit");
+        }
         text.push_str(delta);
         Ok(())
     }).await?;
     Ok(text)
+}
+
+async fn open_utility_route(route: ProviderRoute) -> Result<Provider> {
+    let resolved = Provider::resolve_config(route.config.clone()).await?;
+    let options = models::GenerationOptions { provider_group: route.group, ..Default::default() };
+    Ok(Provider::new_with_options(resolved, options)?
+        .with_model_route().await?
+        .override_wire(route.wire)?
+        .renewing(&route.config))
 }
 
 /// `text` in pieces of at most `room` bytes, cut on character boundaries.

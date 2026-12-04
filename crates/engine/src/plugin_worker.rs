@@ -1,5 +1,5 @@
 //! Private stdio transport for an embedded Python plugin.
-use crate::{Config, mcp::Stdio, plugin_inference, plugins::PluginAdmission};
+use crate::{inference::ProviderRoute, mcp::Stdio, plugin_inference, plugins::PluginAdmission};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, time::Duration};
@@ -20,7 +20,15 @@ const ABANDONED_CHECK: Duration = Duration::from_millis(250);
 const MAX_REQUESTS: usize = 32;
 const MAX_SERVICES: usize = 4;
 
-tokio::task_local! { pub(crate) static CHAT_ROUTE: Config; }
+tokio::task_local! { static CHAT_ROUTE: std::sync::Mutex<ProviderRoute>; }
+
+pub(crate) async fn scope_route<F: std::future::Future>(route: ProviderRoute, future: F) -> F::Output {
+    CHAT_ROUTE.scope(std::sync::Mutex::new(route), future).await
+}
+
+pub(crate) fn update_route(route: ProviderRoute) {
+    let _ = CHAT_ROUTE.try_with(|current| *current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = route);
+}
 
 #[derive(Clone)]
 pub(crate) struct Worker {
@@ -52,7 +60,7 @@ impl WorkerAdmission {
 
 struct Request {
     method: String,
-    chat: Option<Config>,
+    chat: Option<ProviderRoute>,
     hosted_lease: Option<std::sync::Arc<crate::hosted_effects::Lease>>,
     params: Value,
     reply: oneshot::Sender<Result<Value>>,
@@ -73,7 +81,7 @@ impl Drop for HostedReply {
 
 struct Pending {
     tool: bool,
-    chat: Option<Config>,
+    chat: Option<ProviderRoute>,
     hosted_lease: Option<std::sync::Arc<crate::hosted_effects::Lease>>,
     /// When the host started on it. Tools start at once; other requests run one at a time in
     /// order, and those waiting must not use up their own time.
@@ -108,7 +116,7 @@ fn stuck(pending: &mut BTreeMap<u64, Pending>, now: Instant) -> bool {
 }
 
 impl Worker {
-    pub(crate) fn start(spec: Stdio, root: PathBuf, config: Option<Config>, admission: Option<WorkerAdmission>) -> Result<Self> {
+    pub(crate) fn start(spec: Stdio, root: PathBuf, config: Option<ProviderRoute>, admission: Option<WorkerAdmission>) -> Result<Self> {
         if let Some(admission) = &admission {
             admission.check()?;
         }
@@ -187,9 +195,10 @@ impl Worker {
 
     async fn send_request(&self, method: &str, params: Value, unloading: bool) -> Result<Value> {
         let (reply, response) = oneshot::channel();
+        let chat = CHAT_ROUTE.try_with(|route| route.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).ok();
         let request = Request {
             method: method.into(),
-            chat: CHAT_ROUTE.try_with(Clone::clone).ok(),
+            chat,
             hosted_lease: crate::hosted_effects::current_lease(),
             params,
             reply,
@@ -206,7 +215,7 @@ async fn exchange(
     output: impl AsyncRead + Unpin,
     mut inbox: mpsc::Receiver<Request>,
     root: PathBuf,
-    config: Option<Config>,
+    config: Option<ProviderRoute>,
     stop: &CancellationToken,
     admission: Option<WorkerAdmission>,
 ) -> Result<()> {
@@ -458,7 +467,7 @@ mod tests {
         let default = config("profile-default");
         let exchange = tokio::spawn(async move {
             let _exit = exit;
-            exchange(engine_input,engine_output,inbox,directory,Some(default),&stop,None).await.unwrap();
+            exchange(engine_input,engine_output,inbox,directory,Some(ProviderRoute::new(default, None)),&stop,None).await.unwrap();
         });
         let host = tokio::spawn(async move {
             let mut lines = BufReader::new(plugin_input).lines();
@@ -479,8 +488,8 @@ mod tests {
         });
         let (one,two) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
-                CHAT_ROUTE.scope(config("chat-one"),worker.request("tools/call",json!({}))),
-                CHAT_ROUTE.scope(config("chat-two"),worker.request("tools/call",json!({}))),
+                scope_route(ProviderRoute::new(config("chat-one"), None),worker.request("tools/call",json!({}))),
+                scope_route(ProviderRoute::new(config("chat-two"), None),worker.request("tools/call",json!({}))),
             )
         }).await.expect("both nested service calls must complete");
         assert_eq!(one.unwrap(),"chat-one");
@@ -524,6 +533,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::Config;
     use fs2::FileExt;
     use std::{fs::OpenOptions, thread};
 

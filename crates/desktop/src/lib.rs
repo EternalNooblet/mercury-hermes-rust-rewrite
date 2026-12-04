@@ -1090,13 +1090,32 @@ impl Hermes {
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::CliproxyApi(_)));
         let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
+        let remote_form = match &message {
+            Message::Models(models::Action::SaveOptions) => Some(false),
+            Message::Models(models::Action::ResetOptions) => Some(true),
+            _ => None,
+        };
         let alert=notifications::on_event(self,&message);
         if self.hud.on && matches!(&message, Message::Edit(_) | Message::Send | Message::Gateway(..)) { self.hud.touch(); }
         if matches!(&message,Message::Models(models::Action::Disconnected(_))|Message::PortalStart){self.billing.clear();}
         let work = self.update_inner(message);
-        let changed = before != (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let changed = before != after;
         if changed { self.chat.settings_explicit = true; }
-        let settings = if (changed && !draft_edit) || commit { self.sync_selected_settings() } else { Task::none() };
+        let settings = if self.chat.is_remote() {
+            if let Some(reset) = remote_form && !self.running && self.models.error.is_none() {
+                let edits = after.5.as_object().into_iter().flatten()
+                    .filter(|(key, value)| key.as_str() != "provider_group" && (reset || before.5[*key] != **value))
+                    .map(|(key, value)| (key.clone(), value.clone())).collect();
+                self.sync_selected_settings(Some(edits))
+            } else {
+                Task::none()
+            }
+        } else if (changed && !draft_edit) || commit {
+            self.sync_selected_settings(None)
+        } else {
+            Task::none()
+        };
         let queued = std::mem::take(&mut self.chat.tasks);
         Task::batch([alert, work, settings, Task::batch(queued)])
     }

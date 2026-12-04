@@ -5,7 +5,7 @@ use super::{
     provenance::{PluginAdmission, ProvenanceState, provenance_status},
 };
 use crate::{
-    Config,
+    Config, inference::ProviderRoute,
     mcp::{Mcp, Stdio},
     plugin_worker::{Worker, WorkerAdmission},
     settings::{MemoryProvider, ProfileSettings},
@@ -55,7 +55,7 @@ struct Registration {
 }
 
 #[derive(Clone)]
-pub struct PythonPlugin(Arc<Activation>, Option<Config>);
+pub struct PythonPlugin(Arc<Activation>, Option<ProviderRoute>);
 
 impl PythonPlugin {
     pub fn id(&self) -> &str {
@@ -66,7 +66,18 @@ impl PythonPlugin {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub fn for_chat(&self, chat: Config) -> Self { Self(self.0.clone(), Some(chat)) }
+    pub(crate) fn memory_tool_owner(&self, selection_revision: u64) -> String {
+        crate::prompt_snapshot::identity(&[
+            "Python memory", self.id(), &self.0.key.sha, &self.0.key.revision.to_string(),
+            &selection_revision.to_string(),
+        ])
+    }
+
+    pub fn for_chat(&self, chat: Config) -> Self { self.for_route(ProviderRoute::new(chat, None)) }
+
+    pub fn for_route(&self, chat: ProviderRoute) -> Self { Self(self.0.clone(), Some(chat)) }
+
+    pub(crate) fn follow_active_route(&self) -> Self { Self(self.0.clone(), None) }
 
     /// Associate nested inference with the session that issued a callback.
     pub async fn request_for_chat(&self, chat: Config, method: &str, params: Value) -> Result<Value> {
@@ -79,7 +90,7 @@ impl PythonPlugin {
         let running = result.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
         let request = running.worker.request(method, params);
         match &self.1 {
-            Some(chat) => crate::plugin_worker::CHAT_ROUTE.scope(chat.clone(), request).await,
+            Some(chat) => crate::plugin_worker::scope_route(chat.clone(), request).await,
             None => request.await,
         }
     }
@@ -95,7 +106,7 @@ pub struct PythonMemory {
 pub struct PluginRuntime {
     root: PathBuf,
     name: String,
-    chat: Option<Config>,
+    chat: Option<ProviderRoute>,
     activations: Mutex<ActivationRegistry>,
     closed: AtomicBool,
 }
@@ -182,7 +193,19 @@ impl PluginRuntime {
         Self::for_profile(root, name, chat)
     }
 
+    pub fn new_route(root: PathBuf, chat: Option<ProviderRoute>) -> Arc<Self> {
+        let name = root.parent().and_then(Path::file_name)
+            .filter(|part| *part == "profiles")
+            .and_then(|_| root.file_name()).and_then(|name| name.to_str())
+            .unwrap_or("default").to_owned();
+        Self::for_profile_route(root, name, chat)
+    }
+
     pub fn for_profile(root: PathBuf, name: String, chat: Option<Config>) -> Arc<Self> {
+        Self::for_profile_route(root, name, chat.map(|config| ProviderRoute::new(config, None)))
+    }
+
+    fn for_profile_route(root: PathBuf, name: String, chat: Option<ProviderRoute>) -> Arc<Self> {
         Arc::new(Self {
             root,
             name,
@@ -376,19 +399,39 @@ impl PluginRuntime {
                 errors.push(format!("{}: {issue}", candidate.installed.title));
             }
             let Some(slot) = candidate.activation else { continue };
-            match slot.open(self).await {
+            let connection = match slot.open(self).await {
                 Ok(running) => {
-                    if let Some(connection) = running.connection.plugin_view().await {
-                        live.push(connection);
-                    }
+                    running.connection.plugin_view().await
                 }
                 Err(error) if !candidate.exclusive && slot.admission.check().is_ok() => {
                     match slot.bridge(self).await {
-                        Ok(bridge) => live.push(bridge),
-                        Err(bridge) => errors.push(format!("{}: {error}; {bridge}", candidate.installed.title)),
+                        Ok(bridge) => Some(bridge),
+                        Err(bridge) => {
+                            errors.push(format!("{}: {error}; {bridge}", candidate.installed.title));
+                            None
+                        }
                     }
                 }
-                Err(error) => errors.push(format!("{}: {error}", candidate.installed.title)),
+                Err(error) => {
+                    errors.push(format!("{}: {error}", candidate.installed.title));
+                    None
+                }
+            };
+            if let Some(connection) = connection {
+                let plugin = candidate.installed;
+                let exclusive = candidate.exclusive;
+                let stamp = super::tool_config_stamp(&self.root, &plugin.name).ok();
+                let owner = super::tool_owner(&plugin.name, "python", &plugin.sha, plugin.revision,
+                    stamp.as_ref().and_then(|expected| expected.as_deref()));
+                live.push(connection.bound(&self.root, owner, move |root, settings| {
+                    slot.active.load(Ordering::Acquire)
+                        && super::tool_install_is_current(root, &plugin)
+                        && stamp.as_ref().is_some_and(|expected| {
+                            super::tool_config_stamp(root, &plugin.name).is_ok_and(|actual| actual == *expected)
+                        })
+                        && python_env(root, &plugin.name) == slot.key.env
+                        && (!exclusive || matches!(&settings.memory_provider, MemoryProvider::Plugin(id) if id == &plugin.name))
+                }));
             }
         }
         (live, errors)

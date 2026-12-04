@@ -608,9 +608,22 @@ impl Hermes {
     /// model, not the one selected for this computer.
     pub(super) fn composer_config(&self) -> std::borrow::Cow<'_, Config> {
         match self.chat.remote_model.as_ref().filter(|_| self.chat.is_remote()) {
-            Some(model) => std::borrow::Cow::Owned(Config { model: model.clone(), ..self.config.clone() }),
+            Some(model) => std::borrow::Cow::Owned(Config {
+                model: model.clone(),
+                kind: self.chat.remote_provider_kind.unwrap_or(self.config.kind),
+                ..self.config.clone()
+            }),
             None => std::borrow::Cow::Borrowed(&self.config),
         }
+    }
+
+    pub(super) fn composer_options(&self) -> &hermes_engine::models::GenerationOptions {
+        if self.chat.is_remote() { &self.chat.remote_options } else { &self.models.options }
+    }
+
+    pub(super) fn composer_model(&self) -> Option<std::borrow::Cow<'_, hermes_engine::models::Model>> {
+        let config = self.composer_config();
+        self.models.model_for_group(&config.model, self.composer_options().provider_group.as_deref())
     }
 
     /// Whether Send has something to send: text, or a finished attachment, which the gateway
@@ -996,8 +1009,8 @@ impl Hermes {
         let model = self.models.model_label(&shown);
         let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
             .on_press_maybe((!self.running).then_some(Message::Models(models::Action::Open))).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
-        if self.models.current_model(&shown).is_some_and(|model|model.supports("reasoning") || model.supports("reasoning_effort")) {
-            controls=controls.push(container(button(row![text(self.models.reasoning_label(self.config.kind)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
+        if reasoning::supports(self) {
+            controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
         if self.running && has_payload {
             controls = controls.push(icon_button(
