@@ -173,6 +173,37 @@ impl OwnerConnection {
         Ok(ScopedSessionTicket { api_base_url: self.api_base_url(), ticket })
     }
 
+    /// Issue a scoped ticket for one currently native session route.
+    pub async fn mint_scoped_at_route(&self, grant: SessionGrant, expected_route_generation: u64) -> Result<ScopedSessionTicket> {
+        ensure!(self.native, "The local owner does not issue scoped session tickets");
+        grant.validate()?;
+        ensure!(grant.sessions.len() == 1 && expected_route_generation > 0, "A native route ticket requires one session and a positive generation");
+        let mut params = self.identity();
+        params["grant"] = serde_json::to_value(grant)?;
+        params["expected_route_generation"] = json!(expected_route_generation);
+        let ticket = self.ticket("rust.scoped-session-ticket", params).await?;
+        Ok(ScopedSessionTicket { api_base_url: self.api_base_url(), ticket })
+    }
+
+    /// Issue a one-use ticket bound to the current generation of a peer route.
+    pub async fn mint_peer(&self, session_id: &str, generation: u64) -> Result<ScopedSessionTicket> {
+        self.mint_peer_route("rust.peer-session-ticket", session_id, generation).await
+    }
+
+    /// Issue a one-use ticket for the unexpired generation of a hosted room.
+    pub async fn mint_hosted_room(&self, session_id: &str, generation: u64) -> Result<ScopedSessionTicket> {
+        self.mint_peer_route("rust.hosted-room-ticket", session_id, generation).await
+    }
+
+    async fn mint_peer_route(&self, verb: &str, session_id: &str, generation: u64) -> Result<ScopedSessionTicket> {
+        ensure!(self.native, "The local owner does not issue peer session tickets");
+        let mut params = self.identity();
+        params["session_id"] = json!(session_id);
+        params["generation"] = json!(generation);
+        let ticket = self.ticket(verb, params).await?;
+        Ok(ScopedSessionTicket { api_base_url: self.api_base_url(), ticket })
+    }
+
     pub async fn connect_scoped(&self, client: &GatewayClient, grant: SessionGrant) -> Result<()> {
         self.mint_scoped(grant).await?.connect(client).await
     }
@@ -614,7 +645,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                     "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"hermes-rust","supervisor":SUPERVISOR,"control_home":null}}),
                 )
             }
-            Some(verb @ ("session-ticket" | "rust.scoped-session-ticket" | "rust.local-token" | "rust.stop" | "rust.drain" | "rust.readiness")) => {
+            Some(verb @ ("session-ticket" | "rust.scoped-session-ticket" | "rust.peer-session-ticket" | "rust.hosted-room-ticket" | "rust.local-token" | "rust.stop" | "rust.drain" | "rust.readiness")) => {
                 ensure!(
                     params["profile_id"] == home && params["instance_id"] == instance.as_str(),
                     "owner_identity_mismatch"
@@ -636,7 +667,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                     "rust.scoped-session-ticket" => {
                         ensure!(
                             params.as_object().is_some_and(|params| params.keys().all(|key| {
-                                matches!(key.as_str(), "profile_id" | "instance_id" | "grant")
+                                matches!(key.as_str(), "profile_id" | "instance_id" | "grant" | "expected_route_generation")
                             })),
                             "invalid scoped ticket parameters"
                         );
@@ -648,7 +679,35 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                             shared.library.session(id)
                                 .map_err(|_| anyhow::anyhow!("A granted session is unavailable in this profile"))?;
                         }
-                        let ticket = shared.issue_scoped_ticket(grant).context("too_many_tickets")?;
+                        let principal = match params.get("expected_route_generation") {
+                            None => crate::permissions::Principal::scoped(shared.profile_id.clone(), grant),
+                            Some(value) => {
+                                let generation = value.as_u64().filter(|n| *n > 0).context("invalid route generation")?;
+                                ensure!(grant.sessions.len() == 1, "A route-scoped ticket requires one session");
+                                let id = grant.sessions.iter().next().expect("one session");
+                                let session = shared.session(id).await.map_err(|error| anyhow::Error::msg(error.message))?;
+                                let view = super::lock(&session.view);
+                                ensure!(view.authority.route.is_native() && view.authority.route.generation == generation,
+                                    "stale_route: the native route generation changed");
+                                crate::permissions::Principal::scoped_at_route(shared.profile_id.clone(), grant, generation)
+                            }
+                        };
+                        let ticket = shared.tickets.issue_scoped(principal)
+                            .context("too_many_tickets")?;
+                        Ok(ticket_reply(ticket))
+                    }
+                    "rust.peer-session-ticket" | "rust.hosted-room-ticket" => {
+                        ensure!(params.as_object().is_some_and(|params| params.len() == 4 && params.keys().all(|key| {
+                            matches!(key.as_str(), "profile_id" | "instance_id" | "session_id" | "generation")
+                        })), "invalid peer ticket parameters");
+                        let session_id = params["session_id"].as_str()
+                            .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+                            .context("invalid peer session")?;
+                        let generation = params["generation"].as_u64().context("invalid peer generation")?;
+                        let _operation = shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
+                        let route = shared.peer_route_grant(session_id, generation, verb == "rust.hosted-room-ticket").await?;
+                        let ticket = shared.tickets.issue_scoped(crate::permissions::Principal::peer(shared.profile_id.clone(), route))
+                            .context("too_many_tickets")?;
                         Ok(ticket_reply(ticket))
                     }
                     "rust.local-token" => Ok(json!({"token":shared.token})),

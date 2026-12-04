@@ -128,6 +128,11 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "config.show" => on(Profile, &["read_configuration"]),
         "provider.get"
         | "provider.set"
+        | "session.route"
+        | "session.handoff"
+        | "room.handoff"
+        | "peer.submit"
+        | "peer.result"
         | "catalog.session.move_pin"
         | "display.install"
         | "display.lease.acquire"

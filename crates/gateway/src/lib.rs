@@ -20,7 +20,9 @@ mod cpa_status;
 mod ego_commands;
 mod methods;
 mod permissions;
+mod peer_routes;
 pub use permissions::{SessionGrant, SessionOperation};
+pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::Principal;
 mod provider;
 mod provider_catalog;
@@ -111,6 +113,11 @@ pub const METHODS: &[&str] = &[
     "gateway.capabilities",
     "client.capabilities",
     "session.create",
+    "session.route",
+    "session.handoff",
+    "room.handoff",
+    "peer.submit",
+    "peer.result",
     "session.resume",
     "session.activate",
     "session.list",
@@ -188,6 +195,8 @@ pub struct GatewayConfig {
     /// TLS certificate and key. Required for every non-loopback bind.
     pub tls: Option<TlsConfig>,
     pub provider: Config,
+    /// Enables hosted-room execution for callers with native or hosted-peer authority.
+    pub hosted_rooms: bool,
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
@@ -207,6 +216,7 @@ impl GatewayConfig {
             allow_remote: false,
             tls: None,
             provider,
+            hosted_rooms: false,
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
@@ -492,6 +502,7 @@ impl Gateway {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
+            hosted_rooms: config.hosted_rooms,
             profile_id,
             memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider.clone()),
             plugins: hermes_engine::plugins::PluginRuntime::for_profile(
@@ -677,6 +688,7 @@ struct ListFilter {
 
 struct Shared {
     authority_epoch: u64,
+    hosted_rooms: bool,
     profile_id: String,
     profile_name: String,
     memory: Arc<profile_memory::NativeSlot>,
@@ -750,6 +762,23 @@ struct Peer {
 impl Peer {
     fn grant(&self) -> Option<&SessionGrant> {
         self.principal.as_ref().and_then(|principal| principal.grant.as_deref())
+    }
+
+    fn peer_route(&self) -> Option<&crate::peer_routes::PeerRouteGrant> {
+        self.principal.as_ref().and_then(|principal| principal.peer_route.as_deref())
+    }
+
+    fn native_route_generation(&self) -> Option<u64> {
+        self.principal.as_ref().and_then(|principal| principal.native_route_generation)
+    }
+
+    fn check_native_route(&self, view: &View) -> Result<(), RpcError> {
+        if let Some(generation) = self.native_route_generation()
+            && (view.authority.route.peer.is_some() || view.authority.route.generation != generation)
+        {
+            return Err(RpcError::new(4001, "stale_route", "The scoped native route has changed"));
+        }
+        Ok(())
     }
 
     fn scoped(&self) -> bool {
@@ -1223,7 +1252,7 @@ impl Shared {
         }
         let history = engine.history().clone();
         let writer = engine.writer();
-        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len()).map_err(RpcError::internal)?;
+        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len(), self.hosted_rooms).map_err(RpcError::internal)?;
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
         if let Some(model) = &settings.model {
             config.model.clone_from(model);
@@ -1448,7 +1477,34 @@ impl Shared {
         result
     }
 
+    async fn can_execute_hosted_rooms(&self, peer: &Peer) -> bool {
+        if !self.hosted_rooms {
+            return false;
+        }
+        if peer.canonical && peer.local_native && !peer.scoped() {
+            return true;
+        }
+        let Some(grant) = peer.peer_route().filter(|grant| grant.hosted_room) else {
+            return false;
+        };
+        let Ok(session) = self.session(&grant.session_id).await else {
+            return false;
+        };
+        lock(&session.view).authority.route.check_peer(grant, self.hosted_rooms).is_ok()
+    }
+
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        if peer.peer_route().is_some() {
+            return permissions::handshake(method)
+                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");
+        }
+        if matches!(method, "peer.submit" | "peer.result") {
+            return false;
+        }
+        if matches!(method, "session.route" | "session.handoff" | "room.handoff") {
+            return peer.canonical && peer.local_native && !peer.scoped()
+                && (method != "room.handoff" || self.hosted_rooms);
+        }
         (self.mount.is_empty() || method != "profiles.create")
             && peer.grant().is_none_or(|grant| {
                 permissions::handshake(method) || permissions::operation(method)
@@ -1506,6 +1562,7 @@ impl Shared {
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
                 }
@@ -1522,7 +1579,8 @@ impl Shared {
                 Ok(json!({"implementation":"hermes-rust","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
                     "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
             }
-            "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true})),
+            "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
+                "hosted_room_execution":self.can_execute_hosted_rooms(peer).await})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
             ),
@@ -1555,6 +1613,11 @@ impl Shared {
                 Ok(json!({"run_id":run.id,"session_id":run.gateway_session,"status":run.status,"error":run.error,
                     "delivery":run.delivery}))
             }
+            "peer.submit" => self.submit_peer(params, peer.peer_route().ok_or_else(denied)?).await,
+            "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
+            "session.route" => self.session_route_rpc(params).await,
+            "session.handoff" => self.handoff_route(params).await,
+            "room.handoff" => self.handoff_hosted_room(params).await,
             "session.create" => self.create(params, peer).await,
             "session.list" | "session.active_list" => {
                 self.list(params, peer, method == "session.active_list")
@@ -2411,6 +2474,7 @@ impl Shared {
         let id = summary.id.clone();
         let action = if admission { "cancel_turn" } else { "interrupt_turn" };
         let mut view = lock(&session.view);
+        peer.check_native_route(&view)?;
         if admission {
             let admission_id = required_string(params, "admission_id")?;
             let receipt = view.authority
@@ -2504,6 +2568,7 @@ impl Shared {
         let mut identity = Vec::new();
         {
             let mut view = lock(&session.view);
+            peer.check_native_route(&view)?;
             if peer.canonical {
                 let generation = params["execution_generation"]
                     .as_u64()
@@ -2779,6 +2844,46 @@ impl Shared {
         Ok(receipt)
     }
 
+    fn hold_hosted_turn_unknown(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        view: &mut View,
+        admission: &Receipt,
+        cause: HostedTurnUncertainty,
+    ) {
+        let Some(claim) = peer_routes::active_claim(view, admission) else {
+            return;
+        };
+        let (reason, message) = match cause {
+            HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
+            HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
+        };
+        let mut authority = view.authority.clone();
+        let receipt = &mut authority.receipts[claim];
+        receipt.status = "unknown".into();
+        receipt.turn_index = None;
+        receipt.result = Some(json!({"status":"unknown","reason":reason,"unknown_execution":true}));
+        authority.cancel_unavailable_hosted_queue(self.hosted_rooms);
+        let failed = authority.persist(&session.writer, None).err();
+        // A failed write leaves the started claim on disk. Recovery also marks it unknown.
+        view.authority = authority;
+        view.revision += 1;
+        view.running = false;
+        view.started = None;
+        view.cancel = None;
+        view.current_admission = None;
+        view.corrections = None;
+        view.correction_receipts.clear();
+        if let Some(error) = failed {
+            self.emit_locked(session, id, view, "error", json!({"message":format!("Could not save unknown room execution: {error:#}")}));
+        }
+        self.emit_locked(
+            session, id, view, "message.complete",
+            json!({"text":"","status":"unknown","error":message,"partial":true}),
+        );
+    }
+
     async fn run_turn(
         self: Arc<Self>,
         session: Arc<LiveSession>,
@@ -2821,11 +2926,42 @@ impl Shared {
         let governed_query = governed.then(|| governed_memory::turn_query(&self, &session, &admission)).flatten();
         #[cfg(feature = "reliquary")]
         let governed_revision = governed_query.as_ref().map(|(_, revision)| *revision);
+        let hosted_lease_expires_at_ms = {
+            let mut view = lock(&session.view);
+            if peer_routes::active_claim(&view, &admission).is_none() {
+                eprintln!("Cannot start stale turn {}", admission.id);
+                return false;
+            }
+            if view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
+                self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
+                return false;
+            }
+            view.authority.route.hosted_room.as_ref().map(|lease| lease.expires_at_ms)
+        };
+        let deadline = hosted_lease_expires_at_ms.map(|expires_at_ms| {
+            let millis = expires_at_ms.saturating_sub(chrono::Utc::now().timestamp_millis());
+            tokio::time::Instant::now() + Duration::from_millis(millis.max(0) as u64)
+        });
+        let hosted = deadline.is_some();
+        let deadline_elapsed = || deadline.is_some_and(|at| tokio::time::Instant::now() >= at);
+        let timer_lifetime = CancellationToken::new();
+        let _stop_timer = timer_lifetime.clone().drop_guard();
+        if let Some(deadline) = deadline {
+            let cancel = cancel.clone();
+            self.gateway_tasks.spawn(async move {
+                tokio::select! {
+                    _ = timer_lifetime.cancelled() => {},
+                    _ = tokio::time::sleep_until(deadline) => cancel.cancel(),
+                }
+            });
+        }
         let controls = hermes_engine::TurnControls {
             unattended: admission.unattended,
             restricted,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
+            volatile_history: hosted,
+            hosted_lease_expires_at_ms,
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),
             model_route_pinned: admission.model_route_pinned.unwrap_or_else(|| {
                 // Scheduled receipts from before fallback support keep their original route policy.
@@ -2905,6 +3041,7 @@ impl Shared {
             } else { &mut *engine };
             let prompt = match &admission.group {
                 Some(member) if member.first => format!("{}\u{2063}{}\u{2063}\n\n(Group chat \"{}\": you are {}. Reply in your own voice; the other members answer after you.)", admission.text, member.display, member.title, member.display),
+                _ if admission.peer_admission.is_some() => hermes_engine::references::inert(&admission.text),
                 _ => admission.text.clone(),
             };
             if restricted {
@@ -2922,7 +3059,19 @@ impl Shared {
                 selected_memory.configure_turn(target, &self.library, &session, &mut admission);
                 target.set_python_memory(python.clone());
             }
-            let result = {
+            if hosted {
+                let mut view = lock(&session.view);
+                if peer_routes::active_claim(&view, &admission).is_none() {
+                    return false;
+                }
+                if deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err() {
+                    target.clear_native_query();
+                    target.set_python_memory(None);
+                    self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
+                    return false;
+                }
+            }
+            let mut result = {
                 let future = target.run_controlled_turn(config, admission.options.clone(), prompt, admission.attachments.clone(), tx, cancel.clone(), controls);
                 tokio::pin!(future);
                 let mut recheck = tokio::time::interval(Duration::from_millis(200));
@@ -2944,7 +3093,9 @@ impl Shared {
                                 cancel.cancel();
                             }
                         },
-                        event=rx.recv() => if !restricted && let Ok(event)=event {self.handle_event(&session,event,&mut stream,&cancel);},
+                        event=rx.recv() => if !restricted && let Ok(event)=event {
+                            self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
+                        },
                     }
                 }
             };
@@ -2952,14 +3103,23 @@ impl Shared {
             target.set_python_memory(None);
             let abandoned = result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
                 matches!(turn.status, Status::Interrupted | Status::Failed(_)));
-            if !restricted && abandoned && !self.shutdown.is_cancelled() && let Err(error) = target.release_abandoned_turn(initial_count).await {
-                self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
+            if (hosted || (!restricted && abandoned && !self.shutdown.is_cancelled()))
+                && let Err(error) = target.release_abandoned_turn(initial_count).await
+            {
+                if hosted {
+                    result = Err(anyhow::Error::new(hermes_engine::HostedEffectUnconfirmed)
+                        .context(format!("Could not settle hosted processes: {error:#}")));
+                } else {
+                    self.emit(&session, "error", json!({"message":format!("Could not release abandoned processes: {error:#}")}));
+                }
             }
             (result, target.history().clone(), target.take_reasoning_summaries())
         };
         feedback_stop.cancel();
         while let Ok(event) = rx.try_recv() {
-            if !restricted { self.handle_event(&session, event, &mut stream, &cancel); }
+            if !restricted {
+                self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
+            }
         }
         if restricted {
             let turn = history.turns.get(initial_count).cloned();
@@ -2970,7 +3130,8 @@ impl Shared {
             engine.accept_committed_history(history.clone());
         }
         drop(members);
-        drop(engine);
+        let mut hosted_engine = hosted.then_some(engine);
+        let unconfirmed_effect = result.as_ref().is_err_and(|error| error.is::<hermes_engine::HostedEffectUnconfirmed>());
         let (status, error) = match result {
             Err(error) => ("error", Some(format!("{error:#}"))),
             Ok(()) => match history.turns.get(initial_count).map(|t| &t.status) {
@@ -3019,26 +3180,49 @@ impl Shared {
         let has_python_capture = python_capture.is_some();
         {
             let mut view = lock(&session.view);
+            let Some(claim) = peer_routes::active_claim(&view, &admission) else {
+                if let Some(engine) = hosted_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
+                eprintln!("Discarded completion for stale turn {}", admission.id);
+                return false;
+            };
+            if hosted && (unconfirmed_effect || deadline_elapsed() || view.authority.route.check_hosted_execution(self.hosted_rooms).is_err()) {
+                if let Some(engine) = hosted_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
+                let cause = if unconfirmed_effect { HostedTurnUncertainty::EffectUnconfirmed } else { HostedTurnUncertainty::LeaseExpired };
+                self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, cause);
+                return false;
+            }
             let mut authority = view.authority.clone();
             view.revision += 1;
-            let current = view.current_admission.clone();
-            if let Some(receipt) = authority
-                .receipts
-                .iter_mut()
-                .find(|r| Some(&r.id) == current.as_ref())
-            {
-                if let Some(channel) = &mut receipt.channel {
-                    channel.first_tool_feedback = None;
-                }
-                receipt.status = "terminal".into();
-                receipt.outcome = Some(status.into());
-                receipt.result = Some(payload.clone());
-                receipt.capture = capture;
-                receipt.committed_ns = committed_ns;
-                receipt.python_delivery = python_capture;
+            let receipt = &mut authority.receipts[claim];
+            if let Some(channel) = &mut receipt.channel {
+                channel.first_tool_feedback = None;
             }
+            receipt.status = "terminal".into();
+            receipt.outcome = Some(status.into());
+            receipt.result = Some(payload.clone());
+            receipt.capture = capture;
+            receipt.committed_ns = committed_ns;
+            receipt.python_delivery = python_capture;
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
-            let publish = || authority.persist(&session.writer, Some(&history));
+            let route = authority.route.clone();
+            let check_hosted_commit = || {
+                ensure!(
+                    !deadline_elapsed() && route.check_hosted_execution(self.hosted_rooms).is_ok(),
+                    peer_routes::HostedCommitExpired,
+                );
+                Ok(())
+            };
+            let publish = || {
+                if hosted {
+                    authority.persist_checked(&session.writer, &history, &check_hosted_commit)
+                } else {
+                    authority.persist(&session.writer, Some(&history))
+                }
+            };
             #[cfg(feature = "reliquary")]
             let publication = if admission.member_turn.is_none()
                 && let (Some(route), Some(login), Some(revision)) = (
@@ -3064,11 +3248,22 @@ impl Shared {
                         receipt.result = Some(payload.clone());
                     }
                     if let Some(group) = &admission.group { authority.cancel_group(&group.round); }
-                    history = prior;
-                    authority.persist(&session.writer, None)
+                    history = prior.clone();
+                    if hosted {
+                        authority.persist_checked(&session.writer, &history, &check_hosted_commit)
+                    } else {
+                        authority.persist(&session.writer, None)
+                    }
                 }
             };
             if let Err(error) = commit {
+                if let Some(engine) = hosted_engine.as_mut() {
+                    engine.accept_committed_history(prior);
+                }
+                if error.is::<peer_routes::HostedCommitExpired>() {
+                    self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, HostedTurnUncertainty::LeaseExpired);
+                    return false;
+                }
                 // A failed commit leaves the on-disk claim uncertain. Fence this
                 // session until the owner reopens and reconciles it.
                 view.running = false;
@@ -3104,6 +3299,7 @@ impl Shared {
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
         }
+        drop(hosted_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }
         if has_capture { self.memory.wake.notify_one(); }
         if has_python_capture { self.schedule_python_delivery(&id); }
@@ -3113,6 +3309,25 @@ impl Shared {
         }
         self.emit(&session, "session.info", self.info(&session));
         true
+    }
+
+    fn handle_worker_event(
+        self: &Arc<Self>,
+        session: &Arc<LiveSession>,
+        event: Event,
+        stream: &mut TurnStream,
+        cancel: &CancellationToken,
+        hosted: bool,
+    ) {
+        // A hosted result becomes visible when the current lease commits it.
+        // Hosted work runs unattended, so tool approval is still declined.
+        if hosted {
+            if let Event::Approval { answer, .. } = event {
+                let _ = answer.try_send(false);
+            }
+        } else {
+            self.handle_event(session, event, stream, cancel);
+        }
     }
 
     fn handle_event(
@@ -3251,6 +3466,11 @@ impl Shared {
             }
         }
     }
+}
+
+enum HostedTurnUncertainty {
+    LeaseExpired,
+    EffectUnconfirmed,
 }
 
 struct TurnStream {

@@ -55,6 +55,10 @@ async fn delegate_inner(args: &Value, config: Config, options: crate::models::Ge
         let runtime = runtime.clone();
         async move {
             let _permit = semaphore.acquire().await;
+            if crate::hosted_effects::check().is_err() {
+                progress.status = "interrupted".into();
+                return;
+            }
             run_child(goal, context, progress, config, options, profile_root, workspace, native_enrolled, processes, runtime, events, cancel).await;
         }
     });
@@ -150,7 +154,16 @@ async fn run_child(goal: String, context: String, progress: &mut Progress, confi
             }
         }
     });
-    let result = child.turn_with_options(config, options, prompt, vec![], tx, cancel).await;
+    let result = if let Some(expires_at_ms) = crate::hosted_effects::expires_at_ms() {
+        let controls = crate::TurnControls {
+            volatile_history: true,
+            hosted_lease_expires_at_ms: Some(expires_at_ms),
+            ..Default::default()
+        };
+        child.run_controlled_turn(config, options, prompt, vec![], tx, cancel, controls).await
+    } else {
+        child.turn_with_options(config, options, prompt, vec![], tx, cancel).await
+    };
     let _ = forward.await;
     let turn = child.history().turns.last().cloned();
     progress.tool_count = turn.as_ref().map_or(0, |t| t.entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).count());

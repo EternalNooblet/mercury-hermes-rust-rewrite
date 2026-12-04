@@ -734,6 +734,7 @@ impl Shared {
     async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
         let session = self.attached(params, peer).await?;
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
+        lock(&session.view).authority.route.require_unhosted_maintenance()?;
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
