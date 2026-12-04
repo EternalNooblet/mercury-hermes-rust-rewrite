@@ -25,10 +25,11 @@ pub(super) fn tick(app: &mut Hermes) {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    /// `HERMES_RUST_DATA_DIR=<new empty dir> cargo test -p hermes-desktop -- --ignored another_window`
     #[test]
-    #[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
     fn a_chat_made_in_another_window_shows_up_here() {
+        if !crate::interaction_tests::in_isolated_profile() {
+            return;
+        }
         let (mut app, _) = Hermes::new();
         let root = app.library.as_ref().unwrap().root().to_owned();
         // This window holds no chat, so the other process may reuse the empty one it made at launch.

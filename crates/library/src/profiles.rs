@@ -72,6 +72,13 @@ impl Library {
         }
         Ok(out)
     }
+
+    /// Describe the profile that owns this library without opening its registry.
+    pub fn current_profile(&self) -> Profile {
+        let name = name_for_home(self.root());
+        describe(name, self.root(), name == "default", false)
+    }
+
     pub fn profile_path(&self, name: &str) -> Result<PathBuf> {
         if name == "default" { return Ok(self.root().to_owned()); }
         ensure!(valid_name(name), "Lowercase letters, digits, hyphens and underscores. Must start with a letter or digit.");

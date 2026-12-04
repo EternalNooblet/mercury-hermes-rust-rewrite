@@ -125,10 +125,12 @@ pub(super) fn moment(app: &Hermes) -> Option<Moment> {
     Some(if away { Moment::Away } else { Moment::Back })
 }
 
-/// Whether a message must wait for sign in: the provider is Nous Portal, it is not signed in, and
-/// the free tier cannot carry the chat either.
+/// An unsigned local Nous Portal session must wait when the free tier cannot carry the chat.
 pub(super) fn sign_up_required(app: &Hermes) -> bool {
-    app.is_portal() && !app.portal_connected && !app.free_tier.sign_in_open()
+    app.connections.config.mode == crate::connections::Mode::Local
+        && app.is_portal()
+        && !app.portal_connected
+        && !app.free_tier.sign_in_open()
 }
 
 /// Holds a message typed before sign in in place of sending it. True when it was held.

@@ -6,6 +6,7 @@ pub enum Target {
     Public,
     Admission,
     Profile,
+    ProviderAdministration,
     UnscopedProfile,
     Session,
     SessionCreate,
@@ -91,6 +92,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "session.archive" => on(Session, &["archive_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),
         "session.compress" => on(Session, &["compress_session"]),
+        "session.rewind.preview" => on(UnscopedProfile, &[]),
         "session.context.refresh" => on(UnscopedProfile, &[]),
         "profiles.describe" | "profiles.list" => on(Profile, &["view_profile"]),
         "profiles.create" => on(Profile, &["create_profile"]),
@@ -127,9 +129,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "model.options" => on(Profile, &["view_model_options"]),
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
-        "provider.get"
-        | "provider.set"
-        | "catalog.session.move_pin"
+        "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "catalog.session.move_pin"
         | "display.install"
         | "display.lease.acquire"
         | "display.lease.release"

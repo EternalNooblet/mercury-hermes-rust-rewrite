@@ -622,6 +622,14 @@ pub(super) fn view(app:&Hermes,page:View)->Element<'_,Message>{
     let dark=app.dark;
     let mut body=column![super::settings::section_title(title,dark)].spacing(8);
     let mut rows=Vec::new();
+    if page == View::Safety {
+        let modes = super::statusbar::APPROVAL_MODES;
+        let selected = modes.iter().find(|(value, _, _)| *value == state.saved.approval_mode);
+        let selector = pick_list(modes.map(|(value, _, _)| value), selected.map(|entry| entry.0),
+            |mode| Message::Statusbar(super::statusbar::Action::SetApproval(mode)))
+            .width(165).text_size(13).padding([7, 10]);
+        rows.push(super::settings::card_row("Approval mode", "Choose when this profile asks before running a tool.", selector.into(), dark));
+    }
     if page == View::Memory {
         use MemoryProvider::{Auto, External, Notes, Off, Reliquary};
         let saved = &state.saved;

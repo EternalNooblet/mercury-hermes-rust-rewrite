@@ -905,7 +905,7 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
     };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
 
-    for mode in ["unattended", "scheduled", "channel", "disabled"] {
+    for mode in ["unattended", "scheduled", "channel", "restricted", "disabled"] {
         let profile = tempdir().unwrap();
         let chat = tempdir().unwrap();
         let settings = json!({"approval_mode":"off","skill_tools":mode != "disabled"});
@@ -917,6 +917,7 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
         }.unwrap();
         let controls = hermes_engine::TurnControls {
             unattended: mode == "unattended",
+            restricted: mode == "restricted",
             channel_tools: mode == "channel",
             ..Default::default()
         };
@@ -925,10 +926,17 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
             config.clone(), Default::default(), mode.into(), vec![], tx, CancellationToken::new(), controls,
         ).await.unwrap();
         let turn = &session.history().turns[0];
-        assert_eq!(turn.status, Status::Complete, "{mode}");
-        assert!(turn.entries.iter().any(|entry| {
-            matches!(entry, Entry::Tool { name, approved: false, .. } if name == "skill_manage")
-        }), "{mode}: forced proposal should be refused");
+        if mode == "restricted" {
+            assert!(matches!(
+                &turn.status, Status::Failed(message)
+                    if message == "This conversation cannot execute tool calls"
+            ), "{mode}: forced proposal should fail before executing a tool");
+        } else {
+            assert_eq!(turn.status, Status::Complete, "{mode}");
+            assert!(turn.entries.iter().any(|entry| {
+                matches!(entry, Entry::Tool { name, approved: false, .. } if name == "skill_manage")
+            }), "{mode}: forced proposal should be refused");
+        }
         assert!(hermes_engine::managed_skills::Store::new(profile.path()).reviews().unwrap().is_empty());
     }
     assert!(requests.lock().unwrap().iter().all(|request| {
