@@ -339,7 +339,7 @@ async fn pause_an_armed_native_loop_before_handoff() {
         .unwrap();
     assert_eq!(paused["result"]["loop"]["status"], "paused");
     let moved = handoff(&client, &session_id, 1, "paused-loop", Some(identity)).await;
-    assert_eq!(moved["route"]["generation"], 2);
+    assert_eq!(moved["generation"], 2);
     assert_eq!(model.state.requests.load(Ordering::Relaxed), 0);
 
     client.close();
