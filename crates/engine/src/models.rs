@@ -381,6 +381,35 @@ pub async fn opencode_go_usage(config: Config) -> Result<GoUsage> {
     provider.opencode_go_usage().await
 }
 
+/// The catalog's `limit.output` for a Go model. The lookup is cached briefly so the
+/// per-turn output clamp does not add a catalog request to every message.
+pub(crate) async fn opencode_go_output_limit(config: &Config) -> Option<u64> {
+    static LIMITS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Option<u64>)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    const TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    let key = (config.base_url.clone(), config.model.clone());
+    if let Ok(limits) = LIMITS.lock()
+        && let Some((at, limit)) = limits.get(&key)
+        && at.elapsed() < TTL
+    {
+        return *limit;
+    }
+    let limit = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        discover(config.clone()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|models| models.into_iter().find(|model| model.id == config.model))
+    .and_then(|model| model.max_output_tokens);
+    if let Ok(mut limits) = LIMITS.lock() {
+        limits.insert(key, (std::time::Instant::now(), limit));
+    }
+    limit
+}
+
 /// List available models, observing the CLIProxyAPI catalog TTL unless refreshed explicitly.
 pub async fn list_catalog(config: Config, refresh: bool) -> Result<Vec<Model>> {
     let config = catalog_config(config, accounts::access_token).await?;
@@ -389,7 +418,7 @@ pub async fn list_catalog(config: Config, refresh: bool) -> Result<Vec<Model>> {
     if kind == ProviderKind::CliProxyApi {
         return cliproxyapi::discover(&provider, refresh).await;
     }
-    discover_catalog(provider.catalog_requests()?, |_, _| None).await
+    discover_catalog(kind, provider.catalog_requests()?, |_, _| None).await
 }
 
 async fn catalog_config<F, Fut>(config: Config, token: F) -> Result<Config>
@@ -410,11 +439,12 @@ where
 
 /// Read a bounded provider catalog using the provider's grouping rule.
 pub async fn discover_catalog(
+    kind: ProviderKind,
     requests: Vec<reqwest::RequestBuilder>,
     group: impl Fn(&str, Option<&str>) -> Option<String>,
 ) -> Result<Vec<Model>> {
     for request in requests {
-        let models = read_catalog_response(request, &group, false).await?;
+        let models = read_catalog_response(kind, request, &group, false).await?;
         if !models.is_empty() {
             return Ok(models);
         }
@@ -427,10 +457,11 @@ pub async fn read_catalog(
     request: reqwest::RequestBuilder,
     group: impl Fn(&str, Option<&str>) -> Option<String>,
 ) -> Result<Vec<Model>> {
-    read_catalog_response(request, &group, true).await
+    read_catalog_response(ProviderKind::Auto, request, &group, true).await
 }
 
 async fn read_catalog_response(
+    kind: ProviderKind,
     request: reqwest::RequestBuilder,
     group: &impl Fn(&str, Option<&str>) -> Option<String>,
     authoritative: bool,
@@ -446,11 +477,11 @@ async fn read_catalog_response(
             .send()
             .await
             .map_err(|_| anyhow!("Could not reach the provider model catalog"))?;
-        ensure!(
-            response.status().is_success(),
-            "Model discovery returned HTTP {}; check this provider's connection and credentials",
-            response.status()
-        );
+        if !response.status().is_success() {
+            // Use the same entitlement mapping as inference so Discover models reports an
+            // uncovered key or plan verbatim instead of a generic credential hint.
+            return Err(crate::provider::http_error(kind, response).await);
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -564,8 +595,14 @@ fn catalog_entries(
             .filter_map(Value::as_str)
             .collect();
         let modalities_known = !inputs.is_empty();
-        let supports_vision = modalities_known.then(|| inputs.iter().any(|kind| kind.starts_with("image/")));
-        let supports_pdf = modalities_known.then(|| inputs.iter().any(|kind| *kind == "application/pdf"));
+        // Catalogs spell these either as a bare family (`image`, `pdf`) or as a MIME type
+        // (`image/png`, `application/pdf`). Accept both shapes.
+        let supports_vision = modalities_known.then(|| {
+            inputs.iter().any(|kind| matches!(*kind, "image") || kind.starts_with("image/"))
+        });
+        let supports_pdf = modalities_known.then(|| {
+            inputs.iter().any(|kind| matches!(*kind, "pdf" | "application/pdf"))
+        });
         let supports_tools = capabilities
             .and_then(|capabilities| capabilities.pointer("/tools/supported"))
             .and_then(Value::as_bool);
@@ -783,7 +820,7 @@ mod tests {
                 .query(&[("client_version", version)])
                 .bearer_auth("catalog-fixture-token")
         }).collect();
-        let catalog = discover_catalog(requests, |_, _| None).await.unwrap();
+        let catalog = discover_catalog(ProviderKind::Auto, requests, |_, _| None).await.unwrap();
         assert_eq!(catalog[0].id, "fallback-fixture-model");
         assert_eq!(seen.load(Ordering::SeqCst), 2);
         server.abort();
@@ -813,7 +850,7 @@ mod tests {
                 client.get(format!("http://{address}/models?status={status}")),
                 client.get(format!("http://{address}/models?status=200")),
             ];
-            let error = discover_catalog(requests, |_, _| None).await.unwrap_err().to_string();
+            let error = discover_catalog(ProviderKind::Auto, requests, |_, _| None).await.unwrap_err().to_string();
             assert!(error.contains(&format!("HTTP {status}")));
             assert_eq!(seen.load(Ordering::SeqCst), 1);
         }
@@ -823,7 +860,7 @@ mod tests {
             client.get(format!("http://{address}/models?status=200")),
             client.get(format!("http://{address}/models?status=200")),
         ];
-        assert!(discover_catalog(requests, |_, _| None).await.is_err());
+        assert!(discover_catalog(ProviderKind::Auto, requests, |_, _| None).await.is_err());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
         server.abort();
     }
@@ -897,6 +934,55 @@ mod opencode_go_catalog_tests {
         assert_eq!((go.training, go.zdr, go.limited_regions), (Some(false), Some(true), Some(false)));
         let decision = models.iter().find(|model| model.id == "jev-1.14").unwrap();
         assert!(!decision.is_chat());
+    }
+
+    #[test]
+    fn modality_inputs_accept_bare_families_and_mime_types() {
+        let entries = json!([
+            {"id":"mime","modalities":{"input":["text","image/png","application/pdf"]}},
+            {"id":"bare","modalities":{"input":["text","image","pdf"]}}
+        ]);
+        let models = catalog_entries(entries.as_array().unwrap(), &|_, _| None, true).unwrap();
+        for id in ["mime", "bare"] {
+            let model = models.iter().find(|model| model.id == id).unwrap();
+            assert_eq!(model.supports_vision, Some(true), "{id}");
+            assert_eq!(model.supports_pdf, Some(true), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn go_discovery_surfaces_entitlement_errors_verbatim() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        for (status, body, expected) in [
+            (
+                StatusCode::FORBIDDEN,
+                json!({"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}),
+                "OpenCode Go subscription required.",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":{"message":"This model isn't included in OpenCode Go"}}),
+                "This model isn't included in OpenCode Go",
+            ),
+        ] {
+            let app = Router::new().route("/v1/models", get(move || {
+                let body = body.clone();
+                async move { (status, Json(body)) }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = discover(Config {
+                base_url: format!("http://{address}"),
+                model: String::new(),
+                api_key: "go-fixture-key".into(),
+                kind: crate::ProviderKind::OpenCodeGo,
+                ..Default::default()
+            }).await.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(expected), "{error}");
+            server.abort();
+        }
     }
 
     #[tokio::test]

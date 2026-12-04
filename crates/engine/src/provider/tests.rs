@@ -1411,6 +1411,37 @@ async fn opencode_go_routes_each_native_protocol_from_catalog_metadata() {
     server.abort();
 }
 
+#[tokio::test]
+async fn opencode_go_clamps_explicit_output_to_the_catalog_limit() {
+    use axum::routing::get;
+    let seen = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let captured = seen.clone();
+    let app = Router::new()
+        .route("/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"kimi-k3","limit":{"output":128}}]}))
+        }))
+        .route("/openai/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            *captured.lock().unwrap() = Some(body);
+            async move { sse(OPENAI_TEXT) }
+        }));
+    let (base, server) = serve(app).await;
+    let provider = Provider::new_with_options(Config {
+        base_url: base,
+        model: "kimi-k3".into(),
+        api_key: "go-fixture-key".into(),
+        kind: ProviderKind::OpenCodeGo,
+        ..Default::default()
+    }, crate::models::GenerationOptions {
+        max_output_tokens: Some(4_096),
+        ..Default::default()
+    }).unwrap().with_model_route().await.unwrap();
+    let mut text = String::new();
+    provider.stream_with_tools(user_messages(), &[], |delta| { text.push_str(delta); Ok(()) }).await.unwrap();
+    assert!(!text.is_empty());
+    assert_eq!(seen.lock().unwrap().as_ref().unwrap()["max_tokens"], 128);
+    server.abort();
+}
+
 #[test]
 fn opencode_go_unknown_protocols_fall_back_to_chat_completions() {
     for (protocol, api_base) in [

@@ -1288,6 +1288,20 @@ impl Provider {
 
     /// Resolve the transport once for a selected model, before sending inference.
     pub(crate) async fn with_model_route(mut self) -> Result<Self> {
+        if self.config.kind.is_opencode_go() {
+            // The catalog's `limit.output` is the model's real cap. Clamp an explicit user
+            // setting here as well as in the desktop so remote and plugin callers cannot
+            // send an over-limit value upstream.
+            if self.options.max_output_tokens.is_some()
+                && let Some(limit) = crate::models::opencode_go_output_limit(&self.config).await
+                && let Ok(limit) = u32::try_from(limit)
+                && limit > 0
+                && let Some(max) = &mut self.options.max_output_tokens
+            {
+                *max = (*max).min(limit);
+            }
+            return Ok(self);
+        }
         if self.config.kind != ProviderKind::CliProxyApi {
             return Ok(self);
         }
@@ -2045,7 +2059,7 @@ impl ResponsesStream {
     }
 }
 
-async fn http_error(kind: ProviderKind, mut response: Response) -> anyhow::Error {
+pub(crate) async fn http_error(kind: ProviderKind, mut response: Response) -> anyhow::Error {
     let status = response.status();
     let retry_until = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
         .then(|| response.headers().get(reqwest::header::RETRY_AFTER).and_then(|header|
