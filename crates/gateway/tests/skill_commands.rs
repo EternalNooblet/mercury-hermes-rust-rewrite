@@ -112,18 +112,29 @@ fn respond(req: Value, captured: Arc<Mutex<Vec<Value>>>) -> Response {
             text.contains("test-procedure"),
             "approved skill absent from fresh session: {text}"
         );
-        "discovery complete".to_owned()
+        return use_skill_tool(
+            "read-procedure",
+            "skill_view",
+            json!({"name":"managed:test-procedure"}),
+        );
+    } else if last["tool_call_id"] == "read-procedure" {
+        assert!(text.contains("A lesson from completed work."), "{text}");
+        "Read the approved procedure".to_owned()
     } else {
         assert_eq!(text, "fixture discover");
-        let delta = json!({"tool_calls":[{"index":0,"id":"discover","function":{"name":"skills_list","arguments":"{}"}}]});
-        let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]});
-        return (
-            [(header::CONTENT_TYPE, "text/event-stream")],
-            Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")),
-        )
-            .into_response();
+        return use_skill_tool("discover", "skills_list", json!({}));
     };
     let event = json!({"choices":[{"index":0,"delta":{"content":answer},"finish_reason":"stop"}]});
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")),
+    )
+        .into_response()
+}
+
+fn use_skill_tool(id: &str, name: &str, arguments: Value) -> Response {
+    let delta = json!({"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":arguments.to_string()}}]});
+    let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]});
     (
         [(header::CONTENT_TYPE, "text/event-stream")],
         Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")),
@@ -386,6 +397,36 @@ async fn private_commands_stage_review_without_changing_transcript_and_replay() 
         .unwrap_err();
     assert_eq!(invalid.reason(), Some("invalid_skill_draft"));
     assert!(Store::new(home.path()).reviews().unwrap().is_empty());
+    let refinement = reopened
+        .request(
+            "slash.exec",
+            json!({
+                "session_id":sid,"command":"/refine --skill test-procedure fixture focus"
+            }),
+        )
+        .await
+        .unwrap();
+    let review = &refinement["result"]["review"];
+    reopened
+        .request(
+            "skill.review.approve",
+            json!({
+                "proposal_id":review["id"],"expected_revision":review["revision"]
+            }),
+        )
+        .await
+        .unwrap();
+    let query = json!({"name":"test-procedure"});
+    let before_read = reopened
+        .request("skill.learning.graph", query.clone())
+        .await
+        .unwrap();
+    let skill = &before_read["skills"][0];
+    assert_eq!(skill["origin"], "user_taught");
+    assert_eq!(skill["revisions"][0]["session_id"], sid);
+    assert_eq!(skill["revisions"][1]["origin"], "refined");
+    assert_eq!(skill["revisions"][1]["preceding_revision"], "1");
+    assert_eq!(skill["usage"], json!([]));
     let fresh = reopened
         .request("session.create", json!({"source":"tui"}))
         .await
@@ -398,6 +439,14 @@ async fn private_commands_stage_review_without_changing_transcript_and_replay() 
         "fixture discover",
     )
     .await;
+    let after_read = reopened
+        .request("skill.learning.graph", query)
+        .await
+        .unwrap();
+    let usage = after_read["skills"][0]["usage"].as_array().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["revision"], "2");
+    assert_eq!(usage[0]["read_count"], 1);
     reopened.close();
     gateway.shutdown().await;
 }

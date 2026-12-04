@@ -1099,6 +1099,7 @@ impl Shared {
                 .map_err(RpcError::internal)?;
             view.authority = next;
             view.revision += 1;
+            self.skill_curator.note_activity();
             if let Some(receipt) = claim {
                 if receipt.id == candidate.id {
                     candidate = receipt.clone();
@@ -1207,6 +1208,7 @@ impl Shared {
         next.persist(&session.writer, None)?;
         view.authority = next;
         view.revision += 1;
+        self.skill_curator.note_activity();
         Self::begin(&mut view, &claim, self.shutdown.child_token());
         Ok(Some(claim))
     }

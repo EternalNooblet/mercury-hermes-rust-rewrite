@@ -2,7 +2,10 @@
 use super::{LiveSession, RpcError, RpcResult, Shared, lock, skill_reviews::review_error};
 use hermes_engine::{
     Config, Entry, History, Status,
-    managed_skills::{Operation, ReviewStatus, ReviewSummary, SkillAction, SkillSnapshot, Store},
+    managed_skills::{
+        Operation, ProposalOrigin, ProposalSource, ReviewStatus, ReviewSummary, SkillAction,
+        SkillSnapshot, Store,
+    },
     models::GenerationOptions,
     settings::ProfileSettings,
 };
@@ -164,6 +167,7 @@ impl Shared {
             .validate_model_route(options.provider_group.as_deref())
             .map_err(|error| RpcError::new(4001, "provider_configuration", error.to_string()))?;
 
+        let _foreground = self.skill_foreground();
         let draft = tokio::time::timeout(DRAFT_TIMEOUT, async {
             let source = if learn {
                 let request_line = material.lines().next().unwrap_or_default();
@@ -212,11 +216,19 @@ impl Shared {
                 json!({"status":"no_change","output":"No reusable skill change was proposed"}),
             );
         };
+        let source = ProposalSource {
+            origin: if learn {
+                ProposalOrigin::UserTaught
+            } else {
+                ProposalOrigin::Refined
+            },
+            session_id: Some(session_id),
+        };
         let review = tokio::task::spawn_blocking(move || {
             if let Some((key, fingerprint)) = request {
-                store.propose_command(&key, &fingerprint, vec![operation])
+                store.propose_command_from(&key, &fingerprint, vec![operation], source)
             } else {
-                store.propose(vec![operation])
+                store.propose_from(vec![operation], source)
             }
         })
         .await
@@ -276,13 +288,7 @@ fn parse_draft(
     response: &str,
     target: Option<&SkillSnapshot>,
 ) -> Result<Option<Operation>, RpcError> {
-    let Draft { mut operations } = serde_json::from_str(response).map_err(|_| {
-        RpcError::new(
-            4001,
-            "invalid_skill_draft",
-            "The provider returned an invalid skill draft",
-        )
-    })?;
+    let mut operations = draft_operations(response)?;
     match operations.as_mut_slice() {
         [] => return Ok(None),
         [operation] => match (target, operation.action) {
@@ -309,7 +315,18 @@ fn parse_draft(
     Ok(operations.pop())
 }
 
-fn fingerprint(scope: &str, input: &str) -> String {
+pub(super) fn draft_operations(response: &str) -> Result<Vec<Operation>, RpcError> {
+    let Draft { operations } = serde_json::from_str(response).map_err(|_| {
+        RpcError::new(
+            4001,
+            "invalid_skill_draft",
+            "The provider returned an invalid skill draft",
+        )
+    })?;
+    Ok(operations)
+}
+
+pub(super) fn fingerprint(scope: &str, input: &str) -> String {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(scope.as_bytes());
     hash.update(&[0]);
