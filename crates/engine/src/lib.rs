@@ -196,6 +196,16 @@ impl Session {
         registry.bind_terminals(&self.profile_root,conversation)?;
         Ok(registry.controls())
     }
+    pub fn allow_terminal_checkpoints(&mut self, conversation: &str) {
+        if let Some(registry) = self.processes.as_mut() {
+            registry.allow_checkpoints(conversation);
+        }
+    }
+    pub fn set_process_rewind_epoch(&mut self, epoch: u64) {
+        if let Some(registry) = self.processes.as_mut() {
+            registry.set_rewind_epoch(epoch);
+        }
+    }
     pub fn process_controls(&self) -> Option<ProcessControls> { self.processes.as_ref().map(|registry| registry.controls()) }
     fn delegates(&self) -> bool { !self.child && self.input == SessionInput::Native }
     /// A delegated child of a parent that runs commands gets its own registry: builds and tests are
@@ -1006,15 +1016,30 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         return Ok((true, value));
     }
     if matches!(call.name.as_str(),"terminal"|"process_manage") && let Some(registry) = processes {
-        let request = match processes::Request::parse(&call.name,args) {
+        let mut request = match processes::Request::parse(&call.name,args.clone()) {
             Ok(request) => request,
             Err(error) => return Ok((false,json!({"error":error.to_string()}))),
         };
-        if settings.needs_approval(&call.name,request.mutates(),false)
-            && !request_approval(call.clone(),events,settings.approval_timeout).await? { return Ok((false, denial_result())); }
+        let checkpoint = match registry.prepare_checkpoint(&mut request, context) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
+        };
+        if settings.needs_approval(&call.name,request.mutates(),false) {
+            let review = match &checkpoint {
+                Some(checkpoint) => ToolCall {
+                    arguments: checkpoint.approval_arguments(args).to_string(),
+                    ..call.clone()
+                },
+                None => call.clone(),
+            };
+            if !request_approval(review,events,settings.approval_timeout).await? {
+                return Ok((false, denial_result()));
+            }
+        }
         let _effect = hosted_effects::enter()?;
         registry.configure_output(settings);
-        let result=registry.invoke(request,index,&call.id).await.unwrap_or_else(|e|json!({"error":format!("{e:#}")}));
+        let result = registry.invoke(request, index, &call.id, checkpoint.map(|plan| (plan, context)))
+            .await.unwrap_or_else(|e|json!({"error":format!("{e:#}")}));
         return Ok((true,result));
     }
     if call.name == "memory" && let Some(memory) = memory {

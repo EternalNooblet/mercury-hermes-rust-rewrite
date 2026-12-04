@@ -1069,7 +1069,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 131);
+        assert_eq!(methods.len(), 132);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
@@ -1077,6 +1077,15 @@ mod tests {
                 _ => json!({}),
             };
             assert!(actions::classify(method, &params).is_ok(), "{method}");
+        }
+        for method in [
+            "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list",
+            "skill.review.reject",
+        ] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+            );
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

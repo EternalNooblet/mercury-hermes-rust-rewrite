@@ -212,7 +212,7 @@ async fn linked_whatsapp_quotes_the_authorized_health_and_quota_request() {
     .unwrap();
     let gateway = model.gateway(root.path(), vec![adapter]).await;
     let lease = gateway
-        .begin_adapter_enrollment("linked", Duration::from_secs(15))
+        .begin_adapter_enrollment("linked", Duration::from_secs(60))
         .await
         .unwrap();
     assert_eq!(

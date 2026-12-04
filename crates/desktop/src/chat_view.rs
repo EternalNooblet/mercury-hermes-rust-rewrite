@@ -839,6 +839,11 @@ impl Hermes {
                         }
                         self.sessions = remote::scoped_sessions(sessions, self.chat.scope.as_deref());
                     } else { self.chat.scope = None; self.sessions = sessions; }
+                    // Launch lists before creating, so a window with no chat to reopen gets a new
+                    // one in the scope the gateway reports. Without it the composer can never send.
+                    if self.current.is_none() && self.chat.roster_audience.is_none() {
+                        self.create_gateway_chat();
+                    }
                     if self.chat.ready && let Some(current) = &self.current
                         && let Some(summary) = self.sessions.iter().find(|summary| summary.id == current.id).cloned() {
                         self.tabs.activate(&summary, self.fresh_draft); self.current = Some(summary);

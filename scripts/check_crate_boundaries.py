@@ -79,6 +79,11 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
                 findings.add("Gateway core or adapter reaches a stock adapter or assembly: " + " -> ".join(path))
             elif destination in providers:
                 findings.add("Gateway core or adapter reaches a concrete provider: " + " -> ".join(path))
+    # A concrete provider is a library the assemblies load: it builds on the foundations only.
+    for source in sorted(providers):
+        for path in paths_from(source, edges):
+            if path[-1] in integration | assembly and path[-1] not in providers:
+                findings.add("Concrete provider reaches an integration or assembly: " + " -> ".join(path))
     return len(packages), sum(map(len, edges.values())), sorted(findings)
 
 
