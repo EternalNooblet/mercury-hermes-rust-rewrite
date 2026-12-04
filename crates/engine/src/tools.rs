@@ -154,7 +154,7 @@ pub struct Approval {
 /// OpenAI-compatible schemas. Names and the common file/skill arguments follow
 /// Hermes tools; this desktop subset explicitly documents its bounded behavior.
 pub fn tool_specs() -> Vec<Value> {
-    vec![
+    let mut specs = vec![
         spec(
             "get_current_time",
             "Read the system clock and return the current UTC time as an ISO 8601 timestamp.",
@@ -222,7 +222,9 @@ pub fn tool_specs() -> Vec<Value> {
             }),
             &["name"],
         ),
-    ]
+    ];
+    specs.push(crate::managed_skill_tool::spec());
+    specs
 }
 
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -1522,7 +1524,7 @@ mod tests {
     #[test]
     fn registry_has_hermes_names_and_closed_json_schemas() {
         let specs = tool_specs();
-        assert_eq!(specs.len(), 7);
+        assert_eq!(specs.len(), 8);
         for spec in &specs {
             assert_eq!(spec["type"], "function");
             assert_eq!(spec["function"]["parameters"]["type"], "object");
@@ -1538,6 +1540,7 @@ mod tests {
             "write_file",
             "skills_list",
             "skill_view",
+            "skill_manage",
         ] {
             assert!(specs.iter().any(|spec| spec["function"]["name"] == name));
         }

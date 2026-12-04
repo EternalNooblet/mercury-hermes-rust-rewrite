@@ -14,11 +14,14 @@ mod governed_memory;
 mod python_history;
 mod python_memory;
 mod slash_commands;
+mod native_commands;
+mod native_command_runner;
 mod cpa_status;
 mod ego_commands;
 mod methods;
 mod provider;
 mod provider_catalog;
+mod skill_reviews;
 mod tls;
 
 pub use tls::TlsConfig;
@@ -33,6 +36,7 @@ mod upload;
 mod webhooks;
 mod terminal;
 mod authority;
+mod plugin_updates;
 mod scheduler;
 mod catalog;
 mod socket_events;
@@ -122,6 +126,7 @@ pub const METHODS: &[&str] = &[
     "session.redirect",
     "clarify.respond",
     "catalog.session.set",
+    "catalog.session.move_pin",
     "catalog.session.delete",
     "catalog.bot.delete",
     "catalog.archive_inactive",
@@ -470,6 +475,7 @@ impl Gateway {
             return Err(error);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
+        plugin_updates::start(shared.clone());
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
@@ -740,7 +746,7 @@ impl Settings {
         serde_json::to_writer_pretty(&mut file, self)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
-        file.persist(dir.join("gateway.json"))
+        hermes_engine::persist_with_retry(file, &dir.join("gateway.json"))
             .context("Could not save gateway settings")?;
         Ok(())
     }
@@ -752,7 +758,7 @@ struct LiveSession {
     profile_root: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
-    engine: Mutex<Session>,
+    engine: Arc<Mutex<Session>>,
     processes: hermes_engine::ProcessControls,
     member_engines: Mutex<HashMap<String, Session>>,
     member_controls: StdMutex<HashMap<String, hermes_engine::ProcessControls>>,
@@ -1148,7 +1154,7 @@ impl Shared {
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
             writer,
-            engine: Mutex::new(engine),
+            engine: Arc::new(Mutex::new(engine)),
             processes,
             member_engines: Mutex::new(HashMap::new()),
             member_controls: StdMutex::new(HashMap::new()),
@@ -1465,7 +1471,7 @@ impl Shared {
                 self.interrupt(params, peer, method == "prompt.cancel")
                     .await
             }
-            "catalog.session.set" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
+            "catalog.session.set" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
             "plugins.memory.sync" => self.sync_memory_plugin(peer).await,
             "plugins.memory.archive_search" => self.user_archive_search(params, peer).await,
             #[cfg(feature = "reliquary")]
@@ -2665,6 +2671,7 @@ impl Shared {
         #[cfg(feature = "reliquary")]
         let governed_revision = governed_query.as_ref().map(|(_, revision)| *revision);
         let controls = hermes_engine::TurnControls {
+            unattended: admission.unattended,
             restricted,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
@@ -3724,3 +3731,21 @@ async fn socket_reply(
 
 #[cfg(test)]
 mod socket_tests;
+
+#[cfg(test)]
+fn install_python_fixture(root: &Path, mut record: hermes_engine::plugins::Installed) {
+    use hermes_engine::plugins::{CatalogEntry, PluginProvenance, PluginSource};
+    let generation = "generation-0000000000000000";
+    let packages = root.join("plugin-data").join(&record.name)
+        .join("python-package-generations").join(generation);
+    fs::create_dir_all(&packages).unwrap();
+    let source = PluginSource::from_catalog(&CatalogEntry {
+        repo: "https://example.test/fixtures/plugins".into(), sha: "f".repeat(40), ..Default::default()
+    }).unwrap();
+    record.sha = source.commit.clone();
+    record.python_package_generation = Some(generation.into());
+    record.provenance = Some(PluginProvenance::capture(
+        source, &root.join("plugins").join(&record.name), &[], Some(&packages),
+    ).unwrap());
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[record]).unwrap()).unwrap();
+}
