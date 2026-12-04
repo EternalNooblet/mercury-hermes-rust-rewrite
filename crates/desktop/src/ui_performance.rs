@@ -1,11 +1,13 @@
-//! Opt-in comparison of the native view/layout/draw path for composer edits.
+//! Comparison of the native view/layout/draw path for composer edits.
 use super::*;
 use iced_core::renderer::Headless;
 use std::time::{Duration, Instant};
 
 #[tokio::test]
-#[ignore = "uses a fresh isolated profile and rasterizes several frames"]
 async fn composer_frame_timings() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
     let dir=std::env::var_os("HERMES_RUST_DATA_DIR").map(PathBuf::from).expect("Set HERMES_RUST_DATA_DIR to an empty temporary directory");
     assert!(dir.is_absolute() && dir.is_dir() && dir.read_dir().unwrap().next().is_none());
     assert!(std::env::var_os("HERMES_HOME").is_some(),"Set HERMES_HOME to an isolated empty path");

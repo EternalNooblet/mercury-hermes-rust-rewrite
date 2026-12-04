@@ -179,8 +179,10 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a new empty HERMES_RUST_DATA_DIR for the process-wide desktop profile"]
 async fn two_desktop_viewers_resume_the_same_tool_turn() {
+    if !in_isolated_profile() {
+        return;
+    }
     use axum::{Json, Router, http::header, routing::post};
     let root = test_root();
     let _fixture_host = fixture_host::FixtureHost::for_profile(&root);
@@ -279,6 +281,13 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     }
     let mut a = Window::new();
     a.until(|app| app.chat.ready).await;
+    if remote_owner.is_some() {
+        assert!(a.app.chat.is_remote());
+        // The remote gateway can submit even when the viewer's local Nous account is signed out.
+        a.app.config = a.app.portal_config();
+        a.app.portal_connected = false;
+        a.app.free_tier.status = None;
+    }
     #[cfg(windows)]
     let terminal = if std::env::var_os("HERMES_TEST_INCLUDE_TERMINAL").is_some() {
         assert!(
@@ -299,6 +308,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     b.until(|app| app.chat.ready && app.current.as_ref().is_some_and(|s| s.id == sid))
         .await;
     a.send("clock");
+    assert!(a.app.starter.held.is_none(), "the active gateway must receive the message");
     a.until(|app| !app.approvals.is_empty()).await;
     a.dispatch(Message::Close);
     drop(a);
@@ -446,18 +456,42 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
 }
 
 /// Desktop startup selects its profile from the process environment.
-pub(super) fn isolated_ui_test(run: impl FnOnce()) {
+/// Reruns the calling test alone in a child process with a new empty profile, because the desktop
+/// profile is process-wide. Returns `true` in the child, where the test body runs, and `false` in the
+/// parent once the child passed. The test is found by its thread name, so call it on the test thread.
+pub(crate) fn in_isolated_profile() -> bool {
     const CHILD: &str = "MERCURY_ISOLATED_UI_TEST";
     let current = std::thread::current();
     let name = current.name().unwrap();
-    if std::env::var(CHILD).as_deref() == Ok(name) { run(); return; }
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
     let scratch = tempfile::tempdir().unwrap();
+    let profile = scratch.path().join("native");
+    std::fs::create_dir(&profile).unwrap();
     let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"]).env(CHILD, name)
-        .env("HERMES_RUST_DATA_DIR", scratch.path().join("native"))
-        .env("HERMES_HOME", scratch.path().join("stock")).env("TZ","America/New_York")
-        .output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        .args(["--exact", name, "--include-ignored", "--nocapture"])
+        .env(CHILD, name)
+        .env("HERMES_RUST_DATA_DIR", &profile)
+        .env("HERMES_HOME", scratch.path().join("stock"))
+        .env("TZ", "America/New_York")
+        .env_remove("HERMES_RUST_BASE_URL").env_remove("HERMES_RUST_API_KEY").env_remove("HERMES_RUST_MODEL")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    // A filter that matches nothing also exits 0, so require the one test to have run.
+    assert!(
+        result.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{name} failed in its isolated profile:\n{stdout}\n{}",
+        String::from_utf8_lossy(&result.stderr),
+    );
+    false
+}
+
+pub(super) fn isolated_ui_test(run: impl FnOnce()) {
+    if in_isolated_profile() {
+        run();
+    }
 }
 
 #[test]
@@ -989,8 +1023,10 @@ fn keys_reach_the_screen_as_x_keysyms() {
 
 /// A delayed action from the previous chat leaves the current message menu alone.
 #[tokio::test]
-#[ignore = "needs an empty scratch profile"]
 async fn message_context_menu_toggles_and_ignores_stale_actions() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
     let _root = test_root();
     let mut window = Window::new();
     window.until(|app| app.library.is_some()).await;
@@ -1009,8 +1045,10 @@ async fn message_context_menu_toggles_and_ignores_stale_actions() {
 /// The composer context menu toggles, Select all selects the buffer, and Cut
 /// removes the selection (the text side; the clipboard write is fire-and-forget).
 #[tokio::test]
-#[ignore = "needs an empty scratch profile"]
 async fn composer_context_menu_actions() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
     let root = test_root();
     let mut window = Window::new();
     window.until(|app| app.library.is_some()).await;
