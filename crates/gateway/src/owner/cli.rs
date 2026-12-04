@@ -1,5 +1,5 @@
-mod skills;
 mod client;
+mod skills;
 mod telegram;
 
 use super::{discover, serve_control, transport};
@@ -36,13 +36,13 @@ pub async fn serve(
     let mut ephemeral = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
-    if args.peek().is_some_and(|argument| argument == "skills") {
-        args.next();
-        return skills::run(args).await;
-    }
     if args.peek().is_some_and(|argument| argument == "client") {
         args.next();
         return client::run(args).await;
+    }
+    if args.peek().is_some_and(|argument| argument == "skills") {
+        args.next();
+        return skills::run(args).await;
     }
     if args.peek().is_some_and(|argument| argument == "telegram") {
         args.next();

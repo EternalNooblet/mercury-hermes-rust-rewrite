@@ -1078,6 +1078,15 @@ mod tests {
             };
             assert!(actions::classify(method, &params).is_ok(), "{method}");
         }
+        for method in [
+            "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list",
+            "skill.review.reject",
+        ] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+            );
+        }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn teams_revocation_fences_a_stalled_result_before_transcript_publication() {

@@ -2642,8 +2642,8 @@ impl Shared {
         #[cfg(feature = "reliquary")]
         let governed_revision = governed_query.as_ref().map(|(_, revision)| *revision);
         let controls = hermes_engine::TurnControls {
-            unattended: admission.unattended,
             restricted,
+            unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
             clarify: admission.channel.as_ref().is_some_and(|policy| policy.interactive),
             channel_tools: admission.channel.as_ref().is_some_and(|policy| policy.tools),

@@ -6,6 +6,7 @@ pub enum Target {
     Public,
     Admission,
     Profile,
+    ProviderAdministration,
     UnscopedProfile,
     Session,
     SessionCreate,
@@ -126,9 +127,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "model.options" => on(Profile, &["view_model_options"]),
         "llm.oneshot" => on(Profile, &["invoke_model"]),
         "config.show" => on(Profile, &["read_configuration"]),
-        "provider.get"
-        | "provider.set"
-        | "catalog.session.move_pin"
+        "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
+        "catalog.session.move_pin"
         | "display.install"
         | "display.lease.acquire"
         | "display.lease.release"
