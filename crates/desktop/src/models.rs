@@ -438,12 +438,17 @@ impl Hermes {
                 return Task::none();
             }
         };
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "base_url": self.config.base_url.clone(),
             "model": self.config.model.clone(),
             "api_key": self.config.api_key.clone(),
             "kind": self.config.kind,
         });
+        if self.config.kind == ProviderKind::OpenCodeGo
+            && let Some(protocol) = self.models.options.api_protocol.as_deref()
+        {
+            body["protocol"] = serde_json::json!(protocol);
+        }
         Task::perform(
             async move { conn.request("provider.set", body).await },
             |result| Message::Models(Action::ProviderPushed(result)),

@@ -43,6 +43,7 @@ pub(super) struct ProviderForm {
     model: String,
     api_key: String,
     kind: hermes_engine::ProviderKind,
+    protocol: Option<String>,
     has_key: bool,
     source: String,
     loading: bool,
@@ -281,6 +282,7 @@ fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &st
     form.base_url = value["base_url"].as_str().unwrap_or_default().to_owned();
     form.model = value["model"].as_str().unwrap_or_default().to_owned();
     form.kind = serde_json::from_value(value["kind"].clone()).unwrap_or_default();
+    form.protocol = value["protocol"].as_str().map(str::to_owned);
     form.has_key = value["has_key"].as_bool().unwrap_or(false);
     form.source = value["source"].as_str().unwrap_or_default().to_owned();
     form.api_key.clear();
@@ -577,8 +579,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             }
         }
         Action::ProviderLoaded(..) => {}
-        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.result = None; }
-        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.result = None; }
+        Action::ProviderBaseUrl(value) => { changed = false; state.provider.base_url = value; state.provider.protocol = None; state.provider.result = None; }
+        Action::ProviderModel(value) => { changed = false; state.provider.model = value; state.provider.protocol = None; state.provider.result = None; }
         Action::ProviderApiKey(value) => { changed = false; state.provider.api_key = value; }
         Action::ProviderSave => {
             let conn = match provider_connection {
@@ -593,6 +595,9 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 return Task::none();
             }
             let mut body = serde_json::json!({"base_url": base_url, "model": model, "kind": state.provider.kind});
+            if let Some(protocol) = state.provider.protocol.as_deref() {
+                body["protocol"] = serde_json::json!(protocol);
+            }
             if !state.provider.api_key.trim().is_empty() {
                 body["api_key"] = serde_json::json!(state.provider.api_key.trim());
             }

@@ -561,17 +561,17 @@ async fn opencode_go_remote_native_protocol_routes_to_responses() {
                 "model": "gpt-6-luna",
                 "api_key": "go-remote-key",
                 "kind": "opencode_go",
+                "protocol": "responses",
             }),
         )
         .await
         .unwrap();
+    let current = gateway_client.request("provider.get", json!({})).await.unwrap();
+    assert_eq!(current["protocol"], "responses");
 
     let mut events = gateway_client.subscribe();
     let sid = gateway_client
-        .request(
-            "session.create",
-            json!({"source":"gui","generation_options":{"api_protocol":"responses"}}),
-        )
+        .request("session.create", json!({"source":"gui"}))
         .await
         .unwrap()["session_id"]
         .as_str()

@@ -371,7 +371,8 @@ impl Gateway {
         } else {
             provider::Source::Environment
         };
-        let provider_config = saved_provider.unwrap_or_else(|| config.provider.clone());
+        let (provider_config, provider_protocol) =
+            saved_provider.unwrap_or_else(|| (config.provider.clone(), None));
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
         let listener = TcpListener::bind(config.bind)
@@ -415,6 +416,7 @@ impl Gateway {
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
+            protocol: provider_protocol,
             source: provider_source,
         }));
         let shared = Arc::new(Shared {
@@ -1079,6 +1081,11 @@ impl Shared {
                 route.config
             }
         };
+        // A Go session that carries no explicit protocol (an older or non-desktop remote
+        // client) uses the protocol saved with the active endpoint rule.
+        if config.kind.is_opencode_go() && settings.generation_options.api_protocol.is_none() {
+            settings.generation_options.api_protocol = self.provider_protocol();
+        }
         // A scheduled job names its own working directory; a project the chat belongs to must not
         // move its tools somewhere else.
         let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled") {
@@ -3239,11 +3246,15 @@ impl Shared {
     fn provider(&self) -> Config {
         lock(&self.provider).config.clone()
     }
-    fn replace_provider(&self, config: Config) -> Config {
+    fn provider_protocol(&self) -> Option<String> {
+        lock(&self.provider).protocol.clone()
+    }
+    fn replace_provider(&self, config: Config, protocol: Option<String>) -> (Config, Option<String>) {
         let mut state = lock(&self.provider);
         let old = std::mem::replace(&mut state.config, config);
+        let old_protocol = std::mem::replace(&mut state.protocol, protocol);
         state.source = provider::Source::Profile;
-        old
+        (old, old_protocol)
     }
 }
 

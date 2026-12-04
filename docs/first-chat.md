@@ -17,9 +17,11 @@ If there is no usable model, check the connected provider under **Settings → P
 
 ## Use OpenCode Go
 
-**Settings → Providers → API keys → OpenCode Go** saves an OpenCode Go key for `https://opencode.ai/inference/go`, then **Discover models** lists the models that key can use. The older `https://opencode.ai/zen/go/v1` URL is accepted as a compatibility alias.
+**Settings → Providers → API keys → OpenCode Go** saves an OpenCode Go key for `https://opencode.ai/inference/go`, then **Discover models** lists the models that key can use. Mercury also accepts the older `https://opencode.ai/zen/go/v1` URL, but the documented `/inference/go` base is the preferred and verified route.
 
 OpenCode Go requires a stable `x-opencode-session` on every inference request; Mercury derives one from the conversation and sends it with Bearer auth and a `Mercury/<version>` user agent. The catalog also lists decision and embedding models; Mercury's chat picker shows only `chat` models. Each model names a native protocol (`chat-completions`, `responses`, or `messages`) and Mercury routes to that protocol, falling back to Chat Completions when the catalog names an unsupported one such as `interactions`. Picker rows show the native protocol. The Model page also shows the rolling, weekly, and monthly Go usage meters from `/v1/usage`.
+
+When a model whose native API is Responses or Messages has to use the Chat Completions fallback, OpenCode translates the request and response. Tool calls keep the same Mercury contract, but protocol-specific features from the native wire may not be available on the fallback route. Mercury saves the selected native protocol with the provider so remote gateway sessions keep the same route after a restart.
 
 OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace without Go, or a model outside the plan stops the turn instead of retrying another provider.
 

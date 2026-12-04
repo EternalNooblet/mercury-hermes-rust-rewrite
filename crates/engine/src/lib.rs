@@ -177,6 +177,23 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
 }
 
+/// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
+/// and delegated work use this same value as the chat that spawned them.
+pub(crate) fn opencode_conversation_session(profile_root: &Path, directory: &Path) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(profile_root.to_string_lossy().as_bytes());
+    digest.update(&[0]);
+    digest.update(directory.to_string_lossy().as_bytes());
+    let bytes = digest.finish();
+    let mut id = String::with_capacity(4 + bytes.as_ref().len() * 2);
+    id.push_str("ses_");
+    for byte in bytes.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
 impl Session {
     /// Grant this gateway-owned conversation its own local process registry.
     pub fn enable_local_processes(&mut self, conversation:&str) -> Result<ProcessControls> {
@@ -295,18 +312,7 @@ impl Session {
     /// root and conversation directory, so compaction cannot change it and delegated children
     /// inherit the parent's value through `GenerationOptions`.
     pub(crate) fn opencode_session_id(&self) -> String {
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-        digest.update(self.profile_root.to_string_lossy().as_bytes());
-        digest.update(&[0]);
-        digest.update(self.directory.to_string_lossy().as_bytes());
-        let bytes = digest.finish();
-        let mut id = String::with_capacity(4 + bytes.as_ref().len() * 2);
-        id.push_str("ses_");
-        for byte in bytes.as_ref() {
-            use std::fmt::Write;
-            let _ = write!(id, "{byte:02x}");
-        }
-        id
+        opencode_conversation_session(&self.profile_root, &self.directory)
     }
 
     /// Install a snapshot already written through this session's exclusive writer.

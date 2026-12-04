@@ -22,6 +22,8 @@ pub(super) enum Source {
 #[derive(Clone)]
 pub(super) struct ProviderState {
     pub config: Config,
+    /// The native protocol saved for the active Go endpoint, if one was chosen.
+    pub protocol: Option<String>,
     pub source: Source,
 }
 
@@ -30,13 +32,12 @@ fn store(root: &Path) -> Result<EndpointStore> {
 }
 
 /// The saved provider for this profile, if one was configured.
-pub(super) fn load(root: &Path) -> Result<Option<Config>> {
+pub(super) fn load(root: &Path) -> Result<Option<(Config, Option<String>)>> {
     let store = store(root)?;
-    if store.list()?.iter().any(|endpoint| endpoint.id == ACTIVE) {
-        store.config(ACTIVE).map(Some)
-    } else {
-        Ok(None)
-    }
+    let Some(profile) = store.list()?.into_iter().find(|endpoint| endpoint.id == ACTIVE) else {
+        return Ok(None);
+    };
+    Ok(Some((store.config(ACTIVE)?, profile.protocol)))
 }
 
 fn value(shared: &Shared) -> Value {
@@ -46,6 +47,7 @@ fn value(shared: &Shared) -> Value {
         "model": state.config.model,
         "has_key": !state.config.api_key.is_empty(),
         "kind": state.config.kind,
+        "protocol": state.protocol,
         "source": state.source,
     })
 }
@@ -99,6 +101,17 @@ pub(super) struct Configure {
     api_key: Option<String>,
     #[serde(default)]
     kind: ProviderKind,
+    /// The native protocol chosen for the selected Go model. Absent or null clears it.
+    #[serde(default)]
+    protocol: Option<String>,
+}
+
+fn valid_protocol(protocol: &str) -> bool {
+    !protocol.is_empty()
+        && protocol.len() <= 64
+        && protocol
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
 }
 
 pub(super) async fn set(shared: &Shared, params: &Value) -> RpcResult {
@@ -124,6 +137,14 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     if supplied.len() > 4096 {
         return Err(invalid("Enter an API key up to 4096 characters"));
     }
+    let protocol = body.protocol.map(|protocol| protocol.trim().to_owned())
+        .filter(|protocol| !protocol.is_empty());
+    if let Some(protocol) = &protocol
+        && (!body.kind.is_opencode_go() || !valid_protocol(protocol))
+    {
+        return Err(invalid("Unsupported provider protocol"));
+    }
+    let protocol = body.kind.is_opencode_go().then_some(protocol).flatten();
     let sessions = shared.sessions.lock().await;
     let _admissions = lock(&shared.admissions);
     let current = shared.provider();
@@ -200,10 +221,14 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         }
     }
 
-    store(shared.library.root())
-        .and_then(|store| store.save(Some(ACTIVE), ACTIVE_NAME, &config))
+    let vault = store(shared.library.root()).map_err(invalid)?;
+    vault
+        .save(Some(ACTIVE), ACTIVE_NAME, &config)
         .map_err(invalid)?;
-    let old = shared.replace_provider(config.clone());
+    vault
+        .set_protocol(ACTIVE, protocol.as_deref())
+        .map_err(invalid)?;
+    let (old, _) = shared.replace_provider(config.clone(), protocol.clone());
     for session in sessions.values() {
         // Match the lock order used by info(): settings, config, view.
         let mut settings = lock(&session.settings);
@@ -224,6 +249,11 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
             .is_none_or(|model| model == old.model)
         {
             settings.model = Some(config.model.clone());
+        }
+        if config.kind.is_opencode_go() {
+            settings.generation_options.api_protocol.clone_from(&protocol);
+        } else {
+            settings.generation_options.api_protocol = None;
         }
         *session_config = Config {
             model: settings
@@ -272,6 +302,7 @@ mod tests {
             model: model.into(),
             api_key: api_key.map(str::to_owned),
             kind: ProviderKind::Auto,
+            protocol: None,
         }
     }
 
@@ -367,6 +398,7 @@ mod tests {
                 model: "kimi-k3".into(),
                 api_key: Some("go-fixture-key".into()),
                 kind: ProviderKind::OpenCodeGo,
+                protocol: Some("responses".into()),
             },
         )
         .await
@@ -374,6 +406,7 @@ mod tests {
         let shown = value(&gateway.shared);
         assert_eq!(shown["base_url"], hermes_engine::OPENCODE_GO);
         assert_eq!(shown["kind"], "opencode_go");
+        assert_eq!(shown["protocol"], "responses");
         assert!(!shown.to_string().contains("go-fixture-key"));
         gateway.shutdown().await.unwrap();
 
@@ -383,6 +416,7 @@ mod tests {
         assert_eq!(provider.base_url, hermes_engine::OPENCODE_GO);
         assert_eq!(provider.model, "kimi-k3");
         assert_eq!(provider.api_key, "go-fixture-key");
+        assert_eq!(gateway.shared.provider_protocol().as_deref(), Some("responses"));
         gateway.shutdown().await.unwrap();
     }
 
@@ -409,6 +443,7 @@ mod tests {
                 model: "kimi-k3".into(),
                 api_key: Some("go-fixture-key".into()),
                 kind: ProviderKind::OpenCodeGo,
+                protocol: None,
             },
         )
         .await

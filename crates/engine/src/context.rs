@@ -178,7 +178,11 @@ pub async fn compress_history_with_group(
     let settings = crate::settings::ProfileSettings::load(profile)?;
     let Some(latest) = history.turns.len().checked_sub(1) else { return Ok(false) };
     let provider = Provider::new_with_options(Provider::resolve_config(config).await?,
-        models::GenerationOptions { provider_group, ..Default::default() })?
+        models::GenerationOptions {
+            provider_group,
+            session_id: crate::opencode_conversation_session(profile, session),
+            ..Default::default()
+        })?
         .with_model_route().await?;
     let budget = turn_tokens(&history.turns[latest]).max(1_000);
     compress(history, latest, &provider, budget, settings.redact_secrets, session).await
