@@ -193,6 +193,10 @@ fn append_turn_context(messages: &mut [Value], entries: usize, text: &str) -> Re
     Ok(())
 }
 
+fn needs_saved_native_route(options: &models::GenerationOptions, config: &Config) -> bool {
+    options.api_protocol.is_none() && config.kind.is_opencode_go()
+}
+
 fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
     inference::ProviderRoute::new(
         provider.turn_config(),
@@ -201,6 +205,44 @@ fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
     .with_wire(provider.wire())
     .with_native(provider.options().native_route())
     .with_session(provider.options().session_id.clone())
+}
+
+#[cfg(test)]
+mod provider_route_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_go_route_without_a_protocol_recovers_the_saved_route() {
+        let go = Config { kind: ProviderKind::OpenCodeGo, ..Default::default() };
+        assert!(needs_saved_native_route(&models::GenerationOptions::default(), &go));
+        assert!(!needs_saved_native_route(&models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        }, &go));
+        assert!(!needs_saved_native_route(&models::GenerationOptions::default(), &Config::default()));
+    }
+
+    #[test]
+    fn the_active_provider_route_keeps_the_selected_route() {
+        let provider = Provider::new_with_options(Config {
+            kind: ProviderKind::OpenCodeGo,
+            base_url: OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            ..Default::default()
+        }, models::GenerationOptions {
+            provider_group: Some("team".into()),
+            api_protocol: Some("responses".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            session_id: "ses_fixture".into(),
+            ..Default::default()
+        }).unwrap();
+        let route = active_provider_route(&provider);
+        assert_eq!(route.group.as_deref(), Some("team"));
+        assert_eq!(route.native.protocol.as_deref(), Some("responses"));
+        assert_eq!(route.native.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(route.session_id, "ses_fixture");
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -438,7 +480,7 @@ impl Session {
         }
         // A direct engine caller may supply only a Go endpoint and model. Recover the saved
         // native route so the base chat path does not silently use Chat Completions.
-        if options.api_protocol.is_none() && config.kind.is_opencode_go() {
+        if needs_saved_native_route(&options, &config) {
             let root = self.profile_root.join("providers");
             if root.is_dir()
                 && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&root)

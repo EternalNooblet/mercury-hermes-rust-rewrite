@@ -1219,7 +1219,10 @@ fn opencode_go_effort(effort: &str) -> &str {
 fn opencode_go_clamp_effort<'a>(effort: &'a str, efforts: &'a [String]) -> &'a str {
     const ORDER: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
     let effort = opencode_go_effort(effort);
-    if efforts.is_empty() || efforts.iter().any(|candidate| candidate == effort) {
+    if efforts.is_empty() {
+        return effort;
+    }
+    if efforts.iter().any(|candidate| candidate == effort) {
         return effort;
     }
     let rank = ORDER.iter().position(|candidate| *candidate == effort).unwrap_or(3);

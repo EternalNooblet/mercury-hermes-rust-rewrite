@@ -60,6 +60,72 @@ fn user_messages() -> Vec<Value> {
     vec![json!({"role":"user","content":"Hello"})]
 }
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvVar {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl EnvVar {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe { std::env::set_var(key, value) };
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe { std::env::remove_var(key) };
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        unsafe {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[test]
+fn provider_kinds_keep_their_wire_names() {
+    assert_eq!(ProviderKind::Auto.as_str(), "auto");
+    assert_eq!(ProviderKind::CliProxyApi.as_str(), "cliproxyapi");
+    assert_eq!(ProviderKind::OpenCodeGo.as_str(), "opencode_go");
+}
+
+#[test]
+fn provider_config_takes_the_explicit_environment_keys() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _kind = EnvVar::set("HERMES_RUST_PROVIDER_KIND", "opencode_go");
+    let _model = EnvVar::set("HERMES_RUST_MODEL", "kimi-k3");
+    let _key = EnvVar::set("HERMES_RUST_API_KEY", "explicit-fixture-key");
+    let _base = EnvVar::remove("HERMES_RUST_BASE_URL");
+    let _official = EnvVar::set("OPENCODE_GO_API_KEY", "official-fixture-key");
+    let config = Config::from_profile_env(None);
+    assert_eq!(config.kind, ProviderKind::OpenCodeGo);
+    assert_eq!(config.base_url, OPENCODE_GO);
+    assert_eq!(config.model, "kimi-k3");
+    assert_eq!(config.api_key, "explicit-fixture-key");
+}
+
+#[test]
+fn provider_config_falls_back_to_an_official_key() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _kind = EnvVar::remove("HERMES_RUST_PROVIDER_KIND");
+    let _base = EnvVar::set("HERMES_RUST_BASE_URL", OPENCODE_GO);
+    let _key = EnvVar::remove("HERMES_RUST_API_KEY");
+    let _official = EnvVar::set("OPENCODE_GO_API_KEY", "official-fixture-key");
+    let config = Config::from_profile_env(None);
+    assert_eq!(config.kind, ProviderKind::Auto);
+    assert_eq!(config.api_key, "official-fixture-key");
+}
+
 #[test]
 fn terminal_calls_and_mixed_text_items_are_delivered_once() {
     let mut stream = ResponsesStream::default();
@@ -1615,6 +1681,49 @@ fn opencode_go_paths_follow_the_gateway_grammar() {
     assert_eq!(custom.endpoint().unwrap().1.as_str(), "http://127.0.0.1:9/proxy/openai/v1/chat/completions");
 }
 
+#[test]
+fn native_catalog_bases_stay_on_the_configured_endpoint() {
+    for (base, catalog, protocol, scheme, path) in [
+        ("https://opencode.ai", "https://opencode.ai/custom/openai/v1", "responses", "https", "/custom/openai/v1/responses"),
+        ("http://127.0.0.1:9/proxy", "http://127.0.0.1:9/custom/openai/v1", "chat-completions", "http", "/custom/openai/v1/chat/completions"),
+        ("https://example.test:80/proxy", "http://example.test:80/custom/openai/v1", "chat-completions", "https", "/proxy/openai/v1/chat/completions"),
+        ("https://example.test/proxy", "https://evil.example/openai/v1", "responses", "https", "/proxy/openai/v1/responses"),
+        ("https://example.test:8443/proxy", "https://example.test/openai/v1", "responses", "https", "/proxy/openai/v1/responses"),
+    ] {
+        let provider = Provider::new_with_options(Config {
+            base_url: base.into(),
+            model: "gpt-6-luna".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        }, crate::models::GenerationOptions {
+            api_protocol: Some(protocol.into()),
+            api_base_url: Some(catalog.into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(provider.endpoint.scheme(), scheme, "{base}");
+        assert_eq!(provider.endpoint.path(), path, "{base}");
+    }
+}
+
+#[tokio::test]
+async fn resolve_config_returns_go_and_cliproxy_routes_unchanged() {
+    for kind in [ProviderKind::CliProxyApi, ProviderKind::OpenCodeGo] {
+        let config = Config {
+            kind,
+            base_url: "http://127.0.0.1:1/proxy".into(),
+            model: "fixture-model".into(),
+            api_key: "fixture-key".into(),
+            ..Default::default()
+        };
+        let resolved = Provider::resolve_config(config.clone()).await.unwrap();
+        assert_eq!(resolved.kind, kind);
+        assert_eq!(resolved.base_url, config.base_url);
+        assert_eq!(resolved.model, config.model);
+        assert_eq!(resolved.api_key, config.api_key);
+    }
+}
+
 #[tokio::test]
 async fn opencode_go_requests_carry_bearer_session_and_mercury_identity() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
@@ -2017,6 +2126,22 @@ fn opencode_go_reasoning_field_is_configurable() {
     let mut default = OpenAiStream::default();
     default.accept(r#"{"choices":[{"index":0,"delta":{"reasoning_content":"standard"},"finish_reason":null}]}"#, &mut |_| Ok(())).unwrap();
     assert_eq!(default.reasoning_content.as_deref(), Some("standard"));
+}
+
+#[test]
+fn anthropic_reasoning_uses_the_documented_budgets() {
+    for (effort, expected) in [
+        ("minimal", 1_024),
+        ("low", 1_024),
+        ("medium", 4_096),
+        ("high", 10_240),
+        ("xhigh", 24_576),
+    ] {
+        let mut body = json!({"max_tokens": 100_000, "temperature": 0.5});
+        apply_opencode_go_anthropic_reasoning(&mut body, effort, &[]);
+        assert_eq!(body["thinking"]["budget_tokens"], expected, "{effort}");
+        assert!(body.get("temperature").is_none(), "{effort}");
+    }
 }
 
 #[tokio::test]

@@ -281,6 +281,32 @@ async fn test_remote(url: String, token: String, tls_ca: String) -> Result<Strin
     Ok(format!("Connected to {base}{}", if version.is_empty() { String::new() } else { format!(" · Hermes {version}") }))
 }
 
+fn provider_set_body(form: &ProviderForm) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "base_url": form.base_url.trim(),
+        "model": form.model.trim(),
+        "kind": form.kind,
+    });
+    if form.kind.is_opencode_go() {
+        if let Some(protocol) = form.protocol.as_deref() {
+            body["protocol"] = serde_json::json!(protocol);
+        }
+        if let Some(api_base_url) = form.api_base_url.as_deref() {
+            body["api_base_url"] = serde_json::json!(api_base_url);
+        }
+        if let Some(reasoning_field) = form.reasoning_field.as_deref() {
+            body["reasoning_field"] = serde_json::json!(reasoning_field);
+        }
+        if !form.reasoning_efforts.is_empty() {
+            body["reasoning_efforts"] = serde_json::json!(form.reasoning_efforts);
+        }
+    }
+    if !form.api_key.trim().is_empty() {
+        body["api_key"] = serde_json::json!(form.api_key.trim());
+    }
+    body
+}
+
 fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &str) {
     form.base_url = value["base_url"].as_str().unwrap_or_default().to_owned();
     form.model = value["model"].as_str().unwrap_or_default().to_owned();
@@ -602,24 +628,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 state.provider.result = Some(Err("Enter a provider URL and model first.".into()));
                 return Task::none();
             }
-            let mut body = serde_json::json!({"base_url": base_url, "model": model, "kind": state.provider.kind});
-            if state.provider.kind.is_opencode_go() {
-                if let Some(protocol) = state.provider.protocol.as_deref() {
-                    body["protocol"] = serde_json::json!(protocol);
-                }
-                if let Some(api_base_url) = state.provider.api_base_url.as_deref() {
-                    body["api_base_url"] = serde_json::json!(api_base_url);
-                }
-                if let Some(reasoning_field) = state.provider.reasoning_field.as_deref() {
-                    body["reasoning_field"] = serde_json::json!(reasoning_field);
-                }
-                if !state.provider.reasoning_efforts.is_empty() {
-                    body["reasoning_efforts"] = serde_json::json!(state.provider.reasoning_efforts);
-                }
-            }
-            if !state.provider.api_key.trim().is_empty() {
-                body["api_key"] = serde_json::json!(state.provider.api_key.trim());
-            }
+            let body = provider_set_body(&state.provider);
             state.provider_revision = state.provider_revision.wrapping_add(1);
             let revision = state.provider_revision;
             state.provider.saving = true;
@@ -984,6 +993,61 @@ mod tests {
         assert!(state.save_selected(dir.path()).is_err());
         assert_eq!(state.config.mode, Mode::Local);
         assert!(state.config.url.is_empty());
+    }
+
+    #[test]
+    fn a_go_provider_save_carries_the_native_route_and_key() {
+        let form = ProviderForm {
+            base_url: " https://opencode.ai/inference/go ".into(),
+            model: " kimi-k3 ".into(),
+            api_key: " go-fixture-key ".into(),
+            kind: hermes_engine::ProviderKind::OpenCodeGo,
+            protocol: Some("responses".into()),
+            api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        };
+        let body = provider_set_body(&form);
+        assert_eq!(body["base_url"], "https://opencode.ai/inference/go");
+        assert_eq!(body["model"], "kimi-k3");
+        assert_eq!(body["kind"], "opencode_go");
+        assert_eq!(body["protocol"], "responses");
+        assert_eq!(body["api_base_url"], "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(body["reasoning_field"], "reasoning_content");
+        assert_eq!(body["reasoning_efforts"], serde_json::json!(["low", "high"]));
+        assert_eq!(body["api_key"], "go-fixture-key");
+
+        let plain = ProviderForm { reasoning_efforts: vec![], api_key: String::new(), ..form };
+        let body = provider_set_body(&plain);
+        assert!(body.get("reasoning_efforts").is_none());
+        assert!(body.get("api_key").is_none());
+    }
+
+    #[test]
+    fn provider_status_loads_the_go_route_fields() {
+        let mut form = ProviderForm::default();
+        provider_status(&mut form, &serde_json::json!({
+            "base_url": "https://opencode.ai/inference/go",
+            "model": "kimi-k3",
+            "kind": "opencode_go",
+            "protocol": "responses",
+            "api_base_url": "https://opencode.ai/inference/go/openai/v1",
+            "reasoning_field": "reasoning_content",
+            "reasoning_efforts": ["low", "high", 7],
+            "has_key": true,
+            "source": "profile"
+        }), "Provider saved.");
+        assert_eq!(form.base_url, "https://opencode.ai/inference/go");
+        assert_eq!(form.model, "kimi-k3");
+        assert_eq!(form.kind, hermes_engine::ProviderKind::OpenCodeGo);
+        assert_eq!(form.protocol.as_deref(), Some("responses"));
+        assert_eq!(form.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
+        assert_eq!(form.reasoning_field.as_deref(), Some("reasoning_content"));
+        assert_eq!(form.reasoning_efforts, ["low", "high"]);
+        assert!(form.has_key);
+        assert_eq!(form.source, "profile");
+        assert_eq!(form.result, Some(Ok("Provider saved.".into())));
     }
 }
 
