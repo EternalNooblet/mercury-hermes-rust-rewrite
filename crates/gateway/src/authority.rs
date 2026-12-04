@@ -1159,7 +1159,7 @@ mod publication_tests {
             cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
         })).await.unwrap();
-        let peer = Peer { id: "settings-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let peer = Peer { id: "settings-client".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false };
         let created = gateway.shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap();
         let session = gateway.shared.session(sid).await.unwrap_or_else(|e| panic!("{}", e.message));
@@ -1210,7 +1210,7 @@ mod publication_tests {
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let session = gateway.shared.session(&chat.id).await.unwrap();
         let id = lock(&session.view).authority.receipts[1].id.clone();
-        let peer = Peer { id: "legacy-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let peer = Peer { id: "legacy-test".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false };
         peer.subscribe(&session, &chat.id);
         library.delete_bot("grace").unwrap();
         // A group saved by an earlier version can still name a bot that is gone.

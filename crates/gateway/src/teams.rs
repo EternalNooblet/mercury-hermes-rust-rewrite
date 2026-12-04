@@ -1195,6 +1195,8 @@ mod tests {
             provider_admin: false,
             verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
             member: Some(actor),
+            principal: None,
+            allow_unattached: false,
         };
         let created = shared
             .dispatch("session.create", &json!({"title":"Governed chat"}), &peer)

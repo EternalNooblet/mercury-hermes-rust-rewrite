@@ -1,8 +1,10 @@
 //! The gateway executable and native clients bundle the stock plugins.
 
 pub use hermes_gateway_core::{
-    GatewayConfig, METHODS, RunningGateway, TlsConfig, client, messaging, replay, stock_plugins,
+    GatewayConfig, METHODS, RunningGateway, SessionGrant, SessionOperation, TlsConfig, client, messaging,
+    replay, stock_plugins,
 };
+use std::{net::SocketAddr, path::Path};
 
 pub struct Gateway;
 
@@ -29,9 +31,36 @@ impl Gateway {
     }
 }
 
+/// A shared listener with the bundled stock messaging adapters available to each profile.
+pub struct GatewayHost(hermes_gateway_core::GatewayHost);
+
+impl GatewayHost {
+    pub async fn bind(bind: SocketAddr) -> anyhow::Result<Self> {
+        Ok(Self(hermes_gateway_core::GatewayHost::bind(bind).await?))
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.0.address()
+    }
+
+    pub async fn start_profile(&self, mut config: GatewayConfig) -> anyhow::Result<owner::OwnerConnection> {
+        config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+        self.0.start_profile(config).await
+    }
+
+    pub async fn stop_profile(&self, home: &Path) -> anyhow::Result<bool> {
+        self.0.stop_profile(home).await
+    }
+
+    pub async fn shutdown(self) -> anyhow::Result<()> {
+        self.0.shutdown().await
+    }
+}
+
 pub mod owner {
     pub use hermes_gateway_core::owner::{
-        OwnerConnection, discover, dispatch_role, ensure_configured, ensure_local, profile_id,
+        OwnerConnection, ScopedSessionTicket, discover, dispatch_role, ensure_configured,
+        ensure_local, profile_id,
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {

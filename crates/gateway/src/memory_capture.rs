@@ -1218,7 +1218,7 @@ mod tests {
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();
         let shared = &gateway.shared;
-        let peer = Peer { id: "rewinder".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None };
+        let peer = Peer { id: "rewinder".into(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native: true, provider_admin: true, verified_identity: None, member: None, principal: None, allow_unattached: false };
         let created = shared.create(&json!({"source":"gui"}), &peer).await.unwrap_or_else(|e| panic!("{}", e.message));
         let sid = created["session_id"].as_str().unwrap().to_owned();
         let session = shared.session(&sid).await.unwrap_or_else(|e| panic!("{}", e.message));

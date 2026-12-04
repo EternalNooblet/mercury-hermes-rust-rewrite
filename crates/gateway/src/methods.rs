@@ -404,7 +404,10 @@ impl Shared {
                     "context_used":used,"context_max":window,"context_percent":percent,"estimated_total":used,"context_estimated":true,"context_source":"estimate","model":model}))
             }
             "profiles.list" => {
-                let profiles = blocking(move || library.registry()?.profiles()).await?;
+                let hosted = !self.mount.is_empty();
+                let profiles = blocking(move || {
+                    if hosted { Ok(vec![library.current_profile()]) } else { library.registry()?.profiles() }
+                }).await?;
                 Ok(json!({"profiles":profiles.iter().filter(|p| !p.is_bot && (peer.member.is_none() || p.name == self.profile_name)).map(|p| json!({"name":p.name,"path":p.path,"is_default":p.is_default,"model":p.model,"skill_count":p.skill_count})).collect::<Vec<_>>(),"bot_mode_protocol":false}))
             }
             "profiles.create" => {
@@ -419,15 +422,26 @@ impl Shared {
                 Ok(json!({"ok":true,"name":profile.name,"path":profile.path,"soul_written":wrote,"model_set":false,"mirrored":{},"warnings":[]}))
             }
             "profiles.describe" => {
-                let name = optional_string(params, "name")?.unwrap_or(&self.profile_name).to_owned();
+                let requested = optional_string(params, "name")?;
+                let hosted = !self.mount.is_empty();
+                if hosted && requested.is_some_and(|name| name != self.profile_name && name != self.profile_id && name != "current") {
+                    return Err(RpcError::new(4403, "permission_denied", "This authority describes its own profile"));
+                }
+                let name = if hosted { self.profile_name.clone() } else { requested.unwrap_or(&self.profile_name).to_owned() };
                 blocking(move || {
-                    let library = library.registry()?;
-                    let home = library.profile_path(&name)?;
-                    ensure!(home.is_dir(), "No such profile");
-                    let profile = library.profiles()?.into_iter().find(|p| p.name == name);
+                    let (home, model, soul) = if hosted {
+                        let profile = library.current_profile();
+                        (profile.path, profile.model, library.profile_soul("default")?)
+                    } else {
+                        let library = library.registry()?;
+                        let home = library.profile_path(&name)?;
+                        ensure!(home.is_dir(), "No such profile");
+                        let model = library.profiles()?.into_iter().find(|p| p.name == name).map(|p| p.model).unwrap_or_default();
+                        (home, model, library.profile_soul(&name)?)
+                    };
                     let skills = skill_catalog::status(&home)?;
                     let settings = ProfileSettings::load(&home)?;
-                    Ok(json!({"name":name,"soul":library.profile_soul(&name)?,"model":{"default":profile.map(|p| p.model).unwrap_or_default()},
+                    Ok(json!({"name":name,"soul":soul,"model":{"default":model},
                         "skills":skills.installed.iter().map(|id| json!({"name":id,"enabled":!skills.disabled.contains(id)})).collect::<Vec<_>>(),
                         "toolsets":toolsets(&settings)}))
                 }).await
@@ -1021,7 +1035,7 @@ mod tests {
     }
 
     fn peer(local_native: bool) -> Peer {
-        Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None }
+        Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
     }
 
     #[tokio::test]

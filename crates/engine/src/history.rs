@@ -721,12 +721,14 @@ mod storage_tests {
 
 /// Atomically replace the destination with an already prepared temporary file.
 #[cfg(not(windows))]
+/// Atomically replace a file, retrying transient sharing errors on Windows.
 pub fn persist_with_retry(file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     file.persist(path)
 }
 
 /// Atomically replace the destination, retrying transient Windows sharing failures.
 #[cfg(windows)]
+/// Atomically replace a file, retrying transient sharing errors on Windows.
 pub fn persist_with_retry(mut file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     // Windows may briefly deny replacing a file held by a reader. Retry the same
     // synced file, keeping the previous version intact on every failure.
