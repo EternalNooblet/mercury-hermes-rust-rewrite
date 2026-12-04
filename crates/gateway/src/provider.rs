@@ -466,13 +466,14 @@ mod tests {
         // The session is created after the provider: it has no options of its own.
         let summary = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&summary.id).await.unwrap();
-        let settings = lock(&session.settings);
-        assert_eq!(settings.generation_options.api_protocol.as_deref(), Some("messages"));
-        assert_eq!(settings.generation_options.api_base_url.as_deref(),
-            Some("https://opencode.ai/inference/go/anthropic/v1"));
-        assert_eq!(settings.generation_options.reasoning_field.as_deref(), Some("reasoning_content"));
-        assert_eq!(settings.generation_options.reasoning_efforts, ["low", "high"]);
-        drop(settings);
+        {
+            let settings = lock(&session.settings);
+            assert_eq!(settings.generation_options.api_protocol.as_deref(), Some("messages"));
+            assert_eq!(settings.generation_options.api_base_url.as_deref(),
+                Some("https://opencode.ai/inference/go/anthropic/v1"));
+            assert_eq!(settings.generation_options.reasoning_field.as_deref(), Some("reasoning_content"));
+            assert_eq!(settings.generation_options.reasoning_efforts, ["low", "high"]);
+        }
         drop(session);
         gateway.shutdown().await.unwrap();
     }
@@ -512,13 +513,14 @@ mod tests {
 
         // The same already-open idle session follows a later protocol change.
         apply(&gateway.shared, go("responses", "https://opencode.ai/inference/go/openai/v1")).await.unwrap();
-        let settings = lock(&session.settings);
-        assert_eq!(settings.generation_options.api_protocol.as_deref(), Some("responses"));
-        assert_eq!(
-            settings.generation_options.api_base_url.as_deref(),
-            Some("https://opencode.ai/inference/go/openai/v1")
-        );
-        drop(settings);
+        {
+            let settings = lock(&session.settings);
+            assert_eq!(settings.generation_options.api_protocol.as_deref(), Some("responses"));
+            assert_eq!(
+                settings.generation_options.api_base_url.as_deref(),
+                Some("https://opencode.ai/inference/go/openai/v1")
+            );
+        }
         drop(session);
         gateway.shutdown().await.unwrap();
     }
