@@ -127,6 +127,7 @@ pub(super) async fn events(
         )
         .await
         .is_err()
+            && ingress.is_accepting_work()
         {
             return ConnectionFailure::Retryable;
         }
@@ -167,6 +168,7 @@ pub(super) async fn events(
                 )
                 .await
                 .is_err()
+                    && ingress.is_accepting_work()
                 {
                     return ConnectionFailure::Retryable;
                 }
@@ -267,10 +269,23 @@ async fn handoff(
         .as_array()
         .filter(|items| (1..=64).contains(&items.len()))
         .ok_or(GatewayError::Invalid)?;
+    if !ingress.is_accepting_work() {
+        // Keep the uncommitted handoff available for replay after settling
+        // any bound responses it carries during grace.
+        for raw in updates {
+            if !raw["choice"].is_string() && !raw["quote"].is_string() {
+                continue;
+            }
+            if let Ok(Some(source)) = normalize(settings, bridge, ingress, raw, cancel).await {
+                let _ = intake::stage(ingress, source).await;
+            }
+        }
+        return Ok(());
+    }
     let digest = db(storage::key("linked-handoff", updates))?;
     let json = db(serde_json::to_string(data).map_err(anyhow::Error::from))?;
     let sealed = db(hermes_engine::secret::seal(ingress.root(), &json))?;
-    let (saved,complete) = ingress.checked(true, |_| db(ingress.storage().write(|tx| {
+    let (saved,complete) = ingress.checked_admission(|_| db(ingress.storage().write(|tx| {
         tx.execute("INSERT OR IGNORE INTO messaging_whatsapp_linked_handoffs(connection,envelope,digest,body)
                     VALUES(?1,?2,?3,?4)",params![ingress.connection_name(),id,digest,sealed])?;
         Ok(tx.query_row("SELECT digest,complete FROM messaging_whatsapp_linked_handoffs WHERE connection=?1 AND envelope=?2",
@@ -409,7 +424,7 @@ async fn normalize(
             })?;
             if granted {
                 let until = now().saturating_add(i64::from(settings.handover_ms));
-                ingress.checked(true, |_| db(ingress.storage().write(|tx| {
+                ingress.checked_admission(|_| db(ingress.storage().write(|tx| {
                     tx.execute("INSERT INTO messaging_whatsapp_handover VALUES(?1,?2,?3)
                         ON CONFLICT(connection,room) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)",
                         params![ingress.connection_name(),serde_json::to_string(&room)?,until])?;

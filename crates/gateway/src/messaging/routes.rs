@@ -32,7 +32,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let mut parent = event.clone();
                 parent.room.thread = None;
                 parent.reply_anchor = None;

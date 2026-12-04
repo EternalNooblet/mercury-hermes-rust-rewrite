@@ -135,6 +135,10 @@ impl Request {
                 ensure!(!a.pty || a.background, "PTY requires background=true");
                 ensure!(a.checkpoint_paths.is_none() || !a.background, "Workspace checkpoints require a foreground command");
                 ensure!(!a.persist_on_release || a.background, "persist_on_release requires a background job");
+                ensure!(
+                    !a.persist_on_release || crate::hosted_effects::current_lease().is_none(),
+                    "Hosted terminal jobs must stop when their turn ends"
+                );
                 ensure!(!a.notify_on_complete && !a.notify.unwrap_or(false) && a.watch_patterns.as_ref().is_none_or(Vec::is_empty) && a.heartbeat_seconds.is_none() && a.completion_output_chars.is_none(), "Background process notifications are not supported");
                 ensure!(
                     a.workdir.as_ref().is_none_or(|p| p.is_absolute()),
@@ -706,7 +710,16 @@ impl Registry {
             self.jobs.push_back(job);
             return Ok(result);
         }
-        let finished = job.wait(a.timeout.unwrap_or(180)).await?;
+        let finished = tokio::select! {
+            biased;
+            _ = crate::hosted_effects::cancelled() => {
+                job.stop.cancel();
+                // The job's waiter reports completion after the process has been reaped.
+                drop(job.done.wait_for(|status| status.is_some()).await?);
+                return Ok(job.result(false));
+            }
+            finished = job.wait(a.timeout.unwrap_or(180)) => finished?,
+        };
         if !finished {
             job.stop.cancel();
             ensure!(
@@ -825,7 +838,11 @@ impl Registry {
             Action::Poll => Ok(job.poll_page(limits, None)),
             Action::Log => Ok(log_page(&job.result(false), &a, limits)),
             Action::Wait => {
-                let finished = job.wait(a.timeout.unwrap_or(30)).await?;
+                let finished = tokio::select! {
+                    biased;
+                    _ = crate::hosted_effects::cancelled() => false,
+                    result = job.wait(a.timeout.unwrap_or(30)) => result?,
+                };
                 Ok(job.poll_page(limits, Some(!finished)))
             }
             Action::Kill => {
@@ -1111,6 +1128,27 @@ mod tests {
         assert!(Request::parse("terminal", json!({"command":"sleep 1","background":true,"persist_on_release":true})).is_ok());
         assert!(Request::parse("terminal", json!({"command":"sleep 1","background":true,"notify_on_complete":true})).is_err());
         assert!(Request::parse("terminal", json!({"command":"sleep 1","background":true,"pty":true,"persist_on_release":true})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn hosted_turn_refuses_persistent_terminal_jobs() {
+        let cancel = CancellationToken::new();
+        let result = crate::hosted_effects::drive(
+            Some(chrono::Utc::now().timestamp_millis() + 30_000),
+            &cancel,
+            async {
+                for pty in [false, true] {
+                    let error = Request::parse("terminal", json!({
+                        "command":"sleep 1","background":true,"pty":pty,"persist_on_release":true
+                    })).err().unwrap();
+                    assert!(error.to_string().contains("Hosted terminal jobs must stop"));
+                    assert!(Request::parse("terminal", json!({
+                        "command":"sleep 1","background":true,"pty":pty,"persist_on_release":false
+                    })).is_ok());
+                }
+            },
+        ).await;
+        assert_eq!(result.unwrap(), Some(()));
     }
 
     #[tokio::test]

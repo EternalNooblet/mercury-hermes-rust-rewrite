@@ -139,7 +139,8 @@ pub(crate) async fn invoke(
     {
         return Ok(failed("Pin action denied or approval expired"));
     }
-    match tokio::task::spawn_blocking(move || ego.pin(request)).await {
+    let _effect = crate::hosted_effects::enter()?;
+    match crate::hosted_effects::blocking(move || ego.pin(request)).await {
         Ok(Ok(content)) => Ok((true, content.to_string())),
         _ => Ok(failed(
             "Pin action unavailable or its revision changed. Look up the current Pin before retrying.",

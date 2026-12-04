@@ -28,7 +28,7 @@ impl Ingress {
     ) -> Result<IntakeReceipt, GatewayError> {
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 if !scope
                     .authorized_identity(&state.policy, &observation.room, &observation.principal)?
                     .is_some_and(|(_, kind)| kind == ActorKind::Connection)

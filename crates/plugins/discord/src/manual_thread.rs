@@ -236,7 +236,7 @@ impl ManualThreadIngress for Ingress {
             return Err(GatewayError::Invalid);
         }
         let scope = self.clone();
-        let accepted = blocking(move || scope.checked(true, |state| {
+        let accepted = blocking(move || scope.checked_admission(|state| {
             let installation = scope.transport_scope()?;
             let actor = request.current_actor(&scope, state)?;
             let parent = scope.route_event(&state.policy, &request.event())?;

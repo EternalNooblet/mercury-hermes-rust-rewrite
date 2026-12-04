@@ -72,6 +72,9 @@ pub(super) async fn upgrade(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if req.attach.is_none() && req.action.is_none() && !shared.is_accepting_work() {
+        return auth::error(StatusCode::SERVICE_UNAVAILABLE, "Gateway is draining");
+    }
     let handler = shared.gateway_tasks.token();
     ws.max_frame_size(1 << 20)
         .max_message_size(1 << 20)
@@ -168,6 +171,10 @@ async fn serve(shared: Arc<Shared>, mut ws: WebSocket, req: Request, revoked: Ca
             }
         }
     } else {
+        let Ok(_operation) = shared.admit_operation() else {
+            close(&mut ws, 1012, "Gateway is draining").await;
+            return;
+        };
         let cwd = req
             .cwd
             .clone()
@@ -266,6 +273,7 @@ async fn pump(
             message=ws.recv()=>{
                 let bytes=match message{Some(Ok(Message::Binary(data)))=>data,Some(Ok(Message::Text(data)))=>data.into(),Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,_=>break(1000,"Detached")};
                 if !lock(&shared.terminal.viewers).get(&t.id).is_some_and(|(v,_)|v==owner) || !core.owner_live(){break(4403,"Terminal access denied")}
+                let Ok(_operation) = shared.admit_operation() else { break (1012, "Gateway is draining") };
                 let result=if let Some((cols,rows))=size(&bytes){input.resize(cols,rows).await}else{input.send(&bytes).await};
                 if result.is_err(){break(1011,"Terminal input failed")}
             }
