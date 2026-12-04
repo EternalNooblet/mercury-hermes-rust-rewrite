@@ -143,6 +143,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "free_tier.ack_notice"
         | "free_tier.challenge_result"
         | "skill.curator.configure"
+        | "skill.curator.consolidate"
         | "skill.curator.pause"
         | "skill.curator.pin"
         | "skill.curator.restore"

@@ -288,13 +288,7 @@ fn parse_draft(
     response: &str,
     target: Option<&SkillSnapshot>,
 ) -> Result<Option<Operation>, RpcError> {
-    let Draft { mut operations } = serde_json::from_str(response).map_err(|_| {
-        RpcError::new(
-            4001,
-            "invalid_skill_draft",
-            "The provider returned an invalid skill draft",
-        )
-    })?;
+    let mut operations = draft_operations(response)?;
     match operations.as_mut_slice() {
         [] => return Ok(None),
         [operation] => match (target, operation.action) {
@@ -321,7 +315,18 @@ fn parse_draft(
     Ok(operations.pop())
 }
 
-fn fingerprint(scope: &str, input: &str) -> String {
+pub(super) fn draft_operations(response: &str) -> Result<Vec<Operation>, RpcError> {
+    let Draft { operations } = serde_json::from_str(response).map_err(|_| {
+        RpcError::new(
+            4001,
+            "invalid_skill_draft",
+            "The provider returned an invalid skill draft",
+        )
+    })?;
+    Ok(operations)
+}
+
+pub(super) fn fingerprint(scope: &str, input: &str) -> String {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(scope.as_bytes());
     hash.update(&[0]);

@@ -15,6 +15,7 @@ hermes-gateway gateway skills unprotect NAME SKILL_REVISION [--data-dir PATH] [-
 hermes-gateway gateway skills graph [NAME] [--offset N] [--limit N] [--history-offset N] [--history-limit N] [--data-dir PATH] [--bot NAME]
 hermes-gateway gateway skills curator status|pause|resume [--data-dir PATH]
 hermes-gateway gateway skills curator configure --idle-seconds N --interval-seconds N --stale-days N --archive-days N [--data-dir PATH]
+hermes-gateway gateway skills curator consolidate TARGET MEMBER... [--data-dir PATH]
 hermes-gateway gateway skills pin|unpin|restore NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]";
 
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
@@ -96,6 +97,19 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             (
                 "skill.curator.configure",
                 json!({"policy": options.clone()}),
+            )
+        }
+        ("curator", [action, target, members @ ..])
+            if action == "consolidate" && !members.is_empty() =>
+        {
+            ensure!(options.is_empty(), "Unexpected curator option");
+            ensure!(
+                bot.is_none(),
+                "Consolidation is scoped to the owned profile; --bot is not supported"
+            );
+            (
+                "skill.curator.consolidate",
+                json!({"target": target, "members": members}),
             )
         }
         ("pin" | "unpin" | "restore", [name, revision]) => {
