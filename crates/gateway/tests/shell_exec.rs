@@ -231,6 +231,11 @@ async fn composer_capture_requires_private_local_provenance_and_a_frozen_local_w
     let another = GatewayClient::new(ClientOptions::default());
     owner.connect(&another).await.unwrap();
     assert_eq!(request(&another, sid, pwd).await.unwrap()["code"], 0);
+    let authority = another.request("runtime.describe", json!({})).await.unwrap();
+    let addressed = another.request("shell.exec", json!({
+        "session_id":sid, "profile":authority["profile_id"], "command":pwd
+    })).await.unwrap();
+    assert_eq!(addressed["code"], 0);
     for (params, reason, fields) in [
         (
             json!({"session_id":sid,"command":null}),
@@ -249,18 +254,18 @@ async fn composer_capture_requires_private_local_provenance_and_a_frozen_local_w
         ),
         (
             json!({"session_id":sid,"profile":"other-profile","command":pwd}),
-            "profile_mismatch",
+            "unsupported_profile",
             None,
         ),
     ] {
         match another.request("shell.exec", params).await.unwrap_err() {
             ClientError::Rpc {
                 code,
-                message,
                 data,
+                ..
             } => {
                 assert_eq!(code, Some(4001));
-                assert_eq!(message, reason);
+                assert_eq!(data["reason"], reason);
                 assert_eq!(data.get("fields"), fields.as_ref());
             }
             other => panic!("unexpected shell refusal: {other}"),

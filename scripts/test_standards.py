@@ -77,6 +77,15 @@ class CrateBoundaries(unittest.TestCase):
             findings,
         )
 
+    def test_a_concrete_provider_stays_below_the_assemblies(self):
+        self.package("providers/cliproxyapi", "hermes-cliproxyapi-plugin")
+        self.members_written()
+        self.append("providers/cliproxyapi", 'gateway = { package = "hermes-gateway", path = "../../gateway" }')
+        self.append("providers/cliproxyapi", 'slack = { package = "hermes-slack-plugin", path = "../../plugins/slack" }')
+        findings = self.findings()
+        self.assertIn("Concrete provider reaches an integration or assembly: hermes-cliproxyapi-plugin -> hermes-gateway", findings)
+        self.assertIn("Concrete provider reaches an integration or assembly: hermes-cliproxyapi-plugin -> hermes-slack-plugin", findings)
+
     def test_skips_test_only_direction_and_checks_python_aliases(self):
         self.append("library", '\n[dev-dependencies]\ntelegram = { package = "hermes-telegram", path = "../telegram" }')
         self.assertEqual(self.findings(), [])

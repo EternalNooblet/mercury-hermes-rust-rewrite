@@ -1069,7 +1069,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 126);
+        assert_eq!(methods.len(), 127);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
@@ -1195,6 +1195,8 @@ mod tests {
             provider_admin: false,
             verified_identity: Some(auth::mercury::VerifiedLogin::fixture(identity)),
             member: Some(actor),
+            principal: None,
+            allow_unattached: false,
         };
         let created = shared
             .dispatch("session.create", &json!({"title":"Governed chat"}), &peer)

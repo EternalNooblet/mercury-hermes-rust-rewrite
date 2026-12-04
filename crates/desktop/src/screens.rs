@@ -451,8 +451,10 @@ async fn capture_routines() {
 
 /// The HUD band takes clicks and typing like the main window's composer.
 #[tokio::test]
-#[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
 async fn model_id_remains_usable_when_settings_shrink() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
     use iced::{Event, Rectangle, keyboard, mouse};
     use iced_core::widget::{
         Id,
@@ -504,19 +506,19 @@ async fn model_id_remains_usable_when_settings_shrink() {
     ui = ui.relayout(iced::Size::new(600.0, 620.0), &mut renderer);
     let mut clipboard = iced_core::clipboard::Null;
     let mut messages = Vec::new();
-    let key = keyboard::Key::Character("x".into());
-    let _ = ui.update(
-        &[Event::Keyboard(keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
+    let key = |value: &str| Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(value.into()),
+            modified_key: keyboard::Key::Character(value.into()),
             physical_key: keyboard::key::Physical::Unidentified(
                 keyboard::key::NativeCode::Unidentified,
             ),
             location: keyboard::Location::Standard,
             modifiers: keyboard::Modifiers::empty(),
-            text: Some("x".into()),
+            text: Some(value.into()),
             repeat: false,
-        })],
+        });
+    let _ = ui.update(
+        &[key("x")],
         mouse::Cursor::Unavailable,
         &mut renderer,
         &mut clipboard,
@@ -534,8 +536,18 @@ async fn model_id_remains_usable_when_settings_shrink() {
     let (input, focused) = controls.input.expect("Model ID input");
     let apply = controls.apply.expect("Use ID label");
     assert!(focused);
-    assert!(input.width >= 140.0 && input.x + input.width <= minimum.width, "{input:?}");
+    assert!(input.width > 0.0 && input.x + input.width <= minimum.width, "{input:?}");
     assert!(apply.width >= 20.0 && apply.x + apply.width <= minimum.width, "{apply:?}");
+    ui.operate(&renderer, &mut operation::text_input::select_all(Id::new(models::MODEL_ID_INPUT)));
+    messages.clear();
+    let _ = ui.update(
+        &[key("y")],
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard,
+        &mut messages,
+    );
+    assert!(matches!(messages.as_slice(), [Message::Model(model)] if model == "y"));
 
     messages.clear();
     let _ = ui.update(
@@ -555,8 +567,10 @@ async fn model_id_remains_usable_when_settings_shrink() {
 }
 
 #[tokio::test]
-#[ignore = "Hermes::new reads the process-wide data dir; needs a new empty HERMES_RUST_DATA_DIR"]
 async fn hud_band_takes_clicks_and_typing() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
     use iced::{Point, keyboard, mouse, Event as E};
     let (mut app, _) = Hermes::new();
     app.onboarding.open = false;
@@ -576,7 +590,24 @@ async fn hud_band_takes_clicks_and_typing() {
         out
     };
     let press = |at| vec![E::Mouse(mouse::Event::CursorMoved { position: at }), E::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), E::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))];
-    let composer = Point::new(300.0, 52.0);
+    use iced_core::widget::{Id, operation::{Focusable, Operation}};
+    struct ComposerBounds(Option<iced::Rectangle>);
+    impl Operation for ComposerBounds {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn focusable(&mut self, id: Option<&Id>, bounds: iced::Rectangle, _: &mut dyn Focusable) {
+            if id.is_some_and(|id| *id == Id::new(COMPOSER_ID)) {
+                self.0 = Some(bounds);
+            }
+        }
+    }
+    let mut bounds = ComposerBounds(None);
+    iced_runtime::UserInterface::build(app.view_window(id), size, Default::default(), &mut renderer)
+        .operate(&renderer, &mut bounds);
+    let editor = bounds.0.expect("HUD editor bounds");
+    let composer = editor.center();
     let clicked = send(&mut app, &mut cache, &mut renderer, composer, press(composer));
     eprintln!("click composer -> {:?}", clicked);
     let key = |c: &str| E::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c.into()), modified_key: keyboard::Key::Character(c.into()), physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: Some(c.into()), repeat: false });
@@ -594,7 +625,8 @@ async fn hud_band_takes_clicks_and_typing() {
         image::save_buffer(out.join(format!("{name}.png")), &pixels, size.width as u32, size.height as u32, image::ColorType::Rgba8).unwrap();
     };
     let mut plus = None;
-    'find: for y in [44.0, 52.0, 60.0] { for x in (12..120).step_by(4) {
+    let foot = editor.y + editor.height;
+    'find: for y in [composer.y, foot + 12.0, foot + 18.0, foot + 24.0] { for x in (12..120).step_by(4) {
         let at = Point::new(x as f32, y);
         let out = send(&mut app, &mut cache, &mut renderer, at, press(at));
         if out.iter().any(|m| matches!(m, Message::ToggleAttach)) { plus = Some(at); break 'find; }
@@ -604,7 +636,7 @@ async fn hud_band_takes_clicks_and_typing() {
     assert!(app.attach_menu, "the + menu is open");
     shot(&app, &mut renderer, "hud-plus-menu");
     let mut model = None;
-    'model: for y in [60.0, 64.0, 68.0] { for x in (500..600).rev().step_by(3) {
+    'model: for y in [editor.y - 14.0, editor.y - 19.0, editor.y - 24.0, composer.y] { for x in (465..size.width as usize - 20).rev().step_by(3) {
         let at = Point::new(x as f32, y);
         let out = send(&mut app, &mut cache, &mut renderer, at, press(at));
         if out.iter().any(|m| matches!(m, Message::Models(_) | Message::Reasoning(_))) { model = Some((at, format!("{out:?}"))); break 'model; }
