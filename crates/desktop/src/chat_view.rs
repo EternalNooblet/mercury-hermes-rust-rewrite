@@ -190,8 +190,9 @@ impl Hermes {
             if let Some(mut summary) = selected
                 .and_then(|id| remote::remote_summary(root, &view_key, &json!({"id":id})))
             {
-                self.chat.scope = scope.project;
-                if scope.roster.is_some() { summary.roster_audience = scope.roster; }
+                summary.project_id = scope.project;
+                summary.roster_audience = scope.roster;
+                self.chat.scope = summary.project_id.clone();
                 self.chat.roster_audience = summary.roster_audience.clone();
                 self.open_gateway_chat(summary);
             } else {
@@ -1315,6 +1316,61 @@ mod remote_settings_tests {
     }
 
     #[test]
+    fn a_new_remote_window_uses_the_chosen_chats_scope() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let mut selected = offline_remote_chat(&mut app);
+            app.chat.scope = Some("current-project".into());
+            app.chat.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "current-group".into() });
+            selected.project_id = Some("chosen-project".into());
+            app.sessions = vec![selected.clone()];
+            assert_eq!(app.window_scope(&selected.id), WindowScope { project: selected.project_id, roster: None });
+            app.sessions[0].project_id = None;
+            assert_eq!(app.window_scope(&selected.id), WindowScope::default());
+        });
+    }
+
+    #[test]
+    fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use iced::keyboard::{self, key::Named};
+            let (mut app, _boot) = Hermes::new();
+            offline_remote_chat(&mut app);
+            let _ = app.gateway_update(snapshot());
+            app.config.model = "local-model".into();
+            app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::Auto);
+            app.models.catalog = vec![
+                hermes_engine::models::Model { id: "local-model".into(), context_length: Some(8_000), ..Default::default() },
+                hermes_engine::models::Model {
+                    id: "remote-model".into(), context_length: Some(32_000),
+                    supported_parameters: vec!["reasoning_effort".into()],
+                    reasoning_efforts: vec!["none".into()],
+                    ..Default::default()
+                },
+            ];
+            assert_eq!(app.context_window(), Some(32_000));
+            app.models.catalog[1].context_length = Some(0);
+            assert_eq!(app.context_window(), None);
+
+            assert!(reasoning::supports(&app));
+            app.reasoning.anchor = Some(iced::Rectangle::default());
+            let press = |named| {
+                let key = keyboard::Key::Named(named);
+                keyboard::Event::KeyPressed {
+                    key: key.clone(), modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                    text: None, repeat: false,
+                }
+            };
+            let task = reasoning::keyboard(&mut app, &press(Named::Enter)).unwrap();
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            let _ = reasoning::keyboard(&mut app, &press(Named::Escape));
+            assert!(app.reasoning.anchor.is_none());
+        });
+    }
+
+    #[test]
     fn remote_chat_settings_describe_and_change_the_remote_session() {
         crate::interaction_tests::isolated_ui_test(|| {
             tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
@@ -1353,7 +1409,13 @@ mod remote_settings_tests {
                 assert!(app.banner.is_none(), "nothing is applied while a prompt is being acknowledged");
                 app.chat.submitting = false;
                 assert!(iced_runtime::task::into_stream(app.sync_selected_settings(None)).is_none());
-                let task = app.sync_selected_settings(Some(changes()));
+                app.models.catalog = vec![hermes_engine::models::Model {
+                    id: "local-model".into(), name: "Local model".into(),
+                    supported_parameters: vec!["max_completion_tokens".into(), "reasoning".into()],
+                    ..Default::default()
+                }];
+                let _ = app.update(Message::Models(models::Action::MaxOutput("77".into())));
+                let task = app.update(Message::Models(models::Action::SaveOptions));
                 let mut stream = iced_runtime::task::into_stream(task).expect("the change goes to the gateway");
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
@@ -1363,11 +1425,13 @@ mod remote_settings_tests {
                 assert_eq!(info["generation_options"]["max_output_tokens"], 77);
                 assert_eq!(info["generation_options"]["temperature"], 0.25);
                 assert_eq!(info["generation_options"]["fast"], true);
+                assert_eq!(info["generation_options"]["reasoning_object"], false);
+                assert_eq!(info["generation_options"]["max_completion_tokens"], false);
                 assert_eq!(info["model"], "remote-model", "the remote session keeps its own model");
 
                 app.models.catalog = vec![hermes_engine::models::Model {
                     id: "remote-model".into(), name: "Gateway model".into(),
-                    supported_parameters: vec!["reasoning".into()],
+                    supported_parameters: vec!["reasoning".into(), "service_tier".into()],
                     ..Default::default()
                 }];
                 app.reasoning.anchor = Some(iced::Rectangle::default());
@@ -1383,6 +1447,29 @@ mod remote_settings_tests {
                 assert_eq!(info["generation_options"]["max_output_tokens"], 77);
                 assert!(app.models.options.reasoning_effort.is_none());
                 assert_eq!(reasoning::label(&app), "High");
+
+                let task = reasoning::update(&mut app, reasoning::Action::Fast);
+                let mut stream = iced_runtime::task::into_stream(task).expect("the gateway supports fast mode");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                let options = &resume().await.unwrap()["info"]["generation_options"];
+                assert_eq!(options["fast"], false);
+                assert_eq!(options["reasoning_effort"], "high");
+                assert_eq!(options["temperature"], 0.25);
+
+                let task = app.update(Message::Models(models::Action::ResetOptions));
+                let mut stream = iced_runtime::task::into_stream(task).expect("defaults apply to the gateway session");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                let info = &resume().await.unwrap()["info"];
+                let options = &info["generation_options"];
+                assert_eq!(info["model"], "remote-model");
+                assert!(options["temperature"].is_null());
+                assert!(options["max_output_tokens"].is_null());
+                assert!(options["reasoning_effort"].is_null());
+                assert_eq!(options["reasoning_object"], true);
                 connection.close();
                 gateway.shutdown().await.unwrap();
 

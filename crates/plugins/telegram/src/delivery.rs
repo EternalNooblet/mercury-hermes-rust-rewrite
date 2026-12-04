@@ -196,9 +196,7 @@ impl<'a> Fence<'a> {
     }
 
     fn closes(self, line: &str, marker: &str) -> bool {
-        marker.starts_with(&self.marker[..1])
-            && marker.len() >= self.marker.len()
-            && line.trim() == marker
+        marker.starts_with(self.marker) && line.trim_matches([' ', '\t']) == marker
     }
 
     fn closing_units(self) -> usize {
@@ -306,10 +304,10 @@ impl<'a> Pieces<'a> {
 
 /// The run of three or more backticks or tildes that opens or closes a CommonMark fenced block.
 fn fence(line: &str) -> Option<&str> {
-    let text = line.trim_start_matches(' ');
-    if line.len() - text.len() > 3 {
+    if line.starts_with("    ") {
         return None;
     }
+    let text = line.trim_start_matches(' ');
     let mark = text.chars().next().filter(|mark| matches!(mark, '`' | '~'))?;
     let length = text.chars().take_while(|character| *character == mark).count();
     (length >= 3).then(|| &text[..length])
@@ -997,7 +995,66 @@ mod tests {
     }
 
     #[test]
+    fn boundaries_leave_room_for_each_fence_and_keep_the_closing_line_whole() {
+        let opening = "```rust\n";
+        let closing = "```";
+        let prefix = "p".repeat(MAX_TEXT - opening.len() - closing.len() - 2) + "\n";
+        assert_eq!(
+            split(&format!("{prefix}{opening}code\n{closing}")),
+            [format!("{prefix}{opening}{closing}"), format!("{opening}code\n{closing}")],
+        );
+
+        let body = "x".repeat(MAX_TEXT - opening.len() - closing.len() - 2) + "\n";
+        let exact = format!("{opening}{body}````");
+        assert_eq!(split(&exact), [exact]);
+        assert_eq!(
+            split(&format!("{opening}{body}````\nAfter")),
+            [format!("{opening}{body}{closing}"), format!("{opening}````\nAfter")],
+        );
+        let padded_close = format!("{opening}{body}{closing}{}\nAfter", " ".repeat(MAX_TEXT));
+        let pieces = split(&padded_close);
+        assert_eq!(pieces.concat(), padded_close);
+        assert!(pieces.iter().all(|piece| piece.encode_utf16().count() <= MAX_TEXT));
+    }
+
+    #[test]
+    fn mismatched_and_indented_fences_keep_their_markdown_meaning() {
+        let opening = "   ````text\n";
+        let content = "x".repeat(MAX_TEXT);
+        for literal in ["~~~", "```", "```` more", "    ````", "````\u{a0}"] {
+            let text = format!("{opening}{literal}\n{content}\n````");
+            let pieces = split(&text);
+            assert_eq!(pieces.len(), 2, "{literal:?}");
+            assert!(pieces[0].ends_with("\n````"), "{literal:?}");
+            assert!(pieces[1].starts_with(opening), "{literal:?}");
+        }
+        let indented = format!("    ~~~text\n{content}");
+        assert_eq!(split(&indented).concat(), indented);
+
+        let opening = format!("~~~{}\n", "m".repeat(MAX_TEXT / 2));
+        let text = format!("{opening}{content}\n~~~~");
+        assert!(split(&text).iter().all(|piece| piece.starts_with(&opening)));
+        let padded_open = format!("~~~{}\n{content}", " ".repeat(MAX_TEXT));
+        let pieces = split(&padded_open);
+        assert_eq!(pieces.concat(), padded_open);
+        assert!(pieces.iter().all(|piece| piece.encode_utf16().count() <= MAX_TEXT));
+    }
+
+    #[test]
+    fn a_grapheme_that_cannot_fit_between_the_fences_splits_on_scalar_boundaries() {
+        let opening = "~~~text\n";
+        let grapheme = format!("a{}", "\u{301}".repeat(MAX_TEXT - opening.len() - 4));
+        let pieces = split(&format!("{opening}{grapheme}\n~~~"));
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].encode_utf16().count(), MAX_TEXT);
+        assert!(pieces[0].starts_with(&format!("{opening}a")));
+        assert_eq!(pieces[1], format!("{opening}\u{301}\n~~~"));
+    }
+
+    #[test]
     fn splits_at_unicode_boundaries_and_preserves_content() {
+        let exact = "x".repeat(MAX_TEXT);
+        assert_eq!(split(&format!("{exact}b")), [exact, "b".into()]);
         for unit in ["x", "🧑🏿‍🚀", "e\u{301}"] {
             let text = unit.repeat(4_353);
             let pieces = split(&text);

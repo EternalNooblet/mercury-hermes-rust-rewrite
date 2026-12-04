@@ -188,9 +188,7 @@ fn format_text(text: &str) -> String {
             Tag::Strikethrough => ("~", source.chars().take_while(|c| *c == '~').count()),
             _ => continue,
         };
-        if source.len() < width * 2 {
-            continue;
-        }
+        // The parser emits these tags only for paired delimiters and spans both of them.
         edits.push((range.start, range.start + width, marker));
         edits.push((range.end - width, range.end, marker));
     }
@@ -538,6 +536,7 @@ mod tests {
     #[test]
     fn only_real_markdown_emphasis_is_rewritten_for_whatsapp() {
         assert_eq!(format_text("**bold**, *italic*, _also_ and ~~gone~~"), "*bold*, _italic_, _also_ and ~gone~");
+        assert_eq!(format_text("***both*** and __é__ with ~one~ or ~~two~~"), "_*both*_ and *é* with ~one~ or ~two~");
         for literal in ["2 ** 3 = 8", "snake__case", "a ~~ b", "x * y * z"] {
             assert_eq!(format_text(literal), literal);
         }

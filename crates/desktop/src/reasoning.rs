@@ -108,13 +108,16 @@ pub(super) fn keyboard(app:&mut Hermes,event:&keyboard::Event)->Option<Task<Mess
     if app.reasoning.anchor.is_none(){return None}
     if let keyboard::Event::KeyPressed{key:keyboard::Key::Named(k),..}=event{
         use keyboard::key::Named;
+        if matches!(k, Named::Escape | Named::Tab) {
+            return Some(update(app, Action::Close));
+        }
         let choices=levels(app);
-        let index=app.reasoning.cursor.min(choices.len()-1);
+        let Some(last) = choices.len().checked_sub(1) else { return Some(Task::none()); };
+        let index=app.reasoning.cursor.min(last);
         match k{
-            Named::Escape|Named::Tab=>return Some(update(app,Action::Close)),
             Named::ArrowDown=>app.reasoning.cursor=(index+1)%choices.len(),
             Named::ArrowUp=>app.reasoning.cursor=(index+choices.len()-1)%choices.len(),
-            Named::Home=>app.reasoning.cursor=0,Named::End=>app.reasoning.cursor=choices.len()-1,
+            Named::Home=>app.reasoning.cursor=0,Named::End=>app.reasoning.cursor=last,
             Named::Enter|Named::Space=>return Some(update(app,Action::Pick(choices[index].0))),
             _=>{}
         }

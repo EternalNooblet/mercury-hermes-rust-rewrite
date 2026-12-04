@@ -3406,6 +3406,7 @@ dependencies = [
  "futures-util",
  "glob",
  "herdr-core",
+ "hermes-cliproxyapi-plugin",
  "image",
  "keyring",
  "process-wrap",

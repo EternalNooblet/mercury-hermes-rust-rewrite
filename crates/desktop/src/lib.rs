@@ -682,21 +682,23 @@ impl Hermes {
         }
         Ok(())
     }
-    /// Read a finished reply aloud when the user asked for that (auto-read or a voice conversation).
-    /// Whether a finished reply is read now: wake listening holds the microphone, but it is not
-    /// dictation that a reply would talk over.
-    /// The remote scope of chat `id`: a bot or group chat's audience, else the open project.
+    /// The remote scope of chat `id`, including rows outside the currently open scope.
     fn window_scope(&self, id: &str) -> WindowScope {
         if !self.chat.is_remote() { return WindowScope::default(); }
-        let roster = self.sessions.iter().find(|summary| summary.id == id).and_then(|summary| summary.roster_audience.clone())
-            .or_else(|| self.chat.roster_audience.clone());
-        WindowScope { project: if roster.is_some() { None } else { self.chat.scope.clone() }, roster }
+        let summary = self.sessions.iter().find(|summary| summary.id == id);
+        let (project, roster) = summary.map_or_else(
+            || (self.chat.scope.clone(), self.chat.roster_audience.clone()),
+            |summary| (summary.project_id.clone(), summary.roster_audience.clone()),
+        );
+        WindowScope { project: project.filter(|_| roster.is_none()), roster }
     }
+    /// Wake listening holds the microphone without speaking over dictation.
     fn reads_replies_now(&self) -> bool {
         let voice = &self.voice;
         let dictating = !voice.wake_listening && (voice.recording || voice.authorizing);
         (voice.preferences.auto_read || voice.conversation) && voice.speech_unavailable().is_none() && !dictating && !voice.finishing
     }
+    /// Read a finished reply aloud during auto-read or a voice conversation.
     fn read_finished_reply(&mut self) -> Task<Message> {
         if self.reads_replies_now()
             && let Some((turn_index, turn))=self.history.turns.iter().enumerate().next_back()
@@ -1104,9 +1106,16 @@ impl Hermes {
         if changed { self.chat.settings_explicit = true; }
         let settings = if self.chat.is_remote() {
             if let Some(reset) = remote_form && !self.running && self.models.error.is_none() {
-                let edits = after.5.as_object().into_iter().flatten()
-                    .filter(|(key, value)| key.as_str() != "provider_group" && (reset || before.5[*key] != **value))
-                    .map(|(key, value)| (key.clone(), value.clone())).collect();
+                // The form edits user preferences. The remote model owns its provider group and
+                // the wire format flags that the local model form may recalculate when saving.
+                let mut edits: serde_json::Map<String, serde_json::Value> =
+                    ["temperature", "max_output_tokens", "reasoning_effort"].into_iter()
+                        .filter(|key| reset || before.5[*key] != after.5[*key])
+                        .map(|key| (key.to_owned(), after.5[key].clone()))
+                        .collect();
+                if reset {
+                    edits.insert("fast".into(), serde_json::Value::Bool(false));
+                }
                 self.sync_selected_settings(Some(edits))
             } else {
                 Task::none()

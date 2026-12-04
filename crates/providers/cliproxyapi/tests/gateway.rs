@@ -744,36 +744,3 @@ model:
     assert_eq!(unexpected_admin.load(Ordering::SeqCst), 0);
     server.abort();
 }
-
-#[test]
-fn choosing_a_model_for_a_config_yaml_instance_saves_without_editing_it() {
-    hermes_cliproxyapi_plugin::register();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(".env"), "CPA_IMPORTED_KEY=imported-key\n").unwrap();
-    std::fs::write(dir.path().join("config.yaml"), r#"
-cliproxyapi:
-  instances:
-    home:
-      base_url: http://127.0.0.1:1
-      key_env: CPA_IMPORTED_KEY
-"#).unwrap();
-    let vault = hermes_engine::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
-    let imported = vault.list().unwrap().into_iter().find(|endpoint| endpoint.id.starts_with("cpa-home"))
-        .expect("the config.yaml instance is listed");
-    let mut config = vault.config(&imported.id).unwrap();
-    config.model = "another-model".into();
-    let saved = vault.save(Some(&imported.id), &imported.name, &config).unwrap();
-    assert_eq!((saved.id.as_str(), saved.model.as_str()), (imported.id.as_str(), "another-model"));
-    assert_eq!(vault.list().unwrap().iter().filter(|endpoint| endpoint.id == imported.id).count(), 1, "no saved copy shadows it");
-    let mut edited = config.clone();
-    edited.base_url = "http://127.0.0.1:2/v1".into();
-    let error = vault.save(Some(&imported.id), &imported.name, &edited).unwrap_err();
-    assert!(error.to_string().contains("config.yaml"), "{error}");
-
-    edited = config.clone();
-    std::sync::Arc::make_mut(edited.cliproxyapi.as_mut().unwrap()).management_api_key = "changed".into();
-    let error = vault.save(Some(&imported.id), &imported.name, &edited).unwrap_err();
-    assert!(error.to_string().contains("config.yaml"), "{error}");
-    let error = vault.save(Some(&imported.id), "Renamed", &config).unwrap_err();
-    assert!(error.to_string().contains("config.yaml"), "{error}");
-}

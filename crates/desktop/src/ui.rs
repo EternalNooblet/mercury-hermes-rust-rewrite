@@ -565,8 +565,8 @@ impl Hermes {
         }
         if sb.shows("context-usage") {
             let used = self.context_parts().iter().map(|(_, tokens)| tokens).sum::<u64>();
-            let label = match self.models.current_model(&self.config).and_then(|m| m.context_length) {
-                Some(window) if window > 0 => format!("{} / {} · {}%", statusbar::tokens(used), statusbar::tokens(window), (used * 100 / window).min(100)),
+            let label = match self.context_window() {
+                Some(window) => format!("{} / {} · {}%", statusbar::tokens(used), statusbar::tokens(window), (used * 100 / window).min(100)),
                 _ if used > 0 => statusbar::tokens(used),
                 _ => "—".into(),
             };
@@ -602,8 +602,6 @@ impl Hermes {
         mouse_area(bar).on_right_press(Message::Statusbar(statusbar::Action::Customize)).into()
     }
 
-    /// The conversation's estimated context by kind (about four characters a token), for the
-    /// status bar's gauge and its breakdown (context-usage-panel.tsx).
     /// The provider settings the composer describes: a remote chat runs the gateway session's own
     /// model, not the one selected for this computer.
     pub(super) fn composer_config(&self) -> std::borrow::Cow<'_, Config> {
@@ -626,13 +624,17 @@ impl Hermes {
         self.models.model_for_group(&config.model, self.composer_options().provider_group.as_deref())
     }
 
+    pub(super) fn context_window(&self) -> Option<u64> {
+        self.composer_model().and_then(|model| model.context_length).filter(|window| *window > 0)
+    }
+
     /// Whether Send has something to send: text, or a finished attachment, which the gateway
     /// accepts with an empty prompt.
     pub(super) fn composer_has_payload(&self) -> bool {
         !self.composer.text().trim().is_empty() || !self.draft_files.files.is_empty()
     }
 
-    /// After compaction the next request carries the summary in place of the turns it covers.
+    /// Estimate the context at four characters per token, using the summary for compacted turns.
     pub(super) fn context_parts(&self) -> [(&'static str, u64); 4] {
         let (mut yours, mut replies, mut tools) = (0usize, 0usize, 0usize);
         let (through, summary) = self.history.active_summary().map_or((0, 0), |summary| (summary.through, summary.text.len()));
@@ -687,7 +689,7 @@ impl Hermes {
             statusbar::Menu::Context => {
                 let parts = self.context_parts();
                 let used: u64 = parts.iter().map(|(_, tokens)| tokens).sum();
-                let window = self.models.current_model(&self.config).and_then(|m| m.context_length).filter(|w| *w > 0);
+                let window = self.context_window();
                 let percent = window.map(|w| (used * 100 / w).min(100));
                 let colors = [Color::from_rgb8(0x60, 0x8b, 0xf6), Color::from_rgb8(0x2f, 0xb3, 0x80), Color::from_rgb8(0xe0, 0x9b, 0x3d), Color::from_rgb8(0x9b, 0x7b, 0xd8)];
                 let mut bar = row![].height(6).width(Fill);
