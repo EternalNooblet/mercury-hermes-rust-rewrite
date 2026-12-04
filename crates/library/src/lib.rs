@@ -459,6 +459,17 @@ impl Library {
         })
     }
 
+    /// Move a workspace one place up or down the list; at either end it stays where it is.
+    pub fn move_project(&self, id: &str, up: bool) -> Result<Vec<Project>> {
+        self.with_catalog(true, |catalog| {
+            let index = catalog.projects.iter().position(|project| project.id == id)
+                .context("Workspace does not exist in this library")?;
+            let target = if up { index.checked_sub(1) } else { Some(index + 1).filter(|next| *next < catalog.projects.len()) };
+            if let Some(target) = target { catalog.projects.swap(index, target); }
+            Ok(catalog.projects.clone())
+        })
+    }
+
     /// Materialize the default workspace before preparing a new session.
     pub fn default_project(&self) -> Result<Option<Project>> {
         hermes_engine::settings::ProfileSettings::load(&self.root)?.default_directory

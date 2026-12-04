@@ -21,6 +21,7 @@ let opened = 0
 let activated = false
 let generation = 0
 let burstMs = 0
+let webVersion
 let inputBuffer = Buffer.alloc(0)
 let outputChain = Promise.resolve()
 let inputEvents = Promise.resolve()
@@ -247,6 +248,7 @@ function startSocket() {
   const current = ++socketEpoch
   socket = makeSocket({
     auth: { creds: credentials, keys: signalKeys() }, logger, markOnlineOnConnect: false,
+    ...(webVersion ? { version: webVersion } : {}),
     syncFullHistory: false, shouldSyncHistoryMessage: () => false,
     getMessage: async key => (messages.get(`${jid(key.remoteJid)}:${key.id}`) ?? polls.get(key.id)?.message)?.message,
   })
@@ -274,7 +276,7 @@ function startSocket() {
       const status = update.lastDisconnect?.error?.output?.statusCode
       if (status === DisconnectReason.restartRequired && !activated) startSocket()
       else {
-        await outputFrame('closed', { revoked: status === DisconnectReason.loggedOut })
+        await outputFrame('closed', { revoked: status === DisconnectReason.loggedOut, status: Number.isInteger(status) ? status : null })
         process.exit(0)
       }
     }
@@ -380,6 +382,8 @@ async function command({ type, id, data }) {
       if (socket || !phoneOrLid(data.expected)) return process.exit(2)
       expected = data.expected
       burstMs = Number.isInteger(data.burst_ms) ? Math.min(1200, Math.max(0, data.burst_ms)) : 0
+      webVersion = Array.isArray(data.web_version) && data.web_version.length === 3
+        && data.web_version.every(Number.isInteger) ? data.web_version : undefined
       credentials = data.auth?.credentials ?? initAuthCreds()
       keys = Object.assign(Object.create(null), data.auth?.keys)
       for (const [key, value] of data.auth?.polls ?? []) polls.set(key, value)
