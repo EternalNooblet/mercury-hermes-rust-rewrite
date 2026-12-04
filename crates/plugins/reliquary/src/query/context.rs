@@ -23,7 +23,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct ContextHistory(PathBuf);
+pub struct ContextHistory(PathBuf);
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,7 +41,7 @@ struct OperationRecord {
 }
 
 impl ContextHistory {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf) -> Self {
         Self(root)
     }
 
@@ -89,6 +89,45 @@ impl ContextHistory {
         Ok(records)
     }
 
+    /// Recover confirmed native model receipts for this exact receiving turn.
+    pub fn confirmed_for_turn(&self, turn: &str) -> Result<Vec<MemoryDeliveryOperation>> {
+        Ok(self
+            .records(turn)?
+            .into_iter()
+            .filter(|record| record.status == Status::Confirmed)
+            .map(|record| record.operation)
+            .collect())
+    }
+
+    /// Recover a known provider outcome after an interrupted service acknowledgment.
+    pub fn provider_receipt(&self, turn: &str, id: &str) -> Result<Option<bool>> {
+        let record = self.read(id)?.filter(|record| record.turn == turn);
+        Ok(record.and_then(|record| match record.status {
+            Status::Pending => None,
+            Status::Confirmed => Some(true),
+            Status::Rejected => Some(false),
+        }))
+    }
+
+    /// Resolve package IDs only through the local receiving host's confirmed receipts.
+    pub fn confirmed_packages(
+        &self,
+        package_ids: Vec<String>,
+    ) -> Result<Vec<(EarlierMemoryContextPackage, MemoryDeliveryOperation)>> {
+        let mut packages = Vec::new();
+        for id in package_ids {
+            let locator = self.earlier(id);
+            if valid_operation(&locator.delivery_id)
+                && let Some(record) = self.read(&locator.delivery_id)?
+                && record.status == Status::Confirmed
+                && record.operation.stable_id == locator.delivery_id
+            {
+                packages.push((locator, record.operation));
+            }
+        }
+        Ok(packages)
+    }
+
     fn earlier(&self, package_id: String) -> EarlierMemoryContextPackage {
         let delivery_id =
             if package_id.len() == 32 && package_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -107,7 +146,7 @@ impl ContextHistory {
         }
     }
 
-    fn prepare(
+    pub fn prepare(
         &self,
         turn: &str,
         operation: MemoryDeliveryOperation,
@@ -142,7 +181,7 @@ impl ContextHistory {
         Ok(())
     }
 
-    fn complete(&self, turn: &str, id: &str, received: bool) -> Result<()> {
+    pub fn complete(&self, turn: &str, id: &str, received: bool) -> Result<()> {
         let mut record = self.read(id)?.context("Unknown Context delivery")?;
         let status = if received {
             Status::Confirmed

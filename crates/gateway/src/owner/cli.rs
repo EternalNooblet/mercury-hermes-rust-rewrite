@@ -1,7 +1,8 @@
+mod client;
 mod telegram;
 
 use super::{discover, serve_control, transport};
-use crate::{Gateway, GatewayConfig};
+use crate::{Gateway, GatewayConfig, TlsConfig};
 use anyhow::{Context, Result, bail, ensure};
 use hermes_engine::{Config, Session};
 use std::{
@@ -23,15 +24,22 @@ pub fn dispatch_role() -> Option<i32> {
 
 pub async fn serve(
     args: impl IntoIterator<Item = String>,
-    stock_adapters: Vec<crate::messaging::StockAdapter>,
+    configure_stock_plugins: impl FnOnce(&mut GatewayConfig),
 ) -> Result<()> {
     let mut port = 8765;
     let mut host: IpAddr = "127.0.0.1".parse()?;
+    let mut allow_remote = false;
+    let mut tls_cert = None;
+    let mut tls_key = None;
     let mut root = None;
     let mut ephemeral = false;
     let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|argument| argument == "client") {
+        args.next();
+        return client::run(args).await;
+    }
     if args.peek().is_some_and(|argument| argument == "telegram") {
         args.next();
         return telegram::run(args).await;
@@ -51,9 +59,20 @@ pub async fn serve(
             "--host" => {
                 host = args
                     .next()
-                    .context("--host requires a loopback IP address")?
+                    .context("--host requires an IP address")?
                     .parse()
                     .context("Invalid IP address")?
+            }
+            "--allow-remote" => allow_remote = true,
+            "--tls-cert" => {
+                tls_cert = Some(PathBuf::from(
+                    args.next().context("--tls-cert requires a path")?,
+                ))
+            }
+            "--tls-key" => {
+                tls_key = Some(PathBuf::from(
+                    args.next().context("--tls-key requires a path")?,
+                ))
             }
             "--data-dir" => {
                 root = Some(PathBuf::from(
@@ -67,7 +86,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust loopback gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway telegram --help for headless Telegram. Ctrl-C or SIGTERM shuts down and saves active turns."
                 );
                 return Ok(());
             }
@@ -75,8 +94,17 @@ pub async fn serve(
         }
     }
     ensure!(
-        host.is_loopback(),
-        "Only loopback gateway listeners are supported"
+        host.is_loopback() || allow_remote,
+        "Only loopback gateway listeners are supported unless --allow-remote is present"
+    );
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => Some(TlsConfig { cert, key }),
+        (None, None) => None,
+        _ => bail!("--tls-cert and --tls-key must be used together"),
+    };
+    ensure!(
+        host.is_loopback() || tls.is_some(),
+        "Remote mode requires --tls-cert and --tls-key"
     );
     let root = match root {
         Some(root) => root,
@@ -92,8 +120,10 @@ pub async fn serve(
     }
     let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
     let mut config = GatewayConfig::new(&root, provider);
-    config.stock_adapters = stock_adapters;
+    configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
+    config.allow_remote = allow_remote;
+    config.tls = tls;
     let token_path = if ephemeral {
         None
     } else if let Ok(token) = std::env::var("HERMES_RUST_GATEWAY_TOKEN") {

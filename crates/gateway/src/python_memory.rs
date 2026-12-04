@@ -529,7 +529,7 @@ impl Shared {
             .unwrap_or_else(|| {
                 let (mut config, group) = if let Some(endpoint) = &settings.model_endpoint {
                     (
-                        endpoint.load(self.library.root(), &self.provider)
+                        endpoint.load(self.library.root(), &self.provider())
                             .unwrap_or_else(|_| provider_catalog::changed_provider(settings.model.clone().unwrap_or_default())),
                         settings.generation_options.provider_group.clone(),
                     )

@@ -154,7 +154,7 @@ pub(super) fn profile_model(home: &Path, provider: &Config) -> Selection {
 
 impl Shared {
     pub(super) fn profile_model(&self) -> Selection {
-        profile_model(self.library.root(), &self.provider)
+        profile_model(self.library.root(), &self.provider())
     }
 
     pub(super) fn save_profile_model(&self, route: Selection) -> Result<()> {

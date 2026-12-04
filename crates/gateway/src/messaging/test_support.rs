@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, mpsc},
+    sync::Semaphore,
     task::JoinHandle,
 };
 
@@ -185,10 +185,12 @@ pub async fn dispatch(
 ) -> Result<Value, i64> {
     let peer = Peer {
         id: "stock-adapter-fixture".into(),
-        tx: mpsc::channel(4).0,
+        events: Arc::default(),
         stop: CancellationToken::new(),
         canonical: true,
         local_native,
+        verified_identity: None, member: None,
+        provider_admin: local_native,
     };
     gateway
         .shared

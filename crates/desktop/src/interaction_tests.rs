@@ -117,12 +117,15 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     let (mut app, boot) = Hermes::new();
     assert!(app.chat.has_startup_provider(&config), "the gateway captures the restored credential");
     drop(boot);
-    app.chat = chat_view::View::default();
+    let root = app.library.as_ref().unwrap().root().to_owned();
     app.connections.config.mode = connections::Mode::Remote;
     let origin = "http://127.0.0.1:1";
     app.connections.config.url = origin.into();
-    let a = remote::remote_summary(&root, origin, &json!({"id":"remote-a","title":"A"})).unwrap();
-    let b = remote::remote_summary(&root, origin, &json!({"id":"remote-b","title":"B"})).unwrap();
+    connections::save_test_token(&root, origin, "test-token").unwrap();
+    app.refresh_gateway_route();
+    let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
+    let a = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a","title":"A"})).unwrap();
+    let b = remote::remote_summary(&root, &view_key, &json!({"id":"remote-b","title":"B"})).unwrap();
     app.open_gateway_chat(a);
     app.open_gateway_chat(b);
     app.sessions.clear(); // A search/filter can omit either tab from the sidebar.
@@ -132,7 +135,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert_eq!(app.current.as_ref().unwrap().id, "remote-b");
     let _ = app.tab_action(tabs::Action::Reopen);
     assert_eq!(app.current.as_ref().unwrap().id, "remote-a");
-    let c = remote::remote_summary(&root, origin, &json!({"id":"remote-c","title":"C"})).unwrap();
+    let c = remote::remote_summary(&root, &view_key, &json!({"id":"remote-c","title":"C"})).unwrap();
     app.open_gateway_chat(c);
     let order = |app: &Hermes| app.tabs.entries.iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
     assert_eq!(order(&app), ["remote-b", "remote-a", "remote-c"]);
@@ -152,6 +155,23 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert_eq!(app.current.as_ref().unwrap().id, "remote-b");
     let _ = app.tab_action(tabs::Action::Reopen);
     assert_eq!(app.current.as_ref().unwrap().id, "remote-c");
+    let route = remote::Route::remote(&root, origin, "").unwrap();
+    let directory = app.current.as_ref().unwrap().directory.clone();
+    std::fs::create_dir_all(&directory).unwrap();
+    app.chat.ready = true;
+    let scope = app.archive_scope().unwrap();
+    let results = json!({"hits":[{"rel":"General","text":"Previous search result"}]});
+    let _ = app.update(Message::ArchiveResults(scope.clone(), Ok(results.clone())));
+    assert!(app.archive_results.is_some());
+    app.composer = text_editor::Content::with_text("Unsent draft owned by this login");
+    let _ = app.gateway_policy(route.clone(), false);
+    assert!(app.current.is_none());
+    assert!(app.composer.text().is_empty());
+    let _ = app.update(Message::ArchiveResults(scope, Ok(results)));
+    assert!(app.archive_results.is_none());
+    assert_eq!(std::fs::read_to_string(directory.join("draft.txt")).unwrap(), "Unsent draft owned by this login");
+    let _ = app.gateway_policy(route, true);
+    assert!(!directory.exists());
     app.connections.config.mode = connections::Mode::Local;
     app.refresh_gateway_route();
     assert!(app.tabs.entries.iter().all(|tab| !tab.id.starts_with("remote-")));
@@ -454,4 +474,55 @@ fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
         assert_eq!(app.current.as_ref().unwrap().id, a.id);
         assert_eq!(app.draft_files.pending, 1);
     });
+}
+
+/// A delayed action from the previous chat leaves the current message menu alone.
+#[tokio::test]
+#[ignore = "needs an empty scratch profile"]
+async fn message_context_menu_toggles_and_ignores_stale_actions() {
+    let _root = test_root();
+    let mut window = Window::new();
+    window.until(|app| app.library.is_some()).await;
+    let epoch = window.app.run_id;
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, usize::MAX)));
+    window.dispatch(Message::MessageMenu(epoch, 0, usize::MAX));
+    assert_eq!(window.app.message_menu, None);
+    window.dispatch(Message::MessageMenu(epoch, 0, 0));
+    window.dispatch(Message::Resend(epoch.wrapping_sub(1), 0));
+    assert_eq!(window.app.message_menu, Some((epoch, 0, 0)));
+    window.dispatch(Message::Resend(epoch, 0));
+    assert_eq!(window.app.message_menu, None);
+}
+
+/// The composer context menu toggles, Select all selects the buffer, and Cut
+/// removes the selection (the text side; the clipboard write is fire-and-forget).
+#[tokio::test]
+#[ignore = "needs an empty scratch profile"]
+async fn composer_context_menu_actions() {
+    let root = test_root();
+    let mut window = Window::new();
+    window.until(|app| app.library.is_some()).await;
+
+    window.app.composer = text_editor::Content::with_text("hello world");
+    assert!(!window.app.composer_menu, "menu starts closed");
+    window.dispatch(Message::ComposerMenu);
+    assert!(window.app.composer_menu, "right-click opens the menu");
+    window.dispatch(Message::ComposerMenu);
+    assert!(!window.app.composer_menu, "second right-click closes it");
+
+    window.dispatch(Message::ComposerSelectAll);
+    assert!(!window.app.composer_menu, "action closes the menu");
+    assert_eq!(window.app.composer.selection().as_deref(), Some("hello world"), "select all covers the buffer");
+
+    window.dispatch(Message::ComposerCut);
+    assert!(window.app.composer.text().is_empty(), "cut removes the selection");
+
+    let epoch = window.app.run_id;
+    window.dispatch(Message::PasteIntoComposer(epoch.wrapping_sub(1), Some("old chat".into())));
+    assert!(window.app.composer.text().is_empty(), "a stale clipboard result leaves the new chat alone");
+    window.dispatch(Message::PasteIntoComposer(epoch, Some("current chat".into())));
+    assert_eq!(window.app.composer.text().trim_end(), "current chat");
+
+    let _ = root;
 }

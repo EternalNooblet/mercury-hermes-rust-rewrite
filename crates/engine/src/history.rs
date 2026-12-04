@@ -92,6 +92,22 @@ impl History {
     }
 
     /// The summary, unless the chat was rewound to before the turns it covers.
+    /// The parts of a transcript permitted as input to a restricted text turn.
+    pub fn restrict_to_text(&mut self) {
+        self.summary = None;
+        self.clear_provider_continuations();
+        for turn in &mut self.turns {
+            turn.context.clear();
+            turn.attachments.clear();
+            turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. }));
+            for entry in &mut turn.entries {
+                if let Entry::Assistant { calls, .. } = entry {
+                    calls.clear();
+                }
+            }
+        }
+    }
+
     pub fn active_summary(&self) -> Option<&Summary> {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }
@@ -844,12 +860,14 @@ mod storage_tests {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn persist_with_retry(file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
+/// Atomically replace a file, retrying transient sharing errors on Windows.
+pub fn persist_with_retry(file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     file.persist(path)
 }
 
 #[cfg(windows)]
-pub(crate) fn persist_with_retry(mut file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
+/// Atomically replace a file, retrying transient sharing errors on Windows.
+pub fn persist_with_retry(mut file: NamedTempFile, path: &Path) -> Result<File, tempfile::PersistError> {
     // Windows may briefly deny replacing a file held by a reader. Retry the same
     // synced file, keeping the previous version intact on every failure.
     for delay_ms in [5, 10, 20, 40, 80, 160] {
