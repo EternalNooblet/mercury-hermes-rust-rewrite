@@ -21,6 +21,11 @@ async fn shoot_at_width(
     let theme = ui::theme_for(app.dark);
     let cache = iced_runtime::user_interface::Cache::new();
     let mut tree = iced_runtime::UserInterface::build(element, size, cache, renderer);
+    // Widgets settle their status (a button's Active vs Disabled) on the first redraw request, as
+    // the windowed runtime sends before its first frame; without it every button draws disabled.
+    let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(std::time::Instant::now()));
+    let mut ignored = Vec::new();
+    let _ = tree.update(&[redraw], iced::mouse::Cursor::Unavailable, renderer, &mut iced_core::clipboard::Null, &mut ignored);
     tree.draw(renderer, &theme, &iced_core::renderer::Style { text_color: theme.palette().text }, iced::mouse::Cursor::Unavailable);
     let pixels = Headless::screenshot(renderer, iced::Size::new(width, 800), 1.0, iced::Color::WHITE);
     image::save_buffer(out.join(format!("{name}.png")), &pixels, width, 800, image::ColorType::Rgba8).unwrap();
@@ -42,7 +47,7 @@ async fn capture_screens() {
     let _ = app.update(Message::Onboarding(onboarding::Action::Next));
     shoot(&app, &mut renderer, "00-welcome-style").await;
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-    assert!(!onboarding::State::load(app.library.as_ref().unwrap().root()).open, "finishing the splash is remembered");
+    assert!(!onboarding::State::load(app.library.as_ref().unwrap().root(), false).open, "finishing the splash is remembered");
     shoot(&app, &mut renderer, "01-chat").await;
     if let Some(library) = app.library.clone() {
         for prompt in ["hi", "second chat", "third chat"] {
@@ -91,7 +96,7 @@ async fn capture_screens() {
     app.models.catalog = vec![reasoning_model.clone()];
     shoot(&app, &mut renderer, "05-reasoning-pill").await;
     let pill = iced::Rectangle::new(iced::Point::new(1050.0, 738.0), iced::Size::new(60.0, 24.0));
-    let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(format!("{}\n{}", app.config.base_url, app.config.model), Some(pill))));
+    let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), Some(pill))));
     assert!(app.reasoning.anchor.is_some(), "the picker opens on its trigger");
     let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
     assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("high"));
@@ -111,6 +116,12 @@ async fn capture_screens() {
     let _ = app.update(Message::Statusbar(statusbar::Action::Memory(Some(statusbar::sample_memory().unwrap_or((12 << 30, 16 << 30))))));
     let _ = app.update(Message::Statusbar(statusbar::Action::Approval));
     shoot(&app, &mut renderer, "08-statusbar-approval").await;
+    let _ = app.update(Message::Statusbar(statusbar::Action::Context));
+    shoot(&app, &mut renderer, "08b-statusbar-context").await;
+    let _ = app.update(Message::Statusbar(statusbar::Action::Resources));
+    let _ = app.update(Message::Statusbar(statusbar::Action::Gpu(statusbar::sample_gpu())));
+    shoot(&app, &mut renderer, "08c-statusbar-resources").await;
+    let _ = app.update(Message::Statusbar(statusbar::Action::Close));
     let _ = app.update(Message::Statusbar(statusbar::Action::SetApproval("off")));
     let root = app.library.as_ref().unwrap().root().to_owned();
     assert_eq!(hermes_engine::settings::ProfileSettings::load(&root).unwrap().approval_mode, "off", "approval choice is saved for the agent");
@@ -201,6 +212,100 @@ async fn capture_screens() {
         let _ = app.update(Message::Navigate(screen));
         shoot(&app, &mut renderer, &format!("25-dark-{name}")).await;
     }
+    // An open conversation in the portal shell, then the other rail destinations.
+    let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Local)));
+    let _ = app.update(Message::Navigate(Screen::Chat));
+    if let Some(id) = app.sessions.iter().find(|s| s.title == "third chat").map(|s| s.id.clone()) { let _ = app.update(Message::SelectChat(id)); }
+    app.history.turns = vec![hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "Plan a three-day trip to Kyoto in spring".into(), model: "m".into(),
+        entries: vec![hermes_engine::Entry::Assistant { continuation: None, calls: vec![], text: "Here's a relaxed plan.\n\n**Day 1 — Higashiyama.** Kiyomizu-dera at opening, then the lanes down to Yasaka Shrine. Evening walk along the Shirakawa canal.\n\n**Day 2 — Arashiyama.** The bamboo grove early, Tenryū-ji's garden, and a boat on the Hozu river.\n\n**Day 3 — North.** Kinkaku-ji, then the Philosopher's Path while the cherries are out.".into() }],
+        status: hermes_engine::Status::Complete }];
+    app.rebuild_markdown();
+    shoot(&app, &mut renderer, "26-dark-conversation").await;
+    let before = app.free_tier.status.clone();
+    app.free_tier.status = before.clone().map(|status| hermes_engine::free_tier::Status { has_guest: true, available: true, ..status });
+    shoot(&app, &mut renderer, "26b-dark-free-tier-rail").await;
+    app.free_tier.status = before;
+    for (screen, name) in [(Screen::Profiles, "agents"), (Screen::Cron, "routines"), (Screen::Starmap, "starmap"), (Screen::Files, "files-pane")] {
+        let _ = app.update(Message::Navigate(screen));
+        shoot(&app, &mut renderer, &format!("27-dark-{name}")).await;
+    }
+    let _ = app.update(Message::Navigate(Screen::Profiles));
+    let _ = app.update(Message::Profile(profiles::Action::Select(profiles::current_name())));
+    for (section, name) in [(profiles::Section::General, "general"), (profiles::Section::Model, "model"), (profiles::Section::Safety, "safety"), (profiles::Section::Skills, "skills")] {
+        let _ = app.update(Message::Profile(profiles::Action::Settings(Some(section))));
+        shoot(&app, &mut renderer, &format!("27j-dark-agent-settings-{name}")).await;
+    }
+    let _ = app.update(Message::Profile(profiles::Action::Settings(None)));
+    let job = |id: &str, name: &str, display: &str, enabled: bool, state: &str, last: Option<&str>| -> hermes_engine::cron::Job {
+        serde_json::from_value(serde_json::json!({ "id": id, "name": name, "prompt": name, "enabled": enabled, "state": state, "last_status": last,
+            "schedule": { "kind": "cron", "expr": "0 8 * * *", "display": display }, "next_run_at": "2099-01-01T08:00:00Z" })).unwrap()
+    };
+    let _ = app.update(Message::Navigate(Screen::Cron));
+    app.scheduled.show_jobs(vec![
+        job("a", "Morning news digest", "Every day at 08:00", true, "scheduled", Some("ok")),
+        job("b", "Weekly repo triage", "Mondays at 09:30", true, "scheduled", None),
+        job("c", "Inbox zero sweep", "Every day at 17:00", true, "scheduled", Some("error")),
+        job("d", "Garden watering reminder", "Every 2 days", false, "paused", None),
+    ]);
+    shoot(&app, &mut renderer, "27b-dark-routines-list").await;
+    let _ = app.scheduled.update(scheduled::Action::Select("a".into()), app.config.clone());
+    shoot(&app, &mut renderer, "27c-dark-routine-detail").await;
+    seed_library(&app);
+    app.artifacts.load_now(app.library.as_ref().unwrap());
+    let _ = app.update(Message::Navigate(Screen::Artifacts));
+    app.artifacts.portal_settle();
+    shoot(&app, &mut renderer, "27d-dark-library-items").await;
+    let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+    let _ = app.update(Message::Tray(tray::Action::Toggle));
+    shoot(&app, &mut renderer, "27i-dark-notifications-tray").await;
+    let _ = app.update(Message::Tray(tray::Action::Close));
+    let library = |app: &mut Hermes, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
+    library(&mut app, artifacts::PortalMsg::Tab(artifacts::Filter::Images));
+    shoot(&app, &mut renderer, "27e-dark-library-images").await;
+    let first = app.artifacts.first_image().unwrap();
+    library(&mut app, artifacts::PortalMsg::View(first));
+    shoot(&app, &mut renderer, "27f-dark-library-preview").await;
+    library(&mut app, artifacts::PortalMsg::Enlarge);
+    shoot(&app, &mut renderer, "27g-dark-library-full-window").await;
+    library(&mut app, artifacts::PortalMsg::Tab(artifacts::Filter::Links));
+    shoot(&app, &mut renderer, "27h-dark-library-links").await;
+    library(&mut app, artifacts::PortalMsg::Tab(artifacts::Filter::All));
+    app.dark = false;
+    shoot(&app, &mut renderer, "28-light-routine-detail").await;
+    for (screen, name) in [(Screen::Profiles, "agents"), (Screen::Messaging, "messaging"), (Screen::Artifacts, "library"), (Screen::Tools, "capabilities")] {
+        let _ = app.update(Message::Navigate(screen));
+        shoot(&app, &mut renderer, &format!("28-light-{name}")).await;
+    }
+    app.dark = true;
+}
+
+/// A chat whose replies left images, files and links behind, so Library has something to show.
+pub(super) fn seed_library(app: &Hermes) {
+    let library = app.library.as_ref().unwrap();
+    let out = library.root().join("seeded-output");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut reply = String::from("Here's what I made:\n\n");
+    for (name, from, to) in [("kyoto-map", [74u8, 98, 160], [228u8, 140, 96]), ("bamboo-grove", [40, 110, 72], [190, 220, 120]), ("canal-at-dusk", [24, 30, 80], [242, 121, 0]), ("tea-house", [120, 60, 40], [240, 210, 170])] {
+        let image = ::image::RgbImage::from_fn(320, 200, |x, y| {
+            let t = (x + y) as f32 / 520.0;
+            ::image::Rgb(std::array::from_fn(|c| (from[c] as f32 + (to[c] as f32 - from[c] as f32) * t) as u8))
+        });
+        let path = out.join(format!("{name}.png"));
+        image.save(&path).unwrap();
+        reply.push_str(&format!("![{name}]({})\n", path.display()));
+    }
+    for (name, body) in [("itinerary.md", "# Kyoto\n"), ("budget.csv", "day,yen\n1,12000\n"), ("packing-list.txt", "umbrella\n"), ("rail-pass.pdf", "%PDF-1.4\n")] {
+        let path = out.join(name);
+        std::fs::write(&path, body).unwrap();
+        reply.push_str(&format!("\n- [{name}]({})", path.display()));
+    }
+    reply.push_str("\n\nSources: [Kyoto City guide](https://kyoto.travel/en/), [JR West rail passes](https://www.westjr.co.jp/global/en/), [Japan weather](https://www.jma.go.jp/jma/indexe.html)");
+    let session = library.create_session(None, Some("Kyoto trip files")).unwrap();
+    let mut history = History::default();
+    history.turns.push(hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "Put together the trip files".into(), model: "m".into(),
+        entries: vec![Entry::Assistant { continuation: None, text: reply, calls: vec![] }], status: hermes_engine::Status::Complete });
+    hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
+    library.touch_session(&session.id).unwrap();
 }
 
 /// Seeds HERMES_RUST_DATA_DIR with one chat whose reply produced an HTML page,
@@ -316,9 +421,32 @@ async fn capture_routines() {
     app.screen = Screen::Cron;
     let _ = app.scheduled.update(scheduled::Action::New, app.config.clone());
     shoot(&app, &mut renderer, "50-routines-templates").await;
+    let _ = app.scheduled.update(scheduled::Action::TemplateSearch("brief".into()), app.config.clone());
+    shoot(&app, &mut renderer, "50b-routines-templates-search").await;
+    let _ = app.scheduled.update(scheduled::Action::TemplateSearch(String::new()), app.config.clone());
     let i = routines::TEMPLATES.iter().position(|t| t.key == "news-digest").unwrap();
     let _ = app.scheduled.update(scheduled::Action::TemplatePick(i), app.config.clone());
     shoot(&app, &mut renderer, "51-routines-template-form").await;
+    app.artwork = Some(shell_art::Artwork::Ascend);
+    app.dark = true;
+    let _ = app.update(Message::Navigate(Screen::Chat));
+    starter::note_finished(&mut app, "a");
+    starter::note_finished(&mut app, "b");
+    shoot(&app, &mut renderer, "52-dark-check-in").await;
+    // Shown without touching the shared data folder the other captures read.
+    app.onboarding.kind = onboarding::Kind::Rename;
+    app.onboarding.open = true;
+    shoot(&app, &mut renderer, "53-dark-rename-splash").await;
+    app.onboarding.open = false;
+    app.config = app.portal_config();
+    app.portal_connected = false;
+    app.free_tier.status = None;
+    app.starter.held = Some("Plan a three-day trip to Kyoto in spring".into());
+    shoot(&app, &mut renderer, "54-dark-held-message").await;
+    app.starter.held = None;
+    let _ = app.update(Message::UsageStats(usage_stats::Action::Review));
+    shoot(&app, &mut renderer, "55-dark-usage-stats").await;
+    let _ = app.update(Message::UsageStats(usage_stats::Action::Close));
 }
 
 /// The HUD band takes clicks and typing like the main window's composer.

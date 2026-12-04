@@ -43,7 +43,7 @@ pub(super) fn activate_app() {
 impl State {
     /// Register the global shortcut. Must run on the main thread (AppKit).
     pub fn register(&mut self) {
-        let modifier = if cfg!(target_os = "macos") { Modifiers::SUPER } else { Modifiers::CONTROL };
+        let modifier = if cfg!(target_os = "macos") { Modifiers::META } else { Modifiers::CONTROL };
         let key = HotKey::new(Some(modifier | Modifiers::SHIFT), Code::Space);
         match GlobalHotKeyManager::new().map_err(|e| e.to_string()).and_then(|m| m.register(key).map(|_| m).map_err(|e| e.to_string())) {
             Ok(manager) => { self.hotkey = Some(key.id()); self.manager = Some(manager); }

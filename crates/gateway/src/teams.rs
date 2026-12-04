@@ -1014,6 +1014,7 @@ fn member_profile_read(method: &str) -> bool {
             | "llm.oneshot"
             | "commands.catalog"
             | "command.resolve"
+            | "command.complete"
             | "tools.list"
             | "toolsets.list"
             | "memory.providers"
@@ -1068,7 +1069,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 106);
+        assert_eq!(methods.len(), 126);
         for method in methods {
             let params = match method {
                 "session.mutate" => json!({"operation":"rename"}),
