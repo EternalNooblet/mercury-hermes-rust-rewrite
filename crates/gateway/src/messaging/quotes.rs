@@ -487,7 +487,7 @@ impl Ingress {
         let scope = self.clone();
         let (event, read_token) = (event_id.to_owned(), token.to_owned());
         let read = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let staged = db(scope.store.preparation(&scope.connection, &event))?
                     .ok_or(GatewayError::Forbidden)?;
                 scope.pending_quote(state, staged, &read_token)
@@ -502,7 +502,7 @@ impl Ingress {
         let scope = self.clone();
         let token = token.to_owned();
         let receipt = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let mut event = read.event;
                 let staged = db(scope.store.preparation(&scope.connection, &event.id))?
                     .ok_or(GatewayError::Forbidden)?;

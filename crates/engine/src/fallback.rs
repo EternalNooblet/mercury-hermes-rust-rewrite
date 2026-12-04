@@ -3,7 +3,7 @@
 use crate::{
     Config, ProviderKind,
     cliproxyapi::{ImportedSelection, Wire, root, valid_group, validate_url},
-    inference::InferenceTarget,
+    inference::{InferenceTarget, ProviderRoute},
     models::GenerationOptions,
     provider::{Provider, retry_until},
 };
@@ -18,12 +18,17 @@ use std::{
 
 static COOLDOWNS: LazyLock<Mutex<HashMap<[u8; 32], Instant>>> = LazyLock::new(Default::default);
 
-pub(crate) fn cooling(route: &[u8; 32]) -> bool {
+pub(crate) fn cooldown_until(identity: &[u8; 32]) -> Option<Instant> {
     COOLDOWNS
         .lock()
         .expect("provider cooldowns")
-        .get(route)
-        .is_some_and(|deadline| *deadline > Instant::now())
+        .get(identity)
+        .copied()
+        .filter(|deadline| *deadline > Instant::now())
+}
+
+pub(crate) fn cooling(identity: &[u8; 32]) -> bool {
+    cooldown_until(identity).is_some()
 }
 
 pub(crate) fn note_failure(provider: &Provider, error: &anyhow::Error) {
@@ -36,7 +41,8 @@ pub(crate) fn note_failure(provider: &Provider, error: &anyhow::Error) {
     }
     let mut entries = COOLDOWNS.lock().expect("provider cooldowns");
     entries.retain(|_, deadline| *deadline > now);
-    let entry = entries.entry(provider.route_identity()).or_insert(until);
+    let identity = crate::provider::failed_cooldown_identity(error).unwrap_or_else(|| provider.cooldown_identity());
+    let entry = entries.entry(identity).or_insert(until);
     *entry = (*entry).max(until);
     if entries.len() > 64
         && let Some(oldest) = entries
@@ -124,8 +130,6 @@ fn configure_selection(config: &mut Config, group: Option<String>, base_url: Opt
             wire: None,
             base_url: Some(base_url),
         });
-    } else if let Some(profile) = &mut settings.imported {
-        profile.selected = None;
     }
     config.cliproxyapi = Some(Arc::new(settings));
     Ok(())
@@ -163,19 +167,11 @@ impl Chain {
             let Ok(target) = InferenceTarget::parse(&route.provider) else {
                 continue;
             };
-            let resolved = if matches!(target, InferenceTarget::Endpoint(_)) && route.provider.starts_with("endpoint:") {
-                crate::credentials::EndpointStore::open(&profile.join("providers"))
-                    .and_then(|store| store.model_route(&route.provider))
-                    .map(|(_, mut config, group)| {
-                        config.model.clone_from(&route.model);
-                        (config, group)
-                    })
-            } else {
-                target.model_route(profile, Some(&self.primary), Some(&route.model))
-            };
-            let Ok((mut config, named_group)) = resolved else {
+            let chat = ProviderRoute::new(self.primary.clone(), self.options.provider_group.clone());
+            let Ok(resolved) = target.resolve(profile, Some(&chat), Some(&route.model)) else {
                 continue;
             };
+            let (mut config, named_group) = (resolved.config, resolved.group);
             let proxy = config.kind == ProviderKind::CliProxyApi;
             if !proxy && (route.api_mode.is_some() || route.provider_group.is_some() || route.base_url.is_some()) {
                 continue;
@@ -206,10 +202,51 @@ impl Chain {
             };
             let provider = provider.renewing(&config);
             let identity = provider.route_identity();
-            if !cooling(&identity) && seen.insert(identity) {
+            if !cooling(&provider.cooldown_identity()) && seen.insert(identity) {
                 return Some(provider);
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod route_selection_tests {
+    use super::*;
+    use crate::cliproxyapi::{CliproxyApiOptions, ImportedProfile};
+
+    #[test]
+    fn cooldown_lookup_returns_only_live_deadlines() {
+        let live = [201; 32];
+        let expired = [202; 32];
+        let now = Instant::now();
+        let deadline = now + std::time::Duration::from_secs(60);
+        {
+            let mut entries = COOLDOWNS.lock().unwrap();
+            entries.insert(live, deadline);
+            entries.insert(expired, now);
+        }
+        assert_eq!(cooldown_until(&live), Some(deadline));
+        assert!(cooling(&live));
+        assert_eq!(cooldown_until(&expired), None);
+        assert!(!cooling(&expired));
+        let mut entries = COOLDOWNS.lock().unwrap();
+        entries.remove(&live);
+        entries.remove(&expired);
+    }
+
+    #[test]
+    fn fallback_keeps_matching_imported_selection_without_explicit_override() {
+        let mut settings = CliproxyApiOptions::default();
+        settings.imported = Some(ImportedProfile {
+            selected: Some(ImportedSelection { model: Some("model-a".into()), group: Some("team".into()), base_url: Some("http://127.0.0.1:9001".into()), wire: Some(Wire::CodexResponses) }),
+            ..Default::default()
+        });
+        let mut config = Config { kind: ProviderKind::CliProxyApi, model: "model-a".into(), cliproxyapi: Some(Arc::new(settings)), ..Default::default() };
+        configure_selection(&mut config, Some("team".into()), None).unwrap();
+        let settings = config.cliproxyapi.as_ref().unwrap();
+        assert!(settings.selected_route("model-a", Some("team")).is_some());
+        assert!(settings.selected_route("model-b", Some("team")).is_none());
+        assert!(settings.selected_route("model-a", Some("other")).is_none());
     }
 }

@@ -273,7 +273,7 @@ impl Ingress {
         let expires_ms = expires(lifetime, MAX_READ_LIFETIME)?;
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let mut source = source;
                 let (verified, _) = scope.effective_sender(&state.policy, &source.room, &source.sender)?
                     .ok_or(GatewayError::Forbidden)?;
@@ -422,7 +422,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 scope.recheck_media(state, &grant)?;
                 db(scope.store.write(|tx| {
                     put_inbound(tx, &scope.connection, &grant, &bytes, preview)
@@ -468,7 +468,7 @@ impl Ingress {
         let text = self.transcribe(&grant, open).await?;
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 scope.recheck_media(state, &grant)?;
                 let policy = state
                     .policy
@@ -551,7 +551,7 @@ impl Ingress {
         match transcript {
             Ok(text) => {
                 if let Some(record_source) = record_source {
-                    self.checked(true, |state| {
+                    self.checked_admission(|state| {
                         self.recheck_media(state, &grant)?;
                         db(self.store.write(|tx| {
                             record_source(tx, &self.connection, &grant.source)
@@ -616,7 +616,7 @@ impl Ingress {
     }
 
     fn claim_media_read(&self, grant: &MediaRead) -> Result<(), GatewayError> {
-        self.checked(true, |state| {
+        self.checked_admission(|state| {
             self.recheck_media(state, grant)?;
             let consumed = db(self.store.write(|tx| {
                 let claimed = tx.execute(

@@ -31,11 +31,15 @@ pub fn is_portal(base: &str) -> bool { inference_url(base).is_ok() }
 struct Tokens {
     access_token: String,
     #[serde(default)] refresh_token: Option<String>,
+    #[serde(default)] grant: Option<String>,
     inference_base_url: String,
     expires_at: i64,
     scope: String,
 }
 impl Tokens {
+    fn grant(&self) -> String {
+        crate::provider::grant_identity(self.grant.as_deref(), &self.access_token, self.refresh_token.as_deref())
+    }
     fn usable(&self) -> bool {
         !self.access_token.is_empty() && self.expires_at > Utc::now().timestamp() + 60
             && self.scope.split_whitespace().any(|s| s == SCOPE) && is_portal(&self.inference_base_url)
@@ -59,7 +63,7 @@ fn cli_session() -> Option<Tokens> {
     let state = store.pointer("/providers/nous")?;
     if state.get("portal_base_url").and_then(Value::as_str).is_some_and(|url| url.trim_end_matches('/') != PORTAL) { return None; }
     // Only borrow a currently valid access token. The CLI retains ownership of its rotating refresh token.
-    let token = Tokens { access_token:state["access_token"].as_str()?.into(), refresh_token:None,
+    let token = Tokens { access_token:state["access_token"].as_str()?.into(), refresh_token:None, grant:None,
         inference_base_url:inference_url(state["inference_base_url"].as_str()?).ok()?.into(),
         expires_at:chrono::DateTime::parse_from_rfc3339(state["expires_at"].as_str()?).ok()?.timestamp(),
         scope:state["scope"].as_str()?.into() };
@@ -81,7 +85,7 @@ pub(crate) async fn lock(path: &Path) -> Result<File> {
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(file),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => sleep(Duration::from_millis(100)).await,
+            Err(e) if e.kind() == fs2::lock_contended_error().kind() && Instant::now() < deadline => sleep(Duration::from_millis(100)).await,
             Err(e) => return Err(e).context("Could not lock the Portal session")
         }
     }
@@ -119,6 +123,7 @@ fn decode(response: &Value, previous: Option<&Tokens>) -> Result<Tokens> {
     let token = Tokens {
         access_token:response["access_token"].as_str().filter(|s|!s.is_empty()).context("Portal returned no access token")?.into(),
         refresh_token:response["refresh_token"].as_str().map(str::to_owned).or_else(||previous.and_then(|p|p.refresh_token.clone())),
+        grant:Some(previous.map_or_else(crate::provider::new_grant_identity, Tokens::grant)),
         scope:scope.into(),
         expires_at:Utc::now().timestamp()+response["expires_in"].as_i64().filter(|n| (1..=31_536_000).contains(n)).context("Invalid Portal token lifetime")?,
         inference_base_url:inference_url(response["inference_base_url"].as_str().or(previous.map(|p| p.inference_base_url.as_str())).unwrap_or(INFERENCE))?.into()
@@ -126,31 +131,88 @@ fn decode(response: &Value, previous: Option<&Tokens>) -> Result<Tokens> {
     Ok(token)
 }
 
-/// A current Portal access token, refreshed when near expiry.
-pub(crate) async fn access_token() -> Result<String> {
-    Ok(credentials().await?.access_token)
+pub(crate) async fn request_credential(expected_base: String) -> Result<crate::provider::RequestCredential> {
+    let path = store_path()?;
+    let (token, owned) = credential_tokens(&path).await?;
+    ensure!(token.inference_base_url == expected_base, "The Portal inference endpoint changed after the request route was bound");
+    Ok(credential_from_tokens(path, token, owned))
+}
+
+fn credential_from_tokens(path: PathBuf, token: Tokens, owned: bool) -> crate::provider::RequestCredential {
+    use crate::provider::RequestCredential;
+    if !owned {
+        return RequestCredential::borrowed(token.access_token);
+    }
+    let grant = token.grant();
+    let base = token.inference_base_url;
+    RequestCredential::managed(token.access_token, grant.clone(), move |failed| Box::pin(async move {
+        recover_credential(&path, &base, &grant, &failed, renew_token).await
+    }))
+}
+
+pub(crate) fn grant_for_token(expected_base: &str, key: &str) -> Option<String> {
+    let tokens = read_own(&store_path().ok()?).ok()??;
+    (tokens.inference_base_url == expected_base && tokens.access_token == key).then(|| tokens.grant())
 }
 
 async fn credentials() -> Result<Tokens> {
-    let path = store_path()?;
-    let _guard = lock(&path).await?;
-    let Some(prev) = read_own(&path)? else {
-        if let Some(token) = cli_session() { return Ok(token); }
+    Ok(credential_tokens(&store_path()?).await?.0)
+}
+
+async fn credential_tokens(path: &Path) -> Result<(Tokens, bool)> {
+    let _guard = lock(path).await?;
+    let Some(prev) = read_own(path)? else {
+        if let Some(token) = cli_session() { return Ok((token, false)); }
         drop(_guard);
         // The free tier is the last rung: any account sign-in above beats it.
         let (access_token, inference_base_url) = crate::free_tier::FreeTier::local()?.inference().await?
             .context("Sign in with Nous Portal in Provider settings")?;
-        return Ok(Tokens { access_token, refresh_token: None, inference_base_url, expires_at: Utc::now().timestamp() + 120, scope: SCOPE.into() });
+        let token = Tokens {
+            access_token,
+            refresh_token: None,
+            grant: None,
+            inference_base_url,
+            expires_at: Utc::now().timestamp() + 120,
+            scope: SCOPE.into(),
+        };
+        return Ok((token, false));
     };
-    if prev.usable() { return Ok(prev); }
+    if prev.usable() { return Ok((prev, true)); }
+    let token = renew_token(prev).await?;
+    save(path, &token)?;
+    Ok((token, true))
+}
+
+async fn recover_credential<F, Fut>(path: &Path, expected_base: &str, grant: &str, failed: &str, refresh: F) -> Result<Option<String>>
+where
+    F: FnOnce(Tokens) -> Fut,
+    Fut: std::future::Future<Output = Result<Tokens>>,
+{
+    let _guard = lock(path).await?;
+    let Some(previous) = read_own(path)?.filter(|tokens| {
+        tokens.grant() == grant && tokens.inference_base_url == expected_base
+    }) else {
+        return Ok(None);
+    };
+    if previous.access_token != failed {
+        return Ok(previous.usable().then_some(previous.access_token));
+    }
+    if previous.refresh_token.as_deref().is_none_or(str::is_empty) {
+        return Ok(None);
+    }
+    let token = refresh(previous).await?;
+    save(path, &token)?;
+    Ok((token.inference_base_url == expected_base && token.access_token != failed)
+        .then_some(token.access_token))
+}
+
+async fn renew_token(prev: Tokens) -> Result<Tokens> {
     let refresh = prev.refresh_token.as_deref().context("The Portal session has expired. Sign in again")?;
     let response = client()?.post(format!("{PORTAL}/api/oauth/token")).form(&[
         ("grant_type","refresh_token"),("client_id",CLIENT_ID),("refresh_token",refresh)
     ]).send().await.context("Could not refresh the Portal session")?;
     ensure!(response.status().is_success(),"Nous token refresh returned HTTP {}. Sign in again if the session expired",response.status());
-    let token = decode(&response.json().await?,Some(&prev))?;
-    save(&path,&token)?;
-    Ok(token)
+    decode(&response.json().await?, Some(&prev))
 }
 
 #[derive(Clone)]
@@ -215,20 +277,27 @@ impl DeviceLogin {
 
 pub(crate) async fn resolve(mut config: Config) -> Result<Config> {
     if !is_portal(&config.base_url) || !config.api_key.is_empty() { return Ok(config); }
-    let token = credentials().await?;
-    config.base_url = token.inference_base_url;
-    config.api_key = token.access_token;
+    let path = store_path()?;
+    let (token, owned) = credential_tokens(&path).await?;
+    config.base_url.clone_from(&token.inference_base_url);
     // The welcome host serves exactly one model, whatever the profile names.
     if config.base_url == WELCOME { config.model = crate::free_tier::MODEL.into(); }
-    if config.model == AUTO_MODEL {
-        let response = client()?.get(format!("{}/models",config.base_url)).bearer_auth(&config.api_key).send().await?;
-        ensure!(response.status().is_success(),"Nous model discovery returned HTTP {}", response.status());
-        let body: Value = response.json().await?;
-        let models = body["data"].as_array().context("Nous returned no model catalog")?;
-        let ids: Vec<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
-        config.model = [if config.base_url == WELCOME { "nous/welcome" } else { "deepseek/deepseek-v4.1-flash" }, "deepseek/deepseek-v4-flash","openai/gpt-4.1-mini","nous/welcome"].into_iter()
-            .find(|id| ids.contains(id)).or_else(||ids.iter().copied().find(|id| !id.to_lowercase().contains("hermes"))).context("No usable model in the Nous catalog")?.to_owned();
+    if config.model != AUTO_MODEL {
+        config.api_key = token.access_token;
+        return Ok(config);
     }
+    let client = client()?;
+    let catalog = format!("{}/models", config.base_url);
+    let (response, key) = crate::provider::Provider::portal_catalog_request(
+        credential_from_tokens(path, token, owned),
+        |key| client.get(&catalog).bearer_auth(key),
+    ).await?;
+    let body: Value = response.json().await?;
+    let models = body["data"].as_array().context("Nous returned no model catalog")?;
+    let ids: Vec<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+    config.model = [if config.base_url == WELCOME { "nous/welcome" } else { "deepseek/deepseek-v4.1-flash" }, "deepseek/deepseek-v4-flash","openai/gpt-4.1-mini","nous/welcome"].into_iter()
+        .find(|id| ids.contains(id)).or_else(||ids.iter().copied().find(|id| !id.to_lowercase().contains("hermes"))).context("No usable model in the Nous catalog")?.to_owned();
+    config.api_key = key;
     Ok(config)
 }
 
@@ -246,6 +315,28 @@ mod tests {
         let rotated=decode(&json!({"access_token":"new","expires_in":3600}),Some(&original)).unwrap();
         assert_eq!(rotated.refresh_token.as_deref(),Some("refresh"));
         assert_eq!(rotated.inference_base_url,WELCOME);
+    }
+
+    #[tokio::test]
+    async fn renewal_may_update_the_portal_store_without_rebinding_the_failed_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portal-oauth.json");
+        let previous = decode(&json!({"access_token":"old","refresh_token":"refresh","expires_in":3600,
+            "scope":SCOPE,"inference_base_url":WELCOME}), None).unwrap();
+        let grant = previous.grant();
+        save(&path, &previous).unwrap();
+        let result = recover_credential(&path, WELCOME, &grant, "old", |old| async move {
+            assert_eq!(old.access_token, "old");
+            decode(&json!({"access_token":"new","expires_in":3600,"inference_base_url":INFERENCE}), Some(&old))
+        }).await.unwrap();
+        assert_eq!(result, None);
+        let saved = read_own(&path).unwrap().unwrap();
+        assert_eq!(saved.inference_base_url, INFERENCE);
+        assert_eq!(saved.grant(), grant);
+        let result = recover_credential(&path, WELCOME, &grant, "old", |_| async {
+            panic!("refreshed a grant bound to a different endpoint")
+        }).await.unwrap();
+        assert_eq!(result, None);
     }
 }
 

@@ -153,8 +153,14 @@ impl Ingress {
         }
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked(true, |state| scope.with_admission(|open| {
                 let Handoff { id, items, advance } = handoff;
+                if !open {
+                    if items.iter().any(|item| item.preparation.is_some()) {
+                        return Err(GatewayError::TemporarilyUnavailable);
+                    }
+                    scope.check_drain_responses(state, items.iter().map(|item| &item.event))?;
+                }
                 let id = scope.scoped_transport_key("transport-handoff", &id)?;
                 let advance = scope.scoped_advance(advance)?;
                 let mut candidates = Vec::with_capacity(items.len());
@@ -198,7 +204,7 @@ impl Ingress {
                     mode,
                     &scope.quote_transport()?,
                 ))?
-            })
+            }))
         })
         .await?;
         self.notify();
@@ -208,7 +214,10 @@ impl Ingress {
     pub async fn pending_preparations(&self) -> Result<Vec<DeferredInput>, GatewayError> {
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked(true, |state| scope.with_admission(|open| {
+                if !open {
+                    return Ok(Vec::new());
+                }
                 let mut pending = Vec::new();
                 for (route, input) in db(scope.store.preparations(&scope.connection))? {
                     if scope.allows_preparation(state, &input.event, &route, &input.preparation.purpose)? {
@@ -216,7 +225,7 @@ impl Ingress {
                     }
                 }
                 Ok(pending)
-            })
+            }))
         })
         .await
     }
@@ -229,7 +238,7 @@ impl Ingress {
     ) -> Result<(), GatewayError> {
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let staged = db(scope.store.preparation(&scope.connection, &event))?;
                 if let Some(staged) = staged
                     && staged.token == token
@@ -293,7 +302,7 @@ impl Ingress {
         }
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let content = db(store::key("prepared-content", &message))?;
                 let staged = db(scope.store.preparation(&scope.connection, &event_id))?
                     .ok_or(GatewayError::Invalid)?;

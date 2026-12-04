@@ -291,6 +291,7 @@ impl Shared {
                     return Err(error);
                 }
             }
+            view.authority.route.require_unhosted_maintenance()?;
             if params["expected_revision"].as_u64() != Some(view.revision)
                 || params["expected_generation"].as_u64() != Some(view.generation)
             {
@@ -669,6 +670,7 @@ impl Shared {
                                 &record.history,
                                 authority,
                                 &config,
+                                library.root(),
                             )
                         })
                         .transpose()?
@@ -1005,6 +1007,7 @@ fn stage_next(
     history: &History,
     authority: &Authority,
     config: &Config,
+    home: &std::path::Path,
 ) -> Result<Option<SourceUpdate>> {
     if !matches!(summary.source, hermes_library::SessionSource::Native) {
         return Ok(None);
@@ -1085,10 +1088,9 @@ fn stage_next(
         marker.verified_rows(turn)?;
         if let Some(receipt) = &marker.receipt {
             if !marker.settled {
-                let mut config = config.clone();
-                config.model.clone_from(&admission.model);
+                let route = admission.bound_route(home, config.clone())?;
                 return Ok(memory
-                    .ensure_processing(&binding, &summary.id, receipt, &config)?
+                    .ensure_processing_on_route(&binding, &summary.id, receipt, &route)?
                     .then(|| SourceUpdate::Capture(marker.clone(), CaptureUpdate::Settled)));
             }
             previous = Some(receipt.source_sha256);

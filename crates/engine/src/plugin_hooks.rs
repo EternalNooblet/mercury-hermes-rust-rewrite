@@ -20,6 +20,9 @@ fn kwargs(call: &ToolCall, result: Option<&Value>) -> Value {
 /// The block message, if a plugin blocks this call.
 pub(crate) async fn pre_tool_call(servers: &mut [Mcp], call: &ToolCall) -> Option<String> {
     for server in servers.iter_mut().filter(|s| s.has_hook("pre_tool_call")) {
+        let Ok(_effect) = crate::hosted_effects::enter() else {
+            return Some("The hosted room execution lease ended".into());
+        };
         let results = match server.hook("pre_tool_call", kwargs(call, None)).await {
             Ok(results) => results,
             Err(e) => return Some(format!("A plugin's pre_tool_call hook failed, so the call was blocked: {e:#}")),
@@ -44,12 +47,14 @@ pub(crate) async fn after_tool_call(servers: &mut [Mcp], call: &ToolCall, result
 pub(crate) async fn after_tool_value(servers: &mut [Mcp], call: &ToolCall, mut result: Value) -> Value {
     let typed = result.is_object();
     for server in servers.iter_mut().filter(|s| s.has_hook("transform_tool_result")) {
+        let Ok(_effect) = crate::hosted_effects::enter() else { return result };
         if let Ok(results) = server.hook("transform_tool_result", kwargs(call, Some(&result))).await
             && let Some(replacement) = results.into_iter().find(|value| value.is_string() || typed && value.get("content").is_some_and(Value::is_array)) {
             result = replacement;
         }
     }
     for server in servers.iter_mut().filter(|s| s.has_hook("post_tool_call")) {
+        let Ok(_effect) = crate::hosted_effects::enter() else { return result };
         if let Err(e) = server.hook("post_tool_call", kwargs(call, Some(&result))).await { eprintln!("post_tool_call hook failed: {e:#}"); }
     }
     result

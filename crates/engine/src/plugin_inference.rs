@@ -1,7 +1,6 @@
 //! Route embedded plugin inference through the bound Hermes profile.
 use crate::{
-    Config,
-    inference::{CompletionInference, EmbeddingInference, InferenceTarget, ModelIdentity},
+    inference::{CompletionInference, EmbeddingInference, InferenceTarget, ModelIdentity, ProviderRoute},
     models::GenerationOptions,
     settings::ProfileSettings,
 };
@@ -11,7 +10,7 @@ use std::{path::Path, time::Duration};
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 
-pub(crate) async fn serve(home: &Path, chat: Option<&Config>, params: &Value) -> Result<Value> {
+pub(crate) async fn serve(home: &Path, chat: Option<&ProviderRoute>, params: &Value) -> Result<Value> {
     let kwargs = params.get("kwargs").filter(|value| value.is_object())
         .context("Expected plugin inference options")?;
     let timeout = kwargs["timeout"].as_f64().unwrap_or(30.0);
@@ -56,7 +55,7 @@ async fn embed(home: &Path, args: &Value, kwargs: &Value) -> Result<Value> {
     }))
 }
 
-async fn complete(home: &Path, chat: Option<&Config>, kwargs: &Value) -> Result<Value> {
+async fn complete(home: &Path, chat: Option<&ProviderRoute>, kwargs: &Value) -> Result<Value> {
     let chat = chat.context("inference_unavailable")?;
     let instructions = kwargs["instructions"].as_str().context("Expected inference instructions")?;
     let system = match kwargs["system_prompt"].as_str() {
@@ -82,7 +81,7 @@ async fn complete(home: &Path, chat: Option<&Config>, kwargs: &Value) -> Result<
         max_output_tokens: kwargs["max_tokens"].as_u64().map(u32::try_from).transpose()?,
         ..Default::default()
     };
-    let inference = CompletionInference::with_options(home, chat, &InferenceTarget::Chat, None, options)
+    let inference = CompletionInference::with_route_options(home, chat, &InferenceTarget::Chat, None, options)
         .await.map_err(|_| anyhow::anyhow!("inference_unavailable"))?;
     let parsed = inference.complete_json(&system, &input, name, schema).await
         .map_err(|_| anyhow::anyhow!("inference_failed"))?;

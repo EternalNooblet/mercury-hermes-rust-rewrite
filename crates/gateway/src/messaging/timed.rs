@@ -66,7 +66,7 @@ impl Ingress {
         }
         let scope = self.clone();
         blocking(move || {
-            scope.checked(true, |_| {
+            scope.checked_admission(|_| {
                 if !scope.capabilities().text_intake {
                     return Err(GatewayError::Unsupported);
                 }
@@ -107,7 +107,7 @@ impl Ingress {
         }
         let scope = self.clone();
         let result = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 if !scope.capabilities().text_intake {
                     return Err(GatewayError::Unsupported);
                 }

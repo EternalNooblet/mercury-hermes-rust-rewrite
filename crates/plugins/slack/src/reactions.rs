@@ -64,7 +64,7 @@ pub(crate) async fn stage(
     };
     let scope = ingress.clone();
     let wire = wire.to_owned();
-    blocking(move || scope.checked(true, |_| db(scope.storage().write(|tx| {
+    blocking(move || scope.checked_admission(|_| db(scope.storage().write(|tx| {
         tx.execute(
             "INSERT OR IGNORE INTO messaging_slack_reactions(connection,event,source,expires)
              VALUES(?1,?2,?3,?4)",

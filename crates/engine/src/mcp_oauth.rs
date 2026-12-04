@@ -83,8 +83,11 @@ pub async fn sign_in(data: &Path, server: &str, url: &str, open: impl Fn(&str)) 
     let tokens: Value = client.post(token_endpoint.as_str()).form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()),
         ("client_id", client_id.as_str()), ("code_verifier", verifier.as_str()), ("resource", server_url.as_str())]).send().await?.error_for_status().context("Token exchange failed")?.json().await?;
     let access = tokens["access_token"].as_str().context("No access token")?;
-    save(&token_path(data, server), &json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":now() + tokens["expires_in"].as_i64().unwrap_or(3600),
-        "client_id":client_id,"token_endpoint":token_endpoint.as_str(),"resource":server_url.as_str()}))
+    let path = token_path(data, server);
+    std::fs::create_dir_all(data)?;
+    let _authorization = lock_authorization(&path).await?;
+    save(&path, &json!({"access_token":access,"refresh_token":tokens["refresh_token"],"expires_at":now() + tokens["expires_in"].as_i64().unwrap_or(3600),
+        "authorization_id":random(24),"client_id":client_id,"token_endpoint":token_endpoint.as_str(),"resource":server_url.as_str()}))
 }
 
 /// Wait (up to 5 min) on a loopback listener for `/callback?code&state` and return the code.
@@ -128,20 +131,58 @@ fn wait_until(listener: TcpListener, state: &str, deadline: std::time::Instant) 
     }
 }
 
-/// A usable bearer token for this server, refreshed when close to expiry; None when never signed in.
-pub(crate) async fn token(data: &Path, server: &str) -> Result<Option<String>> {
+#[derive(PartialEq, Eq)]
+pub(crate) struct Authorization {
+    pub(crate) bearer: String,
+    pub(crate) identity: String,
+}
+
+fn authorization_from_state(state: &Value) -> Result<Authorization> {
+    ensure!(state["expires_at"].as_i64().unwrap_or(0) > now(), "MCP authorization has expired");
+    let bearer = state["access_token"].as_str().filter(|value| !value.is_empty())
+        .context("MCP authorization has no access token")?;
+    let identity = match state["authorization_id"].as_str() {
+        Some(id) => crate::prompt_snapshot::identity(&["MCP OAuth", id]),
+        // Earlier sign-in records identify each authorization by its dedicated client registration.
+        None => crate::prompt_snapshot::identity(&[
+            "Legacy MCP OAuth",
+            state["client_id"].as_str().context("MCP authorization has no client registration")?,
+            state["token_endpoint"].as_str().unwrap_or_default(),
+            state["resource"].as_str().unwrap_or_default(),
+        ]),
+    };
+    Ok(Authorization { bearer: bearer.to_owned(), identity })
+}
+
+pub(crate) fn current_authorization(data: &Path, server: &str) -> Result<Option<Authorization>> {
     let path = token_path(data, server);
-    if !path.exists() { return Ok(None); }
-    // The token is atomically replaced. A stable adjacent file serializes refreshes across processes.
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let state = serde_json::from_str(&crate::secret::unseal(text.trim())?)?;
+    authorization_from_state(&state).map(Some)
+}
+
+async fn lock_authorization(path: &Path) -> Result<std::fs::File> {
     let lock_path = path.with_extension("lock");
-    let _refresh = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+    tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
         fs2::FileExt::lock_exclusive(&file)?;
         Ok(file)
-    }).await??;
+    }).await?
+}
+
+/// A usable grant for this server, refreshed when close to expiry; None when unavailable.
+pub(crate) async fn authorization(data: &Path, server: &str) -> Result<Option<Authorization>> {
+    let path = token_path(data, server);
+    if !path.exists() { return Ok(None); }
+    // The token is atomically replaced. Serialize sign-in and refresh updates to the same grant.
+    let _refresh = lock_authorization(&path).await?;
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
     let mut state: Value = serde_json::from_str(&crate::secret::unseal(text.trim())?)?;
-    if state["expires_at"].as_i64().unwrap_or(0) > now() + 60 { return Ok(state["access_token"].as_str().map(str::to_owned)); }
+    if state["expires_at"].as_i64().unwrap_or(0) > now() + 60 { return authorization_from_state(&state).map(Some); }
     let Some(refresh) = state["refresh_token"].as_str().map(str::to_owned) else { return Ok(None) };
     let endpoint = https(state["token_endpoint"].as_str().context("No token endpoint")?)?;
     let response = client()?.post(endpoint.as_str()).form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()),
@@ -153,14 +194,22 @@ pub(crate) async fn token(data: &Path, server: &str) -> Result<Option<String>> {
     state["access_token"] = tokens["access_token"].clone();
     if tokens["refresh_token"].is_string() { state["refresh_token"] = tokens["refresh_token"].clone(); }
     state["expires_at"] = json!(now() + tokens["expires_in"].as_i64().unwrap_or(3600));
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        return Ok(None);
+    }
+    let authorization = authorization_from_state(&state)?;
     save(&path, &state)?;
-    Ok(state["access_token"].as_str().map(str::to_owned))
+    Ok(Some(authorization))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Json, Router, extract::Query, routing::{get, post}};
+
+    async fn token(data: &Path, server: &str) -> Result<Option<String>> {
+        Ok(authorization(data, server).await?.map(|grant| grant.bearer))
+    }
     #[tokio::test]
     async fn discovers_registers_signs_in_and_refreshes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -185,7 +234,18 @@ mod tests {
             std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); let _ = reqwest::blocking_get(&callback); });
         };
         sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
-        assert_eq!(token(data.path(), "srv").await.unwrap().as_deref(), Some("fresh"), "an expired token is refreshed");
+        let path = token_path(data.path(), "srv");
+        let original: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let grant = authorization(data.path(), "srv").await.unwrap().unwrap();
+        assert_eq!(grant.bearer, "fresh", "an expired token is refreshed");
+        let refreshed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(original["authorization_id"], refreshed["authorization_id"]);
+        assert!(current_authorization(data.path(), "srv").unwrap().is_some_and(|current| current == grant));
+        sign_in(data.path(), "srv", &format!("{base}/mcp"), open).await.unwrap();
+        let replacement = authorization(data.path(), "srv").await.unwrap().unwrap();
+        assert_ne!(grant.identity, replacement.identity, "explicit sign-in starts a new grant");
+        std::fs::remove_file(path).unwrap();
+        assert!(current_authorization(data.path(), "srv").unwrap().is_none());
         assert_eq!(token(data.path(), "other").await.unwrap(), None);
     }
 
@@ -237,7 +297,7 @@ mod tests {
         }));
         let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
         let data = tempfile::tempdir().unwrap();
-        save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url})).unwrap();
+        save(&token_path(data.path(), "fixture"), &json!({"refresh_token":"old","expires_at":0,"token_endpoint":url,"client_id":"fixture"})).unwrap();
         let (first, second) = tokio::join!(token(data.path(), "fixture"), token(data.path(), "fixture"));
         assert_eq!(first.unwrap().as_deref(), Some("fresh"));
         assert_eq!(second.unwrap().as_deref(), Some("fresh"));

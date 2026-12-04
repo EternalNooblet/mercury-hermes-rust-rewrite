@@ -74,7 +74,7 @@ impl Ingress {
         }
         let scope = self.clone();
         let receipt = blocking(move || {
-            scope.checked(true, |state| {
+            scope.checked_admission(|state| {
                 let target = db(scope.store.wake_target(&scope.connection))?
                     .ok_or(GatewayError::TemporarilyUnavailable)?;
                 db(scope

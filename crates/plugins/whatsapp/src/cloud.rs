@@ -390,6 +390,7 @@ impl Hub {
             return Err(GatewayError::Invalid);
         }
         let mut rows = 0_usize;
+        let mut deferred = None;
         for entry in envelope.entry {
             if !digits(&entry.id) || entry.changes.len() > 128 {
                 return Err(GatewayError::Invalid);
@@ -422,15 +423,20 @@ impl Hub {
                 if !member.connection.subscribed.load(Ordering::Acquire) {
                     return Err(GatewayError::TemporarilyUnavailable);
                 }
-                for message in change["messages"].as_array().into_iter().flatten() {
-                    member.connection.message(&member.ingress, message).await?;
-                }
                 for status in change["statuses"].as_array().into_iter().flatten() {
                     member.connection.status(&member.ingress, status).await?;
                 }
+                for message in change["messages"].as_array().into_iter().flatten() {
+                    if let Err(error) = member.connection.message(&member.ingress, message).await {
+                        if member.ingress.is_accepting_work() {
+                            return Err(error);
+                        }
+                        deferred.get_or_insert(error);
+                    }
+                }
             }
         }
-        Ok(())
+        deferred.map_or(Ok(()), Err)
     }
 }
 
@@ -574,6 +580,9 @@ impl Connection {
             owner: false,
             speech_mentions: Vec::new(),
         };
+        if !ingress.is_accepting_work() {
+            return intake::stage(ingress, source).await.map(|_| ());
+        }
         if source.text != "/pair"
             && (source.choice.is_none() || outbound::answer(ingress, &source)?.is_some())
             && !delivery::open_window(ingress, &source, time)?

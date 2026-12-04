@@ -487,7 +487,11 @@ fn saved_config(root: &Path, name: &str) -> serde_json::Map<String, Value> {
 }
 /// A secret that cannot be opened right now is left out.
 pub fn config(root: &Path, name: &str) -> serde_json::Map<String, Value> {
-    saved_config(root, name).into_iter().filter_map(|(key, value)| match value.as_str() {
+    open_config(saved_config(root, name))
+}
+
+fn open_config(values: serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    values.into_iter().filter_map(|(key, value)| match value.as_str() {
         Some(text) if crate::secret::is_sealed(text) => Some((key, crate::secret::unseal(text).ok()?.into())),
         _ => Some((key, value)),
     }).collect()
@@ -784,6 +788,35 @@ fn prefix(server: &str) -> String {
     format!("mcp_{clean}")
 }
 
+fn tool_owner(id: &str, server: &str, sha: &str, revision: u64, config: Option<&str>) -> String {
+    crate::prompt_snapshot::identity(&["plugin", id, server, sha, &revision.to_string(), config.unwrap_or_default()])
+}
+
+fn tool_install_is_current(root: &Path, expected: &Installed) -> bool {
+    installed(root).is_ok_and(|entries| entries.iter().any(|current| {
+        current.name == expected.name && current.enabled && current.sha == expected.sha
+            && current.revision == expected.revision
+            && current.python_package_generation == expected.python_package_generation
+    }))
+}
+
+fn read_tool_config(root: &Path, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+    match fs::read(config_path(root, id)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn tool_config_digest(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn tool_config_stamp(root: &Path, id: &str) -> std::io::Result<Option<String>> {
+    Ok(read_tool_config(root, id)?.as_deref().map(tool_config_digest))
+}
+
 #[cfg(test)]
 async fn connect_all(root: &Path) -> (Vec<Mcp>, Vec<String>) {
     PluginRuntime::new(root.to_path_buf(), None).tool_connections().await
@@ -801,9 +834,14 @@ async fn connect_mcp(root: &Path, reserved: std::collections::BTreeSet<String>) 
         let snapshot = (|| -> Result<_> {
             let _lock = lock_plugin_startup(root)?;
             admission.verify()?;
-            Ok((read_package(&plugin_root)?, config(root, &plugin.name), config_schema(root, &plugin.name)))
+            let bytes = read_tool_config(root, &plugin.name)?;
+            let stamp = bytes.as_deref().map(tool_config_digest);
+            let values = open_config(bytes.as_deref()
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                .unwrap_or_default());
+            Ok((read_package(&plugin_root)?, values, config_schema(root, &plugin.name), stamp))
         })();
-        let (package, values, defaults) = match snapshot {
+        let (package, values, defaults, config_stamp) = match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => { errors.push(format!("{}: {error:#}", plugin.title)); continue }
         };
@@ -816,14 +854,25 @@ async fn connect_mcp(root: &Path, reserved: std::collections::BTreeSet<String>) 
         let config_env: Vec<(String, String)> = defaults.iter().map(|f| (format!("PLUGIN_CONFIG_{}", f.key.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_")), setting(&f.key))).collect();
         for (name, server) in package.servers {
             let prefix = unique_prefix(&mut prefixes, &plugin.name, &name);
+            let mut oauth = None;
             let connected = match server {
                 Server::Http { url, headers } => {
                     let (url, headers) = (expand(&url), headers.into_iter().map(|(k, v)| (k, expand(&v))).collect());
-                    let result = async {
-                        admission.check()?;
-                        let token = crate::mcp_oauth::token(&data, &name).await.ok().flatten();
-                        Mcp::connect_installed_http(&url, token, headers, &prefix, admission.clone()).await
-                    }.await;
+                    if let Err(error) = admission.check() {
+                        errors.push(format!("{} › {name}: {error:#}", plugin.title));
+                        continue;
+                    }
+                    let grant = match crate::mcp_oauth::authorization(&data, &name).await {
+                        Ok(Some(grant)) => Some(grant),
+                        Ok(None) if !crate::mcp_oauth::token_path(&data, &name).exists() => None,
+                        _ => {
+                            errors.push(format!("{} › {name}: needs sign-in (Capabilities › Plugins › Sign in)", plugin.title));
+                            continue;
+                        }
+                    };
+                    let token = grant.as_ref().map(|grant| grant.bearer.clone());
+                    oauth = Some(grant);
+                    let result = Mcp::connect_installed_http(&url, token, headers, &prefix, admission.clone()).await;
                     if let Err(e) = &result && format!("{e:#}").contains("401") { errors.push(format!("{} › {name}: needs sign-in (Capabilities › Plugins › Sign in)", plugin.title)); continue }
                     result
                 }
@@ -846,7 +895,28 @@ async fn connect_mcp(root: &Path, reserved: std::collections::BTreeSet<String>) 
                     }.await
                 }
             };
-            match connected { Ok(mcp) => live.push(mcp), Err(e) => errors.push(format!("{} › {name}: {e:#}", plugin.title)) }
+            match connected {
+                Ok(mcp) => {
+                    let stamp = config_stamp.clone();
+                    let owner = tool_owner(&plugin.name, &name, &plugin.sha, plugin.revision,
+                        stamp.as_deref());
+                    let owner = if let Some(Some(grant)) = &oauth {
+                        crate::prompt_snapshot::identity(&[&owner, &grant.identity])
+                    } else {
+                        owner
+                    };
+                    let plugin = plugin.clone();
+                    live.push(mcp.bound(root, owner, move |root, _| {
+                        tool_install_is_current(root, &plugin)
+                            && tool_config_stamp(root, &plugin.name).is_ok_and(|actual| actual == stamp)
+                            && oauth.as_ref().is_none_or(|expected| {
+                                let data = root.join("plugin-data").join(&plugin.name);
+                                crate::mcp_oauth::current_authorization(&data, &name).is_ok_and(|current| current == *expected)
+                            })
+                    }));
+                }
+                Err(e) => errors.push(format!("{} › {name}: {e:#}", plugin.title)),
+            }
         }
     }
     (live, errors)

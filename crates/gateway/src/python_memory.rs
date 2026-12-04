@@ -143,12 +143,12 @@ struct PythonSource {
     settings: Settings,
     history: History,
     authority: Authority,
-    route: hermes_engine::Config,
+    route: hermes_engine::inference::ProviderRoute,
 }
 
 impl PythonSource {
     fn protected(&self) -> Vec<&str> {
-        self.route.credential_values().collect()
+        self.route.config.credential_values().collect()
     }
 
     fn history_for(&self, selection: &PythonSelection, through: Option<usize>) -> Authority {
@@ -388,7 +388,8 @@ impl Shared {
         if let Err(error) = self.drain_python_session(&id, &mut lane).await {
             eprintln!("Python memory handoff for {id}: {error:#}");
         }
-        let source = self.read_python_source(&id).await.ok()??;
+        let mut source = self.read_python_source(&id).await.ok()??;
+        source.route = admission.bound_route(self.library.root(), source.route.config.clone()).ok()?;
         match self.open_python_memory(&source, selection, &mut lane).await {
             Ok(handle) => {
                 if handle.is_some() {
@@ -422,14 +423,14 @@ impl Shared {
             && active.selection == *selection
             && self.plugins.is_current(&active.handle.plugin).await
         {
-            active.handle.plugin = active.handle.plugin.for_chat(source.route.clone());
+            active.handle.plugin = active.handle.plugin.for_route(source.route.clone());
             return Ok(Some(active.handle.clone()));
         }
         lane.close().await;
         let Some(plugin) = self.python_plugin(&selection.id).await else {
             return Ok(None);
         };
-        let plugin = plugin.for_chat(source.route.clone());
+        let plugin = plugin.for_route(source.route.clone());
         let history = source.history_for(selection, None);
         plugin
             .request(
@@ -520,11 +521,26 @@ impl Shared {
             .lock()
             .await
             .get(id)
-            .map(|live| lock(&live.config).clone())
+            .map(|live| {
+                let settings = lock(&live.settings);
+                let config = lock(&live.config).clone();
+                hermes_engine::inference::ProviderRoute::new(config, settings.generation_options.provider_group.clone())
+            })
             .unwrap_or_else(|| {
-                let mut route = self.provider();
-                if let Some(model) = &settings.model { route.model.clone_from(model); }
-                route
+                let (mut config, group) = if let Some(endpoint) = &settings.model_endpoint {
+                    (
+                        endpoint.load(self.library.root(), &self.provider())
+                            .unwrap_or_else(|_| provider_catalog::changed_provider(settings.model.clone().unwrap_or_default())),
+                        settings.generation_options.provider_group.clone(),
+                    )
+                } else {
+                    let profile = self.profile_model();
+                    (profile.config, profile.group)
+                };
+                if let Some(model) = &settings.model {
+                    config.model.clone_from(model);
+                }
+                hermes_engine::inference::ProviderRoute::new(config, group)
             });
         let Some(record) = CommittedRecord::read(&summary.directory)? else {
             return Ok(None);
@@ -592,7 +608,7 @@ impl Shared {
             if self.shutdown.is_cancelled() {
                 return Ok(false);
             }
-            let Some(source) = self.read_python_source(id).await? else {
+            let Some(mut source) = self.read_python_source(id).await? else {
                 return Ok(true);
             };
             let Some(receipt) = source.authority.receipts.iter().find(|receipt| {
@@ -636,6 +652,19 @@ impl Shared {
                 .await?;
                 continue;
             }
+            source.route = match receipt.bound_route(self.library.root(), source.route.config.clone()) {
+                Ok(route) => route,
+                Err(error) => {
+                    self.update_python_delivery(
+                        &source.summary,
+                        receipt,
+                        PythonDelivery::Pending,
+                        PythonDelivery::Ineligible,
+                    ).await?;
+                    eprintln!("Python memory handoff {id}/{} skipped: {error:#}", receipt.id);
+                    continue;
+                }
+            };
             let history = source.history_for(selection, Some(index));
             let messages = provider_messages(&source.history, &history, index, &source.protected());
             let user_uid = format!("generation-{}-user", receipt.generation);
@@ -973,7 +1002,7 @@ impl Shared {
         let mut file = NamedTempFile::new_in(&dir)?;
         serde_json::to_writer(&mut file, fence)?;
         file.as_file().sync_all()?;
-        file.persist(self.python_fence_path(id)?)?;
+        hermes_engine::persist_with_retry(file, &self.python_fence_path(id)?)?;
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(())
