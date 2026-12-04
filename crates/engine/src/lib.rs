@@ -354,6 +354,17 @@ impl Session {
         if options.session_id.is_empty() {
             options.session_id = self.opencode_session_id();
         }
+        // A direct engine caller may supply only a Go endpoint and model. Recover the saved
+        // native route so the base chat path does not silently use Chat Completions.
+        if options.api_protocol.is_none() && config.kind.is_opencode_go() {
+            let root = self.profile_root.join("providers");
+            if root.is_dir()
+                && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&root)
+                    .and_then(|store| store.native_route_for_config(&config))
+            {
+                options.fill_native_route(&route);
+            }
+        }
         options.validate()?;
         Attachment::validate_set(&attachments)?;
         let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
