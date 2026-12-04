@@ -3,6 +3,26 @@
 use crate::owner;
 use anyhow::{Context, Result, ensure};
 use hermes_library::{Library, memory_plugin::MemoryPlugin};
+use reliquary_governance::{PolicyCatalog, ProfileId, ScopeId, VerifiedIdentity};
+use std::path::Path;
+
+type InitializeTeams =
+    fn(&Path, &str, VerifiedIdentity, ProfileId, ScopeId) -> Result<PolicyCatalog>;
+
+/// Policy storage entry points supplied by the stock Teams plugin.
+#[derive(Clone, Copy)]
+pub struct TeamsPlugin {
+    /// Open the policy at the profile's catalog path if it exists.
+    pub load: fn(&Path) -> Result<Option<PolicyCatalog>>,
+    /// Create the catalog at the supplied path with the owner's initial General scope.
+    pub initialize: InitializeTeams,
+}
+
+#[cfg(test)]
+pub(crate) const TEST_TEAMS: TeamsPlugin = TeamsPlugin {
+    load: hermes_teams_plugin::load,
+    initialize: hermes_teams_plugin::initialize,
+};
 
 pub fn has_memory_plugin() -> bool {
     memory_plugin().is_some()

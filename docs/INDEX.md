@@ -11,6 +11,7 @@
 
 - [Gateway API and headless operations](../crates/gateway/README.md)
 - [Messaging adapter contract](../crates/gateway/ADAPTER_CONTRACT.md)
+- [Teams and gateway governance](teams-governance-spec-2026-12-02.md)
 - [Python plugin host protocol](../crates/python-host/README.md)
 - [Session storage and migration](../crates/library/README.md)
 - [Implementation coverage and behavioral contracts](verification.md)

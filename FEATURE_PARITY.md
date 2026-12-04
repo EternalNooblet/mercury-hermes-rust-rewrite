@@ -40,11 +40,9 @@ Evidence levels below: **verified live** means driven against real services or t
 
 ## Gateway contract inventory
 
-_Counted on 25 November 2026 against Mercury `1ac307f` and stock Hermes v0.23.3, from the method tables in `crates/gateway/src`._
+The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **54** native methods, with **25** shared names and **294** unique names. Mercury advertises **121** static methods, including **73** names from the stock contract. A shared name establishes dispatch coverage. Stock request schemas, result shapes, and side effects require separate verification. [Pinned OpenRPC contract](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json) · [Advertised gateway methods](crates/gateway/src/lib.rs) · [Parity report](API_PARITY_REPORT.md#advertised-methods)
 
-The published OpenRPC file declares **263** names under `methods` and **54** under `x-canonical-methods`, the native session wire. **25** names are in both lists, so it declares **292 unique method names**. The Rust gateway advertises **84** methods, **67** of which appear in that file: **61** of the 263 and **15** of the 54, with nine in both. The table below covers the 263, of which **202** are absent from the Rust method table. The [API parity report](API_PARITY_REPORT.md#advertised-methods) lists the native ones. A matching name establishes dispatch coverage only. It does not certify complete request schemas or behavior, and the count is not a desktop feature percentage. [Published OpenRPC registry](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json) · [Native handlers](crates/gateway/src/lib.rs) · [Gateway wire and tests](crates/gateway/README.md)
-
-| Published namespace | Advertised names in the Rust gateway | Outstanding published names |
+| Published namespace | Advertised names in Mercury | Outstanding published names |
 | --- | --- | --- |
 | agents | `agents.list` | — |
 | approval | `approval.pending`, `approval.received`, `approval.respond` | — |
@@ -54,7 +52,7 @@ The published OpenRPC file declares **263** names under `methods` and **54** und
 | browser | — | `browser.manage` |
 | clarify | — | `clarify.lock` |
 | cli | — | `cli.exec` |
-| client | `client.capabilities` | — |
+| client | `client.capabilities` | `client.activity` |
 | clipboard | — | `clipboard.paste` |
 | command | `command.resolve` | `command.dispatch` |
 | commands | `commands.catalog` | — |
@@ -69,7 +67,7 @@ The published OpenRPC file declares **263** names under `methods` and **54** und
 | file | `file.attach` | — |
 | free_tier | — | `free_tier.ack_notice`, `free_tier.challenge_result`, `free_tier.claim_nudge`, `free_tier.provision`, `free_tier.status` |
 | gateway | `gateway.capabilities` | — |
-| groups | — | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.create`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.list`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
+| groups | `groups.create`, `groups.list` | `groups.approve`, `groups.attachment.download`, `groups.attachment.upload`, `groups.capabilities`, `groups.context`, `groups.continue`, `groups.demote`, `groups.disband`, `groups.discard`, `groups.log`, `groups.peer.invite`, `groups.peer.register`, `groups.peer.revoke`, `groups.promote`, `groups.rename`, `groups.replica_state`, `groups.replicate`, `groups.retry`, `groups.send`, `groups.state`, `groups.stop` |
 | handoff | — | `handoff.fail`, `handoff.request`, `handoff.state` |
 | i18n | `i18n.languages` | `i18n.catalog` |
 | image | — | `image.attach`, `image.attach_bytes`, `image.detach`, `image.generate`, `image.render` |
@@ -96,9 +94,9 @@ The published OpenRPC file declares **263** names under `methods` and **54** und
 | reload | `reload.mcp` | `reload.env` |
 | request | — | `request.answer` |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
-| session | `session.activate`, `session.active_list`, `session.archive`, `session.close`, `session.compress`, `session.context_breakdown`, `session.create`, `session.delete`, `session.events.since`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.resume`, `session.status`, `session.title`, `session.usage` | `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.control`, `session.control.read`, `session.cwd.set`, `session.events.stats`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.redirect`, `session.save`, `session.set_hidden`, `session.steer`, `session.undo`, `session.workspace.move` |
+| session | `session.activate`, `session.active_list`, `session.archive`, `session.close`, `session.compress`, `session.context_breakdown`, `session.create`, `session.delete`, `session.events.since`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.control`, `session.control.read`, `session.cwd.set`, `session.events.stats`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
 | setup | `setup.runtime_check`, `setup.status` | — |
-| shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
+| shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |
 | skills | `skills.reload` | `skills.manage` |
 | slash | `slash.exec` | — |
@@ -115,8 +113,26 @@ The published OpenRPC file declares **263** names under `methods` and **54** und
 | voice | — | `voice.record`, `voice.toggle`, `voice.tts` |
 | wake | — | `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop` |
 
-Six more advertised names are declared only under `x-canonical-methods`: `prompt.cancel`, `prompt.receipt`, `prompt.resolve_unknown`, `runtime.describe`, `session.info`, `session.mutate`.
+**Native-only names advertised by Mercury.** `clarify.respond`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `runtime.describe`, `session.info`, `session.mutate`.
 
-Rust also advertises `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.set`, `cron.chat`, `cron.trigger`, `gateway.ping`, `memory.provider.set`, `memory.providers`, `plugins.memory.archive_search`, `plugins.memory.sync`, `prompt.resume_parked`, `rpc.discover`, `telegram.connect`, `telegram.disconnect`, `telegram.send`, `telegram.status`. These 17 are outside the published file.
+**Outstanding native-only names.** `a2a.forward`, `bot_relay.cancel`, `bot_relay.settle`, `command.observe`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `kanban.run`, `prompt.steer_queued`, `rollback.session_diff`, `session.account_usage`, `session.automation`, `session.detach`, `session.export`, `session.prune`, `session.stats`, `session.transcript`, `worker.adopt`, `worker.persist`, `worker.register`.
+
+**Mercury methods outside the stock lists.** `bots.list`, `bots.open`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.set`, `cron.chat`, `cron.trigger`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.open`, `groups.update`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `rpc.discover`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
+
+### Teams scopes and Group Chats
+
+| Workflow | Mercury action and scope | Status |
+| --- | --- | --- |
+| General and project session listing, replay, transcripts and turns | Session view and use in the catalog-derived General or project scope | Present |
+| Bot roster and canonical Bot Chat | Session view in the stable Bot scope. Creating the first chat also needs Create Session | Present in `bots.list`, `bots.open`, and the session methods |
+| Group listing, canonical transcript and posting | Session view and use in the durable Group scope. Creating the first chat also needs Create Session | Present in `groups.list`, `groups.get`, `groups.open`, and the session methods |
+| Create a group | `mercury.create_group` in General and view access to each selected bot | Present in `groups.create` |
+| Edit group name and membership | `mercury.edit_group` in the group and view access to each selected bot | Present in `groups.update` |
+| Delete a group | `mercury.delete_group` in the group. The host archives the existing transcript | Present in `groups.delete` |
+| Stock group peer invitations, replication, retries, and room controls | Future ports need independently verified peer and destination scopes | Later parity |
+| Desktop clipboard, composition, and presentation | Client-local effects | Client-local |
+| Agent delegation and worker authority | Agent-authority operations | Outside Teams parity |
+
+The operation catalog maps aliases and nested payloads to grants. The Mercury group workflows use the gateway's registered bots and existing durable group IDs. Stock group schemas for peer invitations and replication require additional implementation. [Mercury action catalog](crates/gateway/src/teams/actions.rs) · [Teams scope checks](crates/gateway/src/teams.rs) · [Roster operations](crates/gateway/src/roster_sessions.rs)
 
 `commands.catalog`, `command.resolve` and `slash.exec` cover commands that plugins register, not the stock built-ins. Usage and context figures are estimates. `i18n.languages` reports English, the app's only language.

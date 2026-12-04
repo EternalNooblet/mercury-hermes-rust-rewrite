@@ -88,25 +88,34 @@ async fn reply(
     )
 }
 
-fn peer() -> (Peer, mpsc::Receiver<Value>) {
-    let (tx, rx) = mpsc::channel(256);
+fn peer() -> (Peer, Arc<socket_events::SocketEvents>) {
+    let events = Arc::<socket_events::SocketEvents>::default();
     (
         Peer {
             id: new_id(),
-            tx,
+            events: events.clone(),
             stop: CancellationToken::new(),
             canonical: true,
             local_native: true,
+            verified_identity: None, member: None,
+            provider_admin: true,
         },
-        rx,
+        events,
     )
 }
 
 async fn call(owner: &Arc<Shared>, peer: &Peer, method: &str, params: Value) -> Value {
-    owner
+    let result = owner
         .dispatch(method, &params, peer)
         .await
-        .unwrap_or_else(|error| panic!("{method}: {}", error.message))
+        .unwrap_or_else(|error| panic!("{method}: {}", error.message));
+    if method == "session.resume"
+        && let Some(sid) = params["session_id"].as_str()
+        && let Some(generation) = peer.events.paused_generation(sid)
+    {
+        peer.events.unpause(sid, generation);
+    }
+    result
 }
 
 async fn create(owner: &Arc<Shared>, peer: &Peer) -> String {
@@ -129,15 +138,15 @@ async fn send_prompt(owner: &Arc<Shared>, peer: &Peer, sid: &str, text: &str) {
     .await;
 }
 
-async fn completed(events: &mut mpsc::Receiver<Value>) {
+async fn completed(events: &socket_events::SocketEvents) {
     timeout(Duration::from_secs(25), async {
-        while let Some(frame) = events.recv().await {
+        loop {
+            let frame: Value = serde_json::from_str(&events.next().await).unwrap();
             if frame["params"]["type"] == "message.complete" {
                 assert_eq!(frame["params"]["payload"]["status"], "complete", "{frame}");
                 return;
             }
         }
-        panic!("Gateway closed before completing the turn");
     })
     .await
     .expect("model turn did not complete");
@@ -194,7 +203,7 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     let gateway = Gateway::start(GatewayConfig::new(home.path(), config.clone()))
         .await
         .unwrap();
-    let (owner, mut events) = peer();
+    let (owner, events) = peer();
     let (mut viewer, _) = peer();
     viewer.local_native = false;
     let error = gateway
@@ -221,7 +230,7 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
         &format!("A first fact. {SYNTHETIC_NOTE_KEY}"),
     )
     .await;
-    completed(&mut events).await;
+    completed(&events).await;
     let handoff = wait_for_handoffs(home.path(), 1).await.pop().unwrap();
     assert_eq!(handoff["session"], first);
     assert!(!handoff.to_string().contains(SYNTHETIC_NOTE_KEY));
@@ -242,7 +251,7 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
         &format!("This uses {}.", config.api_key),
     )
     .await;
-    completed(&mut events).await;
+    completed(&events).await;
 
     send_prompt(
         &gateway.shared,
@@ -269,11 +278,11 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     )
     .await;
     fixture.release.notify_one();
-    completed(&mut events).await;
+    completed(&events).await;
 
     let stale_start = lock(&fixture.requests).len();
     send_prompt(&gateway.shared, &owner, &first, "Use the memory tool.").await;
-    completed(&mut events).await;
+    completed(&events).await;
     let delivered = wait_for_handoffs(home.path(), 2).await;
     assert_eq!(delivered.len(), 2);
     assert_eq!(delivered[1]["user"], "Use the memory tool.");
@@ -307,7 +316,7 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     assert_eq!(refresh["status"], "refresh_pending");
     let refreshed_start = lock(&fixture.requests).len();
     send_prompt(&gateway.shared, &owner, &first, "Use the memory tool.").await;
-    completed(&mut events).await;
+    completed(&events).await;
     let delivered = wait_for_handoffs(home.path(), 3).await;
     assert_eq!(delivered[2]["session"], first);
     assert!(!delivered[2].to_string().contains("A first fact"));
@@ -353,7 +362,7 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     let gateway = Gateway::start(GatewayConfig::new(home.path(), config))
         .await
         .unwrap();
-    let (owner, mut events) = peer();
+    let (owner, events) = peer();
     call(
         &gateway.shared,
         &owner,
@@ -368,10 +377,10 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
         "Do not capture a restored source.",
     )
     .await;
-    completed(&mut events).await;
+    completed(&events).await;
     let other = create(&gateway.shared, &owner).await;
     send_prompt(&gateway.shared, &owner, &other, "Use the memory tool.").await;
-    completed(&mut events).await;
+    completed(&events).await;
     let delivered = wait_for_handoffs(home.path(), 4).await;
     assert_eq!(delivered.len(), 4);
     assert_eq!(delivered[3]["session"], other);
@@ -411,7 +420,7 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     let gateway = Gateway::start(GatewayConfig::new(home.path(), config.clone()))
         .await
         .unwrap();
-    let (owner, mut events) = peer();
+    let (owner, events) = peer();
     let choice = format!("plugin:{FIXTURE_ID}");
     call(
         &gateway.shared,
@@ -437,7 +446,7 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     let lane = gateway.shared.python_memory.session(&id).await;
     let guard = lane.lock().await;
     fixture.release.notify_one();
-    completed(&mut events).await;
+    completed(&events).await;
     let admission_id = {
         let session = gateway.shared.session(&id).await.unwrap();
         let view = lock(&session.view);
