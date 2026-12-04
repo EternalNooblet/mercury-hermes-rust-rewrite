@@ -711,41 +711,16 @@ impl Messaging {
             || format!("telegram bot {}", self.status.label())
                 .to_lowercase()
                 .contains(&self.query.trim().to_lowercase());
-        let status_color = if self.status == Status::Connected {
-            p.accent
-        } else {
-            p.muted
-        };
-        let mut list = column![].spacing(4);
+        let status_color = if self.status == Status::Connected { p.accent } else { p.muted };
+        let mut list = column![].spacing(2);
         if matched {
-            list = list.push(
-                button(
-                    row![
-                        telegram_icon(18),
-                        text("Telegram").size(13).width(Fill),
-                        text("●").size(9).color(status_color)
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::SelectTelegram)
-                .padding([7, 8])
-                .width(Fill)
-                .style(move |_, _| button::Style {
-                    background: Some(p.card.into()),
-                    text_color: p.foreground,
-                    border: Border {
-                        radius: 6.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            );
+            list = list.push(super::platforms::rail_row(telegram_icon(20).into(), "Telegram", self.status == Status::Connected,
+                self.platforms.selected.is_none(), Message::SelectTelegram, p));
         }
         for row in super::platforms::rail_rows(&self.platforms, &self.query, p) { list = list.push(row); }
-        let rail = container(scrollable(list))
+        let rail = container(scrollable(container(list).padding(Padding { right: 12.0, ..Padding::ZERO })))
             .padding(8)
-            .width(224)
+            .width(272)
             .height(Fill);
         let mut detail = column![
             row![

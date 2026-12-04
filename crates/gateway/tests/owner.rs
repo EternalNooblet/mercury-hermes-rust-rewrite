@@ -354,6 +354,27 @@ async fn native_command_manifest_resolution_completion_and_execution_are_consist
 }
 
 #[tokio::test]
+async fn bundled_owner_has_teams_before_oauth_enrollment() {
+    let dir = tempfile::tempdir().unwrap();
+    let _gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+
+    let status = client.request("teams.status", json!({})).await.unwrap();
+    assert_eq!(status["initialized"], false);
+    let error = client
+        .request("teams.initialize", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Set up the Mercury OAuth owner first");
+    assert!(!dir.path().join("governance.sqlite3").exists());
+
+    client.close();
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn private_catalog_controls_coordinate_viewers_and_preserve_user_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let _gateway = launch(dir.path());
@@ -379,6 +400,345 @@ async fn private_catalog_controls_coordinate_viewers_and_preserve_user_workspace
         assert_eq!(client.request("catalog.session.delete",json!({"session_id":id})).await.unwrap()["deleted"],true);
     }
     assert_eq!(std::fs::read(dir.path().join("retained-workspaces").join(&id).join("keep.txt")).unwrap(),b"user data");
+    web.close(); client.close(); owner.stop().await.unwrap();
+}
+
+fn seed_search_chat(
+    library: &hermes_library::Library,
+    project_id: &str,
+    title: &str,
+    archived: bool,
+    prompt: &str,
+    assistant: &str,
+    tool_result: &str,
+) -> String {
+    let session = library.create_session(Some(project_id), Some(title)).unwrap();
+    let mut history = hermes_engine::History::default();
+    history.turns.push(hermes_engine::Turn {
+        attachments: Vec::new(),
+        prompt: prompt.to_owned(),
+        context: String::new(),
+        model: "fixture".into(),
+        entries: vec![
+            hermes_engine::Entry::Assistant {
+                continuation: None,
+                text: assistant.to_owned(),
+                calls: Vec::new(),
+            },
+            hermes_engine::Entry::Tool {
+                content: None,
+                id: "fixture-tool".into(),
+                name: "fixture_tool".into(),
+                approved: true,
+                result: tool_result.to_owned(),
+            },
+        ],
+        status: hermes_engine::Status::Complete,
+    });
+    hermes_engine::restore_conversation(
+        &session.directory,
+        serde_json::to_value(&history).unwrap(),
+    )
+    .unwrap();
+    library.touch_session(&session.id).unwrap();
+    if archived {
+        library.set_archived(&session.id, true).unwrap();
+    }
+    session.id
+}
+
+#[tokio::test]
+async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile_root = root.join("profiles").join("work");
+    std::fs::create_dir_all(&profile_root).unwrap();
+
+    let library = hermes_library::Library::open(root).unwrap();
+    let project_one_path = root.join("project-one");
+    let project_two_path = root.join("project-two");
+    std::fs::create_dir_all(&project_one_path).unwrap();
+    std::fs::create_dir_all(&project_two_path).unwrap();
+    let project_one = library
+        .create_project(&project_one_path, Some("Project One"), false)
+        .unwrap();
+    let project_two = library
+        .create_project(&project_two_path, Some("Project Two"), false)
+        .unwrap();
+    let first_active = seed_search_chat(
+        &library,
+        &project_one.id,
+        "Active project one",
+        false,
+        "opal comet appears in the user prompt",
+        "The assistant confirms opal comet",
+        "cobalt wrench tool output",
+    );
+    let second_active = seed_search_chat(
+        &library,
+        &project_two.id,
+        "Active project two",
+        false,
+        "opal comet in another project",
+        "The second assistant confirms opal comet",
+        "different tool output",
+    );
+    let archived = seed_search_chat(
+        &library,
+        &project_one.id,
+        "Archived project one",
+        true,
+        "opal comet in archived prompt",
+        "Archived assistant confirms opal comet",
+        "archived tool output",
+    );
+    let bot = library.create_bot("Hidden Search Bot", "", "", "").unwrap();
+    let bot_chat = library.bot_chat(&bot.name).unwrap();
+    let mut bot_history = hermes_engine::History::default();
+    bot_history.turns.push(hermes_engine::Turn {
+        attachments: Vec::new(),
+        prompt: "moonstone finch hidden bot marker".into(),
+        context: String::new(),
+        model: "fixture".into(),
+        entries: Vec::new(),
+        status: hermes_engine::Status::Complete,
+    });
+    hermes_engine::restore_conversation(
+        &bot_chat.directory,
+        serde_json::to_value(&bot_history).unwrap(),
+    )
+    .unwrap();
+    library.touch_session(&bot_chat.id).unwrap();
+
+    let other_library = hermes_library::Library::open(&profile_root).unwrap();
+    let other_workspace_path = profile_root.join("workspace");
+    std::fs::create_dir_all(&other_workspace_path).unwrap();
+    let other_project = other_library
+        .create_project(&other_workspace_path, Some("Other profile"), false)
+        .unwrap();
+    let other_session = seed_search_chat(
+        &other_library,
+        &other_project.id,
+        "Other profile only",
+        false,
+        "opal comet belongs to another profile",
+        "Other profile assistant text",
+        "other profile tool output",
+    );
+
+    let mut primary_process = launch(root);
+    let mut secondary_process = launch(&profile_root);
+    let primary_owner = ready(root).await;
+    let secondary_owner = ready(&profile_root).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    primary_owner.connect(&client).await.unwrap();
+    let secondary = GatewayClient::new(ClientOptions::default());
+    secondary_owner.connect(&secondary).await.unwrap();
+    let secondary_profile = secondary
+        .request("runtime.describe", json!({}))
+        .await
+        .unwrap()["profile_id"]
+        .clone();
+
+    let viewer = GatewayClient::new(ClientOptions::default());
+    viewer
+        .connect_native(&primary_owner.origin, &primary_owner.local_token().await.unwrap())
+        .await
+        .unwrap();
+    let discovery = viewer.request("rpc.discover", json!({})).await.unwrap();
+    let methods = discovery["methods"].as_array().unwrap();
+    assert!(methods.contains(&json!("session.search")));
+    assert!(methods.contains(&json!("session.search.rebuild")));
+
+    let default_search = viewer
+        .request("session.search", json!({"query":"opal comet","limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(default_search["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(default_search["next_offset"], 1);
+    assert_ne!(default_search["hits"][0]["session_id"], archived);
+    assert_ne!(default_search["hits"][0]["session_id"], other_session);
+
+    let scoped = viewer
+        .request(
+            "session.search",
+            json!({"query":"opal comet","project_id":project_one.id,"limit":1}),
+        )
+        .await
+        .unwrap();
+    let scoped_hits = scoped["hits"].as_array().unwrap();
+    assert_eq!(scoped_hits.len(), 1);
+    assert_eq!(scoped["next_offset"], 1);
+    assert!(scoped_hits.iter().all(|hit| hit["project_id"] == project_one.id));
+    assert!(scoped_hits.iter().all(|hit| hit["session_id"] != archived));
+    assert!(scoped_hits.iter().all(|hit| hit["session_id"] != second_active));
+    let scoped_second_page = viewer
+        .request(
+            "session.search",
+            json!({"query":"opal comet","project_id":project_one.id,"limit":1,"offset":1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_second_page["hits"].as_array().unwrap().len(), 1);
+    assert!(scoped_second_page["next_offset"].is_null());
+    let first_hit = &scoped_hits[0];
+    let second_hit = &scoped_second_page["hits"][0];
+    assert_eq!(first_hit["session_id"], first_active);
+    assert_eq!(second_hit["session_id"], first_active);
+    assert_ne!(first_hit["role"], second_hit["role"]);
+    assert_ne!(
+        (first_hit["turn_index"].clone(), first_hit["message_index"].clone()),
+        (second_hit["turn_index"].clone(), second_hit["message_index"].clone()),
+    );
+
+    let all_archives = viewer
+        .request(
+            "session.search",
+            json!({"query":"opal comet","project_id":project_one.id,"archive":"all","limit":100}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_archives["hits"].as_array().unwrap().len(), 4);
+    assert!(all_archives["hits"].as_array().unwrap().iter().any(|hit| {
+        hit["session_id"] == archived && hit["archived"] == true
+    }));
+
+    let default_roles = viewer
+        .request("session.search", json!({"query":"cobalt wrench"}))
+        .await
+        .unwrap();
+    assert!(default_roles["hits"].as_array().unwrap().is_empty());
+    let tool_role = viewer
+        .request(
+            "session.search",
+            json!({"query":"cobalt wrench","roles":["tool"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tool_role["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(tool_role["hits"][0]["session_id"], first_active);
+    assert_eq!(tool_role["hits"][0]["role"], "tool");
+    let hidden_bot = viewer
+        .request("session.search", json!({"query":"moonstone finch"}))
+        .await
+        .unwrap();
+    assert!(hidden_bot["hits"].as_array().unwrap().is_empty());
+
+    let denied_rebuild = viewer
+        .request("session.search.rebuild", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(denied_rebuild.reason(), Some("permission_denied"));
+    let denied_profile = viewer
+        .request(
+            "session.search",
+            json!({"query":"opal comet","profile_id":secondary_profile}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied_profile.reason(), Some("unsupported_profile"));
+    let rebuild = client
+        .request("session.search.rebuild", json!({}))
+        .await
+        .unwrap();
+    assert!(rebuild["indexed_messages"].as_u64().is_some());
+    let after_rebuild = viewer
+        .request(
+            "session.search",
+            json!({"query":"opal comet","project_id":project_one.id,"archive":"all","limit":100}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_rebuild["hits"], all_archives["hits"]);
+    assert_eq!(after_rebuild["next_offset"], all_archives["next_offset"]);
+
+    viewer.close();
+    secondary.close();
+    client.close();
+    primary_owner.stop().await.unwrap();
+    secondary_owner.stop().await.unwrap();
+    primary_process.0.wait().unwrap();
+    secondary_process.0.wait().unwrap();
+
+    let mut reopened_process = launch(root);
+    let reopened_owner = ready(root).await;
+    let reopened = GatewayClient::new(ClientOptions::default());
+    reopened_owner.connect(&reopened).await.unwrap();
+    let after_reopen = reopened
+        .request(
+            "session.search",
+            json!({"query":"opal comet","project_id":project_one.id,"archive":"all","limit":100}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_reopen["hits"], all_archives["hits"]);
+    assert_eq!(after_reopen["next_offset"], all_archives["next_offset"]);
+
+    reopened.close();
+    reopened_owner.stop().await.unwrap();
+    reopened_process.0.wait().unwrap();
+}
+
+#[tokio::test]
+async fn a_dragged_pin_moves_before_its_target_or_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let _gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let id = client.request("session.create",json!({})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        client.request("catalog.session.set",json!({"session_id":id,"pinned":true})).await.unwrap();
+        ids.push(id);
+    }
+    let moved = client.request("catalog.session.move_pin",json!({"session_id":ids[2],"before_session_id":ids[0]})).await.unwrap();
+    assert_eq!(moved["moved"],ids[2]);
+    let pinned = || hermes_library::Library::open(dir.path()).unwrap()
+        .list_sessions(&hermes_library::SessionQuery{pinned:Some(true),..Default::default()}).unwrap()
+        .into_iter().map(|s|s.id).collect::<Vec<_>>();
+    assert_eq!(pinned(),[ids[2].clone(),ids[0].clone(),ids[1].clone()]);
+    // No target is the end of the list.
+    client.request("catalog.session.move_pin",json!({"session_id":ids[2]})).await.unwrap();
+    assert_eq!(pinned(),ids);
+    let loose = client.request("session.create",json!({})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    assert!(client.request("catalog.session.move_pin",json!({"session_id":ids[0],"before_session_id":loose})).await.is_err());
+    assert!(client.request("catalog.session.move_pin",json!({"before_session_id":ids[0]})).await.is_err());
+    client.close(); owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_free_tier_answers_from_local_state_and_only_its_owner_changes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let _gateway = Process(Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"]).arg(dir.path())
+        .env("HERMES_RUST_DATA_DIR", data.path())
+        .env("HERMES_RUST_BASE_URL","http://127.0.0.1:1/v1").env("HERMES_RUST_MODEL","owner-test").env_remove("HERMES_RUST_API_KEY")
+        .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    let methods = client.request("rpc.discover", json!({})).await.unwrap()["methods"].clone();
+    for method in ["status", "provision", "ack_notice", "challenge_result"] {
+        assert!(methods.as_array().unwrap().contains(&json!(format!("free_tier.{method}"))));
+    }
+    // Another provider carries inference, so the trial is neither on nor claimable, and asking for it
+    // sends nothing anywhere.
+    let status = client.request("free_tier.status", json!({})).await.unwrap();
+    assert_eq!(status, json!({"has_guest":false,"enabled":false,"available":false,"notice_pending":false,"model":"nous/welcome","label":"Nous · free tier"}));
+    assert_eq!(client.request("free_tier.provision", json!({})).await.unwrap(), json!({"has_guest":false,"enabled":false}));
+    assert_eq!(client.request("free_tier.ack_notice", json!({})).await.unwrap(), json!({"acked":false}));
+    assert_eq!(client.request("free_tier.challenge_result", json!({"url":"https://portal.nousresearch.com/c","outcome":"passed"})).await.unwrap(), json!({"accepted":false}));
+    let written: Vec<_> = std::fs::read_dir(data.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(written.iter().all(|name| !name.to_string_lossy().contains("guest") && !name.to_string_lossy().contains("free-tier")), "free tier wrote {written:?}");
+
+    let web = GatewayClient::new(ClientOptions::default());
+    web.connect_native(&owner.origin, &owner.local_token().await.unwrap()).await.unwrap();
+    assert_eq!(web.request("free_tier.status", json!({})).await.unwrap()["model"], "nous/welcome");
+    for method in ["free_tier.provision", "free_tier.ack_notice"] {
+        assert!(web.request(method, json!({})).await.is_err(), "{method} is the owner's");
+    }
     web.close(); client.close(); owner.stop().await.unwrap();
 }
 
@@ -465,4 +825,54 @@ async fn competing_processes_converge_and_secondary_profile_is_isolated() {
     client.close();
     reconnect.close();
     work.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_owner_reports_saved_approval_mode_for_attached_session() {
+    use hermes_engine::settings::ProfileSettings;
+    use hermes_gateway::client::ClientMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _gateway = launch(dir.path());
+    let owner = ready(dir.path()).await;
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+
+    let created = client.request("session.create", json!({"title":"Approval mode"})).await.unwrap();
+    let session_id = created["session_id"].as_str().unwrap();
+    assert_eq!(created["info"]["approval_mode"], "smart");
+
+    for (mode, title) in [("manual", "Manual mode"), ("off", "Off mode")] {
+        let changes = json!({"approval_mode":mode});
+        let saved = ProfileSettings::update(dir.path(), changes.as_object().unwrap()).unwrap();
+        assert_eq!(saved.approval_mode, mode);
+
+        let info = client.request("session.info", json!({"session_id":session_id})).await.unwrap();
+        assert_eq!(info["approval_mode"], mode);
+
+        let snapshot = client.request("session.resume", json!({"session_id":session_id})).await.unwrap();
+        assert_eq!(snapshot["info"]["approval_mode"], mode);
+
+        let mut events = client.subscribe();
+        client.request("session.mutate", json!({
+            "session_id":session_id,
+            "request_id":format!("rename-{mode}"),
+            "operation":"rename",
+            "expected_revision":snapshot["revision"],
+            "payload":{"title":title}
+        })).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let ClientMessage::Event(event) = events.recv().await.unwrap()
+                    && event["type"] == "session.info"
+                {
+                    break event;
+                }
+            }
+        }).await.unwrap();
+        assert_eq!(event["payload"]["approval_mode"], mode);
+    }
+
+    client.close();
+    owner.stop().await.unwrap();
 }

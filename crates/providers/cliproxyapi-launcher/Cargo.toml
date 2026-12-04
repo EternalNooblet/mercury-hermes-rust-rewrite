@@ -1,0 +1,26 @@
+[package]
+name = "hermes-cliproxyapi-launcher"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+gateway = ["dep:hermes-gateway"]
+desktop = ["dep:hermes-desktop"]
+embedded-herdr = ["desktop", "hermes-desktop/embedded-herdr"]
+
+[[bin]]
+name = "hermes-cliproxyapi-gateway"
+path = "src/bin/gateway.rs"
+required-features = ["gateway"]
+
+[[bin]]
+name = "hermes-cliproxyapi-desktop"
+path = "src/bin/desktop.rs"
+required-features = ["desktop"]
+
+[dependencies]
+anyhow.workspace = true
+hermes-cliproxyapi-plugin = { path = "../cliproxyapi" }
+hermes-gateway = { path = "../../gateway", optional = true }
+hermes-desktop = { path = "../../desktop", optional = true }

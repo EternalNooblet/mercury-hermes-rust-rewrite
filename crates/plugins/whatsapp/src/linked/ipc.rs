@@ -55,6 +55,8 @@ pub(super) struct Setup {
     pub auth: Option<Value>,
     pub revoked: bool,
     pub stopped: bool,
+    /// The status code of the bridge's last close, such as 405 for a refused Web build.
+    pub close: Option<u16>,
 }
 
 struct Reply {
@@ -149,10 +151,11 @@ impl Bridge {
         auth: Option<Value>,
         expected: &str,
         burst_ms: u16,
+        web_version: Option<[u32; 3]>,
     ) -> Result<(), ConnectionFailure> {
         self.notify(
             "start",
-            json!({"auth":auth,"expected":expected,"burst_ms":burst_ms}),
+            json!({"auth":auth,"expected":expected,"burst_ms":burst_ms,"web_version":web_version}),
         )
         .map_err(|_| ConnectionFailure::Retryable)
     }
@@ -315,6 +318,11 @@ async fn reader(
                 setup.send_modify(|state| state.revoked = true);
                 push(&updates, frame)?;
                 return Ok(());
+            }
+            "closed" => {
+                let close = frame.data["status"].as_u64().and_then(|code| u16::try_from(code).ok());
+                setup.send_modify(|state| state.close = close);
+                push(&updates, frame)?;
             }
             _ => push(&updates, frame)?,
         }

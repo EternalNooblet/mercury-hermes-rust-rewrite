@@ -64,7 +64,7 @@ impl Fixture {
             "access":{"users":[ALICE],"operators":[ALICE],"direct_tools":true,"rooms":{(GROUP):{"mention_required":true}}}});
         configure(gateway, "whatsapp", "linked", settings).await;
         let lease = gateway
-            .begin_adapter_enrollment("linked", Duration::from_secs(15))
+            .begin_adapter_enrollment("linked", Duration::from_secs(60))
             .await
             .unwrap();
         let challenge = serde_json::to_value(lease.prompt).unwrap();
@@ -296,7 +296,7 @@ async fn linked_group_voice_must_transcribe_to_a_configured_mention_before_claim
         "mention_patterns":{(GROUP):["Mercury"]}});
     configure(&gateway, "whatsapp", "linked", settings).await;
     let lease = gateway
-        .begin_adapter_enrollment("linked", Duration::from_secs(15))
+        .begin_adapter_enrollment("linked", Duration::from_secs(60))
         .await
         .unwrap();
     fixture.push("pair", json!({}));
