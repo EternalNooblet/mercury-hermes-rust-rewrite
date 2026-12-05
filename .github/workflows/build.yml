@@ -136,6 +136,10 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true # a cache written by a pull request must not reach a release build
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
@@ -294,7 +298,10 @@ jobs:
   # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
   mutants:
     name: Changed code is tested (${{ matrix.shard }})
-    if: github.event_name == 'pull_request' && needs.lint.outputs.mutation-shards != '[]'
+    if: >-
+      github.event_name == 'pull_request' &&
+      needs.lint.outputs.mutation-shards != '' &&
+      needs.lint.outputs.mutation-shards != '[]'
     needs: [lint]
     strategy:
       fail-fast: false
@@ -308,15 +315,24 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - run: rustup update stable
+      # The linked WhatsApp tests run the bridge under Bun, which is not preinstalled.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true # a cache written by a pull request must not reach a release build
       - run: >
           sudo apt-get update && sudo apt-get install -y
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - run: scripts/install-cargo-mutants.sh
+      # cargo-mutants tests each package in a copy without the workspace's other binaries. Build
+      # the host the engine tests spawn and point them at it from the copy.
+      - run: cargo build --locked -p hermes-python-host
       - name: Break each changed line and require a test to notice
         env:
           SHARD: ${{ matrix.shard }}
+          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host
         run: |
           # Match the line numbers in the PR merge commit checked out above.
           git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
@@ -362,7 +378,10 @@ jobs:
           PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           echo "Job results: $RESULTS"
-          if [[ "$PULL_REQUEST" == true && -z "$SHARDS" ]]; then exit 1; fi
+          if [[ "$PULL_REQUEST" == true && -z "$SHARDS" ]]; then
+            echo "::error::Pull request mutation discovery produced no shard plan."
+            exit 1
+          fi
           if [[ "$MUTANTS" == skipped && ( "$PULL_REQUEST" != true || "$SHARDS" == '[]' ) ]]; then
             RESULTS="${RESULTS/skipped/success}"
           fi
