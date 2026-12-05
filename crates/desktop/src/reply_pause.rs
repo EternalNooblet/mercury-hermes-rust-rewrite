@@ -103,6 +103,23 @@ mod tests {
         assert!(abandoned.await.is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_held_send_expires_at_the_deadline_and_keeps_the_draft() {
+        let pause = ReplyPause::default();
+        pause.completed(true, Some(1));
+        let mut held = Box::pin(pause.hold(CancellationToken::new()));
+        tokio::time::advance(CAP - Duration::from_millis(1)).await;
+        assert!(pause.active());
+        assert!(poll!(&mut held).is_pending());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!pause.active());
+        assert_eq!(
+            held.await.unwrap_err(),
+            "The reply did not finish continuing. Your message is still a draft."
+        );
+    }
+
     #[test]
     fn a_pause_stays_active_until_its_continuation_finishes() {
         let pause = ReplyPause::default();

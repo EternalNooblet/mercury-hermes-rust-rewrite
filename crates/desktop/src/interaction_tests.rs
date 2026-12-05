@@ -1194,7 +1194,7 @@ fn transcript_text_is_paced_for_voice_and_hidden_windows() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        let mut mode = |app: &mut Hermes| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
+        let mode = |app: &mut Hermes| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
         assert_eq!(mode(&mut app), Mode::Visible);
         let current = app.visibility_revision;
         let _ = app.update(Message::WindowMinimized(current, Some(true)));
@@ -1218,8 +1218,10 @@ fn a_focus_change_probes_the_window_with_a_new_revision_and_only_real_windows_ar
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
         let _ = app.update(Message::WindowId(None));
-        assert!(!app.main_window_ready, "no window is not the app window");
-        let main = app.webview.window.unwrap_or_else(iced::window::Id::unique);
+        assert!(!app.main_window_ready);
+        let main = app.webview.window.expect("startup reserves the main window");
+        let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
+        assert!(!app.main_window_ready, "another window cannot stand in for the main window");
         let _ = app.update(Message::WindowId(Some(main)));
         assert!(app.main_window_ready);
         let before = app.visibility_revision;

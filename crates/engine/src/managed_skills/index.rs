@@ -114,8 +114,14 @@ mod tests {
     #[test]
     fn quoted_limits_are_read_as_decimal_numbers_of_bounded_length() {
         let profile = tempfile::tempdir().unwrap();
+        let limit = "9".repeat(4300);
         let oversized = "9".repeat(4301);
-        for (raw, expected) in [("'+100'", 100), ("'0100'", 100), (oversized.as_str(), 60)] {
+        for (raw, expected) in [
+            ("'+100'", 100),
+            ("'0100'", 100),
+            (limit.as_str(), 1024),
+            (oversized.as_str(), 60),
+        ] {
             std::fs::write(
                 profile.path().join("config.yaml"),
                 format!("skills:\n  index_desc_limit: '{}'", raw.trim_matches('\'')),

@@ -561,30 +561,14 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
     for row in rows {
-        if row["display_kind"] == "hidden" {
-            if let Some(turn) = history.turns.last_mut() {
-                match row["role"].as_str() {
-                    Some("assistant") => {
-                        let metadata = &row["display_metadata"];
-                        let parsed = metadata.as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-                        if parsed.as_ref().unwrap_or(metadata)["interrupted"] == true {
-                            turn.status = Status::Interrupted;
-                        }
-                    }
-                    // A hidden continuation is part of the same visible exchange, so it undoes a stop.
-                    Some("user") => turn.status = Status::Complete,
-                    _ => {}
-                }
-            }
-            continue;
-        }
+        let hidden = row["display_kind"] == "hidden";
         let text = row["text"]
             .as_str()
             .or_else(|| row["content"].as_str())
             .unwrap_or_default()
             .to_owned();
         match row["role"].as_str() {
-            Some("user") => history.turns.push(Turn {
+            Some("user") if !hidden => history.turns.push(Turn {
                 context: String::new(),
                 attachments: vec![],
                 prompt: text,
@@ -594,7 +578,19 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             }),
             Some("assistant") => {
                 if let Some(turn) = history.turns.last_mut() {
-                    let calls = row["tool_calls"]
+                    let metadata = &row["display_metadata"];
+                    let parsed = metadata
+                        .as_str()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                    let interrupted = parsed.as_ref().unwrap_or(metadata)["interrupted"] == true;
+                    if interrupted {
+                        turn.status = Status::Interrupted;
+                    }
+                    if hidden {
+                        continue;
+                    }
+
+                    let calls: Vec<_> = row["tool_calls"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -607,10 +603,15 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
                                 .into(),
                         })
                         .collect();
+                    // Model-only rows can precede a continuation. The visible reply has gone on
+                    // only after the gateway stores more assistant text or a new tool call.
+                    if !interrupted && (!text.trim().is_empty() || !calls.is_empty()) {
+                        turn.status = Status::Complete;
+                    }
                     turn.entries.push(Entry::Assistant { continuation: None, text, calls });
                 }
             }
-            Some("tool") => {
+            Some("tool") if !hidden => {
                 if let Some(turn) = history.turns.last_mut() {
                     turn.entries.push(Entry::Tool {
                         content: None,
@@ -655,19 +656,34 @@ mod tests {
     #[test]
     fn stock_continuations_keep_one_visible_reply_and_preserve_a_real_stop() {
         let stop = json!({"role":"assistant","display_kind":"hidden","display_metadata":r#"{"interrupted":true}"#});
-        let mut rows = vec![json!({"role":"user","content":"question"}), json!({"role":"assistant","content":"Checking"}), stop.clone()];
+        let mut rows = vec![json!({"role":"user","content":"question"}), json!({"role":"assistant","content":"Checking"}), stop];
         let project = |rows: &[Value]| history(&json!({"messages":rows})).unwrap();
         assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
+        rows.push(json!({"role":"user","display_kind":"hidden","content":"Background heartbeat"}));
+        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
         rows.push(json!({"role":"user","display_kind":"hidden","content":"Continue where you left off."}));
+        rows.push(json!({"role":"assistant","content":"  "}));
+        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
+        rows.pop();
+
+        let tool_start = json!({"role":"assistant","tool_calls":[{
+            "id":"lookup","function":{"name":"search","arguments":"{}"}
+        }]});
+        rows.push(tool_start);
+        assert_eq!(project(&rows).turns[0].status, Status::Complete);
+        rows.pop();
+
         rows.push(json!({"role":"assistant","content":"Answer"}));
         let continued = project(&rows);
         assert_eq!(continued.turns.len(), 1);
         assert_eq!(continued.turns[0].entries.len(), 2);
         assert_eq!(continued.turns[0].status, Status::Complete);
-        rows.push(stop);
+        rows.push(json!({"role":"assistant","content":"Stopped midway","display_metadata":{"interrupted":true}}));
+        rows.push(json!({"role":"tool","display_kind":"hidden","content":"Internal result"}));
         rows.push(json!({"role":"user","content":"Next question"}));
         let stopped = project(&rows);
         assert_eq!(stopped.turns[0].status, Status::Interrupted);
+        assert_eq!(stopped.turns[0].entries.len(), 3);
         assert_eq!(stopped.turns[1].prompt, "Next question");
     }
 

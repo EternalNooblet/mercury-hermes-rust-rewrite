@@ -103,7 +103,7 @@ mod tests {
         Update::Event(json!({"type":"message.delta","payload":{"text":s}}))
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hidden_text_flushes_in_order_before_a_receipt_and_immediately_for_live_voice() {
         let (mut tx, source) = mpsc::channel(8);
         let (mode, rx) = watch::channel(Mode::Hidden);
@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(Mode::Hidden.delay(), Duration::from_millis(250));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_full_batch_of_hidden_text_is_not_held_for_the_delay() {
         let (mut tx, source) = mpsc::channel(8);
         let (_mode, rx) = watch::channel(Mode::Hidden);
