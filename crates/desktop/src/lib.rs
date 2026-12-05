@@ -71,6 +71,8 @@ mod interaction_tests;
 mod ui_performance;
 #[cfg(test)]
 mod screens;
+#[cfg(test)]
+mod partial_redraw_tests;
 mod hud;
 mod accounts;
 mod webhooks;
@@ -156,8 +158,6 @@ pub fn run() -> iced::Result {
         if let Err(error) = result { eprintln!("Gateway startup failed: {error:#}"); std::process::exit(1); }
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    wayland::configure_renderer();
     let root = Session::default_dir().ok();
     let handoff_guard = root.as_deref().and_then(handoff_ipc::acquire);
     if handoff_guard.is_none() {
@@ -195,6 +195,12 @@ fn window_settings() -> iced::window::Settings {
     #[cfg(target_os = "macos")]
     let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
         title_hidden: true, titlebar_transparent: true, fullsize_content_view: true,
+    }, ..settings };
+    // A Wayland compositor or X11 window manager matches this to the installed desktop entry
+    // (packaging/linux), which gives the window its icon and its place in the taskbar.
+    #[cfg(target_os = "linux")]
+    let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
+        application_id: "com.nousresearch.hermes.rust-development".into(), ..Default::default()
     }, ..settings };
     settings
 }
@@ -2246,6 +2252,26 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The child is this test again, started as `<tests> gateway <this test> --exact`: `run` then
+    /// reads a gateway command whose first option is the test's name, which the gateway refuses.
+    #[test]
+    fn the_entry_point_hands_a_gateway_command_to_the_gateway_before_it_opens_a_window() {
+        const NAME: &str = "tests::the_entry_point_hands_a_gateway_command_to_the_gateway_before_it_opens_a_window";
+        if std::env::args().nth(1).as_deref() == Some("gateway") { let _ = run(); return; }
+        let profile = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["gateway", NAME, "--exact", "--nocapture"])
+            .env("HERMES_RUST_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
+        assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
+        assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("Gateway startup failed: Unknown option: {NAME}")));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_main_window_is_identified_as_the_packaged_desktop_entry() {
+        let id = window_settings().platform_specific.application_id;
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux").join(format!("{id}.desktop"));
+        let entry = std::fs::read_to_string(entry).expect("the package installs a desktop entry named after the window's id");
+        assert!(entry.lines().any(|line| line == format!("StartupWMClass={id}")), "X11 matches the window to the entry by its class");
+    }
     #[test]
     fn credential_messages_are_redacted() {
         let secret = "provider-secret-that-must-not-appear";
