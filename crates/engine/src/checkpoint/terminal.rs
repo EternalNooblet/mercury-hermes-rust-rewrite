@@ -199,29 +199,48 @@ fn directory_case_capability(dir: &Dir) -> Option<bool> {
     }
 }
 
+// Superblock magics from linux/magic.h; libc does not export RAMFS_MAGIC on every Linux target.
+#[cfg(any(target_os = "linux", test))]
+mod linux_fs {
+    pub const TMPFS: u64 = 0x0102_1994;
+    pub const RAMFS: u64 = 0x8584_58f6;
+    pub const EXT4: u64 = 0xef53;
+    pub const F2FS: u64 = 0xf2f5_2010;
+    /// FS_CASEFOLD_FL: the directory looks names up case-insensitively.
+    pub const CASEFOLD: i32 = 0x4000_0000;
+}
+
+/// Case behaviour from the filesystem type. tmpfs and ramfs are always case-sensitive; ext4 and
+/// F2FS decide per directory through the casefold inode flag; anything else is unknown.
+#[cfg(any(target_os = "linux", test))]
+fn linux_case_capability(kind: u64, inode_flags: impl FnOnce() -> Option<i32>) -> Option<bool> {
+    match kind {
+        linux_fs::TMPFS | linux_fs::RAMFS => Some(true),
+        linux_fs::EXT4 | linux_fs::F2FS => inode_flags().map(|flags| flags & linux_fs::CASEFOLD == 0),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn directory_case_capability(dir: &Dir) -> Option<bool> {
+fn filesystem_kind(dir: &Dir) -> Option<u64> {
     use std::{mem::MaybeUninit, os::fd::AsRawFd};
     let mut filesystem = MaybeUninit::<libc::statfs>::uninit();
     // fstatfs initializes the output on success, using the borrowed live descriptor.
     if unsafe { libc::fstatfs(dir.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
         return None;
     }
-    let filesystem = unsafe { filesystem.assume_init() };
-    let kind = filesystem.f_type as u64;
-    if kind == libc::TMPFS_MAGIC as u64 || kind == libc::RAMFS_MAGIC as u64 {
-        return Some(true);
-    }
-    if kind != libc::EXT4_SUPER_MAGIC as u64 && kind != libc::F2FS_SUPER_MAGIC as u64 {
-        return None;
-    }
-    let mut flags: libc::c_int = 0;
-    // FS_IOC_GETFLAGS is read-only; ext-family and F2FS directories report
-    // case-insensitive lookup with FS_CASEFOLD_FL rather than a mount default.
-    if unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } != 0 {
-        return None;
-    }
-    Some(flags & 0x4000_0000 == 0)
+    Some(unsafe { filesystem.assume_init() }.f_type as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn directory_case_capability(dir: &Dir) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    linux_case_capability(filesystem_kind(dir)?, || {
+        let mut flags: libc::c_int = 0;
+        // FS_IOC_GETFLAGS is read-only; ext-family and F2FS directories report
+        // case-insensitive lookup with FS_CASEFOLD_FL rather than a mount default.
+        (unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0).then_some(flags)
+    })
 }
 
 #[cfg(windows)]
@@ -891,6 +910,44 @@ mod tests {
         fs::create_dir(&workspace)?;
         let store = Store::open(&profile, 10)?;
         Ok((base, workspace, store))
+    }
+
+    #[test]
+    fn linux_filesystems_map_to_case_behaviour() {
+        use linux_fs::*;
+        let unreachable = || -> Option<i32> { panic!("tmpfs and ramfs need no inode flags") };
+        assert_eq!(linux_case_capability(TMPFS, unreachable), Some(true));
+        assert_eq!(linux_case_capability(RAMFS, unreachable), Some(true));
+        for kind in [EXT4, F2FS] {
+            assert_eq!(linux_case_capability(kind, || Some(0)), Some(true));
+            assert_eq!(linux_case_capability(kind, || Some(CASEFOLD | 1)), Some(false));
+            assert_eq!(linux_case_capability(kind, || Some(!CASEFOLD)), Some(true));
+            assert_eq!(linux_case_capability(kind, || None), None, "unreadable flags stay unknown");
+        }
+        assert_eq!(linux_case_capability(0x9123_683e, || Some(0)), None, "btrfs is not assumed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_directories_report_what_lookup_actually_does() -> Result<()> {
+        for base in [PathBuf::from("/dev/shm"), std::env::temp_dir()] {
+            if !base.is_dir() {
+                continue;
+            }
+            let temp = tempfile::tempdir_in(&base)?;
+            let dir = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+            let kind = filesystem_kind(&dir);
+            let reported = directory_case_capability(&dir);
+            fs::write(temp.path().join("probe"), "")?;
+            let distinct = !temp.path().join("PROBE").exists();
+            if base == Path::new("/dev/shm") {
+                assert_eq!(kind, Some(linux_fs::TMPFS), "/dev/shm is tmpfs");
+            }
+            if matches!(kind, Some(linux_fs::TMPFS | linux_fs::RAMFS | linux_fs::EXT4 | linux_fs::F2FS)) {
+                assert_eq!(reported, Some(distinct), "{base:?} kind {kind:x?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
