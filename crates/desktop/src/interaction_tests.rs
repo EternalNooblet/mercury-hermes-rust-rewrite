@@ -722,6 +722,18 @@ fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_sect
 }
 
 #[test]
+fn the_capabilities_page_draws_in_place_of_the_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let titles = |app: &Hermes| texts(app).iter().filter(|t| *t == "Capabilities").count();
+        let in_chat = titles(&app);
+        let _ = app.update(Message::Navigate(Screen::Tools));
+        assert_eq!(titles(&app), in_chat + 1, "the page adds its own Capabilities title");
+    });
+}
+
+#[test]
 fn a_newcomers_starter_ideas_leave_after_two_finished_chats_or_a_hide_and_show_ideas_brings_them_back() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();

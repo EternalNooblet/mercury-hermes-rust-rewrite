@@ -90,6 +90,11 @@ impl Map<'_> {
     }
 }
 
+/// An edge is highlighted when the hovered or selected node is one of its ends.
+fn edge_lit(focus: Option<&str>, a: &str, b: &str) -> bool {
+    focus.is_some_and(|f| f == a || f == b)
+}
+
 impl canvas::Program<Message> for Map<'_> {
     type State = Hover;
     fn update(&self, state: &mut Hover, event: &canvas::Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Message>> {
@@ -121,7 +126,7 @@ impl canvas::Program<Message> for Map<'_> {
         let focus = hovered.map(|i| self.graph.nodes[i].id.as_str()).or(self.selected);
         for (a, b) in &self.graph.edges {
             let (Some(i), Some(j)) = (index(a), index(b)) else { continue };
-            let lit = focus.is_some_and(|f| f == a || f == b);
+            let lit = edge_lit(focus, a, b);
             frame.stroke(&canvas::Path::line(positions[i].0, positions[j].0), canvas::Stroke::default().with_width(if lit { 1.4 } else { 0.8 })
                 .with_color(Color { a: if lit { 0.7 } else { 0.16 }, ..p.accent }));
         }
@@ -293,6 +298,41 @@ mod tests {
             mouse::Interaction::default()
         );
         hover(&state, &mut tree, 0, bounds);
+    }
+
+    #[test]
+    fn edges_light_up_only_around_the_focused_node() {
+        assert!(edge_lit(Some("a"), "a", "b"));
+        assert!(edge_lit(Some("b"), "a", "b"));
+        assert!(!edge_lit(Some("c"), "a", "b"));
+        assert!(!edge_lit(None, "a", "b"));
+    }
+
+    #[test]
+    fn oversized_shares_are_refused_and_keep_the_current_map() {
+        let mut state = State::default();
+        load_share(&mut state, &graph("kept", 2));
+        let code = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&graph("huge", 20_001)).unwrap());
+        state.share = format!("hermes-starmap:{code}");
+        state.load_share();
+        assert!(state.error.is_some());
+        assert_eq!(state.graph, graph("kept", 2));
+    }
+
+    #[test]
+    fn the_map_redraws_only_when_the_hovered_node_or_map_changes() {
+        let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(800.0, 600.0));
+        let mut state = State::default();
+        load_share(&mut state, &graph("first", 3));
+        let position = layout(&state.graph, bounds)[1].0;
+        let event = canvas::Event::Mouse(mouse::Event::CursorMoved { position });
+        let cursor = mouse::Cursor::Available(position);
+        let mut hover = Hover::default();
+        assert!(state.map(false).update(&mut hover, &event, bounds, cursor).is_some());
+        assert!(state.map(false).update(&mut hover, &event, bounds, cursor).is_none(), "the same node needs no redraw");
+        state.replace_graph(graph("first", 3));
+        assert!(state.map(false).update(&mut hover, &event, bounds, cursor).is_some(), "a new map redraws its hover");
     }
 
     #[tokio::test]

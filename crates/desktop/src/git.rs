@@ -177,6 +177,18 @@ impl GitPanel {
         Task::none()
     }
 
+    /// The diff-source toggles: their label, whether they are the source shown, and what pressing
+    /// them sends (nothing while a refresh is running).
+    fn source_buttons(&self) -> [(&'static str, bool, Option<GitMessage>); 2] {
+        [(DiffMode::Staged, "Staged"), (DiffMode::WorkingTree, "Unstaged")].map(|(mode, title)| {
+            (
+                title,
+                self.mode == mode,
+                (!self.loading).then_some(GitMessage::SelectMode(mode)),
+            )
+        })
+    }
+
     fn begin_diff(&mut self) -> Task<GitMessage> {
         if self.selected.is_none() {
             self.diff_generation = self.diff_generation.wrapping_add(1);
@@ -380,17 +392,12 @@ impl GitPanel {
                 let mut sources = row![text("Show:").size(10)]
                     .spacing(4)
                     .align_y(iced::Alignment::Center);
-                for (mode, title) in [
-                    (DiffMode::Staged, "Staged"),
-                    (DiffMode::WorkingTree, "Unstaged"),
-                ] {
+                for (title, chosen, press) in self.source_buttons() {
                     sources = sources.push(
                         button(text(title).size(10))
                             .padding([3, 6])
-                            .on_press_maybe((!self.loading).then_some(GitMessage::SelectMode(mode)))
-                            .style(move |theme, status| {
-                                file_button(theme, status, self.mode == mode)
-                            }),
+                            .on_press_maybe(press)
+                            .style(move |theme, status| file_button(theme, status, chosen)),
                     );
                 }
                 diff_heading = diff_heading.push(sources);
@@ -1222,6 +1229,16 @@ mod tests {
         assert!(panel.diff.contains("+staged edit"));
         assert!(!panel.diff.contains("latest local edit"));
 
+        let generation = panel.diff_generation;
+        let task = panel.update(GitMessage::SelectMode(DiffMode::Staged));
+        finish_tasks(&mut panel, task).await;
+        assert_eq!(panel.diff_generation, generation, "the shown source does not reload");
+        panel.loading = true;
+        let task = panel.update(GitMessage::SelectMode(DiffMode::WorkingTree));
+        finish_tasks(&mut panel, task).await;
+        assert_eq!(panel.mode, DiffMode::Staged, "a refresh holds the source");
+        panel.loading = false;
+
         let task = panel.update(GitMessage::SelectMode(DiffMode::WorkingTree));
         finish_tasks(&mut panel, task).await;
         assert!(panel.diff.contains("-staged edit"));
@@ -1253,6 +1270,17 @@ mod tests {
             index_before
         );
         assert!(!repo.directory.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn source_toggles_mark_the_shown_source_and_wait_for_refreshes() {
+        let mut panel = GitPanel::new(PathBuf::from("."));
+        let buttons = panel.source_buttons();
+        assert_eq!(buttons.each_ref().map(|(title, chosen, _)| (*title, *chosen)), [("Staged", false), ("Unstaged", true)]);
+        assert!(matches!(buttons[0].2, Some(GitMessage::SelectMode(DiffMode::Staged))));
+        assert!(matches!(buttons[1].2, Some(GitMessage::SelectMode(DiffMode::WorkingTree))));
+        panel.loading = true;
+        assert!(panel.source_buttons().iter().all(|(_, _, press)| press.is_none()));
     }
 
     #[tokio::test]

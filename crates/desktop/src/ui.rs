@@ -159,7 +159,7 @@ impl Hermes {
         let body: Element<'_, _> = match self.screen {
             Screen::Cron if portal_page => page_stage(self.scheduled.portal_stage(self.dark).map(Message::Scheduled)),
             Screen::Agents if portal_page => container(command_center::agents(self)).padding(Padding { top: 24.0, right: 28.0, bottom: 16.0, left: 28.0 }).height(Fill).into(),
-            Screen::Tools if !overlay => self.capabilities(),
+            Screen::Tools => self.capabilities(),
             Screen::Messaging | Screen::Webhooks => {
                 let tabs = super::portal_shell::page_tabs(vec![
                     ("Messaging", None, Some(Message::Navigate(Screen::Messaging)), self.screen == Screen::Messaging),

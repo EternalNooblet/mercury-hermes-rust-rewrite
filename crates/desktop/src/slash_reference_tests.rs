@@ -221,3 +221,31 @@ async fn manually_typed_legacy_references_keep_their_paths_and_line_ranges() {
         assert!(!expanded.contains("Context Warnings"), "{expanded}");
     }
 }
+
+#[test]
+fn only_a_word_starting_with_at_is_a_reference() {
+    assert_eq!(reference_token("see notes"), None);
+    assert_eq!(reference_token("email a@b"), None);
+    assert_eq!(reference_token("read @file:a.md"), Some("@file:a.md"));
+}
+
+#[test]
+fn only_a_numeric_line_range_needs_quotes() {
+    assert_eq!(reference_path_value("dir:name"), Some(("dir:name".into(), false)));
+    assert_eq!(reference_path_value("file:12-"), Some(("file:12-".into(), false)));
+    assert_eq!(reference_path_value("file:12-34"), Some(("\"file:12-34\"".into(), true)));
+}
+
+#[test]
+fn completed_references_leave_the_cursor_after_them() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, workspace) = local_composer();
+        std::fs::create_dir(workspace.join("docs")).unwrap();
+        std::fs::write(workspace.join("design notes.md"), "notes").unwrap();
+        for (expected, ending) in [("@folder:docs/", "@folder:docs/X"), ("@file:design notes.md", "@file:\"design notes.md\" X")] {
+            pick(&mut app, &format!("Read {}:", expected.split_once(':').unwrap().0), expected);
+            app.composer.perform(text_editor::Action::Edit(text_editor::Edit::Insert('X')));
+            assert_eq!(app.composer.text().trim_end_matches('\n'), format!("Read {ending}"));
+        }
+    });
+}

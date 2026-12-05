@@ -369,6 +369,42 @@ mod tests {
     }
 
     #[test]
+    fn review_and_waiting_play_their_own_rows() {
+        let pose = |shade| ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([shade, 40, 200, 255]));
+        let sheet = hermes_engine::petgen::compose(&[(0, vec![pose(10)]), (6, vec![pose(120)]), (8, vec![pose(240)])]);
+        let mut state = State { sheet: Some(("rows".into(), sheet, row_names())), ..Default::default() };
+        let idle = rgba(&state.frames_for("idle")[0]).to_vec();
+        let waiting = rgba(&state.frames_for("waiting")[0]).to_vec();
+        let review = rgba(&state.frames_for("review")[0]).to_vec();
+        assert_ne!(waiting, idle);
+        assert_ne!(review, idle);
+        assert_ne!(review, waiting);
+    }
+
+    #[test]
+    fn a_short_legacy_sheet_plays_its_last_row_for_missing_moods() {
+        let mut sheet = ::image::RgbaImage::new(FRAME_W, FRAME_H * 2);
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        ::image::imageops::overlay(&mut sheet, &pose, 0, FRAME_H as i64);
+        let mut state = State { sheet: Some(("short".into(), sheet, LEGACY_ROWS.to_vec())), ..Default::default() };
+        let review = state.frames_for("review");
+        assert_eq!(review.len(), 1);
+        assert!(visible(&review[0]), "review clamps to the sheet's last row");
+    }
+
+    #[test]
+    fn a_narrow_generated_sheet_reads_only_the_columns_it_has() {
+        let mut sheet = ::image::RgbaImage::new(FRAME_W * 2, FRAME_H * 9);
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        for (col, row) in [(0, 0), (1, 0), (0, 3), (1, 3)] {
+            ::image::imageops::overlay(&mut sheet, &pose, (col * FRAME_W) as i64, (row * FRAME_H) as i64);
+        }
+        let mut state = State { sheet: Some(("narrow".into(), sheet, row_names())), generated: true, ..Default::default() };
+        assert_eq!(state.frames_for("wave").len(), 2);
+        assert_eq!(state.frames_for("review").len(), 2, "an empty row falls back to the two idle poses");
+    }
+
+    #[test]
     fn generated_padding_and_missing_rows_recover_after_loading() {
         let root = tempfile::tempdir().unwrap();
         let target = dir(root.path()).join("fixture");
