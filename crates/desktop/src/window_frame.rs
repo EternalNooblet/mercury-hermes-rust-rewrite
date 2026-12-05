@@ -1,10 +1,11 @@
 //! The main window's own frame on Linux, where it opens without the desktop's title bar
 //! (`window_settings`): Minimize, Maximize and Close in its top right corner, and a grip along
 //! each edge to resize by. The shell's header rows move the window, as they do on macOS, and
-//! stand in for the title bar: a double click on one maximizes the window (`drag_area`).
+//! stand in for the title bar: a double click on one maximizes the window (`drag_area`). A finger's
+//! pull on one brings the desktop's title bar back, which is what a finger can move the window by.
 use super::{Message, portal_shell::roles, ui::quiet_button};
 use crate::appearance::text;
-use iced::{Element, Event, Fill, Font, Length, Padding, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, Vector, mouse,
+use iced::{Element, Event, Fill, Font, Length, Padding, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, Vector, mouse, touch,
     advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer, widget::{Operation, Tree, tree}},
     widget::{button, column, container, mouse_area, row, stack, tooltip, Space}, window};
 use std::time::{Duration, Instant};
@@ -30,10 +31,10 @@ const CLICK_SLACK: f32 = 4.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone)]
-pub(super) enum Action { Minimize, ToggleMaximize, Resize(window::Direction), Resized(window::Id), Maximized(bool) }
+pub(super) enum Action { Minimize, ToggleMaximize, Resize(window::Direction), Resized(window::Id), Maximized(bool), DesktopFrame }
 
 #[derive(Default)]
-pub(super) struct State { maximized: bool }
+pub(super) struct State { maximized: bool, desktop: bool }
 
 pub(super) fn subscription() -> Subscription<Message> {
     window::resize_events().map(|(id, _)| Message::WindowFrame(Action::Resized(id)))
@@ -51,12 +52,15 @@ impl State {
             Action::Resized(id) if id == main => window::is_maximized(main).map(|maximized| Message::WindowFrame(Action::Maximized(maximized))),
             Action::Resized(_) => Task::none(),
             Action::Maximized(maximized) => { self.maximized = maximized; Task::none() }
+            Action::DesktopFrame if self.desktop => Task::none(),
+            Action::DesktopFrame => { self.desktop = true; window::toggle_decorations(main) }
         }
     }
 
     /// The frame, for the top of the window's layers: a dialog's scrim never covers it. `portal`
     /// is the shell the window shows.
     pub(super) fn layer<'a>(&self, dark: bool, portal: bool) -> Element<'a, Message> {
+        if self.desktop { return Space::new().into(); }
         let (glyph, label) = if self.maximized { ('\u{eabb}', "Restore") } else { ('\u{eab9}', "Maximize") };
         let controls = row![
             control('\u{eaba}', "Minimize", Message::WindowFrame(Action::Minimize), dark),
@@ -98,13 +102,12 @@ impl Presses {
         None
     }
 
-    /// The pointer went to `at`, or out of reach. A held press that leaves its spot pulls the
-    /// window, and so is no click for a second one to follow.
-    fn pointer(&mut self, at: Option<Point>) -> Option<Message> {
-        let spot = self.held?;
-        if at.is_some_and(|at| spot.distance(at) <= CLICK_SLACK) { return None; }
-        *self = Self::default();
-        Some(Message::DragWindow)
+    /// The pointer went to `at`, or out of reach. Whether that pulls the window: a held press
+    /// that leaves its spot does, and so is no click for a second one to follow.
+    fn pointer(&mut self, at: Option<Point>) -> bool {
+        let pulls = self.held.is_some_and(|spot| at.is_none_or(|at| spot.distance(at) > CLICK_SLACK));
+        if pulls { *self = Self::default(); }
+        pulls
     }
 
     fn release(&mut self) { self.held = None; }
@@ -129,13 +132,16 @@ impl Widget<Message, Theme, Renderer> for DragArea<'_> {
         self.0.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
         let presses = tree.state.downcast_mut::<Presses>();
         let sent = match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if !shell.is_event_captured() => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) | Event::Touch(touch::Event::FingerPressed { .. }) if !shell.is_event_captured() => {
                 let Some(at) = cursor.position_over(layout.bounds()) else { return };
                 shell.capture_event();
                 presses.press(at, Instant::now())
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => { presses.release(); None }
-            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => presses.pointer(cursor.position()),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => { presses.release(); None }
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => presses.pointer(cursor.position()).then_some(Message::DragWindow),
+            // On Wayland a window's move starts from a mouse press only (winit's `drag_window`),
+            // so a finger gets the desktop's title bar to move the window by.
+            Event::Touch(touch::Event::FingerMoved { .. }) => presses.pointer(cursor.position()).then_some(Message::WindowFrame(Action::DesktopFrame)),
             _ => None,
         };
         if let Some(message) = sent { shell.publish(message); }
@@ -297,7 +303,7 @@ mod tests {
 
     /// What a drag area sends for the mouse's `steps`, each with the pointer at its point. The
     /// area's left half is empty and its right half a button.
-    fn pulled(steps: &[(mouse::Event, Point)]) -> Vec<Message> {
+    fn pulled(steps: &[(Event, Point)]) -> Vec<Message> {
         let content = row![Space::new().width(Fill).height(Fill), button(Space::new().width(Fill).height(Fill)).on_press(Message::Close)];
         let area: Element<'_, Message> = Element::new(DragArea(content.into()));
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
@@ -305,14 +311,14 @@ mod tests {
         let mut messages = Vec::new();
         for (step, at) in steps {
             // As the window does, which has no pointer once it has left.
-            let cursor = if *step == mouse::Event::CursorLeft { mouse::Cursor::Unavailable } else { mouse::Cursor::Available(*at) };
-            let _ = ui.update(&[Event::Mouse(*step)], cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+            let cursor = if *step == Event::Mouse(mouse::Event::CursorLeft) { mouse::Cursor::Unavailable } else { mouse::Cursor::Available(*at) };
+            let _ = ui.update(std::slice::from_ref(step), cursor, &mut renderer, &mut clipboard::Null, &mut messages);
         }
         messages
     }
-    const DOWN: mouse::Event = mouse::Event::ButtonPressed(mouse::Button::Left);
-    const UP: mouse::Event = mouse::Event::ButtonReleased(mouse::Button::Left);
-    fn to(position: Point) -> (mouse::Event, Point) { (mouse::Event::CursorMoved { position }, position) }
+    const DOWN: Event = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    const UP: Event = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    fn to(position: Point) -> (Event, Point) { (Event::Mouse(mouse::Event::CursorMoved { position }), position) }
 
     #[test]
     fn a_double_click_on_one_spot_of_a_drag_area_maximizes_the_window() {
@@ -332,9 +338,35 @@ mod tests {
         assert!(matches!(pulled(&[(DOWN, spot), to(away), to(Point::new(260.0, 30.0))]).as_slice(), [Message::DragWindow]), "the desktop moves it from there");
         // The desktop moves the window under the pointer, which is then on the same spot of it.
         assert!(matches!(pulled(&[(DOWN, spot), to(away), (UP, spot), (DOWN, spot), (UP, spot)]).as_slice(), [Message::DragWindow]), "a press after a pull is a first click");
-        assert!(matches!(pulled(&[(DOWN, spot), (mouse::Event::CursorLeft, spot)]).as_slice(), [Message::DragWindow]), "pulled out of the window");
+        assert!(matches!(pulled(&[(DOWN, spot), (Event::Mouse(mouse::Event::CursorLeft), spot)]).as_slice(), [Message::DragWindow]), "pulled out of the window");
         assert!(pulled(&[(DOWN, spot), (UP, spot), to(away)]).is_empty(), "the pointer moves freely once the button is up");
         assert!(pulled(&[to(spot), to(away)]).is_empty());
+    }
+
+    #[test]
+    fn a_finger_double_taps_a_drag_area_as_the_mouse_does_and_pulls_for_the_desktops_title_bar() {
+        let finger = touch::Finger(0);
+        let down = |position| (Event::Touch(touch::Event::FingerPressed { id: finger, position }), position);
+        let moved = |position| (Event::Touch(touch::Event::FingerMoved { id: finger, position }), position);
+        let up = |position| (Event::Touch(touch::Event::FingerLifted { id: finger, position }), position);
+        let lost = |position| (Event::Touch(touch::Event::FingerLost { id: finger, position }), position);
+        let (spot, away, on_button) = (Point::new(200.0, 20.0), Point::new(230.0, 24.0), Point::new(900.0, 20.0));
+        assert!(pulled(&[down(spot), up(spot)]).is_empty(), "one tap does nothing");
+        assert!(matches!(pulled(&[down(spot), up(spot), down(spot)]).as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]));
+        assert!(matches!(pulled(&[down(spot), moved(away), moved(on_button)]).as_slice(), [Message::WindowFrame(Action::DesktopFrame)]));
+        assert!(pulled(&[down(spot), up(spot), moved(away)]).is_empty() && pulled(&[down(spot), lost(spot), moved(away)]).is_empty(), "a lifted finger pulls nothing");
+        assert!(matches!(pulled(&[down(on_button), up(on_button), moved(spot)]).as_slice(), [Message::Close]), "a tap on a button in it is the button's");
+    }
+
+    #[test]
+    fn the_desktops_title_bar_takes_the_frames_place_once() {
+        let main = window::Id::unique();
+        let mut frame = State::default();
+        assert!(effect(frame.update(None, Action::DesktopFrame)).is_none() && !frame.desktop, "nothing to act on before the window opens");
+        assert!(matches!(effect(frame.update(Some(main), Action::DesktopFrame)), Some(window::Action::ToggleDecorations(id)) if id == main));
+        assert!(effect(frame.update(Some(main), Action::DesktopFrame)).is_none(), "asked again, the desktop would take it away");
+        let sent = |at| press(frame.layer(true, true), at).0;
+        assert!(sent(Point::new(WINDOW.width - 16.0, 28.0)).is_empty() && sent(Point::new(2.0, 400.0)).is_empty(), "the buttons and the edges are the desktop's now");
     }
 
     #[test]
@@ -358,7 +390,7 @@ mod tests {
         let before = UserInterface::build(area(Space::new().width(Fill).height(Fill).into()), WINDOW, user_interface::Cache::new(), &mut renderer).into_cache();
         let mut ui = UserInterface::build(area(close()), WINDOW, before, &mut renderer);
         let mut messages = Vec::new();
-        let _ = ui.update(&[Event::Mouse(DOWN), Event::Mouse(UP)], mouse::Cursor::Available(over), &mut renderer, &mut clipboard::Null, &mut messages);
+        let _ = ui.update(&[DOWN, UP], mouse::Cursor::Available(over), &mut renderer, &mut clipboard::Null, &mut messages);
         assert!(matches!(messages.as_slice(), [Message::Close]));
     }
 
@@ -382,9 +414,9 @@ mod tests {
         let spot = Point::new(200.0, 20.0);
         let mut presses = Presses::default();
         let _ = presses.press(spot, Instant::now());
-        assert!(presses.pointer(Some(Point::new(spot.x, spot.y - CLICK_SLACK))).is_none(), "a hand is never quite still");
-        assert!(matches!(presses.pointer(Some(Point::new(spot.x, spot.y - CLICK_SLACK - 0.5))), Some(Message::DragWindow)));
-        assert!(presses.pointer(None).is_none() && presses.clicked.is_none());
+        assert!(!presses.pointer(Some(Point::new(spot.x, spot.y - CLICK_SLACK))), "a hand is never quite still");
+        assert!(presses.pointer(Some(Point::new(spot.x, spot.y - CLICK_SLACK - 0.5))));
+        assert!(!presses.pointer(None) && presses.clicked.is_none());
     }
 
     #[test]
