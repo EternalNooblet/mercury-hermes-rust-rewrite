@@ -10,8 +10,11 @@ use ui::{icon, medium, panel, quiet_button};
 
 /// --portal-rail-width plus the gap to the frame: the global rail's column.
 pub(super) const RAIL: f32 = 72.0;
-/// The developer rail's column on the trailing side.
-pub(super) const DEV_RAIL: f32 = 46.0;
+/// The developer rail's column on the trailing side. Under the window's own frame it is the
+/// global rail's width and its first pane starts level with the first destination, which leaves
+/// its top to the window's controls (window_frame.rs).
+pub(super) const DEV_RAIL: f32 = if window_frame::INTEGRATED { RAIL } else { 46.0 };
+pub(super) const DEV_RAIL_TOP: f32 = if window_frame::INTEGRATED { 60.0 } else { 18.0 };
 /// --portal-rail-button / --portal-row-chrome.
 const RAIL_BUTTON: f32 = 36.0;
 /// --portal-rail-top: the first destination clears the traffic lights.
@@ -235,7 +238,7 @@ impl Hermes {
             rail_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0, tooltip::Position::Left)
         };
         let rail = column![
-            Space::new().height(18),
+            Space::new().height(DEV_RAIL_TOP),
             pane("folder", "Files", Screen::Files, RightPane::Files),
             pane("terminal", "Terminal", Screen::Terminal, RightPane::Terminal),
             pane("arrow-both", "Review changes", Screen::Git, RightPane::Review),

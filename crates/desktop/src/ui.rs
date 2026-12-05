@@ -258,6 +258,7 @@ impl Hermes {
         // The Library's full-window image view covers the whole window, rails included.
         if portal && self.screen == Screen::Artifacts && let Some(lightbox) = self.artifacts.portal_lightbox() { layers = layers.push(lightbox.map(Message::Artifacts)); }
         if self.tls_prompt.is_some() { layers = layers.push(super::tls_prompt::view(self)); }
+        if super::window_frame::INTEGRATED { layers = layers.push(self.window_frame.layer(self.dark, portal)); }
         layers.width(Fill).height(Fill).into()
     }
 
@@ -523,7 +524,7 @@ impl Hermes {
                     p,
                 ));
         }
-        let top = mouse_area(container(row![title, Space::new().width(Fill), controls].align_y(Alignment::Center))
+        let top = mouse_area(container(row![title, Space::new().width(Fill), controls, Space::new().width(super::window_frame::CLASSIC_HEADER_END)].align_y(Alignment::Center))
             .padding([0.0, tabs::HEADER_PADDING_X]).height(34).width(Fill)).on_press(Message::DragWindow);
         if let Some((menu_id, menu_index)) = tab_menu_target {
             let offset = tabs::tab_offset(&self.tabs.entries, menu_index);
