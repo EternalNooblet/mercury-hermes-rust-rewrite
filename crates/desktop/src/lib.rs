@@ -61,6 +61,8 @@ mod webview;
 mod plugin_pages;
 mod updates;
 mod remote;
+mod stream_pacing;
+mod reply_pause;
 mod chat_view;
 mod ssh_tunnel;
 #[cfg(test)]
@@ -69,6 +71,8 @@ mod interaction_tests;
 mod ui_performance;
 #[cfg(test)]
 mod screens;
+#[cfg(test)]
+mod partial_redraw_tests;
 mod hud;
 mod accounts;
 mod webhooks;
@@ -154,12 +158,10 @@ pub fn run() -> iced::Result {
         if let Err(error) = result { eprintln!("Gateway startup failed: {error:#}"); std::process::exit(1); }
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    wayland::configure_renderer();
     let root = Session::default_dir().ok();
     let handoff_guard = root.as_deref().and_then(handoff_ipc::acquire);
     if handoff_guard.is_none() {
-        if let (Some(root), Some(uri)) = (root.as_deref(), std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?"))) {
+        if let (Some(root), Some(uri)) = (root.as_deref(), handoff_ipc::argument_link(std::env::args())) {
             if handoff_ipc::send(root, &uri).is_ok() { return Ok(()); }
         }
     }
@@ -193,6 +195,12 @@ fn window_settings() -> iced::window::Settings {
     #[cfg(target_os = "macos")]
     let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
         title_hidden: true, titlebar_transparent: true, fullsize_content_view: true,
+    }, ..settings };
+    // A Wayland compositor or X11 window manager matches this to the installed desktop entry
+    // (packaging/linux), which gives the window its icon and its place in the taskbar.
+    #[cfg(target_os = "linux")]
+    let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
+        application_id: "com.nousresearch.hermes.rust-development".into(), ..Default::default()
     }, ..settings };
     settings
 }
@@ -323,6 +331,7 @@ enum Message {
     SettingsView(settings::View), ToggleSettingsNavigation, HandoffTick,
     /// A frame while a floating surface's reveal is in flight (motion.rs).
     Frame(std::time::Instant),
+    WindowMinimized(u64, Option<bool>),
     SettingsSearch(String), ProfileSetting(profile_settings::Action), Checkpoint(checkpoint_ui::Action),
     Terminal(terminal::Action), OpenAgentTerminal(String), Artifacts(artifacts::Message), Scheduled(scheduled::Action), Messaging(messaging::Message), LocalGateway(local_gateway::Action), Backup(backup::Action),
     Attachment(attachments::Action),
@@ -376,7 +385,7 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
@@ -438,6 +447,10 @@ struct Hermes {
     sync: sync::State,
     /// A window opened with `--open-session`: it keeps no tab list and runs no background services.
     secondary: bool,
+    main_window_ready: bool,
+    stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
+    visibility_revision: u64,
+    minimized: bool,
     accounts: accounts::State,
     webhooks: webhooks::State,
     profiles: profiles::State,
@@ -486,7 +499,7 @@ impl Hermes {
             draft_files: attachments::DraftFiles::default(),
             session_menu: None, composer_menu: false, message_menu: None, pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(), palette_open_folder: false,
@@ -511,6 +524,8 @@ impl Hermes {
                 let choices = shell_art::load_choices(library.root());
                 app.artwork = Some(shell_art::chosen_artwork(&choices).unwrap_or_else(|| shell_art::for_launch(library.root())));
                 app.connections = connections::State::load(library.root());
+                // A launch request in the same arguments outranks a sign-in link (handoff_ipc).
+                app.connections.handoff_uri = handoff_ipc::sign_in_argument(std::env::args());
                 app.onboarding = onboarding::State::load(library.root(), library.list_sessions(&SessionQuery { hide_empty: true, ..SessionQuery::default() }).is_ok_and(|chats| !chats.is_empty()));
                 app.appearance = appearance::State::load(library.root());
                 app.dark = app.appearance.preferences.dark(app.system_dark);
@@ -579,7 +594,7 @@ impl Hermes {
         }
         if app.backdrop { initial.push(Self::load_backdrop()); }
         initial.push(Task::done(Message::UsageStats(usage_stats::Action::Due)));
-        if std::env::args().any(|argument| argument.starts_with("mercury://gateway-sign-in?")) {
+        if !app.connections.handoff_uri.is_empty() {
             app.screen = Screen::Provider; app.settings_view = settings::View::Gateways;
         }
         if std::env::args().any(|argument| argument == "--sign-in") {
@@ -1046,11 +1061,27 @@ impl Hermes {
         }
         Task::none()
     }
+    /// How fast transcript text should reach the screen: at once for voice, slowly when unseen.
+    fn stream_pacing_mode(&self) -> stream_pacing::Mode {
+        if self.voice.conversation || (self.voice.recording && !self.voice.wake_listening) || self.voice.speaking.is_some() {
+            stream_pacing::Mode::LiveVoice
+        } else if !self.chat_mounted() || self.minimized {
+            stream_pacing::Mode::Hidden
+        } else {
+            stream_pacing::Mode::Visible
+        }
+    }
     /// Every update, then keep the native HTML preview in line with the UI.
     fn update_synced(&mut self, message: Message) -> Task<Message> {
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Frame(at) = message { at } else { std::time::Instant::now() };
         let task = self.update(message);
+        let stream_mode = self.stream_pacing_mode();
+        self.stream_mode.send_if_modified(|old| {
+            if *old == stream_mode { return false; }
+            *old = stream_mode;
+            true
+        });
         self.reveal.sync(self.floating_surface(), now);
         if bounds { return task; }
         let wake = overlays::sync_wake(self);
@@ -1942,6 +1973,9 @@ impl Hermes {
                 self.dark = self.appearance.preferences.dark(self.system_dark);
             }
             Message::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            Message::WindowMinimized(revision, minimized) => {
+                if revision == self.visibility_revision { self.minimized = minimized.unwrap_or(false); }
+            }
             Message::Frame(_) => {}
             Message::ToggleChatSearch => {
                 self.chat_search = !self.chat_search;
@@ -1952,7 +1986,15 @@ impl Hermes {
             Message::ToggleLayout => self.layout_menu = !self.layout_menu,
             Message::ToggleAttach => self.attach_menu = !self.attach_menu,
             Message::Reasoning(action)=>return reasoning::update(self,action),
-            Message::Notification(action)=>return notifications::update(self,action),
+            Message::Notification(action) => {
+                if matches!(action, notifications::Action::Focus(true)) { self.usage_stats.refresh_consent(); }
+                let visibility = if matches!(action, notifications::Action::Focus(_)) && let Some(main) = self.webview.window {
+                    self.visibility_revision += 1;
+                    let revision = self.visibility_revision;
+                    iced::window::is_minimized(main).map(move |minimized| Message::WindowMinimized(revision, minimized))
+                } else { Task::none() };
+                return Task::batch([notifications::update(self, action), visibility]);
+            }
             Message::Billing(action)=>return billing::update(self,action),
             Message::Capability(action)=>return capabilities::update(self,action),
             Message::Bot(action) => {
@@ -1961,6 +2003,13 @@ impl Hermes {
             }
             Message::HandoffTick => {
                 if let Some(uri) = self.library.as_ref().and_then(|l| handoff_ipc::receive(l.root())) {
+                    if uri == handoff_ipc::LAUNCH {
+                        if self.main_window_ready && let Some(main) = self.webview.window {
+                            let reveal = if self.hud.on { self.update(Message::Hud(hud::Action::Toggle)) } else { Task::none() };
+                            return Task::batch([reveal, iced::window::minimize(main, false), iced::window::gain_focus(main)]);
+                        }
+                        return Task::none();
+                    }
                     self.screen = Screen::Provider; self.settings_view = settings::View::Gateways;
                     let focus = self.webview.window.map(iced::window::gain_focus).unwrap_or_else(Task::none);
                     return Task::batch([connections::update(self, connections::Action::HandoffUri(uri)), focus]);
@@ -2047,6 +2096,9 @@ impl Hermes {
             Message::Hud(action) => { let window = self.webview.window; if matches!(action, hud::Action::Toggle) && !self.hud.on { self.screen = Screen::Chat; } let busy = self.running || !self.approvals.is_empty(); return self.hud.update(window, busy, action, Message::Hud); }
             // Only the app window hosts the preview webview; the HUD band never does.
             Message::WindowId(id) => {
+                if id.is_some() && (self.webview.window.is_none() || self.webview.window == id) {
+                    self.main_window_ready = true;
+                }
                 // The first window: come forward like any launched app (Electron does), so the window
                 // opens on the Space the user is looking at instead of behind a full-screen app.
                 if self.webview.window.is_none() && let Some(main) = id {
@@ -2200,6 +2252,26 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The child is this test again, started as `<tests> gateway <this test> --exact`: `run` then
+    /// reads a gateway command whose first option is the test's name, which the gateway refuses.
+    #[test]
+    fn the_entry_point_hands_a_gateway_command_to_the_gateway_before_it_opens_a_window() {
+        const NAME: &str = "tests::the_entry_point_hands_a_gateway_command_to_the_gateway_before_it_opens_a_window";
+        if std::env::args().nth(1).as_deref() == Some("gateway") { let _ = run(); return; }
+        let profile = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["gateway", NAME, "--exact", "--nocapture"])
+            .env("HERMES_RUST_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
+        assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
+        assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("Gateway startup failed: Unknown option: {NAME}")));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_main_window_is_identified_as_the_packaged_desktop_entry() {
+        let id = window_settings().platform_specific.application_id;
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux").join(format!("{id}.desktop"));
+        let entry = std::fs::read_to_string(entry).expect("the package installs a desktop entry named after the window's id");
+        assert!(entry.lines().any(|line| line == format!("StartupWMClass={id}")), "X11 matches the window to the entry by its class");
+    }
     #[test]
     fn credential_messages_are_redacted() {
         let secret = "provider-secret-that-must-not-appear";
