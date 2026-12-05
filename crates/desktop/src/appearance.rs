@@ -455,6 +455,22 @@ pub(super) fn emoji_font(value: &str) -> Option<Font> {
 }
 
 #[test]
+fn system_mode_follows_the_os_theme() {
+    let preferences = Preferences::default();
+    assert_eq!(preferences.mode, Mode::System);
+    assert!(!preferences.dark(false));
+    assert!(preferences.dark(true));
+
+    let light = Preferences { mode: Mode::Light, ..preferences.clone() };
+    assert!(!light.dark(false));
+    assert!(!light.dark(true));
+
+    let dark = Preferences { mode: Mode::Dark, ..preferences };
+    assert!(dark.dark(false));
+    assert!(dark.dark(true));
+}
+
+#[test]
 fn emoji_font_requires_a_single_glyph_per_cluster() {
     if system_emoji_face().is_none() {
         return;

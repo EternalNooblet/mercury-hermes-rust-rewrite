@@ -540,7 +540,7 @@ impl Hermes {
             }
             Err(error) => app.error(format!("Could not open your chat library: {error:#}")),
         }
-        let mut initial = vec![widget::operation::focus(COMPOSER_ID), iced::system::theme().map(Message::SystemTheme)];
+        let mut initial = vec![widget::operation::focus(COMPOSER_ID)];
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }
         let voice_events = iced::futures::stream::unfold(app.voice.events(), |receiver| async move { receiver.recv().await.ok().map(|event| (event, receiver)) });
         initial.push(Task::run(voice_events, |(epoch, signal)| Message::Voice(voice::Action::Signal(epoch, signal))));
@@ -550,7 +550,10 @@ impl Hermes {
         if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); initial.push(capabilities::at_launch(&app)); }
         let (main_window, open) = iced::window::open(window_settings());
         app.webview.window = Some(main_window);
-        initial.insert(0, open.map(|id| Message::WindowId(Some(id))));
+        // Resolve the OS theme before the first window exists, so the first frame
+        // already uses the system light/dark choice instead of repainting after
+        // the theme query returns.
+        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open.map(|id| Message::WindowId(Some(id)))));
         #[cfg(feature = "ui-test")]
         if std::env::var_os("HERMES_RUST_OPEN_ARTIFACT").is_some() {
             app.onboarding.open = false;
