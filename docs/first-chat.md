@@ -53,4 +53,4 @@ Right-click the composer to paste, or select text and right-click to copy or cut
 
 On Plasma Wayland the composer uses direct keyboard input when no input method is configured. Set `HERMES_WAYLAND_IME=1` before launching Mercury to enable native composition, or `HERMES_WAYLAND_IME=0` to use direct input if Backspace or symbols stop working.
 
-On a Plasma Wayland desktop with a primary NVIDIA GPU using the proprietary driver, Mercury selects its software renderer to avoid the GPU swapchain. Set `ICED_BACKEND=wgpu` before launch to try hardware rendering. You can also explicitly select `ICED_BACKEND=tiny-skia`.
+Mercury draws with the GPU and uses its software renderer only when no GPU renderer starts. If the window flickers or fails to draw, set `ICED_BACKEND=tiny-skia` before launch to select the software renderer.
