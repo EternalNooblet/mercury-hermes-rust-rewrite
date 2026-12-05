@@ -192,6 +192,12 @@ fn window_settings() -> iced::window::Settings {
     let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
         title_hidden: true, titlebar_transparent: true, fullsize_content_view: true,
     }, ..settings };
+    // A Wayland compositor or X11 window manager matches this to the installed desktop entry
+    // (packaging/linux), which gives the window its icon and its place in the taskbar.
+    #[cfg(target_os = "linux")]
+    let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
+        application_id: "com.nousresearch.hermes.rust-development".into(), ..Default::default()
+    }, ..settings };
     settings
 }
 
@@ -2209,6 +2215,14 @@ mod tests {
             .env("HERMES_RUST_DATA_DIR", profile.path().join("data")).env("HERMES_HOME", profile.path().join("home")).output().unwrap();
         assert_eq!(child.status.code(), Some(1), "the gateway's refusal ends the process");
         assert!(String::from_utf8_lossy(&child.stderr).contains(&format!("Gateway startup failed: Unknown option: {NAME}")));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_main_window_is_identified_as_the_packaged_desktop_entry() {
+        let id = window_settings().platform_specific.application_id;
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux").join(format!("{id}.desktop"));
+        let entry = std::fs::read_to_string(entry).expect("the package installs a desktop entry named after the window's id");
+        assert!(entry.lines().any(|line| line == format!("StartupWMClass={id}")), "X11 matches the window to the entry by its class");
     }
     #[test]
     fn credential_messages_are_redacted() {
