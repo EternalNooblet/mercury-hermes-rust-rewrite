@@ -186,7 +186,7 @@ pub(super) fn update(a: &mut Artifacts, message: Msg) -> (Task<Outer>, Option<Ef
         }
         Msg::Download(id) => {
             let Some(item) = a.artifact(&id).cloned() else { return (Task::none(), None) };
-            let save = async move { tokio::task::spawn_blocking(move || save(&item)).await.map_err(|error| error.to_string()).and_then(|result| result) };
+            let save = async move { tokio::task::spawn_blocking(move || save_with(&item, crate::picker::save)).await.map_err(|error| error.to_string()).and_then(|result| result) };
             return (Task::perform(save, |result| Outer::Portal(Msg::Saved(result))), None);
         }
         Msg::Saved(Ok(Some(path))) => return (Task::none(), Some(Effect::Notice(format!("Saved to {}", path.display()), false))),
@@ -317,11 +317,7 @@ fn decode(item: &Artifact, edge: Option<u32>) -> Result<Picture, String> {
     Ok(Picture { handle: image::Handle::from_rgba(width, height, rgba.into_raw()), width, height })
 }
 
-/// Save the item's real bytes where the user picks (upstream's Download).
-fn save(item: &Artifact) -> Result<Option<PathBuf>, String> {
-    save_with(item, crate::picker::save)
-}
-
+/// Save the item's real bytes where `choose` (the save dialog) puts them (upstream's Download).
 fn save_with(
     item: &Artifact,
     choose: impl FnOnce(&str, &str) -> Result<Option<PathBuf>, String>,

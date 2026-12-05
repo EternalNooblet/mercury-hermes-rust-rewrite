@@ -315,6 +315,29 @@ mod tests {
     }
 
     #[test]
+    fn restoring_the_current_chat_keeps_it_open_and_other_runs_change_nothing() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Archived chat");
+            let epoch = app.run_id;
+            app.current.as_mut().unwrap().archived = true;
+            let restore = app.update_inner(Message::ArchiveSession(chat.id.clone(), false));
+            assert!(iced_runtime::task::into_stream(restore).is_some());
+            assert!(!app.draft_files.archiving(&chat.id, epoch), "restoring a chat is not archiving it");
+
+            app.session_menu = Some(chat.id.clone());
+            let _ = app.update_inner(Message::CatalogSessionChanged(epoch + 1, chat.id.clone(), false, Ok(json!({}))));
+            assert_eq!(app.session_menu.as_deref(), Some(chat.id.as_str()), "a result from another run changes nothing");
+
+            let _ = app.update_inner(Message::CatalogSessionChanged(epoch, chat.id.clone(), false, Ok(json!({}))));
+            let current = app.current.as_ref().expect("the restored chat stays open");
+            assert_eq!(current.id, chat.id);
+            assert!(!current.archived);
+            assert!(app.session_menu.is_none());
+        });
+    }
+
+    #[test]
     fn draft_survives_reopen_and_removal_is_durable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("attached.txt");

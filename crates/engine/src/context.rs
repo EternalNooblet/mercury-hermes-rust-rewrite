@@ -435,6 +435,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_turn_counts_its_prompt_context_and_entries() {
+        let mut sized = turn("12345678", "");
+        sized.context = "abcd".into();
+        sized.entries = vec![Entry::User { text: "wxyz".into() }];
+        // 8 + 4 + 4 characters at four per token.
+        assert_eq!(turn_tokens(&sized), 4);
+    }
+
     async fn provider(reply: &'static str) -> (Provider, Arc<Mutex<Vec<Value>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();

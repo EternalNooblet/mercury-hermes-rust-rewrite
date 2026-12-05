@@ -2084,9 +2084,9 @@ impl Hermes {
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) if self.hud.on => {
                 // Settings pages belong in the app window, just like other full-page destinations.
-                let window = self.webview.window; let busy = self.running || !self.approvals.is_empty();
-                let leave = self.hud.update(window, busy, hud::Action::Toggle, Message::Hud);
-                return Task::batch([leave, Task::done(Message::SettingsView(view))]);
+                // Closing the HUD does not depend on whether a turn is busy.
+                let leave = self.hud.update(self.webview.window, false, hud::Action::Toggle, Message::Hud);
+                return Task::batch([leave, self.update_message(Message::SettingsView(view))]);
             }
             Message::SettingsView(view) => {
                 self.shortcuts.cancel_capture();

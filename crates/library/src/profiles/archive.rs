@@ -297,6 +297,61 @@ mod tests {
         assert_eq!(settings["shell_policy"]["cwd"], json!(relocated));
     }
 
+    fn exported_evidence(profile: &Library, copy: &Path) -> Document {
+        db::snapshot(profile.root(), copy).unwrap();
+        record_workspaces(profile.root(), copy).unwrap();
+        let mut exported = rusqlite::Connection::open(copy).unwrap();
+        db::read_document(&mut exported, WORKSPACES).unwrap().unwrap()
+    }
+
+    fn store_evidence(profile: &Library, evidence: &Document) {
+        let mut database = db::open(profile.root()).unwrap();
+        db::write_document(&mut database, WORKSPACES, None, evidence).unwrap();
+    }
+
+    #[test]
+    fn a_profile_without_a_sessions_folder_still_snapshots() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = Library::open(temporary.path().join("source")).unwrap();
+        fs::remove_dir(profile.root().join("sessions")).unwrap();
+        let copy = temporary.path().join("snapshot.db");
+        let _cleanup = snapshot(profile.root(), &copy).unwrap();
+        let mut exported = rusqlite::Connection::open(&copy).unwrap();
+        let evidence = db::read_document(&mut exported, WORKSPACES).unwrap().unwrap();
+        assert!(evidence.records.is_empty());
+    }
+
+    #[test]
+    fn restore_ignores_records_that_are_not_sessions() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = Library::open(temporary.path().join("source")).unwrap();
+        let chat = profile.create_session(None, Some("Private workspace")).unwrap();
+        let workspace = chat.directory.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let original = save_settings(&chat.directory, &workspace, &workspace);
+        let mut evidence = exported_evidence(&profile, &temporary.path().join("snapshot.db"));
+        assert_eq!(evidence.records.len(), 1);
+        evidence.records[0].0 = "folder".into();
+        store_evidence(&profile, &evidence);
+        restore_workspaces(profile.root(), &temporary.path().join("restored")).unwrap();
+        assert_eq!(fs::read(chat.directory.join("gateway.json")).unwrap(), original);
+    }
+
+    #[test]
+    fn restore_reports_settings_it_cannot_read() {
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = Library::open(temporary.path().join("source")).unwrap();
+        let chat = profile.create_session(None, Some("Private workspace")).unwrap();
+        let workspace = chat.directory.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        save_settings(&chat.directory, &workspace, &workspace);
+        let evidence = exported_evidence(&profile, &temporary.path().join("snapshot.db"));
+        store_evidence(&profile, &evidence);
+        fs::remove_file(chat.directory.join("gateway.json")).unwrap();
+        fs::create_dir(chat.directory.join("gateway.json")).unwrap();
+        assert!(restore_workspaces(profile.root(), &temporary.path().join("restored")).is_err());
+    }
+
     #[test]
     fn failed_profile_snapshot_removes_its_temporary_database_copy() {
         let temporary = tempfile::tempdir().unwrap();

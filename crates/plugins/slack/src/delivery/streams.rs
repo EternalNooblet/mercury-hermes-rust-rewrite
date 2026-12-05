@@ -365,6 +365,11 @@ fn close(ingress: &Ingress, reply: &str) -> Result<(), GatewayError> {
     })))
 }
 
+/// Slack names the stream it stopped; any other reply does not prove this stream stopped.
+fn echoes_stream(reply: &Value, channel: &str, ts: &str) -> bool {
+    reply["channel"] == channel && reply["ts"] == ts
+}
+
 pub(super) async fn retire(
     connection: &Connection,
     ingress: &Ingress,
@@ -416,9 +421,12 @@ pub(super) async fn retire(
             )
             .await;
         match value {
-            Ok(value) if value["channel"] == room.chat && value["ts"] == *ts => {}
+            Ok(value) => {
+                if !echoes_stream(&value, &room.chat, ts) {
+                    return Some(DeliveryResult::Uncertain);
+                }
+            }
             Err(Failure::StreamFinalized) => {}
-            Ok(_) => return Some(DeliveryResult::Uncertain),
             Err(error) => return Some(failure(error)),
         }
     } else if let Some(thread) = &room.thread
@@ -512,4 +520,17 @@ pub(crate) async fn stop(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_same_channel_and_stream_prove_a_stop() {
+        assert!(echoes_stream(&json!({"channel":"C1","ts":"1.2"}), "C1", "1.2"));
+        assert!(!echoes_stream(&json!({"channel":"C1","ts":"9.9"}), "C1", "1.2"));
+        assert!(!echoes_stream(&json!({"channel":"C9","ts":"1.2"}), "C1", "1.2"));
+        assert!(!echoes_stream(&json!({}), "C1", "1.2"));
+    }
 }

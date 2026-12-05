@@ -198,3 +198,58 @@ fn cancelling_a_local_image_download_preserves_the_source() {
     assert_eq!(std::fs::read(source).unwrap(), original);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn downloading_an_inline_image_writes_its_decoded_bytes() {
+    use base64::Engine;
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("picked.png");
+    let bytes = b"inline png bytes";
+    let value = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+    let artifact = item(Kind::Image, &value);
+
+    let saved = save_with(&artifact, |_, name| {
+        assert_eq!(name, "image.png");
+        Ok(Some(destination.clone()))
+    })
+    .unwrap();
+
+    assert_eq!(saved, Some(destination.clone()));
+    assert_eq!(std::fs::read(destination).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_existing_destination_is_reported_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let destination = directory.path().join("locked.png");
+    std::fs::write(&source, b"new bytes").unwrap();
+    std::fs::write(&destination, b"kept bytes").unwrap();
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    let result = save_with(&artifact, |_, _| Ok(Some(destination.clone())));
+
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(result.is_err(), "comparing against the existing file failed, so nothing is replaced");
+    assert_eq!(std::fs::read(destination).unwrap(), b"kept bytes");
+}
+
+#[test]
+fn a_bare_file_name_downloads_into_the_working_folder() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("image.png");
+        std::fs::write(&source, b"bare name bytes").unwrap();
+        let folder = directory.path().join("downloads");
+        std::fs::create_dir(&folder).unwrap();
+        std::env::set_current_dir(&folder).unwrap();
+        let artifact = item(Kind::Image, source.to_str().unwrap());
+
+        save_with(&artifact, |_, _| Ok(Some(PathBuf::from("saved.png")))).unwrap();
+
+        assert_eq!(std::fs::read(folder.join("saved.png")).unwrap(), b"bare name bytes");
+    });
+}

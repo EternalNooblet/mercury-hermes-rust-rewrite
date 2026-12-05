@@ -138,3 +138,16 @@ fn the_composer_model_picker_stays_in_hud() {
         assert_eq!(app.screen, Screen::Chat);
     });
 }
+
+#[test]
+fn settings_from_the_app_window_leave_the_floating_chat_closed() {
+    interaction_tests::isolated_ui_test(|| {
+        let (mut app, boot) = Hermes::new();
+        drop(boot);
+        app.onboarding.open = false;
+        assert!(!app.hud.on);
+        let _ = app.update(Message::SettingsView(settings::View::Shortcuts));
+        assert!(!app.hud.on && app.hud.window.is_none(), "only an open HUD is left for settings");
+        assert_eq!(app.settings_view, settings::View::Shortcuts);
+    });
+}
