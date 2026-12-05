@@ -1223,11 +1223,64 @@ mod transcript_resend_tests {
             app.rebuild_markdown();
             let chunk = |offset, text| json!({"payload":{"offset":offset,"text":text}});
             let _ = app.gateway_update(remote::Update::Deltas(vec![chunk(0, "🌒"), chunk(1, "stale"), chunk(2, " reply")]));
+            assert_eq!(app.statusbar.streamed_bytes(), "🌒 reply".len());
             let _ = app.gateway_update(remote::Update::Event(json!({"type":"message.correction","payload":{"text":"update"}})));
             let _ = app.gateway_update(remote::Update::Deltas(vec![chunk(0, "new")]));
             let entries = &app.history.turns.last().unwrap().entries;
             assert!(matches!(&entries[..], [Entry::Assistant { text: first, .. }, Entry::User { text: correction }, Entry::Assistant { text: next, .. }]
                 if first == "🌒 reply" && correction == "update" && next == "new"));
+        });
+    }
+
+    #[test]
+    fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let event = |kind: &str, payload: Value| remote::Update::Event(json!({"type": kind, "payload": payload, "execution_generation": 1}));
+            let _ = app.gateway_update(event("message.complete", json!({"status": "interrupted"})));
+            assert!(!app.chat.pause.active(), "a real stop is not a pause");
+            let _ = app.gateway_update(event("message.complete", json!({"status": "interrupted", "paused": true})));
+            assert!(app.chat.pause.active());
+            let _ = app.gateway_update(event("message.start", json!({})));
+            let _ = app.gateway_update(event("message.complete", json!({"status": "complete"})));
+            assert!(!app.chat.pause.active(), "the continuation finished");
+
+            app.chat.pause.completed(true, Some(1));
+            app.chat.ready = false;
+            let _ = app.submit_gateway_prompt("held".into(), false);
+            let waiting = |app: &Hermes| app.banner.as_ref().is_some_and(|banner| banner.text.contains("Wait for the chat to connect"));
+            assert!(!waiting(&app), "a paused chat holds the send");
+            app.chat.pause = Default::default();
+            let _ = app.submit_gateway_prompt("early".into(), false);
+            assert!(waiting(&app));
+
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            let origin = "http://127.0.0.1:1";
+            app.connections.config.url = origin.into();
+            crate::connections::save_test_token(&root, origin, "test-token").unwrap();
+            app.refresh_gateway_route();
+            let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
+            let summary = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a"})).unwrap();
+            app.open_gateway_chat(summary.clone());
+            app.chat.pending = Some(PendingSubmission { id: "held".into(), params: json!({}), from_composer: true });
+            app.chat.pause.completed(true, Some(1));
+            let _ = app.gateway_update(remote::Update::Offline("restarting".into()));
+            assert!(app.chat.pending.is_some(), "a held message survives the gateway restart");
+            app.chat.pause = Default::default();
+            let _ = app.gateway_update(remote::Update::Offline("gone".into()));
+            assert!(app.chat.pending.is_none());
+
+            let group = hermes_library::RosterAudience::Group { group_id: "g1".into() };
+            app.open_gateway_chat(summary.clone());
+            app.chat.pause.completed(true, Some(1));
+            app.open_remote_roster(hermes_library::SessionSummary { id: "group-chat".into(), roster_audience: Some(group.clone()), ..summary });
+            assert_eq!(app.chat.roster_audience, Some(group));
+            assert!(!app.chat.pause.active());
+            app.chat.pause.completed(true, Some(1));
+            app.close_deleted_roster();
+            assert!(app.chat.roster_audience.is_none());
+            assert!(!app.chat.pause.active());
         });
     }
 

@@ -1,0 +1,3 @@
+# The desktop entry point hands the process to the window event loop or exits; no in-process
+# test can observe it, so its body is covered by the packaged-app smoke checks instead.
+exclude_re = ['replace run -> iced::Result with']

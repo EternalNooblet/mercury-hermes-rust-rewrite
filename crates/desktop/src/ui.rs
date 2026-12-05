@@ -1017,7 +1017,7 @@ impl Hermes {
         if reasoning::supports(self) {
             controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
-        if (self.running || self.chat.pause.active()) && has_payload {
+        if self.offers_queue(has_payload) {
             controls = controls.push(icon_button(
                 "layers",
                 format!("Queue message · {}", shortcuts::format_combo("mod+enter")),
@@ -1195,6 +1195,13 @@ fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
         None => label.to_owned(),
     }
 }
+impl Hermes {
+    /// A draft can be queued behind a running reply or one that is continuing after a pause.
+    pub(super) fn offers_queue(&self, has_payload: bool) -> bool {
+        (self.running || self.chat.pause.active()) && has_payload
+    }
+}
+
 fn icon_button<'a>(
     name: &str,
     label: impl iced::widget::text::IntoFragment<'a>,

@@ -571,8 +571,8 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
                             turn.status = Status::Interrupted;
                         }
                     }
-                    // A hidden continuation is part of the same visible exchange.
-                    Some("user") if turn.status == Status::Interrupted => turn.status = Status::Complete,
+                    // A hidden continuation is part of the same visible exchange, so it undoes a stop.
+                    Some("user") => turn.status = Status::Complete,
                     _ => {}
                 }
             }

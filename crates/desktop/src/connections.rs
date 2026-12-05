@@ -158,8 +158,7 @@ impl State {
             draft_tls_ca,
             has_token,
             aliases: ssh_aliases(),
-            handoff_uri: super::handoff_ipc::argument_link(std::env::args())
-                .filter(|link| link != super::handoff_ipc::LAUNCH).unwrap_or_default(),
+            handoff_uri: std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?")).unwrap_or_default(),
             ..Default::default()
         }
     }

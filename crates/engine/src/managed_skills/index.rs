@@ -110,4 +110,64 @@ mod tests {
             format!("{}...", "界".repeat(57))
         );
     }
+
+    #[test]
+    fn quoted_limits_are_read_as_decimal_numbers_of_bounded_length() {
+        let profile = tempfile::tempdir().unwrap();
+        let oversized = "9".repeat(4301);
+        for (raw, expected) in [("'+100'", 100), ("'0100'", 100), (oversized.as_str(), 60)] {
+            std::fs::write(
+                profile.path().join("config.yaml"),
+                format!("skills:\n  index_desc_limit: '{}'", raw.trim_matches('\'')),
+            )
+            .unwrap();
+            assert_eq!(description_limit(profile.path()), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn clipping_stops_at_a_word_and_drops_its_trailing_punctuation() {
+        assert_eq!(clip("aaaa bbbb cccc", 10), "aaaa...");
+        assert_eq!(clip("aaaa, bbbbbbbb", 10), "aaaa...");
+        assert_eq!(clip(" aaaaaaaaaaaa", 8), " aaaa...");
+        assert_eq!(clip("short", 10), "short");
+    }
+
+    #[test]
+    fn an_unchanged_description_may_stay_longer_than_a_lowered_limit() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        let store = Store::new(root);
+        let skill_md = |description: &str| FileEdit::Put {
+            path: "SKILL.md".into(),
+            content: format!("---\nname: example\ndescription: {description}\n---\nRead the notes."),
+        };
+        let long = "a".repeat(70);
+        std::fs::write(root.join("config.yaml"), "skills:\n  index_desc_limit: 80").unwrap();
+        let created = store
+            .propose(vec![Operation {
+                name: "example".into(),
+                action: SkillAction::Create,
+                expected_revision: None,
+                files: vec![skill_md(&long)],
+            }])
+            .unwrap();
+        store.resolve(&created.id, &created.revision, true).unwrap();
+        std::fs::remove_file(root.join("config.yaml")).unwrap();
+        let revision = store.read_snapshot("example").unwrap().skill.revision;
+        let edit = |files| {
+            store.propose(vec![Operation {
+                name: "example".into(),
+                action: SkillAction::Edit,
+                expected_revision: Some(revision),
+                files,
+            }])
+        };
+        let notes = FileEdit::Put {
+            path: "references/notes.md".into(),
+            content: "More notes.".into(),
+        };
+        assert!(edit(vec![notes]).is_ok(), "an untouched description is grandfathered");
+        assert!(edit(vec![skill_md(&"b".repeat(70))]).is_err(), "a new description meets the limit");
+    }
 }

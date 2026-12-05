@@ -518,6 +518,8 @@ impl Hermes {
                 let choices = shell_art::load_choices(library.root());
                 app.artwork = Some(shell_art::chosen_artwork(&choices).unwrap_or_else(|| shell_art::for_launch(library.root())));
                 app.connections = connections::State::load(library.root());
+                // A launch request in the same arguments outranks a sign-in link (handoff_ipc).
+                app.connections.handoff_uri = handoff_ipc::sign_in_argument(std::env::args());
                 app.onboarding = onboarding::State::load(library.root(), library.list_sessions(&SessionQuery { hide_empty: true, ..SessionQuery::default() }).is_ok_and(|chats| !chats.is_empty()));
                 app.appearance = appearance::State::load(library.root());
                 app.dark = app.appearance.preferences.dark(app.system_dark);
@@ -1053,18 +1055,22 @@ impl Hermes {
         }
         Task::none()
     }
-    /// Every update, then keep the native HTML preview in line with the UI.
-    fn update_synced(&mut self, message: Message) -> Task<Message> {
-        let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
-        let now = if let Message::Frame(at) = message { at } else { std::time::Instant::now() };
-        let task = self.update(message);
-        let stream_mode = if self.voice.conversation || (self.voice.recording && !self.voice.wake_listening) || self.voice.speaking.is_some() {
+    /// How fast transcript text should reach the screen: at once for voice, slowly when unseen.
+    fn stream_pacing_mode(&self) -> stream_pacing::Mode {
+        if self.voice.conversation || (self.voice.recording && !self.voice.wake_listening) || self.voice.speaking.is_some() {
             stream_pacing::Mode::LiveVoice
         } else if !self.chat_mounted() || self.minimized {
             stream_pacing::Mode::Hidden
         } else {
             stream_pacing::Mode::Visible
-        };
+        }
+    }
+    /// Every update, then keep the native HTML preview in line with the UI.
+    fn update_synced(&mut self, message: Message) -> Task<Message> {
+        let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
+        let now = if let Message::Frame(at) = message { at } else { std::time::Instant::now() };
+        let task = self.update(message);
+        let stream_mode = self.stream_pacing_mode();
         self.stream_mode.send_if_modified(|old| {
             if *old == stream_mode { return false; }
             *old = stream_mode;

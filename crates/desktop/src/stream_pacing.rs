@@ -137,4 +137,17 @@ mod tests {
         assert_eq!(Mode::Visible.delay(), Duration::from_millis(40));
         assert_eq!(Mode::Hidden.delay(), Duration::from_millis(250));
     }
+
+    #[tokio::test]
+    async fn a_full_batch_of_hidden_text_is_not_held_for_the_delay() {
+        let (mut tx, source) = mpsc::channel(8);
+        let (_mode, rx) = watch::channel(Mode::Hidden);
+        let mut output = Box::pin(paced(source, rx));
+        tokio::spawn(async move {
+            for _ in 0..128 { tx.send(text("x")).await.unwrap(); }
+            std::future::pending::<()>().await;
+        });
+        let batch = tokio::time::timeout(Duration::from_millis(200), output.next()).await;
+        assert!(matches!(batch, Ok(Some(Update::Deltas(rows))) if rows.len() == 128));
+    }
 }

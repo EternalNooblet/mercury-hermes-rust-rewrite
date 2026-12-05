@@ -43,6 +43,11 @@ pub(super) fn argument_link(args: impl Iterator<Item = String>) -> Option<String
     sign_in
 }
 
+/// The browser sign-in link this launch was opened with. A launch request outranks it.
+pub(super) fn sign_in_argument(args: impl Iterator<Item = String>) -> String {
+    argument_link(args).filter(|link| link != LAUNCH).unwrap_or_default()
+}
+
 pub(super) fn send(root: &Path, uri: &str) -> Result<(), String> {
     let uri = canonical_link(uri).ok_or("Invalid Mercury link.")?;
     let queue = root.join("mercury-handoffs");
@@ -70,6 +75,17 @@ pub(super) fn receive(root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_first_sign_in_link_is_kept_unless_a_launch_request_comes_too() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>().into_iter();
+        let first = "mercury://gateway-sign-in?request=first";
+        let second = "mercury://gateway-sign-in?request=second";
+        assert_eq!(argument_link(args(&["hermes", first, second])).as_deref(), Some(first));
+        assert_eq!(sign_in_argument(args(&["hermes", first, second])), first);
+        assert_eq!(sign_in_argument(args(&["hermes", first, LAUNCH])), "");
+        assert_eq!(sign_in_argument(args(&["hermes"])), "");
+    }
+
     #[test]
     fn launch_handoffs_discard_everything_after_the_host() {
         let profile = tempfile::tempdir().unwrap();
