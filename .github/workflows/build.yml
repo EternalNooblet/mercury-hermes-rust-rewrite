@@ -295,7 +295,14 @@ jobs:
           # Match the line numbers in the PR merge commit checked out above.
           git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
           if [[ ! -s "$RUNNER_TEMP/pr.diff" ]]; then echo "No Rust source changed."; exit 0; fi
-          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle --timeout-multiplier 3 --jobs 2 --shard "$SHARD/4" --output "$RUNNER_TEMP" -- --locked
+          # Engine tests discover the bundled host next to their binaries. Build it in each
+          # isolated mutation checkout, even when none of the mutations are in the host crate.
+          # A mutation can make several delivery fixtures exhaust their bounded waits. Give the
+          # harness enough time to report those failures before cargo-mutants stops it.
+          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle \
+            --minimum-test-timeout 150 --timeout-multiplier 3 \
+            --jobs 2 --shard "$SHARD/4" --output "$RUNNER_TEMP" \
+            --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
       - if: failure()
         name: List the changes no test noticed
         run: |

@@ -274,8 +274,11 @@ impl State {
         state
     }
     pub fn current_model<'a>(&'a self, config: &Config) -> Option<std::borrow::Cow<'a, Model>> {
-        let model = self.catalog.iter().find(|model| model.id == config.model)?;
-        let group = self.options.provider_group.as_deref();
+        self.model_for_group(&config.model, self.options.provider_group.as_deref())
+    }
+
+    pub(super) fn model_for_group(&self, id: &str, group: Option<&str>) -> Option<std::borrow::Cow<'_, Model>> {
+        let model = self.catalog.iter().find(|model| model.id == id)?;
         Some(if group.is_some_and(|group| model.group_metadata.contains_key(group)) {
             std::borrow::Cow::Owned(model.clone().for_provider_group(group))
         } else {
@@ -850,6 +853,7 @@ impl Hermes {
             Action::MaxOutput(value) => self.models.max_output = value,
             Action::Reasoning(value) => self.models.reasoning = value,
             Action::ResetOptions if !self.running => {
+                self.models.error = None;
                 self.models.options = GenerationOptions {
                     provider_group: self.models.options.provider_group.take(),
                     api_protocol: self.models.options.api_protocol.take(),
@@ -868,6 +872,7 @@ impl Hermes {
                 }
             }
             Action::SaveOptions if !self.running => {
+                self.models.error = None;
                 let result = (|| -> Result<(), String> {
                     let model = self
                         .models

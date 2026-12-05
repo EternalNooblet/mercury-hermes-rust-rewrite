@@ -1110,6 +1110,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chat_reopens_after_its_profile_folder_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let (before, after) = (dir.path().join("work"), dir.path().join("office"));
+        let gateway = Gateway::start(GatewayConfig::new(&before, config.clone())).await.unwrap();
+        let local = peer(true);
+        let session = gateway.shared.dispatch("session.create", &json!({"title":"Chat"}), &local).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        // Renaming saves the chat's settings, with its workspace's absolute path.
+        gateway.shared.dispatch("session.title", &json!({"session_id":session,"title":"Renamed"}), &local).await.unwrap();
+        gateway.shared.dispatch("session.close", &json!({"session_id":session}), &local).await.unwrap();
+        gateway.shutdown().await.unwrap();
+        // As a profile rename does.
+        fs::rename(&before, &after).unwrap();
+        let gateway = Gateway::start(GatewayConfig::new(&after, config)).await.unwrap();
+        gateway.shared.dispatch("session.resume", &json!({"session_id":session}), &local).await.unwrap();
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_keeps_an_existing_workspace_with_a_matching_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+        let root = dir.path().join("profile");
+        let gateway = Gateway::start(GatewayConfig::new(&root, config.clone())).await.unwrap();
+        let peer = peer(true);
+        let created = gateway.shared.dispatch("session.create", &json!({}), &peer).await.unwrap();
+        let id = created["session_id"].as_str().unwrap();
+        gateway.shared.dispatch("session.close", &json!({"session_id":id}), &peer).await.unwrap();
+        gateway.shutdown().await.unwrap();
+
+        let workspace = dir.path().join("custom").join("sessions").join(id).join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = fs::canonicalize(workspace).unwrap();
+        let session = Library::open(&root).unwrap().session(id).unwrap();
+        let mut settings = Settings::read(&session.directory).unwrap();
+        settings.cwd = Some(workspace.clone());
+        settings.save(&session.directory).unwrap();
+
+        let reopened = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
+        let snapshot = reopened.shared.dispatch("session.resume", &json!({"session_id":id}), &peer).await.unwrap();
+        assert_eq!(Path::new(snapshot["info"]["cwd"].as_str().unwrap()), workspace);
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_chat_list_says_which_chats_are_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await.unwrap();
+        let pinned = call("session.create", json!({"title":"Pinned"})).await["session_id"].as_str().unwrap().to_owned();
+        call("session.create", json!({"title":"Loose"})).await;
+        call("catalog.session.set", json!({"session_id":pinned,"pinned":true})).await;
+        let rows = call("session.list", json!({"scope":"stored"})).await;
+        let pin = |title: &str| rows["sessions"].as_array().unwrap().iter().find(|row| row["title"] == title).unwrap()["pinned"].clone();
+        assert_eq!((pin("Pinned"), pin("Loose")), (json!(true), json!(false)));
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn every_advertised_method_answers_in_its_published_shape() {
         use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
 

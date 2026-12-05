@@ -16,7 +16,12 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 
   A pull request's runs reuse its own compiled dependencies and cancel when a newer push arrives. Main and tag builds never restore a cache and are never cancelled. Tests run with `--no-fail-fast`, so one run reports every failing test. The `Build passed` job succeeds only when every Build job did; a new Build job goes in its `needs` list.
 
-  On a pull request, `Changed code is tested` runs [cargo-mutants](https://mutants.rs/) on the Rust lines the pull request changes, in four shards. It breaks each changed function in small ways, such as returning a default value or flipping a comparison, and fails if the tests still pass with the code broken. When it fails, the job summary lists each surviving change: add a test that fails on it, or remove the code if nothing needs it. The job builds `hermes-python-host` first and sets `HERMES_PYTHON_HOST`, and installs Bun for the linked WhatsApp tests, because cargo-mutants tests each package in a copy without the workspace's other binaries. To run it locally on your branch: `git diff "$(git merge-base origin/main HEAD)" -- '*.rs' > pr.diff && cargo build --locked -p hermes-python-host && HERMES_PYTHON_HOST="$PWD/target/debug/hermes-python-host" cargo mutants --workspace --in-diff pr.diff`.
+  On a pull request, `Changed code is tested` runs [cargo-mutants](https://mutants.rs/) on the Rust lines the pull request changes, in four shards. It breaks each changed function in small ways, such as returning a default value or flipping a comparison, and fails if the tests still pass with the code broken. When it fails, the job summary lists each surviving change: add a test that fails on it, or remove the code if nothing needs it. The job installs Bun 1.4.5 for the linked WhatsApp tests and includes the bundled Python host in each isolated mutation checkout, because cargo-mutants tests each package in a copy without the workspace's other binaries. A local run needs the same Bun on `PATH` or `HERMES_BUN`. To run it locally on your branch:
+
+  ```sh
+  git diff "$(git merge-base origin/main HEAD)" -- '*.rs' > pr.diff
+  cargo mutants --workspace --in-diff pr.diff --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
+  ```
 
   Desktop tests that need a fresh process-wide profile start with `if !crate::interaction_tests::in_isolated_profile() { return; }` instead of being `#[ignore]`d (sync tests can wrap their body in `isolated_ui_test`). The call reruns that one test in a child process with a new empty profile, so CI runs it with the rest of the suite. Keep `#[ignore]` only for a test that needs a real account or network service, and say which in its reason.
 
