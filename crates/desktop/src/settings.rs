@@ -474,6 +474,8 @@ fn endpoint_description(kind: hermes_engine::ProviderKind) -> &'static str {
     }
 }
 
+fn endpoint_inputs_editable(running: bool) -> bool { !running }
+
 fn endpoints(app: &Hermes) -> Element<'_, Message> {
     use super::models::{Action,Preset};
     let p=ui::palette(app.dark);
@@ -481,7 +483,7 @@ fn endpoints(app: &Hermes) -> Element<'_, Message> {
     let mut model=text_input("Model ID",&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
     let mut key=text_input("API key (optional)",&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
     let mut name=text_input("Endpoint name",&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
-    if !app.running {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
+    if endpoint_inputs_editable(app.running) {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
     let heading = endpoint_heading(app.config.kind);
     let description = endpoint_description(app.config.kind);
     let mut content=column![section_heading("globe",heading,app.dark),
@@ -757,6 +759,12 @@ pub(super) fn quiet_scroll<'a>(content: impl Into<Element<'a, Message>>) -> scro
 #[cfg(test)]
 mod endpoint_text_tests {
     use super::*;
+
+    #[test]
+    fn endpoint_inputs_are_editable_only_when_no_turn_is_running() {
+        assert!(endpoint_inputs_editable(false));
+        assert!(!endpoint_inputs_editable(true));
+    }
 
     #[test]
     fn endpoint_headings_and_descriptions_name_each_provider() {

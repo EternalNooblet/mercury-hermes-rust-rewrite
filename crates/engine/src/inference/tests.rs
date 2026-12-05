@@ -249,7 +249,9 @@ async fn chat_and_managed_account_targets_use_hermes_defaults_without_auth_at_bi
         .complete_json("system", "input", "result", &json!({"type":"object"}))
         .await
         .unwrap();
-    let (headers, body) = rx.recv().unwrap();
+    let (headers, body) = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("complete_json must send its request");
     assert_eq!(headers["authorization"], "Bearer chat-fixture-key");
     assert_eq!(body["model"], "chat-default");
     assert!(body.get("reasoning_effort").is_none());
@@ -354,7 +356,9 @@ async fn a_saved_go_endpoint_route_drives_structured_inference() {
         .await
         .unwrap();
     assert_eq!(parsed["accepted"], true);
-    let (headers, body) = rx.recv().unwrap();
+    let (headers, body) = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("complete_json must send its request");
     assert_eq!(headers["authorization"], "Bearer go-fixture-key");
     assert_eq!(headers["anthropic-version"], "2023-06-01");
     assert!(headers["x-opencode-session"].to_str().unwrap().starts_with("ses_"));

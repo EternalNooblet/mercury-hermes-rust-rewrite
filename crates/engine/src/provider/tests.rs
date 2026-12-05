@@ -202,6 +202,24 @@ async fn streamed_and_structured_responses_share_selected_reasoning() {
     server.abort();
 }
 
+#[tokio::test]
+async fn complete_json_returns_the_structured_value() {
+    let router = Router::new().route("/v1/chat/completions", post(|| async {
+        Json(json!({"choices":[{"message":{"content":json!({"ok":true}).to_string()},"finish_reason":"stop"}]}))
+    }));
+    let (base, server) = serve(router).await;
+    let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let value = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.complete_json("Output JSON.", "Hello", "fixture_schema", &json!({"type":"object"})),
+    )
+    .await
+    .expect("complete_json timed out")
+    .unwrap();
+    assert_eq!(value, json!({"ok":true}));
+    server.abort();
+}
+
 #[test]
 fn catalog_requests_use_provider_routes_and_authentication() {
     for (base, expected, anthropic, bearer) in [
@@ -474,17 +492,20 @@ async fn openai_stream_assembles_parallel_tool_deltas_over_real_http() {
     let provider = Provider::new(config).unwrap();
     let mut text = String::new();
     let custom_tool = json!({"type":"function","function":{"name":"custom","parameters":{"type":"object","properties":{}}}});
-    let calls = provider
-        .stream_with_tools(
+    let calls = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.stream_with_tools(
             user_messages(),
             std::slice::from_ref(&custom_tool),
             |delta| {
                 text.push_str(delta);
                 Ok(())
             },
-        )
-        .await
-        .unwrap();
+        ),
+    )
+    .await
+    .expect("stream timed out")
+    .unwrap();
     assert_eq!(text, "I'll inspect the workspace.");
     assert_eq!(calls.len(), 2);
     assert_eq!(
@@ -576,10 +597,13 @@ async fn local_provider_needs_no_auth_and_empty_tool_registry_is_supported() {
     );
     let (base, server) = serve(router).await;
     let provider = Provider::new(config(base)).unwrap();
-    let calls = provider
-        .stream_with_tools(user_messages(), &[], |_| Ok(()))
-        .await
-        .unwrap();
+    let calls = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        provider.stream_with_tools(user_messages(), &[], |_| Ok(())),
+    )
+    .await
+    .expect("stream timed out")
+    .unwrap();
     assert!(calls.is_empty());
     let (headers, body) = captured_rx.recv().await.unwrap();
     assert!(!headers.contains_key("authorization"));
@@ -829,6 +853,20 @@ fn permits_empty_usage_trailer_after_finish_but_rejects_late_tokens() {
     state.accept(r#"{"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"completion_tokens":1}}"#, &mut emit).unwrap();
     assert!(state.accept(r#"{"choices":[{"index":0,"delta":{"content":"untrusted late text"},"finish_reason":null}]}"#, &mut emit).is_err());
     assert_eq!(text,"finished");
+}
+
+#[test]
+fn openai_stream_accept_returns_true_only_for_the_done_sentinel() {
+    let mut stream = OpenAiStream::default();
+    let mut text = String::new();
+    let mut emit = |delta: &str| { text.push_str(delta); Ok(()) };
+    assert!(!stream.accept(
+        r#"{"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#,
+        &mut emit,
+    ).unwrap());
+    drop(emit);
+    assert_eq!(text, "Hello");
+    assert!(stream.accept("[DONE]", &mut |_| Ok(())).unwrap());
 }
 
 #[test]
@@ -1704,6 +1742,13 @@ fn native_catalog_bases_stay_on_the_configured_endpoint() {
         assert_eq!(provider.endpoint.scheme(), scheme, "{base}");
         assert_eq!(provider.endpoint.path(), path, "{base}");
     }
+}
+
+#[test]
+fn resolve_config_skips_native_provider_kinds() {
+    assert!(super::skips_provider_resolution(ProviderKind::CliProxyApi));
+    assert!(super::skips_provider_resolution(ProviderKind::OpenCodeGo));
+    assert!(!super::skips_provider_resolution(ProviderKind::Auto));
 }
 
 #[tokio::test]

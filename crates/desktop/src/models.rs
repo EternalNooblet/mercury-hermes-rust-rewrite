@@ -650,26 +650,9 @@ impl Hermes {
                 let listed = self.models.catalog.iter().any(|model| model.id == id
                     && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
                 if listed || (self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
-                    let selected = self.models.catalog.iter()
-                        .find(|model| model.id == id
-                            && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)))
-                        .cloned();
                     self.config.model = id;
                     self.models.load_options(&self.config);
                     self.models.options.provider_group = group;
-                    if self.config.kind == ProviderKind::OpenCodeGo
-                        && let Some(model) = &selected
-                    {
-                        let protocol = model.recommended_api.clone();
-                        self.models.options.api_protocol.clone_from(&protocol);
-                        self.models.options.api_base_url = protocol.as_deref()
-                            .and_then(|protocol| model.api.get(protocol))
-                            .and_then(|api| api.base_url.clone());
-                        self.models.options.reasoning_field = protocol.as_deref()
-                            .and_then(|protocol| model.reasoning_field(protocol))
-                            .map(str::to_owned);
-                        self.models.options.reasoning_efforts = model.reasoning_efforts.clone();
-                    }
                     let restore = self.close_model_picker();
                     let result = self.persist_provider(false).and_then(|()| {
                         if matches!(self.config.kind, ProviderKind::CliProxyApi | ProviderKind::OpenCodeGo) {
@@ -2001,6 +1984,21 @@ mod tests {
             let _ = app.update(Message::Models(Action::Select("kimi-k3".into(), Some("team".into()))));
             assert_eq!(app.config.model, "kimi-k3");
             assert_eq!(app.models.options.provider_group.as_deref(), Some("team"));
+            assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
+        });
+    }
+
+    #[test]
+    fn selecting_a_go_model_without_a_group_uses_that_models_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = go_config("wanted");
+            app.models.catalog = vec![
+                route_model("other", "messages", &[]),
+                route_model("wanted", "responses", &[]),
+            ];
+            let _ = app.update(Message::Models(Action::Select("wanted".into(), None)));
+            assert_eq!(app.config.model, "wanted");
             assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
         });
     }

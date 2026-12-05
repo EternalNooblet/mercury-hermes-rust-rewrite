@@ -1378,6 +1378,10 @@ pub(crate) struct Provider {
     fallback_credentials: Option<Vec<String>>,
 }
 
+fn skips_provider_resolution(kind: ProviderKind) -> bool {
+    kind == ProviderKind::CliProxyApi || kind.is_opencode_go()
+}
+
 impl Provider {
     #[cfg(test)]
     pub fn new(config: Config) -> Result<Self> {
@@ -1385,7 +1389,7 @@ impl Provider {
     }
 
     pub(crate) async fn resolve_config(config: Config) -> Result<Config> {
-        if config.kind == ProviderKind::CliProxyApi || config.kind.is_opencode_go() {
+        if skips_provider_resolution(config.kind) {
             return Ok(config);
         }
         let config = crate::portal::resolve(config).await?;
