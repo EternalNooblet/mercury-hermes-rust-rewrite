@@ -509,6 +509,22 @@ pub fn cache(root: &Path, key: &str) -> PathBuf {
     path
 }
 
+fn session_timestamp(value: &Value) -> Option<String> {
+    let at = if let Some(value) = value.as_str() {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()?
+            .with_timezone(&chrono::Utc)
+    } else if let Some(seconds) = value.as_i64() {
+        chrono::DateTime::from_timestamp(seconds, 0)?
+    } else {
+        // Native gateway rows carry epoch seconds as a float, with millisecond precision.
+        let seconds = value.as_f64().filter(|seconds| seconds.is_finite())?;
+        chrono::DateTime::from_timestamp_millis((seconds * 1000.0).round() as i64)?
+    };
+    // Recency compares these strings, so all accepted representations use the same UTC format.
+    Some(at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+}
+
 pub fn remote_summary(
     root: &Path,
     origin: &str,
@@ -521,19 +537,18 @@ pub fn remote_summary(
     let profile = cache(&root.join("gateway-views"), origin);
     let directory = cache(&profile.join("sessions"), id);
     let title = row["title"].as_str().unwrap_or("New chat").to_owned();
-    let date = row["started_at"]
-        .as_i64()
-        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-        .map(|t| t.to_rfc3339())
-        .unwrap_or_default();
+    let created_at = session_timestamp(&row["started_at"]).unwrap_or_default();
+    let last_active = session_timestamp(&row["last_active_at"])
+        .or_else(|| session_timestamp(&row["last_active"]));
+    let updated_at = last_active.clone().unwrap_or_else(|| created_at.clone());
     Some(hermes_library::SessionSummary {
         id: id.into(),
         title,
         project_id: row["project_id"].as_str().map(Into::into),
         directory,
-        created_at: date.clone(),
-        updated_at: date,
-        last_active: None,
+        created_at,
+        updated_at,
+        last_active,
         bot: None,
         source: hermes_library::SessionSource::Native,
         archived: row["archived"].as_bool().unwrap_or(false),
@@ -632,6 +647,92 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_gateway_times_keep_fractional_creation_and_recent_activity() {
+        use crate::{date_groups, session_order::SessionOrder};
+
+        let active = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:00.125Z").unwrap();
+        for created in ["2026-12-05T12:00:00.125Z", "2026-11-01T12:00:00.375Z"] {
+            let created = chrono::DateTime::parse_from_rfc3339(created).unwrap();
+            // Match session.list's epoch_time serialization, including the JSON wire round trip.
+            let wire = serde_json::to_vec(&json!({
+                "id":"remote-chat", "session_id":"remote-chat", "title":"Remote chat",
+                "started_at":created.timestamp_millis() as f64 / 1000.0,
+                "last_active_at":active.timestamp_millis() as f64 / 1000.0,
+                "message_count":2, "project_id":null, "audience":{"kind":"general"},
+                "archived":false, "pinned":false,
+            }))
+            .unwrap();
+            let row: Value = serde_json::from_slice(&wire).unwrap();
+            let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
+            assert_eq!(
+                date_groups::millis(&summary.created_at),
+                created.timestamp_millis()
+            );
+            assert_eq!(
+                summary.last_active.as_deref(),
+                Some("2026-12-05T12:00:00.125000000Z")
+            );
+            assert_eq!(
+                date_groups::millis(SessionOrder::Updated.time(&summary).unwrap()),
+                active.timestamp_millis()
+            );
+            assert_eq!(
+                date_groups::millis(SessionOrder::Created.time(&summary).unwrap()),
+                created.timestamp_millis()
+            );
+            assert_eq!(summary.updated_at, summary.last_active.as_deref().unwrap());
+            let now = active.timestamp_millis() + 60_000;
+            assert_eq!(
+                now - date_groups::millis(summary.recency()),
+                60_000,
+                "the sidebar age follows the recent activity even for an older chat"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_creation_time_accepts_integer_float_and_legacy_dates() {
+        use crate::date_groups;
+
+        for (started_at, expected) in [
+            (json!(1_796_472_000), 1_796_472_000_000),
+            (json!(1_796_472_000.0), 1_796_472_000_000),
+            (json!(1_796_472_000.125), 1_796_472_000_125),
+            (json!("2026-12-05T23:00:00.125+11:00"), 1_796_472_000_125),
+        ] {
+            let row = json!({"id":"remote-chat", "started_at":started_at});
+            let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
+            assert_eq!(date_groups::millis(&summary.created_at), expected);
+            assert_eq!(
+                summary.last_active, None,
+                "older gateways can omit activity"
+            );
+            assert_eq!(summary.updated_at, summary.created_at);
+            assert_eq!(summary.recency(), summary.created_at);
+        }
+    }
+
+    #[test]
+    fn remote_activity_prefers_the_canonical_field_and_accepts_legacy_dates() {
+        use crate::date_groups;
+
+        let mut row = json!({
+            "id":"remote-chat", "started_at":1_796_472_000,
+            "last_active_at":1_796_472_060.25,
+            "last_active":"2026-12-05T23:00:30+11:00",
+        });
+        let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
+        assert_eq!(date_groups::millis(summary.recency()), 1_796_472_060_250);
+        row["last_active_at"] = Value::Null;
+        let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
+        assert_eq!(
+            summary.last_active.as_deref(),
+            Some("2026-12-05T12:00:30.000000000Z")
+        );
+        assert_eq!(date_groups::millis(summary.recency()), 1_796_472_030_000);
+    }
+
     #[test]
     fn a_remote_row_keeps_the_gateway_pin() {
         let root = tempfile::tempdir().unwrap();

@@ -124,9 +124,42 @@ pub(super) fn items(app: &Hermes) -> Vec<Item> {
 
 /// The `@` token being typed at the end of the composer, if any.
 fn reference_token(line: &str) -> Option<&str> {
-    let token = line.rsplit(char::is_whitespace).next()?;
-    (token.starts_with('@') && line.len() >= token.len() && !line.ends_with(char::is_whitespace)).then_some(token)
+    line.char_indices().filter(|(index, ch)| *ch == '@' && line[..*index].chars().next_back().is_none_or(char::is_whitespace))
+        .find_map(|(index, _)| {
+            let token = &line[index..];
+            if let Some(value) = token.strip_prefix("@file:").or_else(|| token.strip_prefix("@folder:"))
+                && let Some(quote) = value.chars().next().filter(|quote| matches!(*quote, '"' | '\'' | '`'))
+            {
+                let rest = &value[quote.len_utf8()..];
+                return rest.find(quote).is_none_or(|end| end + quote.len_utf8() == rest.len()).then_some(token);
+            }
+            (!token.contains(char::is_whitespace)).then_some(token)
+        })
 }
+
+fn reference_path_partial(partial: &str) -> &str {
+    match partial.chars().next().filter(|quote| matches!(*quote, '"' | '\'' | '`')) {
+        Some(quote) => {
+            let rest = &partial[quote.len_utf8()..];
+            rest.strip_suffix(quote).unwrap_or(rest)
+        }
+        None => partial,
+    }
+}
+
+/// Use a delimiter the reference parser already accepts, without changing any path bytes.
+fn reference_path_value(path: &str) -> Option<(String, bool)> {
+    let range_suffix = path.rsplit_once(':').is_some_and(|(_, range)| !range.is_empty()
+        && range.split('-').all(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())));
+    let quoted = path.contains(char::is_whitespace) || path.starts_with(['"', '\'', '`'])
+        || path.ends_with([',', '.', ';', '!', '?', ')', ']', '}']) || range_suffix;
+    if !quoted { return Some((path.to_owned(), false)); }
+    if path.contains('\n') { return None; }
+    let quote = ['"', '\'', '`'].into_iter().find(|quote| !path.contains(*quote))?;
+    Some((format!("{quote}{path}{quote}"), true))
+}
+
+const UNSUPPORTED_REFERENCE_NAME: &str = "This name cannot be used in a reference. Rename it to remove newlines or one of its quote styles.";
 
 /// `@` completions (app/chat/composer: kinds, then workspace paths for @file:/@folder:).
 fn reference_items(app: &Hermes, line: &str) -> Option<Vec<Item>> {
@@ -140,6 +173,7 @@ fn reference_items(app: &Hermes, line: &str) -> Option<Vec<Item>> {
     };
     if !matches!(kind, "file" | "folder") { return None; }
     let root = app.workspace()?;
+    let partial = reference_path_partial(partial);
     let (dir_part, name_part) = match partial.rfind('/') { Some(i) => (&partial[..=i], &partial[i + 1..]), None => ("", partial) };
     if dir_part.split('/').any(|seg| seg == "..") { return Some(vec![]); }
     let dir = root.join(dir_part);
@@ -150,7 +184,11 @@ fn reference_items(app: &Hermes, line: &str) -> Option<Vec<Item>> {
     }).collect();
     entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
     entries.truncate(30);
-    Some(entries.into_iter().map(|(name, is_dir)| item(format!("@{kind}:{dir_part}{name}{}", if is_dir { "/" } else { "" }), if is_dir { "Folder" } else { "File" })).collect())
+    Some(entries.into_iter().map(|(name, is_dir)| {
+        let path = format!("{dir_part}{name}{}", if is_dir { "/" } else { "" });
+        let description = if reference_path_value(&path).is_none() { UNSUPPORTED_REFERENCE_NAME } else if is_dir { "Folder" } else { "File" };
+        item(format!("@{kind}:{path}"), description)
+    }).collect())
 }
 
 /// Keys the composer hands to the popup while it is open.
@@ -194,10 +232,20 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 let text = app.composer.text();
                 let line = text.trim_end_matches('\n');
                 let token = reference_token(line).unwrap_or_default();
-                let open = item.name.ends_with('/') || item.name.ends_with(':');
-                let replaced = format!("{}{}{}", &line[..line.len() - token.len()], item.name, if open { "" } else { " " });
+                let open = item.name.ends_with('/') || item.name.split_once(':').is_some_and(|(_, path)| path.is_empty());
+                let (name, quoted) = if let Some((kind @ ("@file" | "@folder"), path)) = item.name.split_once(':') {
+                    let Some((value, quoted)) = reference_path_value(path) else {
+                        app.error(UNSUPPORTED_REFERENCE_NAME);
+                        return Task::none();
+                    };
+                    (format!("{kind}:{value}"), quoted)
+                } else { (item.name.clone(), false) };
+                let replaced = format!("{}{}{}", &line[..line.len() - token.len()], name, if open { "" } else { " " });
                 app.composer = text_editor::Content::with_text(&replaced);
                 app.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                if open && quoted {
+                    app.composer.perform(text_editor::Action::Move(text_editor::Motion::Left));
+                }
                 app.slash.index = 0;
                 return iced::widget::operation::focus(super::COMPOSER_ID);
             }
@@ -447,3 +495,7 @@ pub(super) fn popup(app: &Hermes) -> Option<Element<'_, Message>> {
     Some(container(scrollable(rows).height(iced::Length::Shrink)).max_height(280).padding(4).width(Fill)
         .style(move |_| ui::panel(p.card, 6.0, Some(p.ink(0.1)))).into())
 }
+
+#[cfg(test)]
+#[path = "slash_reference_tests.rs"]
+mod reference_tests;

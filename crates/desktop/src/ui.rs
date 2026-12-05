@@ -160,8 +160,18 @@ impl Hermes {
             Screen::Cron if portal_page => page_stage(self.scheduled.portal_stage(self.dark).map(Message::Scheduled)),
             Screen::Agents if portal_page => container(command_center::agents(self)).padding(Padding { top: 24.0, right: 28.0, bottom: 16.0, left: 28.0 }).height(Fill).into(),
             Screen::Tools if !overlay => self.capabilities(),
-            Screen::Messaging => column![page_title("Messaging"), self.messaging.view(self.dark).map(Message::Messaging)].height(Fill).into(),
-            Screen::Webhooks => column![page_title("Webhooks"), super::webhooks::view(self)].height(Fill).into(),
+            Screen::Messaging | Screen::Webhooks => {
+                let tabs = super::portal_shell::page_tabs(vec![
+                    ("Messaging", None, Some(Message::Navigate(Screen::Messaging)), self.screen == Screen::Messaging),
+                    ("Webhooks", None, Some(Message::Navigate(Screen::Webhooks)), self.screen == Screen::Webhooks),
+                ], self.dark);
+                let content = if self.screen == Screen::Messaging {
+                    self.messaging.view(self.dark).map(Message::Messaging)
+                } else { super::webhooks::view(self) };
+                column![page_title("Connections"),
+                    container(tabs).padding(Padding { right: 40.0, bottom: 12.0, left: 40.0, ..Padding::ZERO }), content,
+                ].height(Fill).into()
+            },
             Screen::Profiles if portal_list_page => page_stage(super::profiles::portal_stage(self)),
             Screen::Profiles => column![page_title("Agents"), super::profiles::view(self)].height(Fill).into(),
             Screen::Starmap => column![page_title("Star map"), super::starmap::view(self)].height(Fill).into(),

@@ -12,7 +12,27 @@ use iced::{Alignment, Color, Element, Fill, Point, Rectangle, Renderer, Task, Th
 pub(super) enum Action { Refresh, Select(Option<String>), CopyShare, ShareInput(String), LoadShare, Mine, OpenCapabilities }
 
 #[derive(Default)]
-pub(super) struct State { graph: Graph, imported: bool, selected: Option<String>, share: String, error: Option<String> }
+pub(super) struct State { graph: Graph, revision: u64, imported: bool, selected: Option<String>, share: String, error: Option<String> }
+
+impl State {
+    fn replace_graph(&mut self, graph: Graph) {
+        self.graph = graph;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn load_share(&mut self) {
+        use base64::Engine;
+        let code = self.share.trim().trim_start_matches("hermes-starmap:");
+        match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(code).ok().and_then(|b| serde_json::from_slice::<Graph>(&b).ok()) {
+            Some(graph) if graph.nodes.len() <= 20_000 => { self.replace_graph(graph); self.imported = true; self.selected = None; self.share.clear(); self.error = None; }
+            _ => self.error = Some("That is not a star map share code.".into()),
+        }
+    }
+
+    fn map(&self, dark: bool) -> Map<'_> {
+        Map { graph: &self.graph, revision: self.revision, selected: self.selected.as_deref(), dark }
+    }
+}
 
 #[cfg(test)]
 impl Hermes { pub(super) fn starmap_first(&self) -> Option<String> { self.starmap.graph.nodes.first().map(|n| n.id.clone()) } }
@@ -22,17 +42,11 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let root = app.library.as_ref().map(|l| l.root().to_owned());
     let state = &mut app.starmap;
     match action {
-        Action::Refresh | Action::Mine => { if let Some(root) = &root { state.graph = hermes_engine::starmap::graph(root); } state.imported = false; state.error = None; }
+        Action::Refresh | Action::Mine => { if let Some(root) = &root { state.replace_graph(hermes_engine::starmap::graph(root)); } state.imported = false; state.error = None; }
         Action::Select(id) => state.selected = id,
         Action::CopyShare => { let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&state.graph).unwrap_or_default()); return iced::clipboard::write(format!("hermes-starmap:{code}")); }
         Action::ShareInput(v) => state.share = v,
-        Action::LoadShare => {
-            let code = state.share.trim().trim_start_matches("hermes-starmap:");
-            match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(code).ok().and_then(|b| serde_json::from_slice::<Graph>(&b).ok()) {
-                Some(graph) if graph.nodes.len() <= 20_000 => { state.graph = graph; state.imported = true; state.selected = None; state.share.clear(); state.error = None; }
-                _ => state.error = Some("That is not a star map share code.".into()),
-            }
-        }
+        Action::LoadShare => state.load_share(),
         Action::OpenCapabilities => return app.update(Message::Navigate(super::Screen::Tools)),
     }
     Task::none()
@@ -64,9 +78,17 @@ fn layout(graph: &Graph, bounds: Rectangle) -> Vec<(Point, usize)> {
     }).collect()
 }
 
-struct Map<'a> { graph: &'a Graph, selected: Option<&'a str>, dark: bool }
+struct Map<'a> { graph: &'a Graph, revision: u64, selected: Option<&'a str>, dark: bool }
 #[derive(Default)]
-struct Hover(Option<usize>);
+struct Hover { revision: u64, index: Option<usize> }
+
+impl Map<'_> {
+    fn hovered(&self, state: &Hover) -> Option<usize> {
+        // Canvas retains its state when a shared map replaces the one being drawn.
+        // An index from that map must not select a node in its replacement.
+        (state.revision == self.revision).then_some(state.index).flatten()
+    }
+}
 
 impl canvas::Program<Message> for Map<'_> {
     type State = Hover;
@@ -75,7 +97,7 @@ impl canvas::Program<Message> for Map<'_> {
         let nearest = cursor.position_in(bounds).and_then(|p| positions.iter().enumerate()
             .map(|(i, (q, _))| (i, (q.x - p.x).hypot(q.y - p.y))).filter(|(_, d)| *d < 9.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i));
         match event {
-            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if nearest != state.0 => { state.0 = nearest; Some(canvas::Action::request_redraw()) }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if nearest != state.index || state.revision != self.revision => { state.index = nearest; state.revision = self.revision; Some(canvas::Action::request_redraw()) }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if cursor.is_over(bounds) =>
                 Some(canvas::Action::publish(Message::Starmap(Action::Select(nearest.map(|i| self.graph.nodes[i].id.clone())))).and_capture()),
             _ => None,
@@ -95,7 +117,8 @@ impl canvas::Program<Message> for Map<'_> {
         frame.fill_text(canvas::Text { content: "Hermes".into(), position: center + Vector::new(0.0, 12.0), color: p.muted, size: 11.0.into(),
             align_x: iced::advanced::text::Alignment::Center, ..Default::default() });
         let index = |id: &str| self.graph.nodes.iter().position(|n| n.id == id);
-        let focus = state.0.map(|i| self.graph.nodes[i].id.as_str()).or(self.selected);
+        let hovered = self.hovered(state);
+        let focus = hovered.map(|i| self.graph.nodes[i].id.as_str()).or(self.selected);
         for (a, b) in &self.graph.edges {
             let (Some(i), Some(j)) = (index(a), index(b)) else { continue };
             let lit = focus.is_some_and(|f| f == a || f == b);
@@ -120,14 +143,14 @@ impl canvas::Program<Message> for Map<'_> {
             if active { frame.fill(&canvas::Path::circle(*point, 8.0), Color { a: 0.25, ..color }); }
             frame.fill(&canvas::Path::circle(*point, if active { 4.5 } else { 3.0 }), color);
         }
-        if let Some(i) = state.0 {
+        if let Some(i) = hovered {
             let (point, _) = positions[i];
             frame.fill_text(canvas::Text { content: self.graph.nodes[i].label.clone(), position: point + Vector::new(9.0, -6.0), color: p.foreground, size: 12.0.into(), ..Default::default() });
         }
         vec![frame.into_geometry()]
     }
     fn mouse_interaction(&self, state: &Hover, _bounds: Rectangle, _cursor: mouse::Cursor) -> mouse::Interaction {
-        if state.0.is_some() { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
+        if self.hovered(state).is_some() { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
     }
 }
 
@@ -141,7 +164,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         .push(text_input("Paste a share code…", &state.share).on_input(move |v| act(Action::ShareInput(v))).on_submit(act(Action::LoadShare)).size(12).padding([4, 8]).width(200));
     let map: Element<'_, Message> = if g.nodes.is_empty() {
         container(column![ui::icon("sparkle", 22, p.muted), text("Nothing learned yet").size(14), text("Enable or install skills and Hermes' map fills in.").size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center(Fill).into()
-    } else { canvas(Map { graph: g, selected: state.selected.as_deref(), dark: app.dark }).width(Fill).height(Fill).into() };
+    } else { canvas(state.map(app.dark)).width(Fill).height(Fill).into() };
     let mut side = column![].spacing(10).width(300);
     if let Some(node) = state.selected.as_ref().and_then(|id| g.nodes.iter().find(|n| &n.id == id)) {
         side = side.push(detail(node, g, app.dark));
@@ -170,4 +193,115 @@ fn detail<'a>(node: &'a Node, graph: &'a Graph, dark: bool) -> Element<'a, Messa
     col = col.push(row![button(text("Open in Capabilities").size(11)).style(ui::quiet_button).on_press(Message::Starmap(Action::OpenCapabilities)), Space::new().width(Fill),
         button(text("Close").size(11)).style(ui::quiet_button).on_press(Message::Starmap(Action::Select(None)))]);
     container(col).padding(12).width(Fill).style(move |_| ui::panel(p.card, 8.0, Some(Color { a: 0.4, ..p.accent }))).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use canvas::Program;
+    use iced_core::renderer::Headless;
+    use iced_core::widget::Tree;
+
+    fn graph(prefix: &str, count: usize) -> Graph {
+        Graph {
+            nodes: (0..count)
+                .map(|i| Node {
+                    id: format!("{prefix}-{i}"),
+                    label: format!("{prefix} skill {i}"),
+                    category: "testing".into(),
+                    description: String::new(),
+                })
+                .collect(),
+            clusters: vec![("testing".into(), count)],
+            ..Default::default()
+        }
+    }
+
+    fn load_share(state: &mut State, graph: &Graph) {
+        let code = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(graph).unwrap());
+        state.share = format!("hermes-starmap:{code}");
+        state.load_share();
+        assert!(state.imported);
+        assert!(state.error.is_none());
+        assert_eq!(&state.graph, graph);
+    }
+
+    fn hover(state: &State, tree: &mut Tree, index: usize, bounds: Rectangle) {
+        let local = layout(&state.graph, bounds)[index].0;
+        let position = local + Vector::new(bounds.x, bounds.y);
+        let cursor = mouse::Cursor::Available(position);
+        let map = state.map(false);
+        assert!(
+            map.update(
+                tree.state.downcast_mut::<Hover>(),
+                &canvas::Event::Mouse(mouse::Event::CursorMoved { position }),
+                bounds,
+                cursor,
+            )
+            .is_some()
+        );
+        assert_eq!(map.hovered(tree.state.downcast_ref()), Some(index));
+        assert_eq!(
+            map.mouse_interaction(tree.state.downcast_ref(), bounds, cursor),
+            mouse::Interaction::Pointer
+        );
+    }
+
+    async fn replace_hovered_share(count: usize) {
+        let bounds = Rectangle::new(Point::new(24.0, 48.0), iced::Size::new(800.0, 600.0));
+        let mut state = State::default();
+        load_share(&mut state, &graph("old", 3));
+        let mut tree = {
+            let element: Element<'_, Message> = canvas(state.map(false)).into();
+            Tree::new(element.as_widget())
+        };
+        hover(&state, &mut tree, 2, bounds);
+
+        load_share(&mut state, &graph("new", count));
+        let element: Element<'_, Message> = canvas(state.map(false)).into();
+        tree.diff(element.as_widget());
+        let retained = tree.state.downcast_ref::<Hover>();
+        assert_eq!(
+            retained.index,
+            Some(2),
+            "the canvas tree keeps the previous hover state"
+        );
+        let map = state.map(false);
+        let renderer =
+            <Renderer as Headless>::new(iced::Font::DEFAULT, 16.into(), Some("tiny-skia"))
+                .await
+                .expect("software renderer");
+        assert!(
+            !map.draw(
+                retained,
+                &renderer,
+                &Theme::Light,
+                bounds,
+                mouse::Cursor::Unavailable
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            map.hovered(retained),
+            None,
+            "the replacement must not reuse the old node index"
+        );
+        assert_eq!(
+            map.mouse_interaction(retained, bounds, mouse::Cursor::Unavailable),
+            mouse::Interaction::default()
+        );
+        hover(&state, &mut tree, 0, bounds);
+    }
+
+    #[tokio::test]
+    async fn loading_a_smaller_share_ignores_the_previous_high_hover_index() {
+        replace_hovered_share(1).await;
+    }
+
+    #[tokio::test]
+    async fn loading_an_equal_sized_share_does_not_hover_an_unrelated_node() {
+        replace_hovered_share(3).await;
+    }
 }

@@ -555,6 +555,9 @@ pub(super) fn palette_for(skin: Skin, dark: bool) -> ui::Palette {
             .expect("stock theme table")
     });
     let entry = &table[skin.id()];
+    if !dark && entry.get("darkColors").is_none() {
+        return synth_light_palette(&entry["colors"]);
+    }
     let values = if dark && entry.get("darkColors").is_some() {
         &entry["darkColors"]
     } else {
@@ -575,6 +578,39 @@ pub(super) fn palette_for(skin: Skin, dark: bool) -> ui::Palette {
         card: get("card", background),
     }
 }
+
+/// Stock `themes/context.tsx::synthLightColors` at 0284ce17, projected onto
+/// the native palette's roles. Previews and the shell share this light variant.
+fn synth_light_palette(seed: &serde_json::Value) -> ui::Palette {
+    let get = |name: &str, fallback: Color| {
+        seed[name].as_str().and_then(color).unwrap_or(fallback)
+    };
+    let accent = get("ring", get("primary", Color::BLACK));
+    // The stock mix helper rounds each sRGB channel to a byte.
+    let mix = |base: [u8; 3], amount| {
+        let mixed = srgb_mix(
+            Color::from_rgb8(base[0], base[1], base[2]),
+            accent,
+            amount,
+        );
+        Color::from_rgb8(
+            (mixed.r * 255.0).round() as u8,
+            (mixed.g * 255.0).round() as u8,
+            (mixed.b * 255.0).round() as u8,
+        )
+    };
+    ui::Palette {
+        background: Color::WHITE,
+        foreground: Color::from_rgb8(22, 22, 22),
+        sidebar: mix([250, 250, 250], 0.05),
+        secondary: mix([255, 255, 255], 0.10),
+        muted: mix([107, 107, 112], 0.16),
+        accent: get("midground", accent),
+        border: mix([236, 236, 239], 0.14),
+        card: Color::WHITE,
+    }
+}
+
 fn color(value: &str) -> Option<Color> {
     let value = value.trim();
     if value == "transparent" {
@@ -942,3 +978,6 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
         tiles,
     ].spacing(10).into()
 }
+
+#[cfg(test)]
+mod tests;

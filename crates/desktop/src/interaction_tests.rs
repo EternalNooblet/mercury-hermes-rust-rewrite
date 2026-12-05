@@ -618,6 +618,64 @@ fn element_texts(element: Element<'_, Message>) -> Vec<String> {
 }
 
 #[test]
+fn connections_opens_webhooks_from_the_default_shell() {
+    use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
+
+    struct Target<'a> { label: &'a str, bounds: Option<Rectangle> }
+    impl Operation for Target<'_> {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
+        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+            if text == self.label && self.bounds.is_none() { self.bounds = Some(bounds); }
+        }
+    }
+
+    fn click(app: &mut Hermes, renderer: &mut iced::Renderer, label: &str) {
+        let messages = {
+            let size = iced::Size::new(1220.0, 800.0);
+            let mut ui = iced_runtime::UserInterface::build(app.view(), size, iced_runtime::user_interface::Cache::new(), renderer);
+            let mut target = Target { label, bounds: None };
+            ui.operate(renderer, &mut target);
+            let bounds = target.bounds.unwrap_or_else(|| panic!("missing control: {label}"));
+            assert!(bounds.width > 0.0 && bounds.height > 0.0 && bounds.x >= 0.0 && bounds.y >= 0.0
+                && bounds.x + bounds.width <= size.width && bounds.y + bounds.height <= size.height,
+                "control is outside the window: {label} {bounds:?}");
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))],
+                mouse::Cursor::Available(bounds.center()), renderer, &mut clipboard::Null, &mut messages,
+            );
+            assert!(!messages.is_empty(), "control did not respond to a click: {label}");
+            messages
+        };
+        for message in messages { let _ = app.update(message); }
+    }
+
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        assert!(app.artwork.is_some(), "use the default portal shell");
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.library.as_ref().unwrap().create_webhook(hermes_library::webhooks::Webhook {
+            name: "deployment-events".into(), description: "Build notifications".into(), deliver_only: true,
+            ..Default::default()
+        }).unwrap();
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
+        assert_eq!(app.screen, Screen::Chat);
+        // The Connections rail button displays the organization icon.
+        click(&mut app, &mut renderer, "\u{ea7e}");
+        assert_eq!(app.screen, Screen::Messaging);
+        click(&mut app, &mut renderer, "Webhooks");
+        assert_eq!(app.screen, Screen::Webhooks);
+        let shown = texts(&app);
+        assert!(shown.iter().any(|label| label == "deployment-events"), "navigation loads saved subscriptions");
+        click(&mut app, &mut renderer, "New webhook");
+        assert!(texts(&app).iter().any(|label| label == "Log only"), "the creation form is reachable");
+        click(&mut app, &mut renderer, "Cancel");
+        click(&mut app, &mut renderer, "Messaging");
+        assert_eq!(app.screen, Screen::Messaging, "the tabs also return to messaging");
+    });
+}
+
+#[test]
 fn portal_tabs_show_the_context_menu_for_the_current_target() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
