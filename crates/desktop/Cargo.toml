@@ -49,6 +49,8 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 iced_core = "0.14"
 iced_runtime = "0.14"
+iced_tiny_skia = "0.14"
+tiny-skia = "0.11"
 tempfile = "3"
 axum = "0.8"
 
