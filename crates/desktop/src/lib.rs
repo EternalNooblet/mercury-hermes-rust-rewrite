@@ -196,6 +196,12 @@ fn window_settings() -> iced::window::Settings {
     let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
         title_hidden: true, titlebar_transparent: true, fullsize_content_view: true,
     }, ..settings };
+    // A Wayland compositor or X11 window manager matches this to the installed desktop entry
+    // (packaging/linux), which gives the window its icon and its place in the taskbar.
+    #[cfg(target_os = "linux")]
+    let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
+        application_id: "com.nousresearch.hermes.rust-development".into(), ..Default::default()
+    }, ..settings };
     settings
 }
 
@@ -2202,6 +2208,14 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_main_window_is_identified_as_the_packaged_desktop_entry() {
+        let id = window_settings().platform_specific.application_id;
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux").join(format!("{id}.desktop"));
+        let entry = std::fs::read_to_string(entry).expect("the package installs a desktop entry named after the window's id");
+        assert!(entry.lines().any(|line| line == format!("StartupWMClass={id}")), "X11 matches the window to the entry by its class");
+    }
     #[test]
     fn credential_messages_are_redacted() {
         let secret = "provider-secret-that-must-not-appear";
