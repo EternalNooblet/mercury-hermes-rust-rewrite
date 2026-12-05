@@ -19,6 +19,12 @@ tokio-util = "0.7"
 debug = 0
 incremental = false
 
+# Mutation testing (CI's "Changed code is tested"): rebuilds one crate per mutant, so keep
+# incremental compilation on there even though plain dev builds turn it off.
+[profile.mutants]
+inherits = "dev"
+incremental = true
+
 [profile.release]
 strip = true
 
