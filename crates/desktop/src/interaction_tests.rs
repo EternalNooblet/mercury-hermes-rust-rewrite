@@ -1189,6 +1189,73 @@ async fn composer_context_menu_actions() {
 }
 
 #[test]
+fn transcript_text_is_paced_for_voice_and_hidden_windows() {
+    use stream_pacing::Mode;
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let mode = |app: &mut Hermes| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
+        assert_eq!(mode(&mut app), Mode::Visible);
+        let current = app.visibility_revision;
+        let _ = app.update(Message::WindowMinimized(current, Some(true)));
+        assert!(app.minimized);
+        let _ = app.update(Message::WindowMinimized(current.wrapping_sub(1), Some(false)));
+        assert!(app.minimized, "a stale minimize probe is ignored");
+        assert_eq!(mode(&mut app), Mode::Hidden);
+        app.voice.recording = true;
+        assert_eq!(mode(&mut app), Mode::LiveVoice, "dictation streams at once");
+        app.voice.wake_listening = true;
+        assert_eq!(mode(&mut app), Mode::Hidden, "a wake listener is not dictation");
+        app.voice.recording = false;
+        app.voice.wake_listening = false;
+        app.minimized = false;
+        assert_eq!(mode(&mut app), Mode::Visible);
+    });
+}
+
+#[test]
+fn a_focus_change_probes_the_window_with_a_new_revision_and_only_real_windows_are_ready() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::WindowId(None));
+        assert!(!app.main_window_ready);
+        let main = app.webview.window.expect("startup reserves the main window");
+        let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
+        assert!(!app.main_window_ready, "another window cannot stand in for the main window");
+        let _ = app.update(Message::WindowId(Some(main)));
+        assert!(app.main_window_ready);
+        let before = app.visibility_revision;
+        let _ = app.update(Message::Notification(notifications::Action::Focus(false)));
+        let _ = app.update(Message::Notification(notifications::Action::Focus(false)));
+        assert_eq!(app.visibility_revision, before + 2, "each focus change is a new probe");
+    });
+}
+
+#[test]
+fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.history.turns.push(hermes_engine::Turn {
+            attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
+            entries: vec![Entry::Assistant { continuation: None, text: "Partial".into(), calls: vec![] }],
+            status: hermes_engine::Status::Interrupted,
+        });
+        app.rebuild_markdown();
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t == "Stopped. Partial response saved.") && !shown.iter().any(|t| t == "Continuing…"), "{shown:?}");
+        assert!(!app.offers_queue(true), "an idle chat sends instead of queueing");
+        app.chat.pause.completed(true, Some(1));
+        assert!(texts(&app).iter().any(|t| t == "Continuing…"));
+        assert!(app.offers_queue(true));
+        assert!(!app.offers_queue(false), "an empty draft has nothing to queue");
+        app.chat.pause = Default::default();
+        app.running = true;
+        assert!(app.offers_queue(true));
+    });
+}
+
+#[test]
 fn a_redirected_remote_reply_streams_into_its_own_entry() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
