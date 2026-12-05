@@ -367,6 +367,7 @@ impl Connection {
         sid: String,
         epoch: u64,
         detach: CancellationToken,
+        mode: tokio::sync::watch::Receiver<super::stream_pacing::Mode>,
     ) -> Task<Message> {
         let stream = iced::stream::channel::<Update>(64, async move |mut out| {
             let mut delay = 250;
@@ -407,7 +408,8 @@ impl Connection {
                                     if !gap
                                         && matches!(
                                             kind,
-                                            "message.delta"
+                                            "message.start"
+                                                | "message.delta"
                                                 | "message.correction"
                                                 | "message.complete"
                                                 | "error"
@@ -474,7 +476,7 @@ impl Connection {
                 delay = (delay * 2).min(5000);
             }
         });
-        Task::run(stream, move |update| Message::Gateway(epoch, update))
+        Task::run(super::stream_pacing::paced(stream, mode), move |update| Message::Gateway(epoch, update))
     }
 }
 
@@ -482,6 +484,7 @@ impl Connection {
 pub(super) enum Update {
     Snapshot(Value),
     Event(Value),
+    Deltas(Vec<Value>),
     Offline(String),
     PolicyChanged,
     AccessWithdrawn,
@@ -558,6 +561,23 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
     for row in rows {
+        if row["display_kind"] == "hidden" {
+            if let Some(turn) = history.turns.last_mut() {
+                match row["role"].as_str() {
+                    Some("assistant") => {
+                        let metadata = &row["display_metadata"];
+                        let parsed = metadata.as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+                        if parsed.as_ref().unwrap_or(metadata)["interrupted"] == true {
+                            turn.status = Status::Interrupted;
+                        }
+                    }
+                    // A hidden continuation is part of the same visible exchange.
+                    Some("user") if turn.status == Status::Interrupted => turn.status = Status::Complete,
+                    _ => {}
+                }
+            }
+            continue;
+        }
         let text = row["text"]
             .as_str()
             .or_else(|| row["content"].as_str())
@@ -632,6 +652,25 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stock_continuations_keep_one_visible_reply_and_preserve_a_real_stop() {
+        let stop = json!({"role":"assistant","display_kind":"hidden","display_metadata":r#"{"interrupted":true}"#});
+        let mut rows = vec![json!({"role":"user","content":"question"}), json!({"role":"assistant","content":"Checking"}), stop.clone()];
+        let project = |rows: &[Value]| history(&json!({"messages":rows})).unwrap();
+        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
+        rows.push(json!({"role":"user","display_kind":"hidden","content":"Continue where you left off."}));
+        rows.push(json!({"role":"assistant","content":"Answer"}));
+        let continued = project(&rows);
+        assert_eq!(continued.turns.len(), 1);
+        assert_eq!(continued.turns[0].entries.len(), 2);
+        assert_eq!(continued.turns[0].status, Status::Complete);
+        rows.push(stop);
+        rows.push(json!({"role":"user","content":"Next question"}));
+        let stopped = project(&rows);
+        assert_eq!(stopped.turns[0].status, Status::Interrupted);
+        assert_eq!(stopped.turns[1].prompt, "Next question");
+    }
+
     #[test]
     fn a_remote_row_keeps_the_gateway_pin() {
         let root = tempfile::tempdir().unwrap();

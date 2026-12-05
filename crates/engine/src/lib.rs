@@ -1378,7 +1378,16 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
         return managed_skill_tool::read(profile, args);
     }
     let value = skill_catalog::merge(profile, name, args, local)?;
-    managed_skill_tool::merge(profile, name, args, value)
+    let mut value = managed_skill_tool::merge(profile, name, args, value)?;
+    if name == "skills_list" && let Some(rows) = value["skills"].as_array_mut() {
+        let limit = managed_skills::description_limit(profile);
+        for row in rows {
+            if let Some(description) = row["description"].as_str() {
+                row["description"] = managed_skills::clip_description(description, limit).into();
+            }
+        }
+    }
+    Ok(value)
 }
 
 // Usage reflects successful content reads, never task outcomes. Do not expose

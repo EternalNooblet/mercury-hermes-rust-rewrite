@@ -259,6 +259,8 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 
 ## Persistence and limits
 
+Startup scans the catalog, session settings and durable queue receipts on a blocking worker. The gateway admits eligible queues on its runtime after the scan. A damaged conversation is reported separately so other conversations can recover.
+
 Conversation content and the gateway's turn records are saved together in the profile's `mercury.db`. Creation identity/model/source/cwd metadata lives alongside it in `gateway.json`; the catalog remains owned by `hermes-library`. The gateway cannot open a conversation while another desktop/process holds its exclusive engine lock; it reports a `session_busy` refusal. Close the other owner before opening that conversation through the gateway. Separate sessions can run concurrently.
 
 The engine stores the active system instructions and ordered tool definitions as conversation metadata. They survive a reconnect and a gateway restart. Native backups carry the snapshot. A new or older conversation without a saved snapshot creates one on its first eligible model request. Tool execution continues to check current availability and permissions.

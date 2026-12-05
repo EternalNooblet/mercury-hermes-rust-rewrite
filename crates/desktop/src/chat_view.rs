@@ -7,6 +7,7 @@ pub(super) struct View {
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
+    pub(super) pause: super::reply_pause::ReplyPause,
     draft_loaded: bool,
     pub remote_projects: Vec<(String, String)>,
     pub scope: Option<String>,
@@ -106,7 +107,7 @@ impl Hermes {
         self.bots.roster = false;
         self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
-        self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.quick_prompt=None;
+        self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
         self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default(); self.fresh_draft = false;
         self.history = History::default(); self.composer = text_editor::Content::new();
         self.draft_files = attachments::DraftFiles::default(); self.approvals.clear(); self.rebuild_markdown(); self.terminal.clear_context();
@@ -229,7 +230,7 @@ impl Hermes {
         self.chat.ready = false;
         let detach = CancellationToken::new();
         self.chat.detach = Some(detach.clone());
-        self.chat.tasks.push(conn.watch(sid, self.run_id, detach));
+        self.chat.tasks.push(conn.watch(sid, self.run_id, detach, self.stream_mode.subscribe()));
         Task::none()
     }
     pub fn refresh_gateway_route(&mut self) {
@@ -429,6 +430,7 @@ impl Hermes {
         self.chat.draft_loaded = false;
         self.chat.generation = 0;
         self.chat.terminal_status = None;
+        self.chat.pause = Default::default();
         self.chat.submitting = false;
         self.chat.pending = None;
         self.chat.creating = false;
@@ -488,7 +490,7 @@ impl Hermes {
         let detach = CancellationToken::new();
         self.chat.detach = Some(detach.clone());
         self.chat.sid = Some(sid.clone());
-        self.chat.tasks.push(conn.watch(sid, self.run_id, detach));
+        self.chat.tasks.push(conn.watch(sid, self.run_id, detach, self.stream_mode.subscribe()));
         self.list_gateway_chats();
     }
     pub(super) fn open_remote_roster(&mut self, summary: SessionSummary) {
@@ -500,7 +502,7 @@ impl Hermes {
         self.chat.scope = None; self.chat.roster_audience = summary.roster_audience.clone();
         self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
-        self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.quick_prompt=None;
+        self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
         self.current = None; self.session = None; self.tabs = tabs::State::default(); self.history = History::default();
         self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
         self.approvals.clear(); self.subagents.clear(); self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
@@ -512,7 +514,7 @@ impl Hermes {
         self.run_id=self.run_id.wrapping_add(1); self.bots.roster=false;
         self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.ready=false; self.chat.draft_loaded=false;
         self.chat.pending=None; self.chat.pending_plugin=None; self.chat.creating=false; self.chat.create_params=None;
-        self.chat.pending_queue.clear();self.chat.submitting=false;self.chat.generation=0;self.chat.terminal_status=None;self.chat.quick_prompt=None;self.fresh_draft=false;
+        self.chat.pending_queue.clear();self.chat.submitting=false;self.chat.generation=0;self.chat.terminal_status=None; self.chat.pause=Default::default();self.chat.quick_prompt=None;self.fresh_draft=false;
         self.current=None;self.session=None;self.sessions.clear();self.tabs=tabs::State::default();self.history=History::default();
         self.composer=text_editor::Content::new();self.draft_files=attachments::DraftFiles::default();self.approvals.clear();self.subagents.clear();
         self.running=false;self.stopping=false;self.rebuild_markdown();self.terminal.clear_context();self.slash.invalidate();
@@ -689,7 +691,7 @@ impl Hermes {
         if self.chat.submitting {
             return Task::none();
         }
-        if !self.chat.ready {
+        if !self.chat.ready && !self.chat.pause.active() {
             self.error("Wait for the chat to connect before sending.");
             return Task::none();
         }
@@ -735,10 +737,15 @@ impl Hermes {
             params["queued"] = json!(true);
         }
         let directory = current.directory.clone();
+        let hold = self.chat.pause.active().then(|| {
+            self.chat.pause.hold(self.chat.detach.clone().unwrap_or_default())
+        });
+        if hold.is_some() { self.note("Message held until the reply finishes continuing."); }
         let epoch = self.run_id;
         Task::perform(
             async move {
                 let result = async {
+                if let Some(hold) = hold { hold.await?; }
                 if matches!(&conn.route, remote::Route::Remote { .. }) && !files.is_empty() {
                     use base64::{Engine, engine::general_purpose::STANDARD};
                     let mut refs = Vec::with_capacity(files.len());
@@ -758,6 +765,32 @@ impl Hermes {
             move |(id, result)| Message::Gateway(epoch, remote::Update::Submitted(id, result)),
         )
     }
+    fn append_streamed_text(&mut self, frames: &[Value]) {
+        let Some(turn) = self.history.turns.last_mut().filter(|turn| turn.status == hermes_engine::Status::Running) else { return };
+        if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
+            turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
+            if let Some(items) = self.rendered.last_mut() { items.push(Some(markdown::Content::parse(""))); }
+        }
+        let Some(Entry::Assistant { text, .. }) = turn.entries.last_mut() else { return };
+        let start = text.len();
+        let mut offset = text.encode_utf16().count() as u64;
+        for frame in frames {
+            let payload = &frame["payload"];
+            if payload["offset"].as_u64().is_some_and(|n| n != offset) { continue; }
+            if let Some(delta) = payload["text"].as_str() {
+                text.push_str(delta);
+                offset += delta.encode_utf16().count() as u64;
+            }
+        }
+        if start != text.len() {
+            let suffix = &text[start..];
+            if let Some(Some(content)) = self.rendered.last_mut().and_then(|items| items.last_mut()) {
+                content.push_str(suffix);
+            }
+            self.statusbar.streamed(suffix.len());
+        }
+    }
+
     pub fn gateway_update(&mut self, update: remote::Update) -> Task<Message> {
         use remote::Update;
         let mut followup = Task::none();
@@ -779,7 +812,7 @@ impl Hermes {
                 self.run_id = self.run_id.wrapping_add(1);
                 self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
                 self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
-                self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.quick_prompt=None;
+                self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
                 self.chat.scope = None; self.chat.roster_audience = None; self.chat.scopes_available = false; self.chat.audience_available = false; self.chat.remote_projects.clear();
                 self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default(); self.fresh_draft = false;
                 self.history = History::default(); self.composer = text_editor::Content::new(); self.archive_results = None;
@@ -937,6 +970,7 @@ impl Hermes {
                     .or(snapshot["info"]["execution_generation"].as_u64())
                     .unwrap_or_default();
                 self.running = snapshot["running"].as_bool().unwrap_or(false);
+                self.chat.pause.snapshot(self.chat.generation, self.running);
                 let pending = snapshot["pending"].as_array().into_iter().flatten();
                 self.chat.pending_queue = pending
                     .clone()
@@ -1025,9 +1059,11 @@ impl Hermes {
                     return self.send();
                 }
             }
+            Update::Deltas(frames) => self.append_streamed_text(&frames),
             Update::Event(frame) => {
                 let p = &frame["payload"];
                 match frame["type"].as_str().unwrap_or_default() {
+                    "message.start" => self.chat.pause.started(),
                     "message.complete" => {
                         let generation = frame["execution_generation"].as_u64().unwrap_or(self.chat.generation);
                         if generation >= self.chat.generation
@@ -1035,6 +1071,7 @@ impl Hermes {
                         {
                             if self.chat.terminal_status.as_ref().is_none_or(|(cached, _)| generation >= *cached) {
                                 self.chat.terminal_status = Some((generation, status.clone()));
+                                self.chat.pause.completed(status == hermes_engine::Status::Interrupted && p["paused"] == true, frame["execution_generation"].as_u64());
                             }
                             if generation != self.chat.generation {
                                 return Task::none();
@@ -1067,41 +1104,7 @@ impl Hermes {
                             }
                         }
                     }
-                    "message.delta" => {
-                        let delta = p["text"].as_str().unwrap_or_default();
-                        if let Some(turn) = self
-                            .history
-                            .turns
-                            .last_mut()
-                            .filter(|t| t.status == hermes_engine::Status::Running)
-                        {
-                            if !matches!(turn.entries.last(), Some(Entry::Assistant {calls,..}) if calls.is_empty())
-                            {
-                                turn.entries.push(Entry::Assistant {
-                                    continuation: None,
-                                    text: String::new(),
-                                    calls: vec![],
-                                });
-                                if let Some(items) = self.rendered.last_mut() {
-                                    items.push(Some(markdown::Content::parse("")));
-                                }
-                            }
-                            if let Some(Entry::Assistant { text, .. }) = turn.entries.last_mut() {
-                                if p["offset"]
-                                    .as_u64()
-                                    .is_none_or(|n| n == text.encode_utf16().count() as u64)
-                                {
-                                    text.push_str(delta);
-                                    if let Some(Some(content)) =
-                                        self.rendered.last_mut().and_then(|items| items.last_mut())
-                                    {
-                                        content.push_str(delta);
-                                    }
-                                }
-                            }
-                            self.statusbar.streamed(delta.len());
-                        }
-                    }
+                    "message.delta" => self.append_streamed_text(std::slice::from_ref(&frame)),
                     "memory.recall" => {
                         if let Ok(status) = serde_json::from_value(p.clone()) {
                             self.show_memory_recall(status);
@@ -1129,7 +1132,8 @@ impl Hermes {
                     self.bots.clear_remote();
                     self.history = History::default(); self.rebuild_markdown();
                     self.approvals.clear(); self.subagents.clear(); self.sessions.clear();
-                    self.chat.pending_queue.clear(); self.chat.pending=None; self.chat.pending_plugin=None; self.chat.quick_prompt=None; self.chat.submitting=false;
+                    self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
+                    if !self.chat.pause.active() { self.chat.pending=None; self.chat.submitting=false; }
                     self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
                     self.tabs = tabs::State::default();
                     self.terminal.clear_context();
@@ -1207,6 +1211,25 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
 mod transcript_resend_tests {
     use super::*;
     use iced::futures::StreamExt;
+
+    #[test]
+    fn paced_deltas_respect_utf16_offsets_and_correction_boundaries() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            app.history.turns.push(hermes_engine::Turn {
+                prompt: "question".into(), context: String::new(), model: "fixture".into(),
+                attachments: vec![], entries: vec![], status: hermes_engine::Status::Running,
+            });
+            app.rebuild_markdown();
+            let chunk = |offset, text| json!({"payload":{"offset":offset,"text":text}});
+            let _ = app.gateway_update(remote::Update::Deltas(vec![chunk(0, "🌒"), chunk(1, "stale"), chunk(2, " reply")]));
+            let _ = app.gateway_update(remote::Update::Event(json!({"type":"message.correction","payload":{"text":"update"}})));
+            let _ = app.gateway_update(remote::Update::Deltas(vec![chunk(0, "new")]));
+            let entries = &app.history.turns.last().unwrap().entries;
+            assert!(matches!(&entries[..], [Entry::Assistant { text: first, .. }, Entry::User { text: correction }, Entry::Assistant { text: next, .. }]
+                if first == "🌒 reply" && correction == "update" && next == "new"));
+        });
+    }
 
     #[test]
     fn a_late_completion_cannot_settle_the_next_turn() {

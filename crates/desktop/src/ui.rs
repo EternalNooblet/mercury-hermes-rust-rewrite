@@ -943,6 +943,9 @@ impl Hermes {
                 }
             }
             match &turn.status {
+                Status::Interrupted if turn_index + 1 == self.history.turns.len() && self.chat.pause.active() => {
+                    turn_block = turn_block.push(text("Continuing…").size(11).color(p.muted));
+                }
                 Status::Interrupted => turn_block = turn_block.push(text("Stopped. Partial response saved.").size(11).color(p.muted)),
                 Status::Failed(reason) => turn_block = turn_block.push(container(column![text(reason).size(12).color(hex(0xcf222e)), text("Send a follow-up to try again.").size(11).color(p.muted)].spacing(5)).padding([8, 12])),
                 _ => {},
@@ -1014,7 +1017,7 @@ impl Hermes {
         if reasoning::supports(self) {
             controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
-        if self.running && has_payload {
+        if (self.running || self.chat.pause.active()) && has_payload {
             controls = controls.push(icon_button(
                 "layers",
                 format!("Queue message · {}", shortcuts::format_combo("mod+enter")),

@@ -64,7 +64,7 @@ pub(super) struct State {
     testing: bool, revision: u64, result: Option<Result<String, String>>, aliases: Vec<String>,
     /// The live SSH tunnel; chats run through it while it is up.
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
-    signing_in: bool, confirm_reset: bool, handoff_uri: String,
+    signing_in: bool, confirm_reset: bool, pub(super) handoff_uri: String,
     pending_enrollment: Option<(String, String)>,
     cloud: Option<Result<hermes_engine::portal::CloudDiscovery, String>>, cloud_loading: bool, cloud_org: Option<String>,
     provider: ProviderForm, provider_revision: u64,
@@ -158,7 +158,8 @@ impl State {
             draft_tls_ca,
             has_token,
             aliases: ssh_aliases(),
-            handoff_uri: std::env::args().find(|a| a.starts_with("mercury://gateway-sign-in?")).unwrap_or_default(),
+            handoff_uri: super::handoff_ipc::argument_link(std::env::args())
+                .filter(|link| link != super::handoff_ipc::LAUNCH).unwrap_or_default(),
             ..Default::default()
         }
     }
