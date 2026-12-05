@@ -234,12 +234,22 @@ fn filesystem_kind(dir: &Dir) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn directory_case_capability(dir: &Dir) -> Option<bool> {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     linux_case_capability(filesystem_kind(dir)?, || {
+        // cap-std opens directories with O_PATH, which ioctl refuses (EBADF), so reopen this
+        // one read-only for the query. Opening a directory does not change it.
+        let fd = unsafe {
+            libc::openat(dir.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        };
+        if fd < 0 {
+            return None;
+        }
+        // openat returned a new descriptor that nothing else owns.
+        let readable = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut flags: libc::c_int = 0;
         // FS_IOC_GETFLAGS is read-only; ext-family and F2FS directories report
         // case-insensitive lookup with FS_CASEFOLD_FL rather than a mount default.
-        (unsafe { libc::ioctl(dir.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0).then_some(flags)
+        (unsafe { libc::ioctl(readable.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0).then_some(flags)
     })
 }
 
