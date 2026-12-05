@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -165,6 +165,103 @@ impl Preferences {
         let background = palette_for(self.skin, self.mode.dark(system)).background;
         background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.4
     }
+}
+
+/// Resolve the OS theme. KDE's portal can report no preference, or the wrong
+/// value, while the session is still starting, so on KDE read the active color
+/// scheme directly and use the portal only as a fallback.
+pub(super) fn system_dark(mode: iced::theme::Mode) -> bool {
+    if let Some(dark) = kde_dark_mode() {
+        return dark;
+    }
+
+    mode == iced::theme::Mode::Dark
+}
+
+/// Whether this process runs inside a KDE session.
+pub(super) fn kde_session() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.to_ascii_lowercase().contains("kde"))
+        || std::env::var_os("KDE_FULL_SESSION").is_some()
+}
+
+pub(super) fn kde_dark_mode() -> Option<bool> {
+    if !kde_session() {
+        return None;
+    }
+
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
+    let contents = std::fs::read_to_string(base.join("kdeglobals")).ok()?;
+    parse_kde_dark(&contents)
+}
+
+/// Read the active scheme from `kdeglobals`. `BackgroundNormal` is the
+/// materialized window color; the scheme name covers files that omit it.
+fn parse_kde_dark(contents: &str) -> Option<bool> {
+    let mut section = "";
+    let mut background = None;
+    let mut scheme = None;
+
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            section = name.trim();
+            continue;
+        }
+
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+
+        if section.eq_ignore_ascii_case("Colors:Window") && key.eq_ignore_ascii_case("BackgroundNormal") {
+            background = Some(value);
+        } else if section.eq_ignore_ascii_case("General") && key.eq_ignore_ascii_case("ColorScheme") {
+            scheme = Some(value);
+        }
+    }
+
+    if let Some(dark) = background.and_then(parse_kde_color_dark) {
+        return Some(dark);
+    }
+
+    let scheme = scheme?.to_ascii_lowercase();
+    match scheme.as_str() {
+        "breeze" | "breezeclassic" | "breezelight" => Some(false),
+        _ if scheme.contains("dark") => Some(true),
+        _ if scheme.contains("light") => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_kde_color_dark(value: &str) -> Option<bool> {
+    let value = value.trim();
+    let (r, g, b) = if let Some(hex) = value.strip_prefix('#') {
+        if hex.len() != 6 {
+            return None;
+        }
+
+        (
+            u8::from_str_radix(&hex[0..2], 16).ok()? as f32,
+            u8::from_str_radix(&hex[2..4], 16).ok()? as f32,
+            u8::from_str_radix(&hex[4..6], 16).ok()? as f32,
+        )
+    } else {
+        let mut channels = value.split(',').map(|part| part.trim().parse::<u8>().ok());
+        (
+            channels.next()?? as f32,
+            channels.next()?? as f32,
+            channels.next()?? as f32,
+        )
+    };
+
+    Some((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0 < 0.5)
 }
 
 #[derive(Clone)]
@@ -468,6 +565,22 @@ fn system_mode_follows_the_os_theme() {
     let dark = Preferences { mode: Mode::Dark, ..preferences };
     assert!(dark.dark(false));
     assert!(dark.dark(true));
+}
+
+#[test]
+fn kde_color_scheme_reports_dark_and_light() {
+    assert_eq!(
+        parse_kde_dark("[General]\nColorScheme=BreezeDark\n[Colors:Window]\nBackgroundNormal=35,38,41\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_kde_dark("[Colors:Window]\nBackgroundNormal = 239, 240, 241\n"),
+        Some(false)
+    );
+    assert_eq!(parse_kde_dark("[General]\nColorScheme=MyDarkScheme\n"), Some(true));
+    assert_eq!(parse_kde_dark("[General]\nColorScheme=Breeze\n"), Some(false));
+    assert_eq!(parse_kde_dark("[Colors:Window]\nBackgroundNormal=#f0f1f2\n"), Some(false));
+    assert_eq!(parse_kde_dark("not a config"), None);
 }
 
 #[test]
