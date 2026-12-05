@@ -650,7 +650,8 @@ impl Shared {
                 }
                 let _foreground = self.skill_foreground();
                 let selection = self.profile_model();
-                let route = hermes_engine::inference::ProviderRoute::new(selection.config, selection.group);
+                let route = hermes_engine::inference::ProviderRoute::new(selection.config, selection.group)
+                    .with_native(self.provider_route());
                 let (text, route) = hermes_engine::oneshot_on_route(route, &instructions, &input).await.map_err(RpcError::internal)?;
                 if peer.member.is_some() {
                     Ok(json!({"text":text}))
@@ -748,9 +749,19 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
-        let provider_group = lock(&session.settings).generation_options.provider_group.clone();
-        let changed = hermes_engine::compress_history_with_group(&mut history, config, self.library.root(), &session.dir, provider_group)
-            .await.map_err(RpcError::internal)?;
+        // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
+        // generic Chat Completions fallback with a new identity. Only the route travels:
+        // temperature and output limits stay the summarizer's own.
+        let mut options = hermes_engine::models::GenerationOptions::default();
+        {
+            let settings = lock(&session.settings);
+            options.provider_group.clone_from(&settings.generation_options.provider_group);
+            options.fill_native_route(&settings.generation_options.native_route());
+        }
+        options.session_id = engine.opencode_session_id();
+        let changed = hermes_engine::compress_history_with_options(
+            &mut history, config, self.library.root(), &session.dir, options,
+        ).await.map_err(RpcError::internal)?;
         if changed {
             let _catalog_order = self.catalog_edits.lock().await;
             let _admissions = lock(&self.admissions);

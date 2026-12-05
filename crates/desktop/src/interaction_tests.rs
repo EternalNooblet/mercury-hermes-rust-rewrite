@@ -494,6 +494,67 @@ pub(super) fn isolated_ui_test(run: impl FnOnce()) {
     }
 }
 
+/// Where the label of the control under the pointer `at` is drawn, in a window of size `window`.
+pub(super) fn label_shown(mut element: Element<'_, Message>, window: iced::Size, at: iced::Point) -> iced::Rectangle {
+    use iced_core::{Event, Layout, Shell, clipboard, layout::Limits, mouse, renderer::Headless, widget::Tree};
+    let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), Some("tiny-skia"))).unwrap();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, window));
+    let (layout, viewport) = (Layout::new(&node), iced::Rectangle::with_size(window));
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(&mut tree, &Event::Mouse(mouse::Event::CursorMoved { position: at }), layout, mouse::Cursor::Available(at),
+        &renderer, &mut clipboard::Null, &mut Shell::new(&mut messages), &viewport);
+    let mut overlay = element.as_widget_mut().overlay(&mut tree, layout, &renderer, &viewport, iced::Vector::ZERO).expect("the pointer is on a labelled control");
+    let shown = overlay.as_overlay_mut().layout(&renderer, window);
+    // The label is the innermost overlay: the one that holds only its text.
+    let mut label = Layout::new(&shown);
+    while let Some(inner) = label.children().next().filter(|inner| inner.children().next().is_some()) { label = inner; }
+    label.bounds()
+}
+
+#[test]
+fn a_rail_button_shows_its_label_beside_it_on_the_side_that_faces_into_the_window() {
+    isolated_ui_test(|| {
+        let window = iced::Size::new(1220.0, 800.0);
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        // Terminal, the developer rail's second button: 30 wide in the middle of its column.
+        let terminal = iced::Point::new(window.width - portal_shell::DEV_RAIL / 2.0, 83.0);
+        let label = label_shown(app.view(), window, terminal);
+        assert_eq!(label.x + label.width, terminal.x - 15.0 - 8.0, "the label ends a gap before the button");
+        assert!(label.x >= 0.0 && label.y < terminal.y && terminal.y < label.y + label.height, "and stays level with it");
+        // Chats, the global rail's first button: 36 wide in the middle of its column.
+        let chats = iced::Point::new(portal_shell::RAIL / 2.0, 88.0);
+        let label = label_shown(app.view(), window, chats);
+        assert_eq!(label.x, chats.x + 18.0 + 8.0, "the label starts a gap after the button");
+        assert!(label.y < chats.y && chats.y < label.y + label.height);
+    });
+}
+
+#[test]
+fn the_developer_rail_fills_the_button_of_the_pane_that_is_open() {
+    isolated_ui_test(|| {
+        use iced_core::renderer::Headless;
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.right_pane = Some(RightPane::Files);
+        let theme = ui::theme_for(app.dark);
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), Some("tiny-skia"))).unwrap();
+        let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
+        ui.draw(&mut renderer, &theme, &iced_core::renderer::Style { text_color: theme.palette().text }, iced::mouse::Cursor::Unavailable);
+        let pixels = renderer.screenshot(iced::Size::new(1220, 800), 1.0, iced::Color::BLACK);
+        // A button's fill, in its corner clear of the glyph. The rail's buttons are 30 wide and 40 apart, from 28 down.
+        let fill = |button: usize| {
+            let (x, y) = (1220 - portal_shell::DEV_RAIL as usize / 2 - 11, 28 + 40 * button + 4);
+            pixels[(y * 1220 + x) * 4..][..4].to_vec()
+        };
+        // Library is never a pane, so its button shows the rail's plain fill over the same artwork.
+        let apart = |button: usize| fill(button).iter().zip(fill(3)).map(|(one, other)| u32::from(one.abs_diff(other))).sum::<u32>();
+        let (files, terminal) = (apart(0), apart(1));
+        assert!(files > 3 * terminal.max(2), "only Files is open: it is {files} from the plain fill, Terminal {terminal}");
+    });
+}
+
 #[test]
 fn a_first_launch_reserves_the_free_tier_and_its_sign_in_leads_to_the_nous_account() {
     isolated_ui_test(|| {
@@ -1125,6 +1186,74 @@ async fn composer_context_menu_actions() {
     assert_eq!(window.app.composer.text().trim_end(), "current chat");
 
     let _ = root;
+}
+
+#[test]
+fn transcript_text_is_paced_for_voice_and_hidden_windows() {
+    use stream_pacing::Mode;
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let mode = |app: &mut Hermes| { let _ = app.update_synced(Message::Frame(std::time::Instant::now())); *app.stream_mode.borrow() };
+        assert_eq!(mode(&mut app), Mode::Visible);
+        let current = app.visibility_revision;
+        let _ = app.update(Message::WindowMinimized(current, Some(true)));
+        assert!(app.minimized);
+        let _ = app.update(Message::WindowMinimized(current.wrapping_sub(1), Some(false)));
+        assert!(app.minimized, "a stale minimize probe is ignored");
+        assert_eq!(mode(&mut app), Mode::Hidden);
+        app.voice.recording = true;
+        assert_eq!(mode(&mut app), Mode::LiveVoice, "dictation streams at once");
+        app.voice.wake_listening = true;
+        assert_eq!(mode(&mut app), Mode::Hidden, "a wake listener is not dictation");
+        app.voice.recording = false;
+        app.voice.wake_listening = false;
+        app.minimized = false;
+        assert_eq!(mode(&mut app), Mode::Visible);
+    });
+}
+
+#[test]
+fn a_focus_change_probes_the_window_with_a_new_revision_and_only_real_windows_are_ready() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::WindowId(None));
+        assert!(!app.main_window_ready);
+        let main = app.webview.window.expect("startup reserves the main window");
+        let _ = app.update(Message::WindowId(Some(iced::window::Id::unique())));
+        assert!(!app.main_window_ready, "another window cannot stand in for the main window");
+        let _ = app.update(Message::WindowId(Some(main)));
+        assert!(app.main_window_ready);
+        let before = app.visibility_revision;
+        let _ = app.update(Message::Notification(notifications::Action::Focus(false)));
+        let _ = app.update(Message::Notification(notifications::Action::Focus(false)));
+        assert_eq!(app.visibility_revision, before + 2, "each focus change is a new probe");
+    });
+}
+
+#[test]
+fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.history.turns.push(hermes_engine::Turn {
+            message_times: vec![],
+            attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
+            entries: vec![Entry::Assistant { continuation: None, text: "Partial".into(), calls: vec![] }],
+            status: hermes_engine::Status::Interrupted,
+        });
+        app.rebuild_markdown();
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t == "Stopped. Partial response saved.") && !shown.iter().any(|t| t == "Continuing…"), "{shown:?}");
+        assert!(!app.offers_queue(true), "an idle chat sends instead of queueing");
+        app.chat.pause.completed(true, Some(1));
+        assert!(texts(&app).iter().any(|t| t == "Continuing…"));
+        assert!(app.offers_queue(true));
+        assert!(!app.offers_queue(false), "an empty draft has nothing to queue");
+        app.chat.pause = Default::default();
+        app.running = true;
+        assert!(app.offers_queue(true));
+    });
 }
 
 #[test]
