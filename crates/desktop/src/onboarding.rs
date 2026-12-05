@@ -184,6 +184,40 @@ mod tests {
     }
 
     #[test]
+    fn splash_dims_the_background_without_hiding_it() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (app, _boot) = Hermes::new();
+            let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                super::super::appearance::UI_FONT,
+                16.into(),
+                None,
+            ))
+            .unwrap();
+            let mut tree = iced_runtime::UserInterface::build(
+                view(&app),
+                iced::Size::new(1220.0, 800.0),
+                Default::default(),
+                &mut renderer,
+            );
+            tree.draw(
+                &mut renderer,
+                &ui::theme_for(false),
+                &Default::default(),
+                mouse::Cursor::Unavailable,
+            );
+            let pixels =
+                Headless::screenshot(&mut renderer, iced::Size::new(1220, 800), 1.0, Color::WHITE);
+            let corner = &pixels[..4];
+            assert_eq!(corner[0], corner[1]);
+            assert_eq!(corner[1], corner[2]);
+            assert!(
+                (1..255).contains(&corner[0]),
+                "expected a translucent black backdrop over white, got {corner:?}"
+            );
+        });
+    }
+
+    #[test]
     fn splash_blocks_background_clicks_and_keeps_its_own_actions() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();

@@ -66,6 +66,20 @@ pub(super) struct State {
 
 struct Form { editing: Option<String>, name: String, description: String, emoji: String, soul: text_editor::Content }
 
+impl Form {
+    fn refresh_profile(&self, app: &Hermes) -> Option<std::path::PathBuf> {
+        if self.name.trim().is_empty() {
+            return None;
+        }
+        let profile = app
+            .library
+            .as_ref()?
+            .bot_profile(self.editing.as_deref()?)
+            .ok()?;
+        super::profiles::can_refresh_instructions(app, &profile).then_some(profile)
+    }
+}
+
 impl State {
     pub fn clear_remote(&mut self) {
         self.remote_key.clear(); self.remote_revision=self.remote_revision.wrapping_add(1); self.remote_open=self.remote_open.wrapping_add(1); self.remote_write=self.remote_write.wrapping_add(1);
@@ -95,9 +109,7 @@ impl State {
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let library = app.library.clone();
     let refresh_profile = if matches!(action, Action::SaveAndRefresh) {
-        let profile = app.bots.form.as_ref().and_then(|form| form.editing.as_deref())
-            .and_then(|name| library.as_ref()?.bot_profile(name).ok());
-        let Some(profile) = profile.filter(|profile| super::profiles::can_refresh_instructions(app, profile)) else { return Task::none() };
+        let Some(profile) = app.bots.form.as_ref().and_then(|form| form.refresh_profile(app)) else { return Task::none() };
         Some(profile)
     } else { None };
     let state = &mut app.bots;
@@ -582,12 +594,10 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         let title = if form.editing.is_some() { "Edit bot" } else { "New bot" };
         let field = |label: &'static str, hint: &'static str| column![text(label).size(12).font(ui::medium()), text(hint).size(11).color(p.muted)].spacing(2);
         let can_save = !form.name.trim().is_empty();
-        let can_refresh = form.editing.as_deref().and_then(|name| app.library.as_ref()?.bot_profile(name).ok())
-            .is_some_and(|profile| super::profiles::can_refresh_instructions(app, &profile));
         let mut actions = row![Space::new().width(Fill), button(text("Cancel").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel))].spacing(8);
         if form.editing.is_some() {
             actions = actions.push(button(text("Save and refresh current chat").size(13)).padding([7, 14]).style(ui::quiet_button)
-                .on_press_maybe((can_save && can_refresh).then_some(Message::Bot(Action::SaveAndRefresh))));
+                .on_press_maybe(form.refresh_profile(app).map(|_| Message::Bot(Action::SaveAndRefresh))));
         }
         actions = actions.push(button(text(if form.editing.is_some() { "Save" } else { "Create bot" }).size(13)).padding([7, 14]).on_press_maybe(can_save.then_some(Message::Bot(Action::Save))));
         body = body.push(text(title).size(22).font(ui::medium()))

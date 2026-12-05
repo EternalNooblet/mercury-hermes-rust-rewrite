@@ -2,6 +2,8 @@ use super::*;
 use serde_json::{Value, json};
 
 #[cfg(test)]
+mod plugin_command_tests;
+#[cfg(test)]
 #[path = "chat_view/quick_entry_tests.rs"]
 mod quick_entry_tests;
 

@@ -306,6 +306,18 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeated_manual_checks_share_the_pending_request() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = super::Hermes::new();
+            app.updates.busy = false;
+            let pending = super::update(&mut app, super::Action::Check);
+            assert!(iced_runtime::task::into_stream(pending).is_some());
+            let repeat = super::update(&mut app, super::Action::Check);
+            assert!(iced_runtime::task::into_stream(repeat).is_none());
+        });
+    }
+
     use super::*;
 
     fn offered_update() -> Update {

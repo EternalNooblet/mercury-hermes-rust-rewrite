@@ -152,6 +152,20 @@ struct TerminalPathKey {
     file: Option<(u64, u64)>,
 }
 
+impl TerminalPathKey {
+    fn conflicts_with(&self, other: &Self, case_sensitive: impl FnOnce() -> Option<bool>) -> bool {
+        if self.parent == other.parent && self.name == other.name {
+            return true;
+        }
+        if let (Some(left), Some(right)) = (self.file, other.file) {
+            return left == right;
+        }
+        self.parent == other.parent
+            && self.name.to_lowercase() == other.name.to_lowercase()
+            && case_sensitive() != Some(true)
+    }
+}
+
 fn path_identity(dir: &Dir, path: &Path) -> Result<Option<(u64, u64)>> {
     let metadata = match dir.symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -168,18 +182,8 @@ fn path_identity(dir: &Dir, path: &Path) -> Result<Option<(u64, u64)>> {
         if metadata.is_dir() {
             return identity(&dir.open_dir(path)?);
         }
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::{
-            Foundation::HANDLE,
-            Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
-        };
-        let file = dir.open(path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe {
-            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
-        }
-        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-        Ok(Some((u64::from(info.dwVolumeSerialNumber), index)))
+        let info = winapi_util::file::information(dir.open(path)?.into_std())?;
+        Ok(Some((info.volume_serial_number(), info.file_index())))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -188,15 +192,19 @@ fn path_identity(dir: &Dir, path: &Path) -> Result<Option<(u64, u64)>> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn directory_case_capability(dir: &Dir) -> Option<bool> {
-    use std::os::fd::AsRawFd;
-    // The descriptor remains open and this query does not modify the directory.
-    match unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) } {
+#[cfg(any(target_os = "macos", test))]
+fn posix_case_capability(value: i64) -> Option<bool> {
+    match value {
         0 => Some(false),
         1 => Some(true),
         _ => None,
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_case_capability(flags: u32) -> bool {
+    // FILE_CS_FLAG_CASE_SENSITIVE_DIR is the low bit of FILE_CASE_SENSITIVE_INFO.
+    flags & 1 != 0
 }
 
 // Superblock magics from linux/magic.h; libc does not export RAMFS_MAGIC on every Linux target.
@@ -223,67 +231,58 @@ fn linux_case_capability(kind: u64, inode_flags: impl FnOnce() -> Option<i32>) -
 
 #[cfg(target_os = "linux")]
 fn filesystem_kind(dir: &Dir) -> Option<u64> {
-    use std::{mem::MaybeUninit, os::fd::AsRawFd};
-    let mut filesystem = MaybeUninit::<libc::statfs>::uninit();
-    // fstatfs initializes the output on success, using the borrowed live descriptor.
-    if unsafe { libc::fstatfs(dir.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    Some(unsafe { filesystem.assume_init() }.f_type as u64)
+    Some(rustix::fs::fstatfs(dir).ok()?.f_type as u64)
 }
 
-#[cfg(target_os = "linux")]
 fn directory_case_capability(dir: &Dir) -> Option<bool> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    linux_case_capability(filesystem_kind(dir)?, || {
-        // cap-std opens directories with O_PATH, which ioctl refuses (EBADF), so reopen this
-        // one read-only for the query. Opening a directory does not change it.
-        let fd = unsafe {
-            libc::openat(dir.as_raw_fd(), c".".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // The descriptor remains open and this query does not modify the directory.
+        posix_case_capability(unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, ioctl_getflags, openat};
+        linux_case_capability(filesystem_kind(dir)?, || {
+            // An O_PATH descriptor cannot serve ioctl. Reopen the same directory for reading.
+            let flags = OFlags::RDONLY
+                .union(OFlags::DIRECTORY)
+                .union(OFlags::CLOEXEC);
+            let readable = openat(dir, ".", flags, Mode::empty()).ok()?;
+            Some(ioctl_getflags(readable).ok()?.bits() as i32)
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_CASE_SENSITIVE_INFO, FileCaseSensitiveInfo, GetFileInformationByHandleEx,
+            },
         };
-        if fd < 0 {
-            return None;
+        let mut info = FILE_CASE_SENSITIVE_INFO::default();
+        // The borrowed directory handle and typed output buffer outlive this call.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(dir.as_raw_handle()),
+                FileCaseSensitiveInfo,
+                (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
+                std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+            .ok()?;
         }
-        // openat returned a new descriptor that nothing else owns.
-        let readable = unsafe { OwnedFd::from_raw_fd(fd) };
-        let mut flags: libc::c_int = 0;
-        // FS_IOC_GETFLAGS is read-only; ext-family and F2FS directories report
-        // case-insensitive lookup with FS_CASEFOLD_FL rather than a mount default.
-        (unsafe { libc::ioctl(readable.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) } == 0).then_some(flags)
-    })
-}
-
-#[cfg(windows)]
-fn directory_case_capability(dir: &Dir) -> Option<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{
-            FILE_CASE_SENSITIVE_INFO, FileCaseSensitiveInfo, GetFileInformationByHandleEx,
-        },
-    };
-    let mut info = FILE_CASE_SENSITIVE_INFO::default();
-    // This directory handle remains live; the supplied buffer matches the info class.
-    unsafe {
-        GetFileInformationByHandleEx(
-            HANDLE(dir.as_raw_handle()),
-            FileCaseSensitiveInfo,
-            (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
-            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
-        ).ok()?;
+        Some(windows_case_capability(info.Flags))
     }
-    Some(info.Flags & 1 != 0)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn directory_case_capability(_dir: &Dir) -> Option<bool> {
-    None
-}
-
-fn directory_case_sensitive(dir: &Dir) -> Option<bool> {
-    if let Some(sensitive) = directory_case_capability(dir) {
-        return Some(sensitive);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = dir;
+        None
     }
+}
+
+fn observed_case_sensitivity(dir: &Dir) -> Option<bool> {
     // Unknown filesystems can still prove their behavior through an existing
     // entry, without creating a probe before command approval.
     for entry in dir.entries().ok()? {
@@ -495,16 +494,10 @@ impl Store {
                 file: path_identity(&dir, &p)?,
             };
             for previous in &seen {
-                let same_file = key.file.is_some() && key.file == previous.file;
-                let same_parent = key.parent == previous.parent;
-                let same_name = same_parent && key.name == previous.name;
-                let distinct_files = key.file.is_some() && previous.file.is_some()
-                    && key.file != previous.file;
-                let possible_alias = same_parent
-                    && key.name.to_lowercase() == previous.name.to_lowercase()
-                    && !distinct_files
-                    && directory_case_sensitive(&parent) != Some(true);
-                ensure!(!same_file && !same_name && !possible_alias, "Duplicate checkpoint path");
+                let conflict = key.conflicts_with(previous, || {
+                    directory_case_capability(&parent).or_else(|| observed_case_sensitivity(&parent))
+                });
+                ensure!(!conflict, "Duplicate checkpoint path");
             }
             seen.push(key);
             out.push(p);
@@ -920,6 +913,80 @@ mod tests {
         fs::create_dir(&workspace)?;
         let store = Store::open(&profile, 10)?;
         Ok((base, workspace, store))
+    }
+
+    #[test]
+    fn path_identity_distinguishes_files_absence_and_lookup_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+        dir.write("first", b"")?;
+        dir.write("second", b"")?;
+        let first = path_identity(&dir, Path::new("first"))?.context("missing file identity")?;
+        assert_eq!(path_identity(&dir, Path::new("first"))?, Some(first));
+        assert_ne!(path_identity(&dir, Path::new("second"))?, Some(first));
+        assert_eq!(path_identity(&dir, Path::new("absent"))?, None);
+        assert!(path_identity(&dir, Path::new("invalid\0name")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_native_directory_case_reports() {
+        for (value, expected) in [(-1, None), (0, Some(false)), (1, Some(true)), (2, None)] {
+            assert_eq!(posix_case_capability(value), expected);
+        }
+        for (flags, sensitive) in [(0, false), (1, true), (2, false), (3, true)] {
+            assert_eq!(windows_case_capability(flags), sensitive);
+        }
+    }
+
+    #[test]
+    fn unknown_directory_uses_an_existing_entry_as_a_case_witness() -> Result<()> {
+        for (name, alternate) in [("Upper", "upper"), ("lower", "Lower")] {
+            let temp = tempfile::tempdir()?;
+            let dir = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+            assert_eq!(observed_case_sensitivity(&dir), None);
+            dir.write(name, b"witness")?;
+            assert_eq!(
+                observed_case_sensitivity(&dir),
+                Some(!temp.path().join(alternate).exists())
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unclassified_filesystem_has_no_declared_case_capability() -> Result<()> {
+        if Path::new("/proc/self").is_dir() {
+            let proc = Dir::open_ambient_dir("/proc/self", ambient_authority())?;
+            assert_eq!(directory_case_capability(&proc), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_aliases_use_file_identity_before_ambiguous_case_spelling() {
+        let key = |parent: &str, name: &str, file: Option<(u64, u64)>| TerminalPathKey {
+            parent: parent.into(),
+            name: name.into(),
+            file,
+        };
+        let one = Some((1, 2));
+        let two = Some((1, 3));
+        let original = key("root", "Note", one);
+        for (other, capability, conflict) in [
+            (key("elsewhere", "alias", one), Some(true), true),
+            (key("root", "Note", two), Some(true), true),
+            (key("root", "note", two), None, false),
+            (key("root", "other", None), None, false),
+            (key("elsewhere", "Note", None), None, false),
+            (key("root", "note", None), None, true),
+            (key("root", "note", None), Some(false), true),
+            (key("root", "note", None), Some(true), false),
+        ] {
+            assert_eq!(original.conflicts_with(&other, || capability), conflict);
+            assert_eq!(other.conflicts_with(&original, || capability), conflict);
+        }
     }
 
     #[test]

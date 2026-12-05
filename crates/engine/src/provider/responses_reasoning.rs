@@ -207,6 +207,53 @@ mod tests {
     }
 
     #[test]
+    fn capture_requires_sealed_reasoning_or_a_nonempty_phased_message() {
+        let empty = output_message("commentary", "");
+        let plain = output_message("unknown", "Answer");
+        assert!(capture("route", vec![empty.clone(), plain.clone()]).is_none());
+        let sealed = json!({"type":"reasoning","encrypted_content":"state"});
+        let saved = capture("route", vec![empty, sealed.clone(), plain]).unwrap();
+        assert_eq!(
+            saved.parts,
+            [
+                Part::Reasoning { item: sealed },
+                Part::Message {
+                    bytes: 6,
+                    phase: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn attach_keeps_the_unmarked_suffix_and_leaves_legacy_text_intact() {
+        let marker = Part::Message {
+            bytes: 2,
+            phase: Some("commentary".into()),
+        };
+        for (text, parts, expected) in [
+            (
+                "é!",
+                vec![marker.clone()],
+                json!([
+                    {"type":"text","text":"é","phase":"commentary"}, {"type":"text","text":"!"}
+                ]),
+            ),
+            (
+                "é",
+                vec![marker.clone()],
+                json!([{"type":"text","text":"é","phase":"commentary"}]),
+            ),
+            ("xé", vec![marker], json!("xé")),
+            ("legacy", vec![Part::Text], json!("legacy")),
+        ] {
+            let mut message = json!({"content":text});
+            attach(&mut message, &parts, true);
+            assert_eq!(message["content"], expected);
+        }
+    }
+
+    #[test]
     fn message_phases_survive_without_encrypted_reasoning() {
         for reasoning in [None, Some(json!({"type":"reasoning","summary":[]}))] {
             let mut output: Vec<Value> = reasoning.into_iter().collect();

@@ -982,6 +982,24 @@ mod persistence_tests {
     }
 
     #[test]
+    fn shortcut_read_accepts_the_limit_and_preserves_io_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("desktop-keybinds.json");
+        assert!(Bindings::read(&path).unwrap().overrides.is_empty());
+        assert!(Bindings::read(root.path()).is_err());
+        let mut bytes = b"{}".to_vec();
+        bytes.resize(262144, b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert!(Bindings::read(&path).is_ok());
+        bytes.push(b' ');
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            Bindings::read(&path).err().as_deref(),
+            Some("The keyboard shortcut file is too large")
+        );
+    }
+
+    #[test]
     fn invalid_or_oversized_shortcut_files_keep_defaults_and_reject_edits() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("desktop-keybinds.json");

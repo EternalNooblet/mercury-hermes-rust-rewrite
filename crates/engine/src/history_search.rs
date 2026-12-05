@@ -344,6 +344,32 @@ mod tests {
     }
 
     #[test]
+    fn long_excerpts_center_the_match_and_mark_only_truncated_edges() {
+        let root = tempfile::tempdir().unwrap();
+        let word = "z".repeat(238);
+        save_prompts(
+            root.path(),
+            vec![
+                format!("{} needle {}", "α".repeat(160), "β".repeat(260)),
+                format!("needle {}", "γ".repeat(260)),
+                format!("before {word} after"),
+            ],
+        );
+        let page = search(root.path(), &["a".into()], &query("needle")).unwrap();
+        assert_eq!(page.hits.len(), 2);
+        for hit in page.hits {
+            let expected = if hit.turn_index == 0 {
+                format!("…{} needle {}…", "α".repeat(115), "β".repeat(115))
+            } else {
+                format!("needle {}…", "γ".repeat(231))
+            };
+            assert_eq!(hit.snippet, expected);
+        }
+        let page = search(root.path(), &["a".into()], &query(&word)).unwrap();
+        assert_eq!(page.hits[0].snippet, format!("…{word}…"));
+    }
+
+    #[test]
     fn an_excerpt_keeps_a_word_that_uses_the_entire_character_budget() {
         let root = tempfile::tempdir().unwrap();
         let words = ["x".repeat(239), "y".repeat(240)];

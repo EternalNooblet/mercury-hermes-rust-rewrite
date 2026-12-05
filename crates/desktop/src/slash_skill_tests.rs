@@ -6,6 +6,94 @@ use iced::futures::StreamExt;
 use serde_json::{Value, json};
 use std::{sync::Mutex, time::Duration};
 
+#[test]
+fn request_retries_and_picker_state_are_scoped_to_the_connection_and_chat() {
+    let root = tempfile::tempdir().unwrap();
+    let connection =
+        || remote::Connection::new(root.path().into(), remote::Route::Local, Config::default());
+    let first = connection();
+    let second = connection();
+    let mut state = State::default();
+    let begin = |state: &mut State, conn: &Arc<remote::Connection>, id: &str| {
+        state.begin_skill_request(conn.clone(), Some(id.into()), "/learn".into(), true)
+    };
+    let id = begin(&mut state, &first, "one").unwrap();
+    state.fail_skill_request("unrelated");
+    assert!(begin(&mut state, &first, "one").is_err());
+    state.fail_skill_request(&id);
+    assert_eq!(begin(&mut state, &first, "one").unwrap(), id);
+    let changed = begin(&mut state, &first, "two").unwrap();
+    assert_ne!(changed, id);
+    let changed_again = begin(&mut state, &second, "two").unwrap();
+    assert_ne!(changed_again, changed);
+    state.index = 2;
+    state.dismissed_for = Some("/le".into());
+    state.catalog_profile = Some("profile".into());
+    state.catalog.push(Item {
+        name: "/example".into(),
+        description: String::new(),
+        group: "Plugins",
+    });
+    state.plugin_no_args.insert("/example".into());
+    state.reset_picker();
+    assert_eq!(state.index, 0);
+    assert!(state.dismissed_for.is_none());
+    assert!(state.skill_request.is_some());
+    state.invalidate();
+    assert!(state.skill_request.is_none());
+    assert!(
+        state.catalog_profile.is_none()
+            && state.catalog.is_empty()
+            && state.plugin_no_args.is_empty()
+    );
+}
+
+#[test]
+fn skill_errors_restore_only_an_empty_current_composer_submission() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = app.library.as_ref().unwrap().create_session(None, None).unwrap();
+        app.open_gateway_chat(summary.clone());
+        app.chat.ready = true;
+        let connection = app.chat.connection().unwrap();
+        for (current, from_composer, draft, expected) in [
+            (true, true, "", "/learn"),
+            (true, true, "next question", "next question"),
+            (true, false, "", ""),
+            (false, true, "", ""),
+        ] {
+            app.composer = text_editor::Content::with_text(draft);
+            app.banner = None;
+            let id = app
+                .slash
+                .begin_skill_request(
+                    connection.clone(),
+                    Some(summary.id.clone()),
+                    "/learn".into(),
+                    from_composer,
+                )
+                .unwrap();
+            let epoch = if current {
+                app.run_id
+            } else {
+                app.run_id.wrapping_add(1)
+            };
+            let _ = update(
+                &mut app,
+                Action::SkillFinished(
+                    connection.clone(),
+                    summary.id.clone(),
+                    epoch,
+                    id,
+                    Err("draft failed".into()),
+                ),
+            );
+            assert_eq!(app.composer.text().trim(), expected);
+            assert_eq!(app.banner.is_some(), current);
+        }
+    });
+}
+
 const SKILL: &str =
     "---\nname: procedure\ndescription: A reusable procedure\n---\nFollow these steps.\n";
 

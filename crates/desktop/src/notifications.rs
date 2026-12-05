@@ -245,6 +245,73 @@ mod tests {
     }
 
     #[test]
+    fn load_distinguishes_saved_preferences_missing_preferences_and_io_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = State::load(root.path());
+        assert!(missing.prefs.enabled && missing.feedback.is_none());
+        let path = root.path().join("desktop-notifications.json");
+        std::fs::write(&path, r#"{"enabled":false}"#).unwrap();
+        assert!(!State::load(root.path()).prefs.enabled);
+        #[cfg(unix)]
+        {
+            // A regular file used as the parent produces ENOTDIR.
+            assert!(matches!(State::load(&path).feedback, Some(Err(_))));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _exclusive = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            assert!(matches!(State::load(root.path()).feedback, Some(Err(_))));
+        }
+    }
+
+    #[test]
+    fn alert_refresh_only_reads_preferences_for_current_unfocused_delivery_events() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let path = app
+                .library
+                .as_ref()
+                .unwrap()
+                .root()
+                .join("desktop-notifications.json");
+            std::fs::write(path, r#"{"mute":true}"#).unwrap();
+            let epoch = app.run_id;
+            for (focused, id, event, refresh) in [
+                (true, epoch, remote::Update::Snapshot(json!({})), false),
+                (
+                    false,
+                    epoch.wrapping_add(1),
+                    remote::Update::Snapshot(json!({})),
+                    false,
+                ),
+                (
+                    false,
+                    epoch,
+                    remote::Update::Event(json!({"type":"message.delta"})),
+                    false,
+                ),
+                (false, epoch, remote::Update::Snapshot(json!({})), true),
+                (
+                    false,
+                    epoch,
+                    remote::Update::Event(json!({"type":"message.complete"})),
+                    true,
+                ),
+            ] {
+                app.notifications.focused = focused;
+                app.notifications.prefs.mute = false;
+                let _ = on_event(&mut app, &Message::Gateway(id, event));
+                assert_eq!(app.notifications.prefs.mute, refresh);
+            }
+        });
+    }
+
+    #[test]
     fn gateway_approvals_and_finished_turns_raise_alerts() {
         let prefs=Prefs::default();
         let snapshot=|prompts:serde_json::Value|remote::Update::Snapshot(json!({"running":true,"prompts":prompts}));

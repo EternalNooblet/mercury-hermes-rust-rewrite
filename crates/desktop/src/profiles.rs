@@ -114,8 +114,12 @@ pub(super) struct Owner {
 impl State {
     /// Every agent (profile) on this machine, for the sidebar's machine card.
     pub(super) fn agents(&self) -> &[Profile] { &self.list }
+    fn selected_profile(&self) -> Option<&Profile> {
+        let name = self.selected.as_ref()?;
+        self.list.iter().find(|profile| &profile.name == name)
+    }
     /// The bot whose page is open in Agents.
-    pub(super) fn selected_bot(&self) -> Option<&Profile> { self.selected.as_ref().and_then(|n| self.list.iter().find(|p| &p.name == n)).filter(|p| p.is_bot) }
+    pub(super) fn selected_bot(&self) -> Option<&Profile> { self.selected_profile().filter(|p| p.is_bot) }
 }
 
 /// The profile this window runs (its data directory is `<root>/profiles/<name>`), else "default".
@@ -160,8 +164,8 @@ pub(super) fn can_refresh_instructions(app: &Hermes, profile: &Path) -> bool {
     let (Some(library), Some(current)) = (&app.library, &app.current) else { return false };
     if current.archived { return false; }
     let acting_profile = match current.bot.as_deref() {
-        Some(name) if !name.starts_with("group:") => library.bot_profile(name).ok(),
-        Some(_) => None,
+        // Group session owners have no bot profile. The library validates bot names.
+        Some(name) => library.bot_profile(name).ok(),
         None => Some(library.root().to_owned()),
     };
     acting_profile.as_deref() == Some(profile) && app.chat.connection().is_some()
@@ -179,11 +183,15 @@ pub(super) fn refresh_instructions(app: &mut Hermes, profile: PathBuf) -> Task<M
     let session = target.session.clone();
     Task::perform(async move {
         let result = connection.request("session.context.refresh", json!({"session_id":session})).await?;
-        if result["status"] != "refresh_pending" || result["session_id"].as_str() != Some(session.as_str()) {
-            return Err("The chat did not acknowledge its context refresh.".into());
-        }
-        Ok(result)
+        refresh_receipt(&session, result)
     }, move |result| Message::Profile(Action::ContextRefreshed(target.clone(), result)))
+}
+
+fn refresh_receipt(session: &str, result: Value) -> Result<Value, String> {
+    if result["status"] != "refresh_pending" || result["session_id"].as_str() != Some(session) {
+        return Err("The chat did not acknowledge its context refresh.".into());
+    }
+    Ok(result)
 }
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
@@ -359,7 +367,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             row![Space::new().width(Fill), button(text("Cancel").size(11)).style(ui::quiet_button).on_press(act(Action::Cancel)), button(text("Create").size(11)).padding([4, 10]).on_press(act(Action::Create))].spacing(6)].spacing(6)),
         None => list.push(button(row![ui::icon("add", 12, p.muted), text("New profile").size(12)].spacing(6).align_y(Alignment::Center)).style(ui::quiet_button).on_press(act(Action::New))),
     };
-    let detail: Element<'_, Message> = match state.selected.as_ref().and_then(|n| state.list.iter().find(|p| &p.name == n)) {
+    let detail: Element<'_, Message> = match state.selected_profile() {
         None => container(text("Select a profile").size(13).color(p.muted)).center(Fill).into(),
         Some(profile) => {
             let mut head = row![text(profile.name.clone()).size(20).font(ui::medium())].spacing(8).align_y(Alignment::Center);
@@ -414,7 +422,7 @@ const PORTAL_SEARCH_FROM: usize = 9;
 pub(super) fn portal_list(app: &Hermes) -> Element<'_, Message> {
     use super::portal_shell::{caption, mono, roles};
     let state = &app.profiles; let dark = app.dark; let act = Message::Profile;
-    if let (Some(section), Some(profile)) = (state.settings, state.selected.as_ref().and_then(|n| state.list.iter().find(|p| &p.name == n))) {
+    if let (Some(section), Some(profile)) = (state.settings, state.selected_profile()) {
         return settings_menu(profile, section, dark);
     }
     let mut list = column![].spacing(2);
@@ -484,7 +492,7 @@ fn settings_menu<'a>(profile: &Profile, section: Section, dark: bool) -> Element
 pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
     use super::portal_shell::{mono, page_tabs, roles};
     let state = &app.profiles; let dark = app.dark; let act = Message::Profile;
-    let Some(profile) = state.selected.as_ref().and_then(|n| state.list.iter().find(|p| &p.name == n)) else {
+    let Some(profile) = state.selected_profile() else {
         return column![super::portal_shell::page_header("Agents", Some("Each one is its own Hermes: own keys, own memory, own sessions.".into()), None, dark),
             container(text("Pick an agent").size(15).color(roles::ink(dark, 0.6))).center(Fill)].into();
     };
@@ -556,7 +564,7 @@ fn soul_editor(app: &Hermes, dark: bool) -> Element<'_, Message> {
     let state = &app.profiles;
     let act = Message::Profile;
     let dirty = state.soul.text() != state.soul_saved;
-    let profile = state.selected.as_ref().and_then(|name| state.list.iter().find(|profile| &profile.name == name));
+    let profile = state.selected_profile();
     column![
         row![column![text("SOUL.md").size(15).font(ui::medium()), text(if state.soul_saved.is_empty() { "No SOUL.md yet: write the persona this agent always uses." } else { "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
             text(if dirty { "Unsaved changes" } else { "" }).size(12).color(roles::ink(dark, 0.5)),

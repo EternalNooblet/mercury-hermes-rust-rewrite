@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn refresh_requires_a_valid_bot_name_and_its_idle_chat() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let library = app.library.clone().unwrap();
+        let bot = library
+            .create_bot("Helper", "", "Instructions", "")
+            .unwrap();
+        let profile = library.bot_profile(&bot.name).unwrap();
+        app.bots.refresh(Some(&library));
+        app.open_chat(library.bot_chat(&bot.name).unwrap());
+        app.chat.ready = true;
+        let _ = update(&mut app, Action::Edit(bot.name));
+        let eligible = |app: &Hermes| app.bots.form.as_ref().unwrap().refresh_profile(app);
+        assert_eq!(eligible(&app), Some(profile));
+        app.running = true;
+        assert_eq!(eligible(&app), None);
+        app.running = false;
+        let _ = update(&mut app, Action::Name("  ".into()));
+        assert_eq!(eligible(&app), None);
+    });
+}
+
+#[test]
 fn groups_remain_readable_and_deletable_after_the_last_bot_is_removed() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();

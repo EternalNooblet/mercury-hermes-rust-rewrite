@@ -35,7 +35,7 @@ mod profile_settings;
 mod notifications;
 mod billing;
 mod capabilities;
-#[cfg(target_os="macos")] mod window_bounds;
+mod window_bounds;
 mod scheduled;
 mod local_gateway;
 mod checkpoint_ui;
@@ -177,11 +177,12 @@ pub fn run() -> iced::Result {
         .run()
 }
 
-fn window_settings(_ui_scale: f32) -> iced::window::Settings {
-    #[cfg(target_os="macos")]
-    let (size,position)=window_bounds::initial(Session::default_dir().ok().as_deref(),_ui_scale);
-    #[cfg(not(target_os="macos"))]
-    let (size,position)=(iced::Size::new(1280.0,820.0),iced::window::Position::Centered);
+fn window_settings(ui_scale: f32) -> iced::window::Settings {
+    #[cfg(target_os = "macos")]
+    let root = Session::default_dir().ok();
+    #[cfg(not(target_os = "macos"))]
+    let root: Option<std::path::PathBuf> = None;
+    let (size, position) = window_bounds::initial(root.as_deref(), ui_scale);
     let settings = iced::window::Settings {
         size, min_size: Some(iced::Size::new(400.0, 620.0)),
         exit_on_close_request: false, position, ..Default::default()

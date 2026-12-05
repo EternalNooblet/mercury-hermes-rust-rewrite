@@ -87,6 +87,90 @@ fn acknowledge(app: &mut Hermes, prompt: &str) {
 }
 
 #[test]
+fn quick_entry_explains_why_sending_is_unavailable_during_submission_or_reply() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        for (running, submitting, expected) in [
+            (false, false, "Enter to send · Esc to dismiss"),
+            (true, false, "Hermes is replying — wait for it to finish"),
+            (false, true, "Hermes is replying — wait for it to finish"),
+        ] {
+            app.running = running;
+            app.chat.submitting = submitting;
+            let labels = crate::profiles::tests::text_labels(quick_entry::view(&app));
+            assert!(labels.iter().any(|label| label == expected));
+        }
+    });
+}
+
+#[test]
+fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        for (line, expected) in [
+            ("/queue later", "later"),
+            ("/steer now", "now"),
+            (
+                "/btw where",
+                "Side question — answer it without changing the current task:\n\nwhere",
+            ),
+            (
+                "/goal finish",
+                "Standing goal for this session — keep working on it across turns until it is achieved:\n\nfinish",
+            ),
+        ] {
+            let summary = draft_chat(&mut app, false);
+            let _ = crate::slash::run_with_origin(&mut app, line, false).unwrap();
+            assert_eq!(app.chat.pending.as_ref().unwrap().params["text"], expected);
+            assert_draft(&app, &summary);
+        }
+        for (running, line, sends_literal) in [
+            (true, "/queue /skills", true),
+            (false, "/queue /skills", false),
+            (true, "/steer /skills", false),
+        ] {
+            draft_chat(&mut app, false);
+            app.screen = Screen::Chat;
+            app.running = running;
+            let _ = crate::slash::run_with_origin(&mut app, line, false).unwrap();
+            if sends_literal {
+                assert_eq!(app.chat.pending.as_ref().unwrap().params["text"], "/skills");
+            } else {
+                assert!(app.chat.pending.is_none());
+                assert_eq!(app.screen, Screen::Tools);
+            }
+        }
+        assert!(crate::slash::run(&mut app, "/retry").is_some());
+        assert_eq!(app.banner.as_ref().unwrap().text, "Nothing to retry yet.");
+    });
+}
+
+#[test]
+fn composer_waits_for_pending_files_and_releases_a_held_prompt_with_its_attachments() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = draft_chat(&mut app, false);
+        app.draft_files.pending = 1;
+        let _ = app.update(Message::Send);
+        assert!(app.chat.pending.is_none());
+        assert_draft(&app, &summary);
+
+        app.draft_files.pending = 0;
+        let config = app.config.clone();
+        app.config = app.portal_config();
+        app.portal_connected = false;
+        app.free_tier.status = None;
+        assert!(crate::starter::hold(&mut app, "Held question", true));
+        app.config = config;
+        let _ = crate::starter::release(&mut app);
+        let pending = app.chat.pending.as_ref().unwrap();
+        assert!(pending.from_composer);
+        assert_eq!(pending.params["text"], "Held question");
+        assert_eq!(pending.params["attachments"], json!(app.draft_files.files));
+    });
+}
+
+#[test]
 fn current_chat_capture_preserves_the_main_draft_and_its_attachments() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();

@@ -138,6 +138,84 @@ fn both_instruction_editors_describe_the_explicit_refresh_boundary() {
 }
 
 #[test]
+fn refresh_receipts_must_acknowledge_the_requested_chat() {
+    let receipt = json!({"session_id":"chat", "status":"refresh_pending", "generation":3});
+    assert_eq!(refresh_receipt("chat", receipt.clone()).unwrap(), receipt);
+    for invalid in [
+        json!({"session_id":"other", "status":"refresh_pending"}),
+        json!({"session_id":"chat", "status":"idle"}),
+        json!({}),
+    ] {
+        assert!(refresh_receipt("chat", invalid).is_err());
+    }
+}
+
+#[test]
+fn profile_refresh_notices_follow_the_current_chat_and_selected_profile() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let library = app.library.clone().unwrap();
+        let (bot, chat) = pinned_chat(&library, "Helper");
+        app.open_chat(chat.clone());
+        app.chat.ready = true;
+        let _ = update(&mut app, Action::Select(bot.name.clone()));
+        let profile = library.bot_profile(&bot.name).unwrap();
+        assert_eq!(app.profiles.selected_profile().unwrap().path, profile);
+        let labels = text_labels(settings_body(
+            &app,
+            app.profiles.selected_profile().unwrap(),
+            Section::General,
+            false,
+        ));
+        for label in ["Folder", "Default agent", "Model"] {
+            assert!(labels.iter().any(|item| item == label));
+        }
+        let target = ContextRefresh {
+            root: library.root().into(),
+            profile: profile.clone(),
+            session: chat.id,
+            epoch: app.run_id,
+        };
+        app.profiles.refreshing = Some(target.clone());
+        assert!(!can_refresh_instructions(&app, &profile));
+        app.profiles.refreshing.as_mut().unwrap().epoch += 1;
+        assert!(can_refresh_instructions(&app, &profile));
+        for stale in [
+            ContextRefresh {
+                epoch: target.epoch + 1,
+                ..target.clone()
+            },
+            ContextRefresh {
+                root: target.root.join("other"),
+                ..target.clone()
+            },
+            ContextRefresh {
+                session: "other".into(),
+                ..target.clone()
+            },
+        ] {
+            app.banner = None;
+            app.profiles.notice = None;
+            app.profiles.refreshing = Some(stale.clone());
+            let _ = update(&mut app, Action::ContextRefreshed(stale, Ok(json!({}))));
+            assert!(app.banner.is_none() && app.profiles.notice.is_none());
+        }
+        for (selected, gets_notice) in [(bot.name.as_str(), true), ("default", false)] {
+            let _ = update(&mut app, Action::Select(selected.into()));
+            assert_eq!(app.profiles.selected_profile().unwrap().name, selected);
+            app.profiles.notice = None;
+            app.profiles.refreshing = Some(target.clone());
+            let _ = update(
+                &mut app,
+                Action::ContextRefreshed(target.clone(), Ok(json!({}))),
+            );
+            assert!(app.banner.as_ref().unwrap().text.contains("next message"));
+            assert_eq!(app.profiles.notice.is_some(), gets_notice);
+        }
+    });
+}
+
+#[test]
 fn instruction_refresh_requires_the_matching_idle_local_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
