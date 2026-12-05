@@ -2221,6 +2221,89 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(test)]
+    fn isolated(run: impl FnOnce()) {
+        if interaction_tests::in_isolated_profile() {
+            run();
+        }
+    }
+    #[test]
+    fn the_system_theme_poll_follows_the_kde_scheme_only_in_system_mode() {
+        isolated(|| {
+            let config = tempfile::tempdir().unwrap();
+            std::fs::write(config.path().join("kdeglobals"), "[Colors:Window]\nBackgroundNormal=0,0,0\n").unwrap();
+            unsafe {
+                std::env::set_var("XDG_CONFIG_HOME", config.path());
+                std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+                std::env::remove_var("KDE_FULL_SESSION");
+            }
+            let (mut app, _boot) = Hermes::new();
+            app.appearance.preferences.mode = appearance::Mode::System;
+            app.system_dark = false;
+            app.dark = false;
+            let _ = app.update(Message::SystemThemePoll);
+            assert!(app.system_dark && app.dark, "a dark KDE scheme applies while following the system");
+
+            std::fs::write(config.path().join("kdeglobals"), "[Colors:Window]\nBackgroundNormal=255,255,255\n").unwrap();
+            let _ = app.update(Message::SystemThemePoll);
+            assert!(!app.system_dark && !app.dark, "a light KDE scheme replaces the dark one");
+
+            app.appearance.preferences.mode = appearance::Mode::Light;
+            std::fs::write(config.path().join("kdeglobals"), "[Colors:Window]\nBackgroundNormal=0,0,0\n").unwrap();
+            let _ = app.update(Message::SystemThemePoll);
+            assert!(!app.system_dark, "a fixed preference ignores KDE's scheme");
+        });
+    }
+    #[test]
+    fn subscriptions_follow_the_system_theme_only_on_kde_in_system_mode() {
+        isolated(|| {
+            unsafe {
+                std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+                std::env::remove_var("KDE_FULL_SESSION");
+            }
+            let (mut app, _boot) = Hermes::new();
+            app.appearance.preferences.mode = appearance::Mode::System;
+            let system = app.subscription().units();
+            app.appearance.preferences.mode = appearance::Mode::Light;
+            let light = app.subscription().units();
+            assert_eq!(system, light + 1, "following the system adds the KDE poll");
+
+            unsafe { std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME") };
+            app.appearance.preferences.mode = appearance::Mode::System;
+            let other_system = app.subscription().units();
+            app.appearance.preferences.mode = appearance::Mode::Light;
+            let other_light = app.subscription().units();
+            assert_eq!(other_system, other_light, "only KDE needs the poll");
+        });
+    }
+    #[test]
+    fn subscriptions_start_and_stop_with_the_wake_word_and_automatic_update_checking() {
+        isolated(|| {
+            let (mut app, _boot) = Hermes::new();
+            let units = |app: &Hermes| app.subscription().units();
+
+            app.voice.preferences.wake_word = false;
+            app.voice.wake_listening = false;
+            let quiet = units(&app);
+            app.voice.preferences.wake_word = true;
+            assert_eq!(units(&app), quiet + 1, "the wake word adds the rearm poll");
+            app.voice.wake_listening = true;
+            assert_eq!(units(&app), quiet, "an armed listener does not add another poll");
+            app.voice.preferences.wake_word = false;
+            assert_eq!(units(&app), quiet, "turning the wake word off stops the poll");
+
+            app.updates.at_startup = false;
+            app.secondary = false;
+            let quiet = units(&app);
+            app.updates.at_startup = true;
+            assert_eq!(units(&app), quiet + 1, "automatic checking adds the recheck timer");
+            app.secondary = true;
+            assert_eq!(units(&app), quiet, "a secondary window does not check for updates");
+            app.updates.at_startup = false;
+            app.secondary = false;
+            assert_eq!(units(&app), quiet, "turning automatic checking off stops the timer");
+        });
+    }
     /// The child is this test again, started as `<tests> gateway <this test> --exact`: `run` then
     /// reads a gateway command whose first option is the test's name, which the gateway refuses.
     #[test]
