@@ -524,8 +524,8 @@ impl Hermes {
                     p,
                 ));
         }
-        let top = mouse_area(container(row![title, Space::new().width(Fill), controls, Space::new().width(super::window_frame::CLASSIC_HEADER_END)].align_y(Alignment::Center))
-            .padding([0.0, tabs::HEADER_PADDING_X]).height(34).width(Fill)).on_press(Message::DragWindow);
+        let top = super::window_frame::drag_area(container(row![title, Space::new().width(Fill), controls, Space::new().width(super::window_frame::CLASSIC_HEADER_END)].align_y(Alignment::Center))
+            .padding([0.0, tabs::HEADER_PADDING_X]).height(34).width(Fill));
         if let Some((menu_id, menu_index)) = tab_menu_target {
             let offset = tabs::tab_offset(&self.tabs.entries, menu_index);
             column![top, session_tab_menu(&self.tabs, menu_id, menu_index, offset, false, p)].into()

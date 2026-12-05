@@ -2158,7 +2158,7 @@ impl Hermes {
                     self.note("No active gateway turn to pause.");
                 }
             }
-            Message::DragWindow => return self.window_frame.drag(self.webview.window, std::time::Instant::now()),
+            Message::DragWindow => return iced::window::oldest().and_then(iced::window::drag),
             Message::WindowFrame(action) => return self.window_frame.update(self.webview.window, action),
             #[cfg(feature = "ui-test")]
             Message::Capture => return match self.overlays.pet.or(self.quick_entry.window).or(self.hud.window) { Some(hud) => iced::window::screenshot(hud).map(Message::Captured), None => iced::window::oldest().and_then(iced::window::screenshot).map(Message::Captured) },

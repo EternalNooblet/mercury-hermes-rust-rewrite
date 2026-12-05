@@ -1,9 +1,11 @@
 //! The main window's own frame on Linux, where it opens without the desktop's title bar
 //! (`window_settings`): Minimize, Maximize and Close in its top right corner, and a grip along
-//! each edge to resize by. The shell's header rows move the window, as they do on macOS.
+//! each edge to resize by. The shell's header rows move the window, as they do on macOS, and
+//! stand in for the title bar: a double click on one maximizes the window (`drag_area`).
 use super::{Message, portal_shell::roles, ui::quiet_button};
 use crate::appearance::text;
-use iced::{Element, Fill, Font, Length, Padding, Subscription, Task, mouse,
+use iced::{Element, Event, Fill, Font, Length, Padding, Point, Rectangle, Renderer, Size, Subscription, Task, Theme, Vector, mouse,
+    advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer, widget::{Operation, Tree, tree}},
     widget::{button, column, container, mouse_area, row, stack, tooltip, Space}, window};
 use std::time::{Duration, Instant};
 
@@ -22,14 +24,16 @@ pub(super) const CLASSIC_HEADER_END: f32 = if INTEGRATED { 60.0 } else { 0.0 };
 /// How far a grip reaches in from the window's edge, and along it at a corner.
 const GRIP: f32 = 5.0;
 const CORNER: f32 = 14.0;
-/// Two presses on a drag area this close together maximize the window, as on a title bar.
-const DOUBLE_PRESS: Duration = Duration::from_millis(400);
+/// How far the pointer may stray from a press that is still a click, not a pull on the window.
+const CLICK_SLACK: f32 = 4.0;
+/// Two clicks on one spot of a drag area this close together maximize the window, as on a title bar.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone)]
 pub(super) enum Action { Minimize, ToggleMaximize, Resize(window::Direction), Resized(window::Id), Maximized(bool) }
 
 #[derive(Default)]
-pub(super) struct State { maximized: bool, pressed: Option<Instant> }
+pub(super) struct State { maximized: bool }
 
 pub(super) fn subscription() -> Subscription<Message> {
     window::resize_events().map(|(id, _)| Message::WindowFrame(Action::Resized(id)))
@@ -48,17 +52,6 @@ impl State {
             Action::Resized(_) => Task::none(),
             Action::Maximized(maximized) => { self.maximized = maximized; Task::none() }
         }
-    }
-
-    /// A press on one of the shell's drag areas at `now`. It moves the window; with the window's
-    /// own frame, a second press soon after the first maximizes or restores it instead.
-    pub(super) fn drag(&mut self, main: Option<window::Id>, now: Instant) -> Task<Message> {
-        let before = self.pressed.replace(now);
-        if INTEGRATED && before.is_some_and(|before| now.duration_since(before) <= DOUBLE_PRESS) {
-            self.pressed = None;
-            return self.update(main, Action::ToggleMaximize);
-        }
-        window::oldest().and_then(window::drag)
     }
 
     /// The frame, for the top of the window's layers: a dialog's scrim never covers it. `portal`
@@ -81,6 +74,81 @@ fn control<'a>(glyph: char, label: &'a str, message: Message, dark: bool) -> Ele
     let glyph = text(glyph.to_string()).font(Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4));
     let face = button(container(glyph).center_x(Fill).center_y(Fill)).width(CONTROL).height(CONTROL).padding(0).on_press(message).style(quiet_button);
     tooltip(face, text(label).size(11), tooltip::Position::Bottom).gap(LABEL_GAP).into()
+}
+
+/// One of the shell's areas that the window is moved by. With the window's own frame it is the
+/// title bar too: a pull moves the window, and a double click maximizes or restores it.
+pub(super) fn drag_area<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    if INTEGRATED { Element::new(DragArea(content.into())) } else { mouse_area(content).on_press(Message::DragWindow).into() }
+}
+
+/// The presses on one drag area: the one held down, while it has stayed on its spot, and the
+/// click a second one would follow.
+#[derive(Default)]
+struct Presses { held: Option<Point>, clicked: Option<(Point, Instant)> }
+
+impl Presses {
+    /// A press at `at`. The second click on one spot maximizes or restores the window.
+    fn press(&mut self, at: Point, now: Instant) -> Option<Message> {
+        let first = std::mem::take(self).clicked;
+        if first.is_some_and(|(spot, then)| spot.distance(at) <= CLICK_SLACK && now.duration_since(then) <= DOUBLE_CLICK) {
+            return Some(Message::WindowFrame(Action::ToggleMaximize));
+        }
+        *self = Self { held: Some(at), clicked: Some((at, now)) };
+        None
+    }
+
+    /// The pointer went to `at`, or out of reach. A held press that leaves its spot pulls the
+    /// window, and so is no click for a second one to follow.
+    fn pointer(&mut self, at: Option<Point>) -> Option<Message> {
+        let spot = self.held?;
+        if at.is_some_and(|at| spot.distance(at) <= CLICK_SLACK) { return None; }
+        *self = Self::default();
+        Some(Message::DragWindow)
+    }
+
+    fn release(&mut self) { self.held = None; }
+}
+
+/// Its content keeps the presses it takes itself, a tab's or a button's.
+struct DragArea<'a>(Element<'a, Message>);
+
+impl Widget<Message, Theme, Renderer> for DragArea<'_> {
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Presses>() }
+    fn state(&self) -> tree::State { tree::State::new(Presses::default()) }
+    fn children(&self) -> Vec<Tree> { vec![Tree::new(&self.0)] }
+    fn diff(&self, tree: &mut Tree) { tree.diff_children(std::slice::from_ref(&self.0)); }
+    fn size(&self) -> Size<Length> { self.0.as_widget().size() }
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.0.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.0.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        self.0.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        let presses = tree.state.downcast_mut::<Presses>();
+        let sent = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if !shell.is_event_captured() => {
+                let Some(at) = cursor.position_over(layout.bounds()) else { return };
+                shell.capture_event();
+                presses.press(at, Instant::now())
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => { presses.release(); None }
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => presses.pointer(cursor.position()),
+            _ => None,
+        };
+        if let Some(message) = sent { shell.publish(message); }
+    }
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+        self.0.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+        self.0.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.0.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
 }
 
 /// The eight grips around the window's edge. The middle is empty, so the shell under it is used
@@ -227,17 +295,102 @@ mod tests {
         assert!(matches!(answered, Some(Effect::Output(Message::WindowFrame(Action::Maximized(true))))));
     }
 
+    /// What a drag area sends for the mouse's `steps`, each with the pointer at its point. The
+    /// area's left half is empty and its right half a button.
+    fn pulled(steps: &[(mouse::Event, Point)]) -> Vec<Message> {
+        let content = row![Space::new().width(Fill).height(Fill), button(Space::new().width(Fill).height(Fill)).on_press(Message::Close)];
+        let area: Element<'_, Message> = Element::new(DragArea(content.into()));
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
+        let mut ui = UserInterface::build(area, WINDOW, user_interface::Cache::new(), &mut renderer);
+        let mut messages = Vec::new();
+        for (step, at) in steps {
+            // As the window does, which has no pointer once it has left.
+            let cursor = if *step == mouse::Event::CursorLeft { mouse::Cursor::Unavailable } else { mouse::Cursor::Available(*at) };
+            let _ = ui.update(&[Event::Mouse(*step)], cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+        }
+        messages
+    }
+    const DOWN: mouse::Event = mouse::Event::ButtonPressed(mouse::Button::Left);
+    const UP: mouse::Event = mouse::Event::ButtonReleased(mouse::Button::Left);
+    fn to(position: Point) -> (mouse::Event, Point) { (mouse::Event::CursorMoved { position }, position) }
+
     #[test]
-    fn a_second_press_on_a_drag_area_maximizes_only_when_it_follows_the_first_closely() {
-        let main = Some(window::Id::unique());
-        let moves = |task| matches!(effect(task), Some(window::Action::GetOldest(_)));
-        let maximizes = |task| matches!(effect(task), Some(window::Action::ToggleMaximize(_)));
-        let start = Instant::now();
-        let mut frame = State::default();
-        assert!(moves(frame.drag(main, start)), "one press moves the window");
-        let second = frame.drag(main, start + Duration::from_millis(300));
-        if INTEGRATED { assert!(maximizes(second)); } else { assert!(moves(second), "the desktop's own title bar maximizes"); }
-        assert!(moves(frame.drag(main, start + Duration::from_millis(350))), "a third press starts over");
-        assert!(moves(frame.drag(main, start + Duration::from_millis(900))), "two slow presses are two moves");
+    fn a_double_click_on_one_spot_of_a_drag_area_maximizes_the_window() {
+        let spot = Point::new(200.0, 20.0);
+        assert!(pulled(&[(DOWN, spot), (UP, spot)]).is_empty(), "one click does nothing");
+        assert!(matches!(pulled(&[(DOWN, spot), (UP, spot), (DOWN, spot)]).as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]));
+        let elsewhere = Point::new(520.0, 400.0);
+        assert!(pulled(&[(DOWN, spot), (UP, spot), (DOWN, elsewhere), (UP, elsewhere)]).is_empty(), "quick clicks on two spots are two clicks");
+        let third = pulled(&[(DOWN, spot), (UP, spot), (DOWN, spot), (UP, spot), (DOWN, spot), (UP, spot)]);
+        assert_eq!(third.len(), 1, "a third click starts over");
+    }
+
+    #[test]
+    fn a_pull_on_a_drag_area_moves_the_window_and_is_no_click() {
+        let (spot, away) = (Point::new(200.0, 20.0), Point::new(230.0, 24.0));
+        assert!(matches!(pulled(&[(DOWN, spot), to(away)]).as_slice(), [Message::DragWindow]));
+        assert!(matches!(pulled(&[(DOWN, spot), to(away), to(Point::new(260.0, 30.0))]).as_slice(), [Message::DragWindow]), "the desktop moves it from there");
+        // The desktop moves the window under the pointer, which is then on the same spot of it.
+        assert!(matches!(pulled(&[(DOWN, spot), to(away), (UP, spot), (DOWN, spot), (UP, spot)]).as_slice(), [Message::DragWindow]), "a press after a pull is a first click");
+        assert!(matches!(pulled(&[(DOWN, spot), (mouse::Event::CursorLeft, spot)]).as_slice(), [Message::DragWindow]), "pulled out of the window");
+        assert!(pulled(&[(DOWN, spot), (UP, spot), to(away)]).is_empty(), "the pointer moves freely once the button is up");
+        assert!(pulled(&[to(spot), to(away)]).is_empty());
+    }
+
+    #[test]
+    fn a_drag_area_leaves_its_contents_presses_to_them() {
+        let (on_button, off_area) = (Point::new(900.0, 20.0), Point::new(200.0, WINDOW.height + 10.0));
+        let twice = pulled(&[(DOWN, on_button), (UP, on_button), (DOWN, on_button), (UP, on_button)]);
+        assert!(matches!(twice.as_slice(), [Message::Close, Message::Close]), "a double click on a button is two presses of it");
+        assert!(pulled(&[(DOWN, on_button), to(Point::new(200.0, 20.0))]).is_empty(), "a press the button took pulls nothing");
+        assert!(pulled(&[(DOWN, off_area), (UP, off_area), (DOWN, off_area)]).is_empty());
+    }
+
+    #[test]
+    fn a_drag_area_is_its_content_to_the_rest_of_the_window() {
+        let area = |content: Element<'static, Message>| -> Element<'static, Message> { Element::new(DragArea(content)) };
+        let close = || button(text("Close")).width(Fill).height(Fill).on_press(Message::Close).into();
+        let over = Point::new(200.0, 20.0);
+        assert_eq!(press(area(close()), over).1, mouse::Interaction::Pointer, "the pointer over a button in it is the button's");
+        assert_eq!(crate::interaction_tests::element_texts(area(close())), ["Close"], "what the window looks up in its widgets is found in it");
+        // A view whose area holds something other than the last view's did.
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
+        let before = UserInterface::build(area(Space::new().width(Fill).height(Fill).into()), WINDOW, user_interface::Cache::new(), &mut renderer).into_cache();
+        let mut ui = UserInterface::build(area(close()), WINDOW, before, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(&[Event::Mouse(DOWN), Event::Mouse(UP)], mouse::Cursor::Available(over), &mut renderer, &mut clipboard::Null, &mut messages);
+        assert!(matches!(messages.as_slice(), [Message::Close]));
+    }
+
+    #[test]
+    fn a_second_click_counts_only_soon_after_the_first_and_on_its_spot() {
+        let (spot, start) = (Point::new(200.0, 20.0), Instant::now());
+        let second = |at, after| {
+            let mut presses = Presses::default();
+            assert!(presses.press(spot, start).is_none());
+            presses.release();
+            presses.press(at, start + after).is_some()
+        };
+        assert!(second(spot, DOUBLE_CLICK) && !second(spot, DOUBLE_CLICK + Duration::from_millis(1)), "two slow clicks are two clicks");
+        let soon = Duration::from_millis(100);
+        assert!(second(Point::new(spot.x + CLICK_SLACK, spot.y), soon) && !second(Point::new(spot.x + CLICK_SLACK + 0.5, spot.y), soon));
+        assert!(!second(Point::new(spot.x + 300.0, spot.y), DOUBLE_CLICK + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_held_press_pulls_the_window_once_the_pointer_leaves_its_spot() {
+        let spot = Point::new(200.0, 20.0);
+        let mut presses = Presses::default();
+        let _ = presses.press(spot, Instant::now());
+        assert!(presses.pointer(Some(Point::new(spot.x, spot.y - CLICK_SLACK))).is_none(), "a hand is never quite still");
+        assert!(matches!(presses.pointer(Some(Point::new(spot.x, spot.y - CLICK_SLACK - 0.5))), Some(Message::DragWindow)));
+        assert!(presses.pointer(None).is_none() && presses.clicked.is_none());
+    }
+
+    #[test]
+    fn a_drag_area_is_the_title_bar_only_where_the_window_has_its_own_frame() {
+        let spot = Point::new(200.0, 20.0);
+        let (sent, _) = press(drag_area(Space::new().width(Fill).height(Fill)), spot);
+        if INTEGRATED { assert!(sent.is_empty()); } else { assert!(matches!(sent.as_slice(), [Message::DragWindow]), "elsewhere a press moves the window, as before"); }
     }
 }
