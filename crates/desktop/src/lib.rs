@@ -69,6 +69,8 @@ mod interaction_tests;
 mod ui_performance;
 #[cfg(test)]
 mod screens;
+#[cfg(test)]
+mod partial_redraw_tests;
 mod hud;
 mod accounts;
 mod webhooks;
