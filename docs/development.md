@@ -12,15 +12,15 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 
 ## What CI runs
 
-- [Build](../.github/workflows/build.yml) runs locked workspace tests on Linux, Windows and macOS, with a Linux Clippy job. It builds packages and runs install or startup smoke checks. The Windows job records the resolved default desktop dependency footprint.
+- [Build](../.github/workflows/build.yml) runs locked workspace tests on Linux, Windows and macOS, with a Linux Clippy job. Clippy runs first and the slower jobs wait for it, so a change that does not compile fails in minutes. It builds packages and runs install or startup smoke checks: on Linux for a pull request, on every platform for main and tags. The Windows job records the resolved default desktop dependency footprint.
 
-  A pull request's runs reuse its own compiled dependencies and cancel when a newer push arrives. Main and tag builds never restore a cache and are never cancelled. Tests run with `--no-fail-fast`, so one run reports every failing test. The `Build passed` job succeeds only when every Build job did; a new Build job goes in its `needs` list.
+  A pull request's runs reuse its own compiled dependencies, or main's from [Warm cache](../.github/workflows/warm-cache.yml), and cancel when a newer push arrives. Main and tag builds never restore a cache and are never cancelled; Warm cache only saves one and publishes nothing. Tests run with `--no-fail-fast`, so one run reports every failing test. The `Build passed` job succeeds only when every Build job did; a new Build job goes in its `needs` list.
 
-  On a pull request, `Changed code is tested` runs [cargo-mutants](https://mutants.rs/) on the Rust lines the pull request changes, in four shards. It breaks each changed function in small ways, such as returning a default value or flipping a comparison, and fails if the tests still pass with the code broken. When it fails, the job summary lists each surviving change: add a test that fails on it, or remove the code if nothing needs it. The job installs Bun 1.4.5 for the linked WhatsApp tests and includes the bundled Python host in each isolated mutation checkout, because cargo-mutants tests each package in a copy without the workspace's other binaries. A local run needs the same Bun on `PATH` or `HERMES_BUN`. To run it locally on your branch:
+  On a pull request, `Changed code is tested` runs [cargo-mutants](https://mutants.rs/) on the Rust lines the pull request changes, in eight evenly balanced shards. It builds with the `mutants` profile, which keeps incremental compilation on so each mutant rebuilds only what changed. It installs Bun 1.4.5 for the linked WhatsApp tests. It breaks each changed function in small ways, such as returning a default value or flipping a comparison, and fails if the tests still pass with the code broken. When it fails, the job summary lists each surviving change: add a test that fails on it, or remove the code if nothing needs it. Include the bundled Python host when running this check locally so the engine tests can find it in the isolated build directory, and put the same Bun version on `PATH` or set `HERMES_BUN`.
 
   ```sh
   git diff "$(git merge-base origin/main HEAD)" -- '*.rs' > pr.diff
-  cargo mutants --workspace --in-diff pr.diff --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
+  cargo mutants --workspace --in-diff pr.diff --profile mutants --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
   ```
 
   Desktop tests that need a fresh process-wide profile start with `if !crate::interaction_tests::in_isolated_profile() { return; }` instead of being `#[ignore]`d (sync tests can wrap their body in `isolated_ui_test`). The call reruns that one test in a child process with a new empty profile, so CI runs it with the rest of the suite. Keep `#[ignore]` only for a test that needs a real account or network service, and say which in its reason.
