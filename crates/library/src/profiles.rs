@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
+mod archive;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
 
@@ -153,8 +155,7 @@ impl Library {
         // folder: a chat deleted in between would leave a catalog entry with no folder, which the
         // restored profile refuses to open.
         let archive = Library::open(&profile)?.holding_catalog(|| {
-            let _ = fs::remove_file(&copy);
-            hermes_engine::db::snapshot(&profile, &copy)?;
+            let _copy = archive::snapshot(&profile, &copy)?;
             // The archive holds the profile's chats and settings: tar fills a private file, which
             // then takes the chosen name.
             let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -172,7 +173,6 @@ impl Library {
             if members.is_empty() { members.push(PathBuf::from(name)); }
             // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
             let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
-            let _ = fs::remove_file(&copy);
             ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
             Ok(archive)
         })?;
@@ -234,6 +234,7 @@ impl Library {
             }
         }
         let profile = self.profiles_dir().join(name);
+        archive::restore_workspaces(&unpacked, &profile)?;
         rebind_projection(&unpacked, &profile)?;
         fs::rename(&unpacked, &profile).context("Could not add the imported profile")?;
         Ok(name.to_string())

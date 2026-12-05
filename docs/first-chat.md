@@ -15,6 +15,12 @@
 
 If there is no usable model, check the connected provider under **Settings → Providers** and select one of its models in the chat picker. If the UI cannot attach to a local profile or a reply was interrupted, see [local runtime and recovery](local-runtime.md#recover-a-chat-without-resending). For an isolated test of a code change, the [contributor guide](../CONTRIBUTING.md#run-your-first-test) has a local test that uses a temporary catalog.
 
+Open **Context usage** in the status bar to see the estimated size of the conversation. **Your messages** includes expanded file references and attached text or images. Once earlier turns are summarized, their files count toward the summary only through the summary text.
+
+In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five most recent runs. Each routine shows its own history.
+
+From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
+
 ## Respond to a tool approval
 
 Choose **Manual**, **Smart**, or **Off** in **Settings → Safety → Approval mode** to set the local profile’s tool approval policy.

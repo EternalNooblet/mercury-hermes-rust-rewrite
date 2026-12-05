@@ -1093,6 +1093,38 @@ async fn message_context_menu_toggles_and_ignores_stale_actions() {
     assert_eq!(window.app.message_menu, None);
 }
 
+#[test]
+fn the_transcript_marks_failed_mcp_results_without_treating_tool_data_as_status() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        let saved_turn = json!({
+            "prompt": "Use the tool", "context": "", "model": "fixture",
+            "entries": [], "status": hermes_engine::Status::Complete
+        });
+        app.history.turns.push(serde_json::from_value(saved_turn).unwrap());
+        // This is the envelope returned by the Python host's `broken` fixture.
+        let failure = json!({"content":[{"type":"text","text":"boom"}],"isError":true});
+        let success = json!({"content":[{"type":"text","text":"{\"error\":\"example data\"}"}],"isError":false});
+        for (name, result, failed) in [
+            ("mcp_shout__broken", failure.clone(), true),
+            ("mcp__broken", failure.clone(), true),
+            ("mcp_shout__greet", success, false),
+            ("mcp_shout__data", json!({"isError":true}), false),
+            ("mcp_shout__data", json!({"content":[],"isError":"true"}), false),
+            ("read_file", failure, false),
+            ("write_file", json!({"error":"Could not write the file"}), true),
+        ] {
+            app.history.turns[0].entries = vec![Entry::Tool {
+                id: "tool-call".into(), name: name.into(), approved: true,
+                result: result.to_string(), content: None,
+            }];
+            let shown = texts(&app);
+            assert_eq!(shown.iter().any(|text| text == "Failed"), failed, "{name}: {result}");
+        }
+    });
+}
+
 /// The composer context menu toggles, Select all selects the buffer, and Cut
 /// removes the selection (the text side; the clipboard write is fire-and-forget).
 #[tokio::test]
@@ -1170,6 +1202,23 @@ fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
         let (mut app, _boot) = Hermes::new();
         compacted_history(&mut app, &"s".repeat(400));
         assert_eq!(app.context_parts(), [("Your messages", 250), ("Replies", 1), ("Tool results", 2), ("Summary", 100)]);
+    });
+}
+
+#[test]
+fn the_context_gauge_counts_retained_references_and_attachments() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let session = tempfile::tempdir().unwrap();
+        let text = hermes_engine::Attachment::capture_bytes(session.path(), "notes.txt".into(), &vec![b'a'; 120_000]).unwrap();
+        let image = hermes_engine::Attachment::capture_bytes(session.path(), "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        compacted_history(&mut app, &"s".repeat(400));
+        // Compacted source material is represented by the summary, not counted twice.
+        app.history.turns[0].context = "old reference".repeat(10_000);
+        app.history.turns[0].attachments = vec![text.clone(), image.clone()];
+        app.history.turns[1].context = "r".repeat(4_000);
+        app.history.turns[1].attachments = vec![text, image];
+        assert_eq!(app.context_parts(), [("Your messages", 32_850), ("Replies", 1), ("Tool results", 2), ("Summary", 100)]);
     });
 }
 

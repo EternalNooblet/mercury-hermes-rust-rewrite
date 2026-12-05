@@ -13,6 +13,8 @@ mod system;
 // Built on every platform so its conversion tests run everywhere.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod recorder;
+#[cfg(test)]
+mod dictation_tests;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -93,6 +95,12 @@ impl Default for Preferences {
     }
 }
 
+struct PendingSpeech {
+    id: String,
+    body: String,
+    draft: Option<std::path::PathBuf>,
+}
+
 pub(super) struct State {
     pub preferences: Preferences,
     pub voices: Vec<Voice>,
@@ -103,6 +111,8 @@ pub(super) struct State {
     pub transcript: String,
     pub error: Option<String>,
     pub speaking: Option<String>,
+    /// Read-aloud waits for the current recording's final words to reach its draft.
+    pending_speech: Option<PendingSpeech>,
     /// Voice conversation mode is on.
     pub conversation: bool,
     /// The microphone is open only to spot the wake word.
@@ -139,6 +149,7 @@ impl Default for State {
             transcript: String::new(),
             error: None,
             speaking: None,
+            pending_speech: None,
             conversation: false,
             wake_listening: false,
             wake_model: None,
@@ -210,6 +221,7 @@ impl State {
         self.authorizing = false;
         self.finishing = false;
         self.input.take();
+        self.pending_speech = None;
         if let Some(output) = &self.output {
             output.stop();
         }
@@ -472,6 +484,7 @@ impl Hermes {
                 self.voice.authorizing = false;
                 self.voice.transcript.clear();
                 self.voice.input.take();
+                self.voice.pending_speech = None;
             }
             Action::Speak(id, body) => {
                 if let Some(reason) = self.voice.speech_unavailable() {
@@ -484,7 +497,18 @@ impl Hermes {
                     let _ = self.voice_update(Action::CancelRecord);
                 }
                 if self.voice.recording || self.voice.finishing {
-                    self.finish_dictation();
+                    // Windows and Linux deliver no transcript until recording and recognition
+                    // finish. Keep that callback's epoch valid before starting speech output.
+                    self.voice.pending_speech = Some(PendingSpeech {
+                        id,
+                        body,
+                        draft: self.current.as_ref().map(|current| current.directory.clone()),
+                    });
+                    return if self.voice.recording {
+                        self.voice_update(Action::StopRecord)
+                    } else {
+                        Task::none()
+                    };
                 }
                 if self.voice.authorizing {
                     let _ = self.voice_update(Action::CancelRecord);
@@ -601,8 +625,18 @@ impl Hermes {
     }
     /// In a voice conversation, send what was just dictated.
     fn finish_voice_turn(&mut self) -> Task<Message> {
+        let pending_speech = self.voice.pending_speech.take();
+        if pending_speech.as_ref().is_some_and(|speech| {
+            speech.draft.as_deref()
+                != self.current.as_ref().map(|current| current.directory.as_path())
+        }) {
+            return self.voice_update(Action::CancelRecord);
+        }
         let spoken = !self.voice.transcript.trim().is_empty();
         self.finish_dictation();
+        if let Some(speech) = pending_speech {
+            return self.voice_update(Action::Speak(speech.id, speech.body));
+        }
         if spoken && self.voice.conversation && !self.running { return self.update(Message::Send); }
         Task::none()
     }
@@ -613,6 +647,7 @@ impl Hermes {
         self.voice.authorizing = false;
         self.voice.finishing = false;
         self.voice.input.take();
+        self.voice.pending_speech = None;
         if !text.trim().is_empty() {
             let prefix = if self.composer.text().is_empty() {
                 ""
@@ -984,7 +1019,10 @@ mod conversation_tests {
             assert!(!app.voice.wake_listening && !app.voice.recording);
             assert!(!app.composer.text().contains("hey her"), "the wake listener's words are not a draft");
             (app.voice.recording, app.voice.transcript) = (true, "dictated words".into());
+            let epoch = app.voice.epoch;
             let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
+            assert!(app.voice.finishing, "read-aloud waits for the recognizer to finish");
+            let _ = app.voice_update(Action::Signal(epoch, Signal::Transcript("dictated words".into(), true)));
             assert!(app.composer.text().contains("dictated words"), "dictation is finished into the draft");
         });
     }

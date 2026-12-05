@@ -14,7 +14,12 @@ use iced::{
     widget::{Space, button, column, container, image, responsive, row, scrollable, stack, text, text_input, tooltip},
 };
 use regex::Regex;
-use std::{collections::HashMap, io::Cursor, path::PathBuf, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 /// All's strips: one row of images, a short table (1163:17585).
 const ALL_IMAGES: usize = 4;
@@ -314,18 +319,57 @@ fn decode(item: &Artifact, edge: Option<u32>) -> Result<Picture, String> {
 
 /// Save the item's real bytes where the user picks (upstream's Download).
 fn save(item: &Artifact) -> Result<Option<PathBuf>, String> {
-    let source = (!item.value.starts_with("data:")).then(|| model::local_path(item)).transpose()?;
+    save_with(item, crate::picker::save)
+}
+
+fn save_with(
+    item: &Artifact,
+    choose: impl FnOnce(&str, &str) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    let source = (!item.value.starts_with("data:"))
+        .then(|| model::local_path(item))
+        .transpose()?;
     let name = match &source {
-        Some(path) => path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| item.label.clone()),
+        Some(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.label.clone()),
         None => format!("image.{}", type_tag(item)),
     };
-    let Some(destination) = crate::picker::save("Download", &name)? else { return Ok(None) };
+    let Some(destination) = choose("Download", &name)? else {
+        return Ok(None);
+    };
     match source {
-        Some(path) => std::fs::copy(path, &destination).map(|_| ()),
+        Some(path) => copy_local_download(&path, &destination),
         None => std::fs::write(&destination, image_bytes(item)?),
     }
     .map_err(|error| error.to_string())?;
     Ok(Some(destination))
+}
+
+fn copy_local_download(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if !source.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Only regular files can be downloaded",
+        ));
+    }
+    match same_file::is_same_file(source, destination) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    // Finish the copy before replacing a distinct destination, so a failed
+    // read or write leaves its existing contents intact.
+    std::fs::copy(source, staged.path())?;
+    staged.persist(destination).map_err(|error| error.error)?;
+    Ok(())
 }
 
 // ── Labels (library-collections.tsx, lib/external-link.tsx) ──

@@ -27,6 +27,8 @@ impl std::fmt::Debug for Action {
 pub(super) struct DraftFiles {
     pub(super) files: Vec<Attachment>,
     pub(super) pending: usize,
+    /// Prevent a picker or drop from starting a capture before the archive reply arrives.
+    pub(super) archive_pending: Option<(String, u64)>,
 }
 
 impl DraftFiles {
@@ -41,7 +43,10 @@ impl DraftFiles {
         }
         let files: Vec<Attachment> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
-        Ok(Self { files, pending: 0 })
+        Ok(Self { files, ..Self::default() })
+    }
+    pub(super) fn archiving(&self, owner: &str, epoch: u64) -> bool {
+        self.archive_pending.as_ref().is_some_and(|(id, original_epoch)| id == owner && *original_epoch == epoch)
     }
     pub(super) fn replace(&mut self, dir: &Path, files: Vec<Attachment>) -> Result<(), String> {
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
@@ -91,6 +96,12 @@ impl super::Hermes {
         let id = chat.id.clone();
         let directory = chat.directory.clone();
         let epoch = self.run_id;
+        if matches!(action, Action::Choose | Action::Drop(_))
+            && self.draft_files.archiving(&id, epoch)
+        {
+            self.note("Wait for this chat to finish archiving before adding an attachment.");
+            return Task::none();
+        }
         match action {
             Action::Choose => {
                 if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
@@ -183,6 +194,126 @@ pub(super) fn drop_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Hermes, Message};
+    use iced::widget::text_editor;
+    use serde_json::json;
+
+    fn open_chat(app: &mut Hermes, title: &str) -> hermes_library::SessionSummary {
+        let summary = app.library.as_ref().unwrap().create_session(None, Some(title)).unwrap();
+        app.open_gateway_chat(summary.clone());
+        app.chat.ready = true;
+        app.chat.tasks.clear();
+        summary
+    }
+
+    #[test]
+    fn archiving_the_current_chat_waits_for_its_loading_attachment() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Attachment draft");
+            let epoch = app.run_id;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("note.txt");
+            fs::write(&path, "Keep this draft attachment").unwrap();
+            app.composer = text_editor::Content::with_text("Read this note");
+            let capture = app.attachment_action(Action::Drop(path.clone()));
+            assert!(iced_runtime::task::into_stream(capture).is_some());
+            assert_eq!(app.draft_files.pending, 1);
+
+            let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_none(), "no archive request can leave its capture behind");
+            assert_eq!(app.current.as_ref().unwrap().id, chat.id);
+            assert!(!app.library.as_ref().unwrap().session(&chat.id).unwrap().archived);
+
+            let file = Attachment::capture(&chat.directory, &path).unwrap();
+            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, Ok(file.clone())));
+            assert_eq!(app.draft_files.pending, 0);
+            assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file.clone()]);
+
+            let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_some());
+            app.library.as_ref().unwrap().set_archived(&chat.id, true).unwrap();
+            let _ = app.update_inner(Message::CatalogSessionChanged(epoch, chat.id.clone(), true, Ok(json!({}))));
+            assert!(app.current.as_ref().is_none_or(|current| current.id != chat.id));
+            assert_eq!(app.draft_files.pending, 0);
+            assert!(app.draft_files.files.is_empty());
+            assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
+            assert_eq!(fs::read_to_string(chat.directory.join("draft.txt")).unwrap(), "Read this note");
+
+            let next = open_chat(&mut app, "Next chat");
+            assert_eq!(app.current.as_ref().unwrap().id, next.id, "the finished capture cannot stall the next chat");
+        });
+    }
+
+    #[test]
+    fn an_outstanding_archive_blocks_late_file_selection_until_failure() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Archive request");
+            let epoch = app.run_id;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("note.txt");
+            fs::write(&path, "The picker finished after Archive").unwrap();
+            let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_some());
+            for action in [Action::Choose, Action::Drop(path.clone()), Action::Selected(chat.id.clone(), epoch, Ok(Some(path.clone())))] {
+                let capture = app.attachment_action(action);
+                assert!(iced_runtime::task::into_stream(capture).is_none());
+                assert_eq!(app.draft_files.pending, 0);
+            }
+            let duplicate = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(duplicate).is_none());
+
+            let _ = app.update_inner(Message::CatalogSessionChanged(epoch, chat.id.clone(), true, Err("Archive unavailable".into())));
+            assert_eq!(app.current.as_ref().unwrap().id, chat.id);
+            let capture = app.attachment_action(Action::Drop(path.clone()));
+            assert!(iced_runtime::task::into_stream(capture).is_some(), "a failed archive releases the draft");
+            let file = Attachment::capture(&chat.directory, &path).unwrap();
+            let _ = app.attachment_action(Action::Captured(chat.id, epoch, Ok(file.clone())));
+            assert_eq!(app.draft_files.pending, 0);
+            assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
+        });
+    }
+
+    #[test]
+    fn late_archive_and_capture_results_leave_the_next_chat_alone() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let first = open_chat(&mut app, "First chat");
+            let old_epoch = app.run_id;
+            let archive = app.update_inner(Message::ArchiveSession(first.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_some());
+            let next = open_chat(&mut app, "Next chat");
+            let epoch = app.run_id;
+            assert_ne!(epoch, old_epoch);
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("next.txt");
+            fs::write(&path, "The next chat owns this attachment").unwrap();
+            let capture = app.attachment_action(Action::Drop(path.clone()));
+            assert!(iced_runtime::task::into_stream(capture).is_some(), "switching releases the previous draft's archive fence");
+            for result in [Ok(json!({})), Err("Late archive failure".into())] {
+                let _ = app.update_inner(Message::CatalogSessionChanged(old_epoch, first.id.clone(), true, result));
+                assert_eq!(app.current.as_ref().unwrap().id, next.id);
+                assert_eq!(app.draft_files.pending, 1);
+            }
+            let file = Attachment::capture(&next.directory, &path).unwrap();
+            for (owner, capture_epoch) in [(first.id.clone(), epoch), (next.id.clone(), old_epoch)] {
+                let _ = app.attachment_action(Action::Captured(owner, capture_epoch, Ok(file.clone())));
+                assert_eq!(app.draft_files.pending, 1);
+                assert!(app.draft_files.files.is_empty());
+            }
+            let _ = app.attachment_action(Action::Captured(next.id.clone(), epoch, Ok(file.clone())));
+            assert_eq!(app.draft_files.pending, 0);
+            assert_eq!(DraftFiles::load(&next.directory).unwrap().files, vec![file]);
+
+            let archive = app.update_inner(Message::ArchiveSession(next.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_some());
+            let _ = app.update_inner(Message::CatalogSessionChanged(epoch, first.id, true, Err("Another chat's result".into())));
+            let capture = app.attachment_action(Action::Drop(path));
+            assert!(iced_runtime::task::into_stream(capture).is_none(), "another owner cannot release the current archive fence");
+        });
+    }
+
     #[test]
     fn draft_survives_reopen_and_removal_is_durable() {
         let dir = tempfile::tempdir().unwrap();
