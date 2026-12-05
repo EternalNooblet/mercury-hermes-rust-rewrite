@@ -3335,6 +3335,7 @@ dependencies = [
  "iced",
  "iced_core",
  "iced_runtime",
+ "iced_tiny_skia",
  "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3352,6 +3353,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
@@ -4061,8 +4063,6 @@ dependencies = [
 [[package]]
 name = "iced_tiny_skia"
 version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c267596d742714b1853cc10c3983a367762816fc4836bd3b79f76ce76787d6f8"
 dependencies = [
  "bytemuck",
  "cosmic-text",
