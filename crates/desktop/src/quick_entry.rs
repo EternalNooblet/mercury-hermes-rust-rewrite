@@ -94,7 +94,17 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let prompt = app.quick_entry.text.trim().to_owned();
             if prompt.is_empty() { return Task::none(); }
             let target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
-            if app.running { return Task::none(); }
+            if app.running || app.chat.submitting { return Task::none(); }
+            if target == Target::NewChat {
+                if app.chat.roster_audience.is_some() {
+                    app.note("Return to General or a project to create a new chat.");
+                    return Task::none();
+                }
+                if app.draft_files.pending > 0 {
+                    app.note("Wait for the attachment to finish before opening another tab.");
+                    return Task::none();
+                }
+            }
             let hide = close(app);
             app.screen = super::Screen::Chat;
             Task::batch([hide, app.quick_chat(prompt, target == Target::NewChat)])
@@ -108,7 +118,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let target = state.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
     let input = text_input("Ask Hermes anything…", &state.text).id(INPUT).on_input(|v| Message::QuickEntry(Action::Text(v)))
         .on_submit(Message::QuickEntry(Action::Submit)).size(17).padding([10, 12]).width(Fill);
-    let hint = if app.running { "Hermes is replying — wait for it to finish" } else { "Enter to send · Esc to dismiss" };
+    let hint = if app.running || app.chat.submitting { "Hermes is replying — wait for it to finish" } else { "Enter to send · Esc to dismiss" };
     container(column![
         row![ui::icon("comment-discussion", 16, p.accent), input].spacing(10).align_y(Alignment::Center),
         row![text(hint).size(11).color(p.muted), Space::new().width(Fill),
@@ -123,16 +133,43 @@ mod tests {
     fn a_busy_submission_preserves_the_quick_entry_window_and_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
-            app.running = true;
             let window = window::Id::unique();
             app.quick_entry.window = Some(window);
-            for target in [Target::Current, Target::NewChat] {
-                app.quick_entry.target = Some(target);
-                app.quick_entry.text = "keep this draft".into();
-                let _task = update(&mut app, Action::Submit);
-                assert_eq!(app.quick_entry.window, Some(window));
-                assert_eq!(app.quick_entry.text, "keep this draft");
+            for (running, submitting) in [(true, false), (false, true)] {
+                app.running = running;
+                app.chat.submitting = submitting;
+                for target in [Target::Current, Target::NewChat] {
+                    app.quick_entry.target = Some(target);
+                    app.quick_entry.text = "keep this draft".into();
+                    let _task = update(&mut app, Action::Submit);
+                    assert_eq!(app.quick_entry.window, Some(window));
+                    assert_eq!(app.quick_entry.text, "keep this draft");
+                }
             }
+        });
+    }
+
+    #[test]
+    fn a_refused_new_chat_preserves_the_capture_instead_of_using_the_current_chat() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.running = false;
+            let window = window::Id::unique();
+            app.quick_entry.window = Some(window);
+            app.quick_entry.target = Some(Target::NewChat);
+            app.quick_entry.text = "keep this capture".into();
+            app.draft_files.pending = 1;
+            let _ = update(&mut app, Action::Submit);
+            assert_eq!(app.quick_entry.window, Some(window));
+            assert_eq!(app.quick_entry.text, "keep this capture");
+            assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("attachment to finish")));
+
+            app.draft_files.pending = 0;
+            app.chat.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "fixture-group".into() });
+            let _ = update(&mut app, Action::Submit);
+            assert_eq!(app.quick_entry.window, Some(window));
+            assert_eq!(app.quick_entry.text, "keep this capture");
+            assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("Return to General")));
         });
     }
 }

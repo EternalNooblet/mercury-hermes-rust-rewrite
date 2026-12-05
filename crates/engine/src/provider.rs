@@ -347,11 +347,12 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
                         unanswered.extend(calls.iter().map(|call| call.id.as_str()));
                     }
                     let mut value = json!({"role":"assistant","content":text});
-                    if let Some(saved) = continuation && route == Some(saved.route.as_str()) {
-                        if !saved.reasoning_content.is_empty() {
+                    if let Some(saved) = continuation {
+                        let same_route = route == Some(saved.route.as_str());
+                        if same_route && !saved.reasoning_content.is_empty() {
                             value["reasoning_content"] = Value::String(saved.reasoning_content.clone());
                         }
-                        responses_reasoning::attach(&mut value, &saved.parts);
+                        responses_reasoning::attach(&mut value, &saved.parts, same_route);
                     }
                     if !calls.is_empty() {
                         value["tool_calls"] = calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
@@ -1355,7 +1356,7 @@ impl Provider {
     }
 
     pub(crate) fn continuation_route(&self) -> Option<String> {
-        (self.protocol == Protocol::OpenAi || self.keeps_response_reasoning())
+        matches!(self.protocol, Protocol::OpenAi | Protocol::Responses)
             .then(|| hex(&self.route_identity()))
     }
 
@@ -1421,6 +1422,9 @@ impl Provider {
             let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
             crate::privacy::redact_known_credentials(&mut messages, &keys);
         }
+        if self.protocol != Protocol::Responses {
+            responses_reasoning::clear_for_other_protocols(&mut messages);
+        }
         let mut body = match self.protocol {
             Protocol::OpenAi => {
                 let mut body =
@@ -1439,8 +1443,8 @@ impl Provider {
             Protocol::Responses => {}
         }
         self.apply_generation_options(&mut body)?;
-        let keep_items = self.keeps_response_reasoning();
-        if keep_items {
+        let keep_items = self.protocol == Protocol::Responses;
+        if self.keeps_response_reasoning() {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
         let (mut output, scope) = self.request_stream(&mut body, replay, keep_items, None, emit).await?;

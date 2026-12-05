@@ -430,7 +430,7 @@ mod tests {
     use std::{convert::Infallible, sync::Arc};
 
     fn turn(prompt: &str, reply: &str) -> Turn {
-        Turn {
+        Turn { message_times: vec![],
             attachments: vec![], prompt: prompt.into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] }], status: Status::Complete,
         }

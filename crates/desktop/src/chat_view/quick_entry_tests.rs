@@ -1,0 +1,297 @@
+use super::*;
+
+const DRAFT: &str = "Keep this draft for later";
+
+fn draft_chat(app: &mut Hermes, remote: bool) -> SessionSummary {
+    let library = app.library.as_ref().unwrap().clone();
+    let root = library.root().to_owned();
+    app.config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        ..Default::default()
+    };
+    if remote {
+        let origin = "http://127.0.0.1:1";
+        app.connections.config.mode = connections::Mode::Remote;
+        app.connections.config.url = origin.into();
+        connections::save_test_token(&root, origin, "fixture-token").unwrap();
+    } else {
+        app.connections.config.mode = connections::Mode::Local;
+    }
+    let route = remote::Route::selected(&root, &app.connections).unwrap();
+    let summary = if let Some(key) = route.view_key() {
+        remote::remote_summary(&root, &key, &json!({"id":"capture-chat"})).unwrap()
+    } else {
+        library.create_session(None, Some("Draft owner")).unwrap()
+    };
+    std::fs::create_dir_all(&summary.directory).unwrap();
+    app.chat = View::default();
+    app.chat.connection = Some(remote::Connection::new(root, route, app.config.clone()));
+    app.chat.sid = Some(summary.id.clone());
+    app.chat.ready = true;
+    app.chat.draft_loaded = true;
+    app.current = Some(summary.clone());
+    app.composer = text_editor::Content::with_text(DRAFT);
+    let attachment = hermes_engine::Attachment::capture_bytes(
+        &summary.directory,
+        "notes.txt".into(),
+        b"draft attachment",
+    )
+    .unwrap();
+    app.draft_files
+        .replace(&summary.directory, vec![attachment])
+        .unwrap();
+    app.save_draft().unwrap();
+    summary
+}
+
+fn submit(app: &mut Hermes, prompt: &str, target: quick_entry::Target) {
+    app.quick_entry.window = Some(iced::window::Id::unique());
+    let _ = app.update(Message::QuickEntry(quick_entry::Action::Text(
+        prompt.into(),
+    )));
+    let _ = app.update(Message::QuickEntry(quick_entry::Action::Target(target)));
+    let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+}
+
+fn assert_draft(app: &Hermes, summary: &SessionSummary) {
+    assert_eq!(app.composer.text().trim(), DRAFT);
+    assert_eq!(app.draft_files.files.len(), 1);
+    assert_eq!(app.draft_files.files[0].name, "notes.txt");
+    assert_eq!(
+        std::fs::read_to_string(summary.directory.join("draft.txt"))
+            .unwrap()
+            .trim(),
+        DRAFT
+    );
+    let saved = attachments::DraftFiles::load(&summary.directory).unwrap();
+    assert_eq!(
+        serde_json::to_value(saved.files).unwrap(),
+        serde_json::to_value(&app.draft_files.files).unwrap()
+    );
+}
+
+fn acknowledge(app: &mut Hermes, prompt: &str) {
+    let pending = app
+        .chat
+        .pending
+        .as_ref()
+        .expect("the capture submits a separate prompt");
+    assert_eq!(pending.params["text"], prompt);
+    assert!(pending.params.get("attachments").is_none());
+    assert!(!pending.from_composer);
+    let id = pending.id.clone();
+    let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
+    assert!(app.chat.pending.is_none());
+    assert!(!app.chat.submitting);
+}
+
+#[test]
+fn current_chat_capture_preserves_the_main_draft_and_its_attachments() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = draft_chat(&mut app, false);
+        app.draft_files.pending = 1;
+        submit(
+            &mut app,
+            "An unrelated question",
+            quick_entry::Target::Current,
+        );
+        assert!(app.quick_entry.window.is_none());
+        assert_draft(&app, &summary);
+        assert_eq!(app.draft_files.pending, 1);
+        acknowledge(&mut app, "An unrelated question");
+        assert_draft(&app, &summary);
+        assert_eq!(app.draft_files.pending, 1);
+    });
+}
+
+#[test]
+fn failed_capture_retries_keep_the_draft_and_submission_identity() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = draft_chat(&mut app, false);
+        submit(&mut app, DRAFT, quick_entry::Target::Current);
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(
+            id.clone(),
+            Err("fixture failure".into()),
+        ));
+        assert_draft(&app, &summary);
+        submit(&mut app, DRAFT, quick_entry::Target::Current);
+        assert_eq!(app.chat.pending.as_ref().unwrap().id, id);
+        acknowledge(&mut app, DRAFT);
+        assert_draft(&app, &summary);
+    });
+}
+
+#[test]
+fn deferred_capture_prompts_preserve_local_and_remote_drafts() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        for remote in [false, true] {
+            let summary = draft_chat(&mut app, remote);
+            app.chat.ready = false;
+            app.chat.draft_loaded = false;
+            submit(
+                &mut app,
+                "Send once connected",
+                quick_entry::Target::Current,
+            );
+            assert_eq!(
+                app.chat.quick_prompt.as_deref(),
+                Some("Send once connected")
+            );
+            assert!(app.chat.pending.is_none());
+            let _ = app.gateway_update(remote::Update::Snapshot(
+                json!({"messages":[],"info":{},"running":false}),
+            ));
+            assert_eq!(app.chat.is_remote(), remote);
+            assert!(app.chat.ready);
+            assert!(app.chat.quick_prompt.is_none());
+            assert_draft(&app, &summary);
+            acknowledge(&mut app, "Send once connected");
+            assert_draft(&app, &summary);
+        }
+    });
+}
+
+#[test]
+fn new_chat_capture_keeps_the_old_draft_and_sends_in_the_created_chat() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let old = draft_chat(&mut app, false);
+        submit(&mut app, "A new conversation", quick_entry::Target::NewChat);
+        assert!(app.chat.creating);
+        assert_eq!(app.chat.quick_prompt.as_deref(), Some("A new conversation"));
+        let new = app
+            .library
+            .as_ref()
+            .unwrap()
+            .create_session(None, Some("Capture destination"))
+            .unwrap();
+        let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
+        let _ = app.gateway_update(remote::Update::Snapshot(
+            json!({"messages":[],"info":{},"running":false}),
+        ));
+        assert_eq!(
+            app.chat.pending.as_ref().unwrap().params["session_id"],
+            new.id
+        );
+        acknowledge(&mut app, "A new conversation");
+        assert!(app.composer.text().trim().is_empty());
+        assert!(app.draft_files.files.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(old.directory.join("draft.txt"))
+                .unwrap()
+                .trim(),
+            DRAFT
+        );
+        assert_eq!(
+            attachments::DraftFiles::load(&old.directory)
+                .unwrap()
+                .files
+                .len(),
+            1
+        );
+    });
+}
+
+#[test]
+fn capture_commands_keep_the_main_draft_and_run_their_existing_actions() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = draft_chat(&mut app, false);
+        submit(&mut app, "/model", quick_entry::Target::Current);
+        assert!(app.models.picker);
+        assert!(app.chat.pending.is_none());
+        assert_draft(&app, &summary);
+        submit(
+            &mut app,
+            "/plan check the build",
+            quick_entry::Target::Current,
+        );
+        acknowledge(
+            &mut app,
+            "Write a markdown implementation plan for the following and save it under .hermes/plans/. Do not execute anything else.\n\ncheck the build",
+        );
+        assert_draft(&app, &summary);
+        submit(&mut app, "/help", quick_entry::Target::Current);
+        assert!(
+            app.banner
+                .as_ref()
+                .is_some_and(|banner| banner.text.contains("type / to browse"))
+        );
+        assert_draft(&app, &summary);
+    });
+}
+
+#[test]
+fn deferred_capture_commands_dispatch_after_the_chat_connects() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = draft_chat(&mut app, false);
+        app.chat.ready = false;
+        submit(
+            &mut app,
+            "/plan check the build",
+            quick_entry::Target::Current,
+        );
+        let _ = app.gateway_update(remote::Update::Snapshot(
+            json!({"messages":[],"info":{},"running":false}),
+        ));
+        acknowledge(
+            &mut app,
+            "Write a markdown implementation plan for the following and save it under .hermes/plans/. Do not execute anything else.\n\ncheck the build",
+        );
+        assert_draft(&app, &summary);
+    });
+}
+
+#[test]
+fn a_capture_held_for_sign_in_keeps_its_origin_when_released() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = draft_chat(&mut app, false);
+        app.config = app.portal_config();
+        app.portal_connected = false;
+        app.free_tier.status = None;
+        assert!(starter::sign_up_required(&app));
+        submit(&mut app, "Send after sign in", quick_entry::Target::Current);
+        assert_eq!(app.starter.held.as_deref(), Some("Send after sign in"));
+        assert!(app.chat.pending.is_none());
+        assert_draft(&app, &summary);
+        app.portal_connected = true;
+        let _ = starter::release(&mut app);
+        acknowledge(&mut app, "Send after sign in");
+        assert_draft(&app, &summary);
+    });
+}
+
+#[test]
+fn ordinary_composer_commands_still_send_and_clear_their_own_attachments() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let summary = draft_chat(&mut app, false);
+        app.composer = text_editor::Content::with_text("/model");
+        let _ = app.update(Message::Send);
+        assert!(app.models.picker);
+        assert!(app.composer.text().trim().is_empty());
+        app.composer = text_editor::Content::with_text("/plan check the build");
+        let _ = app.update(Message::Send);
+        let pending = app.chat.pending.as_ref().unwrap();
+        assert!(pending.from_composer);
+        assert_eq!(pending.params["attachments"], json!(app.draft_files.files));
+        let id = pending.id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(id, Ok(json!({}))));
+        assert!(app.composer.text().trim().is_empty());
+        assert!(app.draft_files.files.is_empty());
+        assert!(!summary.directory.join("draft.txt").exists());
+        assert!(
+            attachments::DraftFiles::load(&summary.directory)
+                .unwrap()
+                .files
+                .is_empty()
+        );
+    });
+}

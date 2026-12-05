@@ -98,6 +98,10 @@ decodes `\0json:` content and JSON tool calls, and combines compression ancestry
 and its preferred continuation without merging explicitly marked branches,
 delegates or resets. It deduplicates copied display/message identities.
 
+The visible transcript excludes model-only rows, including older rows whose
+display metadata was encoded twice. Imported messages with a source timestamp
+keep their original send time in the native transcript.
+
 SQLite never opens the original database. Read-only file handles copy the main
 database and its optional WAL into a private temporary directory. Source size,
 mtime and inode are checked across the copy; changing sources are retried three

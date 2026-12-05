@@ -23,12 +23,19 @@ impl Default for State{fn default()->Self{Self{prefs:Prefs::default(),focused:tr
 impl State{
     pub fn load(root:&Path)->Self{
         let mut state=Self::default();
-        match std::fs::File::open(root.join("desktop-notifications.json")){
-            Ok(file)=>match serde_json::from_reader(file){Ok(p)=>state.prefs=p,Err(e)=>state.feedback=Some(Err(e.to_string()))},
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(e)=>state.feedback=Some(Err(e.to_string())),
-        } state
+        state.refresh(root);
+        state
     }
+    fn refresh(&mut self,root:&Path){
+        match std::fs::File::open(root.join("desktop-notifications.json")){
+            Ok(file)=>match serde_json::from_reader(file){Ok(p)=>self.prefs=p,Err(e)=>self.feedback=Some(Err(e.to_string()))},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>self.prefs=Prefs::default(),
+            Err(e)=>self.feedback=Some(Err(e.to_string())),
+        }
+    }
+}
+pub(super) fn refresh(app:&mut Hermes){
+    if let Some(library)=&app.library{app.notifications.refresh(library.root());}
 }
 pub(super) fn focus(event:iced::Event,_:iced::event::Status,_:iced::window::Id)->Option<Message>{
     match event{
@@ -37,11 +44,14 @@ pub(super) fn focus(event:iced::Event,_:iced::event::Status,_:iced::window::Id)-
         _=>None,
     }
 }
-pub(super) fn on_event(app:&Hermes,event:&Message)->Task<Message>{
-    let state=&app.notifications;
-    if state.focused || !state.prefs.enabled {return Task::none();}
+pub(super) fn on_event(app:&mut Hermes,event:&Message)->Task<Message>{
     let Message::Gateway(epoch,update)=event else {return Task::none()};
-    if *epoch!=app.run_id {return Task::none();}
+    if *epoch!=app.run_id || app.notifications.focused {return Task::none();}
+    if !matches!(update,remote::Update::Snapshot(_))
+        && !matches!(update,remote::Update::Event(frame) if frame["type"]=="message.complete") {return Task::none();}
+    refresh(app);
+    let state=&app.notifications;
+    if !state.prefs.enabled {return Task::none();}
     let known:Vec<&str>=app.approvals.iter().map(|approval|approval.call.id.as_str()).collect();
     match alert(&state.prefs,&known,update) { Some(body)=>send(body,state.prefs.mute,false), None=>Task::none() }
 }
@@ -67,6 +77,7 @@ fn send(body:&'static str,mute:bool,test:bool)->Task<Message>{
     Task::perform(deliver(body,mute),move|r|Message::Notification(Action::Receipt(r,test)))
 }
 pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
+    if matches!(&action,Action::Focus(_)|Action::Test){refresh(app);}
     let state=&mut app.notifications;
     match action{
         Action::Focus(on)=>state.focused=on,
@@ -84,7 +95,7 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
             };
             match write(){Ok(prefs)=>{state.prefs=prefs;state.feedback=None;},Err(e)=>state.feedback=Some(Err(e.to_string()))}
         }
-        Action::Test=>return send("Notifications are working.",state.prefs.mute,true),
+        Action::Test=>if state.prefs.enabled{return send("Notifications are working.",state.prefs.mute,true)},
         Action::Receipt(Err(e),_)=>state.feedback=Some(Err(e)),
         Action::Receipt(Ok(()),true)=>state.feedback=Some(Ok("Test sent. Check Notification Centre if Focus is enabled.".into())),
         Action::Receipt(Ok(()),false)=>{}
@@ -194,6 +205,44 @@ async fn deliver(body:&str,mute:bool)->Result<(),String>{
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn preferences_changed_in_another_window_apply_before_alerts_and_on_sync() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut first, _boot) = Hermes::new();
+            let (mut second, _boot) = Hermes::new();
+            let complete = Message::Gateway(second.run_id, remote::Update::Event(json!({
+                "type":"message.complete", "payload":{"status":"complete"}
+            })));
+            let _ = update(&mut second, Action::Focus(false));
+            second.notifications.feedback = Some(Ok("Existing feedback".into()));
+            super::super::sync::tick(&mut second);
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_some());
+
+            let _ = update(&mut first, Action::Set(Kind::All, false));
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_none(),
+                "a disabled alert stays silent before the next sync tick");
+
+            let _ = update(&mut first, Action::Set(Kind::All, true));
+            let _ = update(&mut first, Action::Set(Kind::Mute, true));
+            let _ = update(&mut first, Action::Set(Kind::Ready, false));
+            super::super::sync::tick(&mut second);
+            assert!(second.notifications.prefs.enabled && second.notifications.prefs.mute);
+            assert!(!second.notifications.prefs.ready, "settings refresh without a catalog change");
+            assert!(!second.notifications.focused, "refresh preserves this window's focus");
+            assert_eq!(second.notifications.feedback, Some(Ok("Existing feedback".into())));
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_none());
+
+            let _ = update(&mut first, Action::Set(Kind::Ready, true));
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_some(),
+                "reenabling also applies before the next tick");
+            assert!(second.notifications.prefs.mute, "the alert uses the shared sound preference");
+
+            let _ = update(&mut first, Action::Set(Kind::All, false));
+            assert!(iced_runtime::task::into_stream(update(&mut second, Action::Test)).is_none(),
+                "a stale test button cannot bypass the disabled preference");
+        });
+    }
 
     #[test]
     fn gateway_approvals_and_finished_turns_raise_alerts() {

@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use unicode_normalization::char::is_combining_mark;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -99,11 +100,54 @@ pub(crate) fn install(db: &mut Connection) -> Result<()> {
     crate::db::ensure_extension(db, "search_messages", SCHEMA)
 }
 fn terms(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|s| !s.is_empty())
+    // Keep combining sequences intact for the index's tokenizer.
+    text.split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c) && c != '_')
+        .filter(|s| s.chars().any(|c| c.is_alphanumeric() || c == '_'))
         .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
         .collect()
 }
+
+fn bounded_snippet(db: &Connection, rowid: i64, query: &str, snippet: String) -> rusqlite::Result<String> {
+    const LIMIT: usize = 240;
+    if snippet.chars().count() <= LIMIT {
+        return Ok(snippet);
+    }
+
+    // Mark the same excerpt only when it needs trimming. A different closing
+    // guard prevents the delimiter from overlapping an adjacent saved run.
+    let mut marker = "\u{1f}".to_owned();
+    while snippet.contains(&format!("{marker}\u{1e}")) {
+        marker = marker.repeat(2);
+    }
+    marker.push('\u{1e}');
+    let marked: String = db.query_row(
+        "SELECT snippet(search_fts, 0, ?2, ?2, '…', 16) FROM search_fts WHERE rowid = ?1 AND search_fts MATCH ?3",
+        params![rowid, marker, query],
+        |row| row.get(0),
+    )?;
+    drop(snippet);
+    let (before, rest) = marked.split_once(&marker).ok_or(rusqlite::Error::InvalidQuery)?;
+    let (matched, rest) = rest.split_once(&marker).ok_or(rusqlite::Error::InvalidQuery)?;
+    let match_len = matched.chars().take(LIMIT).count();
+    if match_len > LIMIT - 2 {
+        return Ok(matched.chars().take(LIMIT).collect());
+    }
+    let match_start = before.chars().count();
+    let padding = (LIMIT - 2 - match_len) / 2;
+    let start = match_start.saturating_sub(padding);
+    let mut characters = before.chars().chain(matched.chars())
+        .chain(rest.split(&marker).flat_map(str::chars)).skip(start);
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(characters.by_ref().take(LIMIT - 2));
+    if characters.next().is_some() {
+        snippet.push('…');
+    }
+    Ok(snippet)
+}
+
 fn ids(session_ids: &[String]) -> Result<String> {
     for id in session_ids {
         ensure!(
@@ -135,11 +179,12 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
     };
     let roles = query.roles.clone();
     let roles = serde_json::to_string(&roles.iter().map(|r| r.name()).collect::<Vec<_>>())?;
-    let mut statement = db.prepare("SELECT m.conversation, m.turn_index, m.message_index, m.role, substr(snippet(search_fts, 0, '', '', '…', 16), 1, 240) FROM search_fts JOIN search_messages m ON m.id = search_fts.rowid JOIN json_each(?2) allowed ON allowed.value = m.conversation WHERE search_fts MATCH ?1 AND m.role IN (SELECT value FROM json_each(?3)) ORDER BY CAST(allowed.key AS INTEGER), m.turn_index DESC, m.message_index ASC LIMIT ?4 OFFSET ?5")?;
+    let text = terms(&query.text).join(" AND ");
+    let mut statement = db.prepare("SELECT m.conversation, m.turn_index, m.message_index, m.role, snippet(search_fts, 0, '', '', '…', 16), m.id FROM search_fts JOIN search_messages m ON m.id = search_fts.rowid JOIN json_each(?2) allowed ON allowed.value = m.conversation WHERE search_fts MATCH ?1 AND m.role IN (SELECT value FROM json_each(?3)) ORDER BY CAST(allowed.key AS INTEGER), m.turn_index DESC, m.message_index ASC LIMIT ?4 OFFSET ?5")?;
     let mut hits = statement
         .query_map(
             params![
-                terms(&query.text).join(" AND "),
+                text,
                 allowed,
                 roles,
                 (query.limit + 1) as i64,
@@ -162,7 +207,7 @@ pub fn search(root: &Path, session_ids: &[String], query: &Query) -> Result<Page
                         "assistant" => Role::Assistant,
                         _ => Role::Tool,
                     },
-                    snippet: r.get(4)?,
+                    snippet: bounded_snippet(&db, r.get(5)?, &text, r.get(4)?)?,
                 })
             },
         )?
@@ -234,13 +279,88 @@ mod tests {
             offset: 0,
         }
     }
+
+    fn save_prompts(root: &Path, prompts: Vec<String>) {
+        let dir = root.join("sessions").join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut history = History::default();
+        history.turns = prompts.into_iter().map(|prompt| Turn { message_times: vec![],
+            prompt,
+            context: String::new(),
+            model: "m".into(),
+            attachments: vec![],
+            entries: vec![],
+            status: Status::Complete,
+        }).collect();
+        crate::create_conversation(&dir, &history).unwrap();
+    }
+
+    #[test]
+    fn combining_marks_match_saved_words_without_changing_literal_and_queries() {
+        let root = tempfile::tempdir().unwrap();
+        save_prompts(root.path(), [
+            "résumé checklist",
+            "re\u{301}sume\u{301} checklist",
+            "हिन्दी checklist",
+            "Ελλα\u{301}δα checklist",
+        ].map(str::to_owned).to_vec());
+        let ids = vec!["a".into()];
+        for (text, count) in [("résumé", 2), ("re\u{301}sume\u{301}", 2), ("हिन्दी", 1), ("Ελλα\u{301}δα", 1)] {
+            let page = search(root.path(), &ids, &query(&format!("{text}, checklist!"))).unwrap();
+            assert_eq!(page.hits.len(), count, "{text}");
+            assert!(search(root.path(), &ids, &query(&format!("{text} absent"))).unwrap().hits.is_empty());
+        }
+        assert!(query("\u{301}!").validate().is_err());
+        assert_eq!(search(root.path(), &ids, &query("résumé \u{301}")).unwrap().hits.len(), 2);
+        assert!(search(root.path(), &ids, &query("résumé OR checklist")).unwrap().hits.is_empty());
+        let before = search(root.path(), &ids, &query("re\u{301}sume\u{301} checklist")).unwrap();
+        rebuild(root.path(), &ids).unwrap();
+        assert_eq!(search(root.path(), &ids, &query("checklist re\u{301}sume\u{301}")).unwrap(), before);
+    }
+
+    #[test]
+    fn long_snippets_keep_a_match_and_preserve_saved_marker_characters() {
+        let root = tempfile::tempdir().unwrap();
+        let prompts = vec![
+            format!("{} hiddenneedle punctuation", "a".repeat(300)),
+            format!("{} hiddenneedle punctuation", "🙂".repeat(300)),
+            format!("{} hiddenneedle punctuation", "界".repeat(300)),
+            format!("{}\u{1f}\u{1f}\u{1f}\u{1f}hiddenneedle punctuation", "b".repeat(300)),
+            format!("{}\u{1f}\u{1e}\u{1f}\u{1f}\u{1e}\u{1f}\u{1f}\u{1f}\u{1f}\u{1e}hiddenneedle punctuation", "c".repeat(300)),
+            format!("hiddenneedle punctuation {}", "d".repeat(300)),
+        ];
+        save_prompts(root.path(), prompts);
+        let ids = vec!["a".into()];
+        let page = search(root.path(), &ids, &query("hiddenneedle punctuation")).unwrap();
+        assert_eq!(page.hits.len(), 6);
+        for hit in &page.hits {
+            assert!(hit.snippet.contains("hiddenneedle"), "{}", hit.snippet);
+            assert!(hit.snippet.chars().count() <= 240);
+            assert_eq!(hit.snippet.matches('\u{1f}').count(), match hit.turn_index { 3 => 4, 4 => 7, _ => 0 });
+            assert_eq!(hit.snippet.matches('\u{1e}').count(), if hit.turn_index == 4 { 3 } else { 0 });
+        }
+        rebuild(root.path(), &ids).unwrap();
+        assert_eq!(search(root.path(), &ids, &query("hiddenneedle punctuation")).unwrap(), page);
+    }
+
+    #[test]
+    fn an_excerpt_keeps_a_word_that_uses_the_entire_character_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let words = ["x".repeat(239), "y".repeat(240)];
+        save_prompts(root.path(), words.iter().map(|word| format!("before {word} after")).collect());
+        for word in &words {
+            let page = search(root.path(), &["a".into()], &query(word)).unwrap();
+            assert_eq!(page.hits[0].snippet, *word);
+        }
+    }
+
     #[test]
     fn writes_rebuild_rewind_and_delete_keep_the_index_in_step() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("sessions").join("a");
         std::fs::create_dir_all(&dir).unwrap();
         let (store, mut history) = crate::history::Store::open(&dir).unwrap();
-        history.turns.push(Turn {
+        history.turns.push(Turn { message_times: vec![],
             prompt: "alpha beacon".into(),
             context: "secret-context".into(),
             model: "m".into(),
@@ -279,7 +399,7 @@ mod tests {
         );
         rebuild(root.path(), &ids).unwrap();
         assert_eq!(before, search(root.path(), &ids, &query("alpha")).unwrap());
-        history.turns.push(Turn {
+        history.turns.push(Turn { message_times: vec![],
             prompt: "removedmarker".into(),
             context: String::new(),
             model: "m".into(),
@@ -338,7 +458,7 @@ mod tests {
         let dir = root.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&dir).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn {
+        history.turns.push(Turn { message_times: vec![],
             prompt: format!("{} hiddenneedle punctuation", "prefix ".repeat(100)),
             context: String::new(),
             model: "m".into(),
@@ -412,7 +532,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut history = History::default();
             for text in ["common older", "common newer"] {
-                history.turns.push(Turn {
+                history.turns.push(Turn { message_times: vec![],
                     prompt: text.into(),
                     context: String::new(),
                     model: "m".into(),
@@ -442,7 +562,7 @@ mod tests {
         let dir = root.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&dir).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn {
+        history.turns.push(Turn { message_times: vec![],
             prompt: "running message".into(),
             context: String::new(),
             model: "m".into(),

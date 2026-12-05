@@ -20,7 +20,7 @@ pub(super) enum Action {
     /// The flag is whether the user asked, so a failed startup check stays quiet.
     Checked(bool, Result<Option<Update>, String>),
     Download,
-    Downloaded(Result<PathBuf, String>),
+    Downloaded(Update, Result<PathBuf, String>),
     /// Open what was downloaded and close Hermes so it can be replaced.
     Install,
     AtStartup(bool),
@@ -35,6 +35,13 @@ pub(super) struct Update {
     name: String,
     url: String,
     sha256: String,
+}
+
+impl Update {
+    fn same_download(&self, other: &Self) -> bool {
+        self.version == other.version && self.name == other.name
+            && self.url == other.url && self.sha256 == other.sha256
+    }
 }
 
 #[cfg(test)]
@@ -209,20 +216,18 @@ fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
 pub(super) const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub(super) fn at_startup(app: &mut Hermes) -> Task<Message> {
-    if !app.updates.at_startup {
-        return Task::none();
-    }
-    Task::perform(check(), |result| Message::Updates(Action::Checked(false, result)))
+    update(app, Action::Recheck)
 }
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let state = &mut app.updates;
     match action {
         Action::Check if !state.busy => {
-            (state.busy, state.note, state.saved) = (true, None, None);
+            (state.busy, state.note) = (true, None);
             return Task::perform(check(), |result| Message::Updates(Action::Checked(true, result)));
         }
         Action::Recheck if state.at_startup && !state.busy && state.saved.is_none() => {
+            state.busy = true;
             return Task::perform(check(), |result| Message::Updates(Action::Checked(false, result)));
         }
         Action::Checked(asked, result) => {
@@ -232,11 +237,18 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                     let text = format!("Hermes {} is available.", update.version);
                     // A periodic look that finds the same release again says nothing new.
                     let fresh = state.update.as_ref().is_none_or(|known| known.version != update.version);
+                    if !state.update.as_ref().is_some_and(|known| known.same_download(&update)) {
+                        state.saved = None;
+                    }
                     state.note = Some(text.clone());
                     state.update = Some(update);
                     if !asked && fresh { app.note(format!("{text} See Settings › About.")); }
                 }
-                Ok(None) if asked => state.note = Some("You have the latest release.".into()),
+                Ok(None) => {
+                    state.update = None;
+                    state.saved = None;
+                    if asked { state.note = Some("You have the latest release.".into()); }
+                }
                 Err(error) if asked => state.note = Some(error),
                 _ => {}
             }
@@ -248,9 +260,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             }
             (state.busy, state.note) = (true, Some("Downloading…".into()));
             let folder = match downloads() { Ok(folder) => folder, Err(error) => { (state.busy, state.note) = (false, Some(error)); return Task::none(); } };
-            return Task::perform(download(found, folder), |result| Message::Updates(Action::Downloaded(result)));
+            let selected = found.clone();
+            return Task::perform(download(found, folder), move |result| Message::Updates(Action::Downloaded(selected.clone(), result)));
         }
-        Action::Downloaded(result) => {
+        Action::Downloaded(selected, result) => {
+            if !state.update.as_ref().is_some_and(|known| known.same_download(&selected)) {
+                return Task::none();
+            }
             state.busy = false;
             match result {
                 Ok(path) => {
@@ -291,6 +307,87 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offered_update() -> Update {
+        Update {
+            version: "0.2.0-main.58".into(),
+            page: RELEASES.into(),
+            name: "installer.bin".into(),
+            url: format!("{RELEASES}/download/v0.2.0-main.58/installer.bin"),
+            sha256: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn a_verified_installer_survives_failed_and_unchanged_rechecks() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let offered = offered_update();
+            let file = tempfile::NamedTempFile::new_in(app.library.as_ref().unwrap().root()).unwrap();
+            let saved = file.path().to_owned();
+            app.updates.at_startup = true;
+            let _ = at_startup(&mut app);
+            assert!(app.updates.busy, "an automatic check reserves the update state");
+            let _ = update(&mut app, Action::Checked(true, Ok(Some(offered.clone()))));
+            let _ = update(&mut app, Action::Downloaded(offered.clone(), Ok(saved.clone())));
+
+            let _ = update(&mut app, Action::Check);
+            assert!(app.updates.busy);
+            assert_eq!(app.updates.saved.as_ref(), Some(&saved), "checking retains the installer");
+            let _ = update(&mut app, Action::Checked(true, Err("offline".into())));
+            assert_eq!(app.updates.saved.as_ref(), Some(&saved));
+            assert_eq!(app.updates.note.as_deref(), Some("offline"));
+
+            let _ = update(&mut app, Action::Check);
+            let _ = update(&mut app, Action::Checked(true, Ok(Some(offered.clone()))));
+            assert_eq!(app.updates.saved.as_ref(), Some(&saved), "the same release needs no new download");
+            let mut new_page = offered;
+            new_page.page.push_str("/notes");
+            let _ = update(&mut app, Action::Checked(true, Ok(Some(new_page))));
+            assert_eq!(app.updates.saved.as_ref(), Some(&saved), "release notes do not change the verified file");
+            app.running = true;
+            let _ = update(&mut app, Action::Install);
+            assert!(app.updates.note.as_deref().unwrap().contains("Wait for the current response"),
+                "the retained installer still reaches the normal installation guard");
+            assert!(file.path().exists());
+            let _ = update(&mut app, Action::Checked(true, Ok(None)));
+            assert!(app.updates.update.is_none() && app.updates.saved.is_none(),
+                "a release that is no longer offered must not remain installable");
+            assert!(file.path().exists(), "rechecking never deletes a downloaded file");
+        });
+    }
+
+    #[test]
+    fn a_different_release_or_asset_requires_its_own_verified_download() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let offered = offered_update();
+            let folder = tempfile::tempdir().unwrap();
+            let old_path = folder.path().join("old-installer");
+            let new_path = folder.path().join("new-installer");
+            for changed in [
+                Update { version: "0.2.0-main.59".into(), ..offered.clone() },
+                Update { name: "other-installer.bin".into(), ..offered.clone() },
+                Update { url: format!("{}/replacement", offered.url), ..offered.clone() },
+                Update { sha256: "b".repeat(64), ..offered.clone() },
+            ] {
+                app.updates = State::default();
+                let _ = update(&mut app, Action::Checked(true, Ok(Some(offered.clone()))));
+                let _ = update(&mut app, Action::Downloaded(offered.clone(), Ok(old_path.clone())));
+                let _ = update(&mut app, Action::Check);
+                let _ = update(&mut app, Action::Checked(true, Ok(Some(changed.clone()))));
+                assert!(app.updates.saved.is_none(), "a changed download cannot reuse the old installer");
+
+                app.updates.busy = true;
+                let _ = update(&mut app, Action::Downloaded(offered.clone(), Ok(old_path.clone())));
+                assert!(app.updates.saved.is_none(), "a late old download cannot restore the stale installer");
+                assert!(app.updates.busy, "the old result does not unlock a newer download");
+                let _ = update(&mut app, Action::Downloaded(changed, Ok(new_path.clone())));
+                assert_eq!(app.updates.saved.as_ref(), Some(&new_path));
+                assert!(!app.updates.busy);
+            }
+        });
+    }
 
     fn release(tag: &str, digest: &str, url: &str) -> Release {
         serde_json::from_value(serde_json::json!({"tag_name":tag,"html_url":"https://github.com/x","assets":[

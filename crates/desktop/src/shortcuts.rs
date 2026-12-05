@@ -238,6 +238,33 @@ pub struct Bindings {
     overrides: BTreeMap<String, Vec<String>>,
 }
 impl Bindings {
+    fn read(path: &Path) -> Result<Self, String> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(format!("Could not read keyboard shortcuts: {error}")),
+        };
+        if bytes.len() > 262144 {
+            return Err("The keyboard shortcut file is too large".into());
+        }
+        let Value::Object(values) = serde_json::from_slice::<Value>(&bytes)
+            .map_err(|_| "Could not read keyboard shortcuts".to_owned())?
+        else {
+            return Err("Could not read keyboard shortcuts".into());
+        };
+        let mut bindings = Self::default();
+        for (id, value) in values {
+            if let Some(values) = value.as_array() {
+                bindings.overrides.insert(
+                    id,
+                    values.iter().filter_map(Value::as_str).filter(|s| s.len() <= 128)
+                        .take(32).map(str::to_owned).collect(),
+                );
+            }
+        }
+        Ok(bindings)
+    }
+
     pub fn combos(&self, action: Action) -> Vec<String> {
         let spec = spec_for(action);
         self.overrides
@@ -298,35 +325,9 @@ impl State {
             ..Self::default()
         };
         let path = state.path.as_ref().expect("assigned path");
-        match fs::read(path) {
-            Ok(bytes) if bytes.len() <= 262144 => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Object(values)) => {
-                    for (id, value) in values {
-                        if let Some(values) = value.as_array() {
-                            state.bindings.overrides.insert(
-                                id,
-                                values
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .filter(|s| s.len() <= 128)
-                                    .take(32)
-                                    .map(str::to_owned)
-                                    .collect(),
-                            );
-                        }
-                    }
-                }
-                _ => {
-                    state.error =
-                        Some("Could not read keyboard shortcuts. Defaults are active.".into())
-                }
-            },
-            Ok(_) => {
-                state.error =
-                    Some("The keyboard shortcut file is too large. Defaults are active.".into())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => state.error = Some(format!("Could not read keyboard shortcuts: {error}")),
+        match Bindings::read(path) {
+            Ok(bindings) => state.bindings = bindings,
+            Err(error) => state.error = Some(format!("{error}. Defaults are active.")),
         }
         state
     }
@@ -411,16 +412,13 @@ impl State {
             }
             Message::Clear(action) => self.set(action, vec![]),
             Message::Reset(action) => {
-                let mut next = self.bindings.clone();
-                next.overrides.remove(spec_for(action).id);
-                self.commit(next);
+                self.commit(|next| { next.overrides.remove(spec_for(action).id); });
             }
             Message::ResetAll => {
-                let mut next = self.bindings.clone();
-                next.overrides
-                    .retain(|id, _| !ACTIONS.iter().any(|spec| spec.id == id));
                 self.capture = None;
-                self.commit(next);
+                self.commit(|next| {
+                    next.overrides.retain(|id, _| !ACTIONS.iter().any(|spec| spec.id == id));
+                });
             }
             Message::ToggleCategory(category) => {
                 if !self.collapsed.remove(&category) {
@@ -432,27 +430,27 @@ impl State {
     }
     fn set(&mut self, action: Action, combos: Vec<String>) {
         let spec = spec_for(action);
-        let mut next = self.bindings.clone();
-        if combos
-            == spec
-                .defaults
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect::<Vec<_>>()
-        {
-            next.overrides.remove(spec.id);
-        } else {
-            next.overrides.insert(spec.id.into(), combos);
-        }
-        self.commit(next);
+        self.commit(|next| {
+            if combos == spec.defaults.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>() {
+                next.overrides.remove(spec.id);
+            } else {
+                next.overrides.insert(spec.id.into(), combos);
+            }
+        });
     }
-    fn commit(&mut self, next: Bindings) {
-        let result = (|| -> Result<(), String> {
+    fn commit(&mut self, change: impl FnOnce(&mut Bindings)) {
+        let result = (|| -> Result<Bindings, String> {
             let path = self
                 .path
                 .as_ref()
                 .ok_or("Open the native library before saving shortcuts")?;
             let parent = path.parent().ok_or("Missing shortcut directory")?;
+            // The lock survives atomic replacement of the settings file.
+            let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+                .open(parent.join("desktop-keybinds.lock")).map_err(|e| e.to_string())?;
+            fs2::FileExt::lock_exclusive(&lock).map_err(|e| e.to_string())?;
+            let mut next = Bindings::read(path)?;
+            change(&mut next);
             let mut file = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
             serde_json::to_writer_pretty(&mut file, &next.overrides).map_err(|e| e.to_string())?;
             file.write_all(b"\n").map_err(|e| e.to_string())?;
@@ -462,10 +460,10 @@ impl State {
             fs::File::open(parent)
                 .and_then(|file| file.sync_all())
                 .map_err(|e| e.to_string())?;
-            Ok(())
+            Ok(next)
         })();
         match result {
-            Ok(()) => {
+            Ok(next) => {
                 self.bindings = next;
                 self.error = None;
             }
@@ -884,4 +882,117 @@ pub fn view(app: &Hermes) -> Element<'_, AppMessage> {
     .width(Fill)
     .height(Fill)
     .into()
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[test]
+    fn separate_windows_merge_shortcut_edits_and_resets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = State::load(root.path());
+        let mut second = State::load(root.path());
+        first.set(Action::Models, vec!["f8".into()]);
+        second.set(Action::Sidebar, vec!["f9".into()]);
+        let saved = State::load(root.path());
+        assert_eq!(saved.combos(Action::Models), vec!["f8"]);
+        assert_eq!(saved.combos(Action::Sidebar), vec!["f9"]);
+        assert_eq!(second.combos(Action::Models), vec!["f8"]);
+        assert!(first.error.is_none() && second.error.is_none());
+
+        let _ = first.update(Message::Reset(Action::Sidebar));
+        assert_eq!(State::load(root.path()).combos(Action::Sidebar), vec!["mod+b"]);
+        first.set(Action::Terminal, vec!["f7".into()]);
+        let _ = second.update(Message::Reset(Action::Models));
+        let saved = State::load(root.path());
+        assert_eq!(saved.combos(Action::Models), vec!["mod+shift+m"]);
+        assert_eq!(saved.combos(Action::Terminal), vec!["f7"]);
+
+        let _ = first.update(Message::Clear(Action::Sidebar));
+        second.set(Action::Models, vec!["f6".into()]);
+        let saved = State::load(root.path());
+        assert!(saved.combos(Action::Sidebar).is_empty());
+        assert_eq!(saved.combos(Action::Models), vec!["f6"]);
+        first.set(Action::Models, vec!["mod+shift+m".into()]);
+        let saved = State::load(root.path());
+        assert_eq!(saved.combos(Action::Models), vec!["mod+shift+m"]);
+        assert!(saved.combos(Action::Sidebar).is_empty());
+    }
+
+    #[test]
+    fn reset_all_clears_other_windows_overrides_and_preserves_unknown_actions() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("desktop-keybinds.json");
+        fs::write(&path, r#"{"future.action":["f12"]}"#).unwrap();
+        let mut stale = State::load(root.path());
+        let mut writer = State::load(root.path());
+        writer.set(Action::Models, vec!["f8".into()]);
+        writer.set(Action::Sidebar, vec!["f9".into()]);
+        stale.capture = Some(Action::Models);
+        let _ = stale.update(Message::ResetAll);
+        assert!(!stale.is_capturing());
+        assert!(stale.error.is_none());
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"future.action":["f12"]}));
+        assert_eq!(stale.combos(Action::Models), vec!["mod+shift+m"]);
+
+        writer.set(Action::Terminal, vec!["f7".into()]);
+        let saved = State::load(root.path());
+        assert_eq!(saved.combos(Action::Models), vec!["mod+shift+m"]);
+        assert_eq!(saved.combos(Action::Sidebar), vec!["mod+b"]);
+        assert_eq!(saved.combos(Action::Terminal), vec!["f7"]);
+        assert_eq!(saved.bindings.overrides["future.action"], vec!["f12"]);
+    }
+
+    #[test]
+    fn concurrent_shortcut_writers_keep_each_actions_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        std::thread::scope(|scope| {
+            for (action, combo) in [(Action::Models, "f8"), (Action::Sidebar, "f9"), (Action::Terminal, "f7")] {
+                let start = start.clone();
+                let root = root.path();
+                scope.spawn(move || {
+                    let mut state = State::load(root);
+                    start.wait();
+                    state.set(action, vec![combo.into()]);
+                    assert!(state.error.is_none());
+                });
+            }
+        });
+        let saved = State::load(root.path());
+        assert_eq!(saved.combos(Action::Models), vec!["f8"]);
+        assert_eq!(saved.combos(Action::Sidebar), vec!["f9"]);
+        assert_eq!(saved.combos(Action::Terminal), vec!["f7"]);
+    }
+
+    #[test]
+    fn an_unreadable_newer_shortcut_file_is_not_replaced_by_a_cached_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("desktop-keybinds.json");
+        let mut state = State::load(root.path());
+        state.set(Action::Models, vec!["f8".into()]);
+        fs::write(&path, b"{unfinished").unwrap();
+        state.set(Action::Sidebar, vec!["f9".into()]);
+        assert!(state.error.as_deref().is_some_and(|error| error.contains("Could not save keyboard shortcuts")));
+        assert_eq!(state.combos(Action::Models), vec!["f8"]);
+        assert_eq!(state.combos(Action::Sidebar), vec!["mod+b"]);
+        assert_eq!(fs::read(&path).unwrap(), b"{unfinished");
+    }
+
+    #[test]
+    fn invalid_or_oversized_shortcut_files_keep_defaults_and_reject_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("desktop-keybinds.json");
+        for bytes in [b"[]".to_vec(), vec![b' '; 262145]] {
+            fs::write(&path, &bytes).unwrap();
+            let mut state = State::load(root.path());
+            assert_eq!(state.combos(Action::Models), vec!["mod+shift+m"]);
+            assert!(state.error.as_deref().is_some_and(|error| error.contains("Defaults are active")));
+            state.set(Action::Models, vec!["f8".into()]);
+            assert!(state.error.is_some());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
 }

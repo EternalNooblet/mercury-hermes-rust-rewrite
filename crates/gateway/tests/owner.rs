@@ -414,7 +414,7 @@ fn seed_search_chat(
 ) -> String {
     let session = library.create_session(Some(project_id), Some(title)).unwrap();
     let mut history = hermes_engine::History::default();
-    history.turns.push(hermes_engine::Turn {
+    history.turns.push(hermes_engine::Turn { message_times: vec![],
         attachments: Vec::new(),
         prompt: prompt.to_owned(),
         context: String::new(),
@@ -495,7 +495,7 @@ async fn native_history_search_is_profile_scoped_filtered_and_rebuildable() {
     let bot = library.create_bot("Hidden Search Bot", "", "", "").unwrap();
     let bot_chat = library.bot_chat(&bot.name).unwrap();
     let mut bot_history = hermes_engine::History::default();
-    bot_history.turns.push(hermes_engine::Turn {
+    bot_history.turns.push(hermes_engine::Turn { message_times: vec![],
         attachments: Vec::new(),
         prompt: "moonstone finch hidden bot marker".into(),
         context: String::new(),

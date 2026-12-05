@@ -564,7 +564,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             .unwrap_or_default()
             .to_owned();
         match row["role"].as_str() {
-            Some("user") => history.turns.push(Turn {
+            Some("user") => history.turns.push(Turn { message_times: vec![],
                 context: String::new(),
                 attachments: vec![],
                 prompt: text,

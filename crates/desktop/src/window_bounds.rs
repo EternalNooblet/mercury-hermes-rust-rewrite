@@ -19,13 +19,18 @@ fn screens(main:MainThreadMarker)->Vec<Bounds>{
         Bounds{x:r.origin.x,y:top-r.origin.y-r.size.height,width:r.size.width,height:r.size.height}
     }).collect()
 }
-pub(super) fn initial(root:Option<&Path>)->(Size,Position){
+pub(super) fn initial(root:Option<&Path>,ui_scale:f32)->(Size,Position){
     let areas=MainThreadMarker::new().map(screens).unwrap_or_default();
+    initial_on_screens(root,&areas,ui_scale)
+}
+fn initial_on_screens(root:Option<&Path>,areas:&[Bounds],ui_scale:f32)->(Size,Position){
     let saved=root.and_then(|root|std::fs::File::open(root.join("desktop-window.json")).ok())
         .and_then(|file|serde_json::from_reader::<_,Bounds>(file).ok()).filter(Bounds::valid);
     if let Some(bounds)=saved && let Some(area)=areas.iter().find(|a|
         bounds.x+bounds.width>=a.x+48. && bounds.x<=a.x+a.width-48. && bounds.y>=a.y-1. && bounds.y<a.y+a.height-48.){
-        let size=Size::new(bounds.width.min(area.width) as f32,bounds.height.min(area.height) as f32);
+        // Stored frames are native points; the backend applies UI scale to the requested size.
+        let size=Size::new((bounds.width.min(area.width)/f64::from(ui_scale)) as f32,
+            (bounds.height.min(area.height)/f64::from(ui_scale)) as f32);
         return (size,Position::Specific(Point::new(bounds.x as f32,bounds.y as f32)));
     }
     if let Some(area)=areas.first(){
@@ -46,4 +51,41 @@ pub(super) fn save(root:&Path)->anyhow::Result<()>{
     let mut tmp=tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(&mut tmp,&bounds)?;tmp.as_file().sync_all()?;tmp.persist(root.join("desktop-window.json"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_frame_keeps_its_native_size_and_position_across_ui_scales() {
+        let root = tempfile::tempdir().unwrap();
+        let areas = [Bounds { x: -1920.0, y: 24.0, width: 1920.0, height: 1056.0 }];
+        for scale in [0.9, 1.0, 1.25, 1.75] {
+            let mut frame = Bounds { x: -1400.0, y: 120.0, width: 1000.0, height: 800.0 };
+            for _ in 0..3 {
+                serde_json::to_writer(std::fs::File::create(root.path().join("desktop-window.json")).unwrap(), &frame).unwrap();
+                let (size, position) = initial_on_screens(Some(root.path()), &areas, scale);
+                assert!(matches!(position, Position::Specific(point) if point == Point::new(-1400.0, 120.0)));
+                // The native backend applies the selected scale when it opens the window.
+                frame.width = f64::from(size.width * scale);
+                frame.height = f64::from(size.height * scale);
+                assert!((frame.width - 1000.0).abs() < 0.001);
+                assert!((frame.height - 800.0).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn restored_frame_is_clamped_before_ui_scaling() {
+        let root = tempfile::tempdir().unwrap();
+        let areas = [Bounds { x: 0.0, y: 24.0, width: 1366.0, height: 740.0 }];
+        let frame = Bounds { x: 0.0, y: 24.0, width: 2000.0, height: 1000.0 };
+        serde_json::to_writer(std::fs::File::create(root.path().join("desktop-window.json")).unwrap(), &frame).unwrap();
+        let scale = 1.75;
+        let (size, position) = initial_on_screens(Some(root.path()), &areas, scale);
+        assert!(matches!(position, Position::Specific(point) if point == Point::new(0.0, 24.0)));
+        assert!((size.width * scale - 1366.0).abs() < 0.001);
+        assert!((size.height * scale - 740.0).abs() < 0.001);
+    }
 }

@@ -53,7 +53,7 @@ async fn capture_screens() {
         for prompt in ["hi", "second chat", "third chat"] {
             let session = library.create_session(None, None).unwrap();
             let mut history = History::default();
-            history.turns.push(hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: prompt.into(), model: "m".into(), entries: vec![], status: hermes_engine::Status::Complete });
+            history.turns.push(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.into(), model: "m".into(), entries: vec![], status: hermes_engine::Status::Complete });
             hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
             library.touch_session(&session.id).unwrap();
         }
@@ -216,7 +216,7 @@ async fn capture_screens() {
     let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Local)));
     let _ = app.update(Message::Navigate(Screen::Chat));
     if let Some(id) = app.sessions.iter().find(|s| s.title == "third chat").map(|s| s.id.clone()) { let _ = app.update(Message::SelectChat(id)); }
-    app.history.turns = vec![hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "Plan a three-day trip to Kyoto in spring".into(), model: "m".into(),
+    app.history.turns = vec![hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Plan a three-day trip to Kyoto in spring".into(), model: "m".into(),
         entries: vec![hermes_engine::Entry::Assistant { continuation: None, calls: vec![], text: "Here's a relaxed plan.\n\n**Day 1 — Higashiyama.** Kiyomizu-dera at opening, then the lanes down to Yasaka Shrine. Evening walk along the Shirakawa canal.\n\n**Day 2 — Arashiyama.** The bamboo grove early, Tenryū-ji's garden, and a boat on the Hozu river.\n\n**Day 3 — North.** Kinkaku-ji, then the Philosopher's Path while the cherries are out.".into() }],
         status: hermes_engine::Status::Complete }];
     app.rebuild_markdown();
@@ -302,7 +302,7 @@ pub(super) fn seed_library(app: &Hermes) {
     reply.push_str("\n\nSources: [Kyoto City guide](https://kyoto.travel/en/), [JR West rail passes](https://www.westjr.co.jp/global/en/), [Japan weather](https://www.jma.go.jp/jma/indexe.html)");
     let session = library.create_session(None, Some("Kyoto trip files")).unwrap();
     let mut history = History::default();
-    history.turns.push(hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "Put together the trip files".into(), model: "m".into(),
+    history.turns.push(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Put together the trip files".into(), model: "m".into(),
         entries: vec![Entry::Assistant { continuation: None, text: reply, calls: vec![] }], status: hermes_engine::Status::Complete });
     hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
     library.touch_session(&session.id).unwrap();
@@ -325,7 +325,7 @@ setTimeout(()=>{ try { window.open('https://popup.example/'); } catch(e) {} }, 3
     let library = Library::open(&data).unwrap();
     let session = library.create_session(None, Some("HTML report")).unwrap();
     let mut history = History::default();
-    history.turns.push(hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "make a report".into(), model: "m".into(),
+    history.turns.push(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "make a report".into(), model: "m".into(),
         entries: vec![Entry::Assistant { continuation: None, text: format!("Here it is: [report.html]({})", site.join("report.html").display()), calls: vec![] }], status: hermes_engine::Status::Complete });
     hermes_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
     library.touch_session(&session.id).unwrap();

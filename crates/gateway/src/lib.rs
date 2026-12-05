@@ -3687,8 +3687,10 @@ fn turn_transcript(
         message["turn_id"] = json!(turn_id);
         message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
         message["model"] = json!(turn.model);
-        if let Some(ns) = sent {
-            message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
+        if let Some(ns) = turn.message_times.get(ordinal).copied().flatten().filter(|ns| *ns > 0).or(sent) {
+            let seconds = ns / 1_000_000_000;
+            let nanos = ns % 1_000_000_000;
+            message["timestamp"] = json!(seconds as f64 + nanos as f64 / 1_000_000_000.0);
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);

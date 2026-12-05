@@ -476,7 +476,7 @@ mod tests {
             rel_id: "rel".into(),
             phy_id: "phy".into(),
         };
-        let mut turn = Turn {
+        let mut turn = Turn { message_times: vec![],
             attachments: vec![],
             prompt: "password=example".into(),
             context: "private file content".into(),

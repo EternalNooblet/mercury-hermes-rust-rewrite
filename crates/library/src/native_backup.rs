@@ -657,7 +657,7 @@ mod tests {
         let chats = [source.bot_chat(&first.name).unwrap(), source.group_chat(&group.id).unwrap()];
         for (index, chat) in chats.iter().enumerate() {
             let mut history = History::default();
-            history.turns.push(hermes_engine::Turn {
+            history.turns.push(hermes_engine::Turn { message_times: vec![],
                 prompt: format!("Saved conversation {index}"), context: String::new(), attachments: vec![],
                 model: "fixture".into(), entries: vec![], status: hermes_engine::Status::Complete,
             });
@@ -687,7 +687,7 @@ mod tests {
         let source = Library::open(dir.path().join("source")).unwrap();
         let chat = source.create_session(None, Some("Queued")).unwrap();
         let mut history = History::default();
-        history.turns.push(hermes_engine::Turn {
+        history.turns.push(hermes_engine::Turn { message_times: vec![],
             prompt: "Earlier turn".into(), context: String::new(), attachments: vec![],
             model: "fixture".into(), entries: vec![], status: hermes_engine::Status::Complete,
         });
@@ -715,7 +715,7 @@ mod tests {
         for title in ["First", "Second"] {
             let chat = source.create_session(None, Some(title)).unwrap();
             let mut history = History::default();
-            history.turns.push(hermes_engine::Turn {
+            history.turns.push(hermes_engine::Turn { message_times: vec![],
                 prompt: format!("{title} chat"), context: String::new(), attachments: vec![],
                 model: "fixture".into(), entries: vec![], status: hermes_engine::Status::Complete,
             });
@@ -744,7 +744,7 @@ mod tests {
             "attachments":[file],"model":"test","options":{},"sequence":1,"generation":0,"status":status,"outcome":null,"result":null,
             "turn_index":turn,"admitted_ns":ns});
         let mut history = History::default();
-        let turn = |prompt: &str| hermes_engine::Turn { prompt: prompt.into(), context: String::new(), attachments: vec![], model: "test".into(),
+        let turn = |prompt: &str| hermes_engine::Turn { message_times: vec![], prompt: prompt.into(), context: String::new(), attachments: vec![], model: "test".into(),
             entries: vec![], status: hermes_engine::Status::Complete };
         history.turns.extend([turn("sent"), turn("send time unavailable")]);
         let mut saved = serde_json::to_value(&history).unwrap();

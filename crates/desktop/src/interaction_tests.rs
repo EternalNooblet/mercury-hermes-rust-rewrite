@@ -1131,7 +1131,7 @@ async fn composer_context_menu_actions() {
 fn a_redirected_remote_reply_streams_into_its_own_entry() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
-        app.history.turns.push(hermes_engine::Turn {
+        app.history.turns.push(hermes_engine::Turn { message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
             status: hermes_engine::Status::Running,
@@ -1148,7 +1148,7 @@ fn a_redirected_remote_reply_streams_into_its_own_entry() {
 }
 
 fn compacted_history(app: &mut Hermes, summary: &str) {
-    let turn = |prompt: String, reply: &str| hermes_engine::Turn {
+    let turn = |prompt: String, reply: &str| hermes_engine::Turn { message_times: vec![],
         attachments: vec![], prompt, context: String::new(), model: "m".into(),
         entries: vec![
             Entry::Tool { id: "t".into(), name: "clock".into(), approved: true, result: "12345678".into(), content: None },

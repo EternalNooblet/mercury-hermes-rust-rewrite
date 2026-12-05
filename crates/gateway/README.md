@@ -204,6 +204,8 @@ On a private native connection, resume the session and pass a `turn_id` from its
 
 Set `checkpoints_enabled` in the profile to recover selected workspace files. The agent's foreground `terminal` tool accepts `checkpoint_paths` with up to 32 workspace-relative paths. Checkpointed commands follow the profile's terminal approval mode. Mercury supports creating, editing, and deleting bounded UTF-8 files under existing directories. After a confirmed process exit, use `rollback.list` to find the checkpoint. Pass its `hash` to `rollback.diff`, then send it to `rollback.restore` with `confirm: true` and the returned `confirmation`. Restore checks that the selected files still match their captured contents and records undo data.
 
+On Unix, restoring an edit keeps the file's current permissions. Recreating a deleted file restores its captured permissions. For terminal checkpoints, existing files whose names differ only by case can be selected together when the host identifies them as distinct files. For new names that differ only by case, Mercury needs to establish that the parent directory distinguishes them.
+
 ### Local composer capture
 
 Stock Ink sends `!command` and `{!command}` through `shell.exec`. The gateway checks the private native attachment, session origin and frozen backend before starting a process. The session’s launch directory supplies the working directory. Commands receive no interactive input and have a 30-second execution deadline. Most use a fresh `/bin/sh` or Windows `cmd.exe`. Supported standalone Git reports use a directly resolved executable, and the Windows `more` reader uses System32’s `more.com`. Ordinary operator environment variables reach the child. Hermes-managed credentials and shell startup hooks are removed. The response carries the native exit code and the final 4,000 characters of stdout and 2,000 characters of stderr after newline normalization and redaction. Capture leaves the session transcript and admission queue untouched.
@@ -286,6 +288,8 @@ The gateway commits a successful script or agent result to run history before pu
 Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
 
 ## Managed skills
+
+Successful reads of a managed skill through either `skill_view` or `skill_manage` count toward its recorded use. The idle curator uses recent activity when considering that skill for archival.
 
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
@@ -417,6 +421,8 @@ Mercury enqueues protected source capture after committing the verified transcri
 A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
 
 ## Search saved session history
+
+Search accepts combining accents in a word. Each excerpt is limited to 240 characters and includes a match when the matching word fits within that limit.
 
 Use `session.search` on a native WebSocket with profile-wide access to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
 

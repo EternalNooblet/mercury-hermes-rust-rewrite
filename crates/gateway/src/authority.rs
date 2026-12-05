@@ -1736,7 +1736,7 @@ mod publication_tests {
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
         let chat = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&chat.id).await.unwrap();
-        let turn = hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete };
+        let turn = hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete };
         assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &turn, || Ok(())).unwrap());
         assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &turn, || Ok(())).unwrap());
         assert_eq!(lock(&session.view).history.turns.len(), 1);

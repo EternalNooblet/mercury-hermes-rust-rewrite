@@ -1531,7 +1531,7 @@ mod tests {
             let topology = Topology::read(&memory.directory).unwrap();
             let original_path = topology.owner_path(&memory.directory,&topology.owners[&owner]).unwrap();
             let scope = HermesCopyScope::new(binding.profile_id.clone(),chat.id.clone()).unwrap();
-            let turn = Turn {prompt:"Temporary note".into(),entries:vec![Entry::Assistant {continuation:None,text:"Noted".into(),calls:vec![]}],
+            let turn = Turn { message_times: vec![],prompt:"Temporary note".into(),entries:vec![Entry::Assistant {continuation:None,text:"Noted".into(),calls:vec![]}],
                 status:Status::Complete,model:"fixture".into(),attachments:vec![],context:String::new()};
             let capture = PendingMemoryCapture::new(&binding,&chat.id,"admission",1,0,10,11,&turn).unwrap();
             let message = capture.verified_rows(&turn).unwrap()[0].message_uid.clone();
@@ -1741,7 +1741,7 @@ mod tests {
             let library = hermes_library::Library::open(tmp.path().join("library")).unwrap();
             let chat = library.create_session(None, Some("Private")).unwrap();
             let binding = mem.binding_for_new_session(&chat).unwrap().unwrap();
-            let turn = Turn { prompt: "a private message".into(), entries: vec![Entry::Assistant { continuation: None, text: "noted".into(), calls: vec![] }],
+            let turn = Turn { message_times: vec![], prompt: "a private message".into(), entries: vec![Entry::Assistant { continuation: None, text: "noted".into(), calls: vec![] }],
                 status: Status::Complete, model: "mock".into(), attachments: vec![], context: String::new() };
             let capture = PendingMemoryCapture::new(&binding, &chat.id, "admission", 1, 0, 10, 11, &turn).unwrap();
             let receipt = mem.stage(&capture, &turn, None).unwrap();
@@ -1810,7 +1810,7 @@ mod tests {
         summary.project_id = Some("example".to_owned());
         let binding = mem.binding_for_new_session(&summary).unwrap().unwrap();
         assert_eq!(binding.rel_id, project.owner_id().to_string());
-        let turn = Turn {
+        let turn = Turn { message_times: vec![],
             prompt: "remember this project".into(),
             entries: vec![Entry::Assistant {
                 continuation: None,

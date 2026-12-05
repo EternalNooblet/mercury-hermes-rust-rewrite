@@ -3409,6 +3409,7 @@ dependencies = [
  "hermes-cliproxyapi-plugin",
  "image",
  "keyring",
+ "libc",
  "process-wrap",
  "regex",
  "reqwest",
