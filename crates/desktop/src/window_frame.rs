@@ -137,7 +137,9 @@ impl Widget<Message, Theme, Renderer> for DragArea<'_> {
                 shell.capture_event();
                 presses.press(at, Instant::now())
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => { presses.release(); None }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Touch(touch::Event::FingerLifted { .. }) => { presses.release(); None }
+            // A touch the desktop took away was no tap for a second one to follow.
+            Event::Touch(touch::Event::FingerLost { .. }) => { *presses = Presses::default(); None }
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => presses.pointer(cursor.position()).then_some(Message::DragWindow),
             // On Wayland a window's move starts from a mouse press only (winit's `drag_window`),
             // so a finger gets the desktop's title bar to move the window by.
@@ -355,6 +357,7 @@ mod tests {
         assert!(matches!(pulled(&[down(spot), up(spot), down(spot)]).as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]));
         assert!(matches!(pulled(&[down(spot), moved(away), moved(on_button)]).as_slice(), [Message::WindowFrame(Action::DesktopFrame)]));
         assert!(pulled(&[down(spot), up(spot), moved(away)]).is_empty() && pulled(&[down(spot), lost(spot), moved(away)]).is_empty(), "a lifted finger pulls nothing");
+        assert!(pulled(&[down(spot), lost(spot), down(spot), up(spot)]).is_empty(), "a touch the desktop took away was no tap");
         assert!(matches!(pulled(&[down(on_button), up(on_button), moved(spot)]).as_slice(), [Message::Close]), "a tap on a button in it is the button's");
     }
 
