@@ -164,6 +164,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "android-build"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9fc9904ad2ad097c3c1cfe2eacaaf0fc24710936fa9ed941cb310b7c6ed2ab7"
+dependencies = [
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "android-properties"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3326,6 +3335,7 @@ dependencies = [
  "iced",
  "iced_core",
  "iced_runtime",
+ "iced_tiny_skia",
  "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3344,6 +3354,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
@@ -4053,8 +4064,6 @@ dependencies = [
 [[package]]
 name = "iced_tiny_skia"
 version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c267596d742714b1853cc10c3983a367762816fc4836bd3b79f76ce76787d6f8"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -4114,6 +4123,7 @@ dependencies = [
  "iced_debug",
  "iced_program",
  "log",
+ "mundy",
  "rustc-hash 2.1.3",
  "thiserror 2.0.21",
  "tracing",
@@ -5203,6 +5213,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "mundy"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f32eb0db40f2df2bcfb05c93b8f73938d4c26ce9ac8881f1df0c8d3296921a73"
+dependencies = [
+ "android-build",
+ "async-io",
+ "cfg-if",
+ "dispatch",
+ "futures-channel",
+ "futures-lite",
+ "jni 0.22.4",
+ "ndk-context",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "pin-project-lite",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows 0.62.2",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "mutate_once"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5508,8 +5543,8 @@ dependencies = [
  "block2 0.5.1",
  "libc",
  "objc2 0.5.3",
- "objc2-core-data",
- "objc2-core-image",
+ "objc2-core-data 0.2.2",
+ "objc2-core-image 0.2.2",
  "objc2-foundation 0.2.2",
  "objc2-quartz-core 0.2.2",
 ]
@@ -5522,9 +5557,17 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
+ "objc2-cloud-kit 0.3.2",
+ "objc2-core-data 0.3.2",
  "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-text",
+ "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
 ]
 
 [[package]]
@@ -5565,6 +5608,17 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-cloud-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -5613,6 +5667,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-data"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5649,6 +5714,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-image"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-core-location"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5658,6 +5733,31 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-contacts",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "objc2-core-text"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+]
+
+[[package]]
+name = "objc2-core-video"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -5696,6 +5796,7 @@ checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
 ]
@@ -5791,9 +5892,9 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.5.1",
  "objc2 0.5.3",
- "objc2-cloud-kit",
- "objc2-core-data",
- "objc2-core-image",
+ "objc2-cloud-kit 0.2.2",
+ "objc2-core-data 0.2.2",
+ "objc2-core-image 0.2.2",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
  "objc2-link-presentation",
@@ -7119,7 +7220,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "reliquary-application"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -7146,7 +7247,7 @@ dependencies = [
 [[package]]
 name = "reliquary-archive"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "aho-corasick",
  "regex",
@@ -7159,7 +7260,7 @@ dependencies = [
 [[package]]
 name = "reliquary-chronos"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "regex",
  "time",
@@ -7168,7 +7269,7 @@ dependencies = [
 [[package]]
 name = "reliquary-container"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "argon2",
  "blake3",
@@ -7183,7 +7284,7 @@ dependencies = [
 [[package]]
 name = "reliquary-context-engine"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-archive",
 ]
@@ -7191,20 +7292,21 @@ dependencies = [
 [[package]]
 name = "reliquary-dream"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-chronos",
  "reliquary-graph",
  "reliquary-memory-core",
  "reliquary-switchboard",
  "reliquary-vectors",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "reliquary-ego"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-memory-audit",
  "serde",
@@ -7214,7 +7316,7 @@ dependencies = [
 [[package]]
 name = "reliquary-ego-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-container",
  "rmp-serde",
@@ -7224,7 +7326,7 @@ dependencies = [
 [[package]]
 name = "reliquary-entity-resolution"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-memory-core",
  "reliquary-perception-store",
@@ -7236,7 +7338,7 @@ dependencies = [
 [[package]]
 name = "reliquary-freshness"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-freshness-store",
  "reliquary-graph",
@@ -7247,7 +7349,7 @@ dependencies = [
 [[package]]
 name = "reliquary-freshness-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7257,7 +7359,7 @@ dependencies = [
 [[package]]
 name = "reliquary-governance"
 version = "0.2.3"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "blake3",
  "rusqlite",
@@ -7270,7 +7372,7 @@ dependencies = [
 [[package]]
 name = "reliquary-graph"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "leiden-rs",
  "reliquary-container",
@@ -7281,7 +7383,7 @@ dependencies = [
 [[package]]
 name = "reliquary-insomnia"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-archive",
  "reliquary-memory-core",
@@ -7293,7 +7395,7 @@ dependencies = [
 [[package]]
 name = "reliquary-insomnia-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7303,7 +7405,7 @@ dependencies = [
 [[package]]
 name = "reliquary-memory"
 version = "0.2.5"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -7349,7 +7451,7 @@ dependencies = [
 [[package]]
 name = "reliquary-memory-audit"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-switchboard",
  "serde",
@@ -7359,7 +7461,7 @@ dependencies = [
 [[package]]
 name = "reliquary-memory-core"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7369,7 +7471,7 @@ dependencies = [
 [[package]]
 name = "reliquary-owner-session"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "blake3",
  "directories",
@@ -7395,7 +7497,7 @@ dependencies = [
 [[package]]
 name = "reliquary-perception"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "blake3",
  "reliquary-memory-audit",
@@ -7407,7 +7509,7 @@ dependencies = [
 [[package]]
 name = "reliquary-perception-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-container",
  "serde",
@@ -7427,7 +7529,7 @@ dependencies = [
 [[package]]
 name = "reliquary-retrieval"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-archive",
  "reliquary-graph",
@@ -7441,7 +7543,7 @@ dependencies = [
 [[package]]
 name = "reliquary-runtime-gateway"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "blake3",
  "reliquary-application",
@@ -7458,7 +7560,7 @@ dependencies = [
 [[package]]
 name = "reliquary-switchboard"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -7474,7 +7576,7 @@ dependencies = [
 [[package]]
 name = "reliquary-vector-store"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "lodestone-core",
  "lodestone-packed",
@@ -7486,7 +7588,7 @@ dependencies = [
 [[package]]
 name = "reliquary-vectors"
 version = "0.1.0"
-source = "git+https://github.com/Lokee86/Reliquary.git?rev=0e554a5879c65ed90529bb162b073882e7e760bb#0e554a5879c65ed90529bb162b073882e7e760bb"
+source = "git+https://github.com/Lokee86/Reliquary.git?rev=1c638ed81fa255092cbac890157a6a917a16b604#1c638ed81fa255092cbac890157a6a917a16b604"
 dependencies = [
  "reliquary-switchboard",
  "reliquary-vector-store",
@@ -11313,8 +11415,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
 dependencies = [
  "async-broadcast",
+ "async-executor",
+ "async-io",
+ "async-lock",
+ "async-process",
  "async-recursion",
+ "async-task",
  "async-trait",
+ "blocking",
  "enumflags2",
  "event-listener",
  "futures-core",

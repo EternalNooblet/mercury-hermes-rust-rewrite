@@ -61,7 +61,7 @@ mod telegram_host;
 use hermes_engine::{
     Attachment, ConversationWriter,
     memory_capture::{CaptureBinding, PendingMemoryCapture},
-    models::GenerationOptions,
+    models::{GenerationOptions, NativeRoute},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -158,6 +158,7 @@ pub const METHODS: &[&str] = &[
     "memory.provider.set",
     "provider.get",
     "provider.set",
+    "provider.usage",
     "process.list",
     "process.kill",
     "process.stop",
@@ -459,7 +460,8 @@ impl Gateway {
         } else {
             provider::Source::Environment
         };
-        let provider_config = saved_provider.unwrap_or_else(|| config.provider.clone());
+        let (provider_config, provider_route) =
+            saved_provider.unwrap_or_else(|| (config.provider.clone(), Default::default()));
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = hermes_engine::cron::Store::open_gateway(library.root())?;
         // A wildcard bind serves remote peers, but the local control plane and
@@ -502,6 +504,7 @@ impl Gateway {
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
+            route: provider_route,
             source: provider_source,
         }));
         let shared = Arc::new(Shared {
@@ -1245,6 +1248,18 @@ impl Shared {
                 route.config
             }
         };
+        // A Go session that carries no explicit selection (an older or non-desktop remote
+        // client) takes the complete route saved with the active endpoint: protocol, catalog
+        // base URL, reasoning field and reasoning efforts. A desktop-owned selection keeps its
+        // protocol and only gains metadata it did not save.
+        if config.kind.is_opencode_go() {
+            let route = self.provider_route();
+            if settings.generation_options.api_protocol.is_none() {
+                settings.generation_options.set_native_route(&route);
+            } else {
+                settings.generation_options.fill_native_route(&route);
+            }
+        }
         // A scheduled job names its own working directory; a project the chat belongs to must not
         // move its tools somewhere else.
         let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled") {
@@ -1725,6 +1740,7 @@ impl Shared {
             "memory.providers" => self.python_memory_providers(peer).await,
             "memory.provider.set" => self.set_python_memory_provider(params, peer).await,
             "provider.get" => Ok(provider::get(self)),
+            "provider.usage" => provider::usage(self).await,
             "provider.set" => {
                 if !peer.provider_admin {
                     return Err(RpcError::new(
@@ -3750,11 +3766,19 @@ impl Shared {
     fn provider(&self) -> Config {
         lock(&self.provider).config.clone()
     }
-    fn replace_provider(&self, config: Config) -> Config {
+    #[cfg(test)]
+    fn provider_protocol(&self) -> Option<String> {
+        lock(&self.provider).route.protocol.clone()
+    }
+    fn provider_route(&self) -> NativeRoute {
+        lock(&self.provider).route.clone()
+    }
+    fn replace_provider(&self, config: Config, route: NativeRoute) -> (Config, NativeRoute) {
         let mut state = lock(&self.provider);
         let old = std::mem::replace(&mut state.config, config);
+        let old_route = std::mem::replace(&mut state.route, route);
         state.source = provider::Source::Profile;
-        old
+        (old, old_route)
     }
 }
 
