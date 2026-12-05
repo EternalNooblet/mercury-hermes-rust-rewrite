@@ -18,6 +18,10 @@ pub(super) struct View {
     pending: Option<PendingSubmission>,
     pub submitting: bool,
     pub settings_explicit: bool,
+    /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
+    pub remote_model: Option<String>,
+    pub remote_provider_kind: Option<hermes_engine::ProviderKind>,
+    pub remote_options: hermes_engine::models::GenerationOptions,
     settings_revision: u64,
     creating: bool,
     create_params: Option<Value>,
@@ -131,9 +135,13 @@ impl Hermes {
         }
         Task::none()
     }
-    pub(super) fn sync_selected_settings(&mut self) -> Task<Message> {
+    pub(super) fn sync_selected_settings(&mut self, remote_changes: Option<serde_json::Map<String, Value>>) -> Task<Message> {
         self.chat.settings_explicit = true;
-        if self.connections.config.mode != connections::Mode::Local || self.chat.submitting {
+        let remote = self.chat.is_remote();
+        if self.chat.submitting
+            || (remote && remote_changes.as_ref().is_none_or(serde_json::Map::is_empty))
+            || (!remote && self.connections.config.mode != connections::Mode::Local)
+        {
             return Task::none();
         }
         let Some(sid) = self.chat.sid.clone() else { return Task::none(); };
@@ -143,6 +151,12 @@ impl Hermes {
         };
         self.chat.settings_revision = self.chat.settings_revision.wrapping_add(1);
         let revision = self.chat.settings_revision;
+        if let Some(changes) = remote_changes.filter(|_| remote) {
+            let epoch = self.run_id;
+            self.note("Applying chat settings…");
+            return Task::perform(async move { conn.configure_remote_options(&sid, &changes).await },
+                move |result| Message::Gateway(epoch, remote::Update::Configured(revision, result)));
+        }
         let selection = conn.select_settings();
         let provider = self.config.clone();
         let options = self.models.options.clone();
@@ -172,9 +186,14 @@ impl Hermes {
             });
             self.tabs = tabs::State::default();
             self.sessions.clear();
-            if let Some(summary) = selected
+            let scope = if secondary_session().is_some() { super::WindowScope::from_args(std::env::args()) } else { super::WindowScope::default() };
+            if let Some(mut summary) = selected
                 .and_then(|id| remote::remote_summary(root, &view_key, &json!({"id":id})))
             {
+                summary.project_id = scope.project;
+                summary.roster_audience = scope.roster;
+                self.chat.scope = summary.project_id.clone();
+                self.chat.roster_audience = summary.roster_audience.clone();
                 self.open_gateway_chat(summary);
             } else {
                 self.list_gateway_chats();
@@ -459,7 +478,10 @@ impl Hermes {
         self.tabs.activate(&summary, self.fresh_draft);
         self.current = Some(summary);
         self.save_tabs();
-        let _ = self.files.reset(None);
+        // An open Files pane follows the chat to its project instead of going blank.
+        let files_open = self.right_pane == Some(RightPane::Files);
+        let files = self.files.reset(if files_open { self.workspace() } else { None });
+        if files_open { self.chat.tasks.push(files.map(Message::Files)); }
         let _ = self.git.reset(None);
         self.sync_terminal_context();
         self.screen = Screen::Chat;
@@ -779,7 +801,14 @@ impl Hermes {
             Update::Configured(revision, result) => {
                 if revision != self.chat.settings_revision { return Task::none(); }
                 match result {
-                    Ok(_) => self.note("Chat settings applied"),
+                    Ok(snapshot) => {
+                        if self.chat.is_remote()
+                            && let Ok(options) = serde_json::from_value(snapshot["info"]["generation_options"].clone())
+                        {
+                            self.chat.remote_options = options;
+                        }
+                        self.note("Chat settings applied");
+                    }
                     Err(error) => self.error(error),
                 }
             }
@@ -868,13 +897,26 @@ impl Hermes {
                         return self.gateway_update(Update::PolicyChanged);
                     }
                 }
+                if self.chat.is_remote() {
+                    self.chat.remote_model = snapshot["info"]["model"].as_str()
+                        .filter(|model| !model.is_empty()).map(str::to_owned);
+                    self.chat.remote_provider_kind = serde_json::from_value(snapshot["info"]["provider_kind"].clone()).ok();
+                    self.chat.remote_options = serde_json::from_value(snapshot["info"]["generation_options"].clone()).unwrap_or_default();
+                }
+                let mut keep_typed = false;
                 if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
-                    if let Some(current) = &self.current {
+                    // Text typed while the chat was connecting is newer than the saved draft, and
+                    // autosave skipped it, so it stays and is saved now.
+                    let typed = !self.composer.text().trim().is_empty();
+                    if let Some(current) = &self.current && !typed {
                         let draft = std::fs::read_to_string(current.directory.join("draft.txt")).unwrap_or_default();
                         self.composer = text_editor::Content::with_text(&draft);
+                    }
+                    if let Some(current) = &self.current {
                         self.draft_files = attachments::DraftFiles::load(&current.directory).unwrap_or_default();
                     }
                     self.chat.draft_loaded = true;
+                    keep_typed = typed;
                 }
                 let mut history = match remote::history(&snapshot) {
                     Ok(h) => h,
@@ -884,6 +926,7 @@ impl Hermes {
                     }
                 };
                 self.chat.ready = true;
+                if keep_typed && let Err(error) = self.save_draft() { self.error(error); }
                 if !was_ready { self.list_gateway_chats(); }
                 if !was_ready && self.bots.roster && self.chat.is_remote() {
                     let task=super::bots::update_remote(self,super::bots::Action::RemoteRefresh); self.chat.tasks.push(task);
@@ -1010,6 +1053,18 @@ impl Hermes {
                     "message.warning" => {
                         if let Some(message) = p["message"].as_str() {
                             self.note(message);
+                        }
+                    }
+                    // A steer or redirect closes the streamed segment; the engine records it as a user
+                    // entry, and the reply that follows restarts its offsets in a new assistant entry.
+                    "message.correction" => {
+                        if let Some(turn) = self.history.turns.last_mut()
+                            .filter(|t| t.status == hermes_engine::Status::Running)
+                        {
+                            turn.entries.push(Entry::User { text: p["text"].as_str().unwrap_or_default().into() });
+                            if let Some(items) = self.rendered.last_mut() {
+                                items.push(None);
+                            }
                         }
                     }
                     "message.delta" => {
@@ -1247,6 +1302,277 @@ mod transcript_resend_tests {
                 connection.close();
                 gateway.shutdown().await.unwrap();
             });
+        });
+    }
+}
+
+#[cfg(test)]
+mod remote_settings_tests {
+    use super::*;
+    use iced::futures::StreamExt;
+
+    /// A remote chat that is not connected: the route is remote, nothing is listening.
+    fn offline_remote_chat(app: &mut Hermes) -> SessionSummary {
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.connections.config.mode = connections::Mode::Remote;
+        let origin = "http://127.0.0.1:1";
+        app.connections.config.url = origin.into();
+        connections::save_test_token(&root, origin, "test-token").unwrap();
+        app.refresh_gateway_route();
+        let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
+        let summary = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a"})).unwrap();
+        app.open_gateway_chat(summary.clone());
+        summary
+    }
+
+    fn snapshot() -> remote::Update {
+        remote::Update::Snapshot(json!({"messages":[],"info":{"model":"remote-model"},"running":false}))
+    }
+
+    #[test]
+    fn a_draft_typed_while_a_remote_chat_connects_survives_its_first_snapshot() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = offline_remote_chat(&mut app);
+            std::fs::create_dir_all(&chat.directory).unwrap();
+            std::fs::write(chat.directory.join("draft.txt"), "saved draft").unwrap();
+            app.composer = text_editor::Content::with_text("typed while connecting");
+            let _ = app.gateway_update(snapshot());
+            assert_eq!(app.composer.text().trim(), "typed while connecting");
+            assert_eq!(std::fs::read_to_string(chat.directory.join("draft.txt")).unwrap(), "typed while connecting");
+            app.composer = text_editor::Content::with_text("a later edit");
+            let _ = app.gateway_update(snapshot());
+            assert_eq!(app.composer.text().trim(), "a later edit", "later snapshots leave the editor alone");
+            app.composer = text_editor::Content::new();
+            std::fs::write(chat.directory.join("draft.txt"), "stale draft").unwrap();
+            let _ = app.gateway_update(snapshot());
+            assert_eq!(app.composer.text().trim(), "", "an editor emptied after loading stays empty");
+
+            app.open_gateway_chat(chat.clone());
+            app.composer = text_editor::Content::new();
+            std::fs::write(chat.directory.join("draft.txt"), "saved draft").unwrap();
+            app.chat.ready = false; app.chat.draft_loaded = false;
+            let _ = app.gateway_update(snapshot());
+            assert_eq!(app.composer.text().trim(), "saved draft", "an empty editor takes the saved draft");
+        });
+    }
+
+    #[test]
+    fn a_new_remote_window_uses_the_chosen_chats_scope() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let mut selected = offline_remote_chat(&mut app);
+            app.chat.scope = Some("current-project".into());
+            app.chat.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "current-group".into() });
+            selected.project_id = Some("chosen-project".into());
+            app.sessions = vec![selected.clone()];
+            assert_eq!(app.window_scope(&selected.id), WindowScope { project: selected.project_id, roster: None });
+            app.sessions[0].project_id = None;
+            assert_eq!(app.window_scope(&selected.id), WindowScope::default());
+        });
+    }
+
+    #[test]
+    fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use iced::keyboard::{self, key::Named};
+            let (mut app, _boot) = Hermes::new();
+            offline_remote_chat(&mut app);
+            let _ = app.gateway_update(snapshot());
+            app.config.model = "local-model".into();
+            app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::Auto);
+            app.models.catalog = vec![
+                hermes_engine::models::Model { id: "local-model".into(), context_length: Some(8_000), ..Default::default() },
+                hermes_engine::models::Model {
+                    id: "remote-model".into(), context_length: Some(32_000),
+                    supported_parameters: vec!["reasoning_effort".into()],
+                    reasoning_efforts: vec!["none".into()],
+                    ..Default::default()
+                },
+            ];
+            assert_eq!(app.context_window(), Some(32_000));
+            app.models.catalog[1].context_length = Some(0);
+            assert_eq!(app.context_window(), None);
+
+            app.chat.remote_options.reasoning_effort = Some("ultra".into());
+            assert_eq!(reasoning::label(&app), "Ultra→Max");
+            app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::CliProxyApi);
+            assert_eq!(app.composer_config().kind, hermes_engine::ProviderKind::CliProxyApi);
+            assert_eq!(reasoning::label(&app), "Ultra");
+            app.chat.remote_options.reasoning_effort = Some("high".into());
+            assert_eq!(reasoning::label(&app), "High");
+            app.chat.remote_options.reasoning_effort = None;
+            assert_eq!(reasoning::effective(&app), "default");
+            app.chat.remote_provider_kind = Some(hermes_engine::ProviderKind::Auto);
+            assert_eq!(reasoning::effective(&app), "medium");
+
+            assert!(reasoning::supports(&app));
+            app.reasoning.anchor = Some(iced::Rectangle::default());
+            let press = |named| {
+                let key = keyboard::Key::Named(named);
+                keyboard::Event::KeyPressed {
+                    key: key.clone(), modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                    location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(),
+                    text: None, repeat: false,
+                }
+            };
+            let task = reasoning::keyboard(&mut app, &press(Named::Enter)).unwrap();
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            let _ = reasoning::keyboard(&mut app, &press(Named::Escape));
+            assert!(app.reasoning.anchor.is_none());
+        });
+    }
+
+    #[test]
+    fn remote_chat_settings_describe_and_change_the_remote_session() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+                let (mut app, _boot) = Hermes::new();
+                let root = app.library.as_ref().unwrap().root().to_owned();
+                let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "remote-model".into(), api_key: String::new(), ..Default::default() };
+                let gateway = hermes_gateway::Gateway::start(hermes_gateway::GatewayConfig::new(&root, config.clone())).await.unwrap();
+                let origin = gateway.http_url();
+                connections::save_test_token(&root, &origin, gateway.token()).unwrap();
+                let connection = remote::Connection::new(root, remote::Route::remote(&app.library.as_ref().unwrap().root().to_owned(), &origin, "").unwrap(), config.clone());
+                let id = connection.request("session.create", json!({})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+                app.connections.config.mode = connections::Mode::Remote;
+                app.connections.config.url = origin.clone();
+                app.config = Config { model: "local-model".into(), ..config };
+                app.chat.connection = Some(connection.clone());
+                app.chat.sid = Some(id.clone());
+                app.chat.draft_loaded = true;
+                let resume = || connection.request("session.resume", json!({"session_id": id}));
+                let initial = resume().await.unwrap();
+                connection.request("session.mutate", json!({
+                    "session_id": id, "operation": "model",
+                    "request_id": "configure-remote-fixture",
+                    "expected_revision": initial["revision"],
+                    "expected_generation": initial["execution_generation"],
+                    "payload": {"model":"remote-model","generation_options":{"temperature":0.25,"fast":true}},
+                })).await.unwrap();
+                let _ = app.gateway_update(remote::Update::Snapshot(resume().await.unwrap()));
+                assert_eq!(app.chat.remote_model.as_deref(), Some("remote-model"));
+                assert_eq!(app.composer_config().model, "remote-model", "the composer names the model the gateway runs");
+                assert_eq!(app.composer_config().base_url, app.config.base_url);
+
+                let revision = app.chat.settings_revision;
+                app.running = true;
+                let _ = app.update(Message::Models(models::Action::ResetOptions));
+                assert_eq!(app.chat.settings_revision, revision);
+                app.running = false;
+
+                let changes = || json!({"max_output_tokens":77}).as_object().unwrap().clone();
+                app.chat.submitting = true;
+                app.banner = None;
+                let _ = app.sync_selected_settings(Some(changes()));
+                assert!(app.banner.is_none(), "nothing is applied while a prompt is being acknowledged");
+                app.chat.submitting = false;
+                assert!(iced_runtime::task::into_stream(app.sync_selected_settings(None)).is_none());
+                app.models.catalog = vec![hermes_engine::models::Model {
+                    id: "local-model".into(), name: "Local model".into(),
+                    supported_parameters: vec!["max_completion_tokens".into(), "reasoning".into()],
+                    ..Default::default()
+                }];
+                let _ = app.update(Message::Models(models::Action::MaxOutput("77".into())));
+                let task = app.update(Message::Models(models::Action::SaveOptions));
+                let mut stream = iced_runtime::task::into_stream(task).expect("the change goes to the gateway");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                assert_eq!(app.banner.as_ref().map(|banner| banner.text.as_str()), Some("Chat settings applied"));
+                let info = &resume().await.unwrap()["info"];
+                assert_eq!(info["generation_options"]["max_output_tokens"], 77);
+                assert_eq!(info["generation_options"]["temperature"], 0.25);
+                assert_eq!(info["generation_options"]["fast"], true);
+                assert_eq!(info["generation_options"]["reasoning_object"], false);
+                assert_eq!(info["generation_options"]["max_completion_tokens"], false);
+                assert_eq!(info["model"], "remote-model", "the remote session keeps its own model");
+
+                app.models.catalog = vec![hermes_engine::models::Model {
+                    id: "remote-model".into(), name: "Gateway model".into(),
+                    supported_parameters: vec!["reasoning".into(), "service_tier".into()],
+                    ..Default::default()
+                }];
+                app.reasoning.anchor = Some(iced::Rectangle::default());
+                let task = reasoning::update(&mut app, reasoning::Action::Pick("high"));
+                let mut stream = iced_runtime::task::into_stream(task).expect("the remote reasoning menu applies a setting");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                let info = &resume().await.unwrap()["info"];
+                assert_eq!(info["generation_options"]["reasoning_effort"], "high");
+                assert_eq!(info["generation_options"]["reasoning_object"], true);
+                assert_eq!(info["generation_options"]["temperature"], 0.25);
+                assert_eq!(info["generation_options"]["max_output_tokens"], 77);
+                assert!(app.models.options.reasoning_effort.is_none());
+                assert_eq!(reasoning::label(&app), "High");
+
+                let task = reasoning::update(&mut app, reasoning::Action::Fast);
+                let mut stream = iced_runtime::task::into_stream(task).expect("the gateway supports fast mode");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                let options = &resume().await.unwrap()["info"]["generation_options"];
+                assert_eq!(options["fast"], false);
+                assert_eq!(options["reasoning_effort"], "high");
+                assert_eq!(options["temperature"], 0.25);
+
+                let task = app.update(Message::Models(models::Action::ResetOptions));
+                let mut stream = iced_runtime::task::into_stream(task).expect("defaults apply to the gateway session");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                let info = &resume().await.unwrap()["info"];
+                let options = &info["generation_options"];
+                assert_eq!(info["model"], "remote-model");
+                assert!(options["temperature"].is_null());
+                assert!(options["max_output_tokens"].is_null());
+                assert!(options["reasoning_effort"].is_null());
+                assert_eq!(options["reasoning_object"], true);
+                connection.close();
+                gateway.shutdown().await.unwrap();
+
+                // A local chat in local mode applies its settings through the local gateway.
+                app.chat.connection = None;
+                app.connections.config.mode = connections::Mode::Local;
+                app.banner = None;
+                let _ = app.sync_selected_settings(None);
+                assert!(app.banner.is_some());
+            });
+        });
+    }
+
+    #[test]
+    fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            app.config.kind = hermes_engine::ProviderKind::Auto;
+            app.config.base_url = "http://127.0.0.1:1/v1".into();
+            app.config.api_key.clear();
+            app.connections.config.mode = connections::Mode::Local;
+            app.chat.connection = Some(remote::Connection::new(root, remote::Route::Local, app.config.clone()));
+            app.chat.sid = Some("local-chat".into());
+            app.chat.settings_explicit = false;
+
+            let current = app.config.model.clone();
+            let _ = app.update(Message::Model(current));
+            assert!(!app.chat.settings_explicit);
+            let _ = app.update(Message::Model("draft-model".into()));
+            assert!(app.chat.settings_explicit);
+            assert_eq!(app.chat.settings_revision, 0);
+
+            app.models.catalog = vec![hermes_engine::models::Model {
+                id: "draft-model".into(), supported_parameters: vec!["max_tokens".into()],
+                ..Default::default()
+            }];
+            let _ = app.update(Message::Models(models::Action::MaxOutput("70".into())));
+            assert_eq!(app.chat.settings_revision, 0);
+            let _ = app.update(Message::Models(models::Action::SaveOptions));
+            assert_eq!(app.chat.settings_revision, 1);
+            let _ = app.update(Message::SaveProvider);
+            assert_eq!(app.chat.settings_revision, 2);
         });
     }
 }

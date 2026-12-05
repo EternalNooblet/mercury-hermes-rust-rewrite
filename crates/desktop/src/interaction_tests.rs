@@ -599,6 +599,11 @@ fn selecting_a_sidebar_chat_keeps_an_in_flight_attachment_with_its_owner() {
 
 /// Every text the window draws at 1220×800.
 fn texts(app: &Hermes) -> Vec<String> {
+    element_texts(app.view())
+}
+
+/// Every text `element` draws at 1220×800.
+fn element_texts(element: Element<'_, Message>) -> Vec<String> {
     use iced_core::{Rectangle, renderer::Headless, widget::{Id, Operation}};
     struct Texts(Vec<String>);
     impl Operation for Texts {
@@ -606,7 +611,7 @@ fn texts(app: &Hermes) -> Vec<String> {
         fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) { self.0.push(text.to_owned()); }
     }
     let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
-    let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
+    let mut ui = iced_runtime::UserInterface::build(element, iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
     let mut found = Texts(Vec::new());
     ui.operate(&renderer, &mut found);
     found.0
@@ -930,26 +935,72 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
 #[test]
 fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
     isolated_ui_test(|| {
-        use iced_core::{Rectangle, renderer::Headless, widget::{Id, Operation}};
+        use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
         struct Trigger(Option<Rectangle>);
         impl Operation for Trigger {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
             fn container(&mut self, id: Option<&Id>, bounds: Rectangle) { if id == Some(&Id::new(reasoning::TRIGGER)) { self.0 = Some(bounds); } }
         }
         let (mut app, _boot) = Hermes::new();
-        app.artwork = Some(shell_art::Artwork::Ascend);
+        app.artwork = None;
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Reasoner".into(), context_length: None,
             max_output_tokens: None, supported_parameters: vec!["reasoning".into()], free: true, ..Default::default() }];
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
-        let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
-        let mut found = Trigger(None);
-        ui.operate(&renderer, &mut found);
-        drop(ui);
-        assert!(found.0.is_some(), "the pill carries the menu's anchor");
-        let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), found.0)));
+        let click = |app: &Hermes, renderer: &mut iced::Renderer| {
+            let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), renderer);
+            let mut found = Trigger(None);
+            ui.operate(renderer, &mut found);
+            let bounds = found.0.expect("the pill carries the menu's anchor");
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))],
+                mouse::Cursor::Available(bounds.center()), renderer, &mut clipboard::Null, &mut messages,
+            );
+            (bounds, messages.iter().any(|message| matches!(message, Message::Reasoning(reasoning::Action::Open))))
+        };
+        let (bounds, opened) = click(&app, &mut renderer);
+        assert!(opened);
+        app.running = true;
+        assert!(!click(&app, &mut renderer).1);
+        app.running = false;
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        assert!(click(&app, &mut renderer).1);
+        app.running = true;
+        assert!(!click(&app, &mut renderer).1);
+        app.running = false;
+        app.artwork = None;
+        let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), Some(bounds))));
         let _ = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
         assert_eq!(app.models.reasoning_label(app.config.kind), "High", "a pick from the opened menu sticks");
+    });
+}
+
+#[test]
+fn the_reasoning_menu_marks_the_current_effort_and_explains_the_ultra_fallback() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.config.kind = hermes_engine::ProviderKind::Auto;
+        app.models.catalog = vec![hermes_engine::models::Model {
+            id: app.config.model.clone(),
+            reasoning_efforts: vec!["high".into(), "max".into(), "ultra".into()],
+            ..Default::default()
+        }];
+        let menu = |app: &Hermes| element_texts(reasoning::overlay(app, iced::Rectangle::default(), true));
+        for (kind, effort, title) in [
+            (hermes_engine::ProviderKind::Auto, "ultra", "Ultra (sends Max on this route)"),
+            (hermes_engine::ProviderKind::Auto, "high", "High"),
+            (hermes_engine::ProviderKind::CliProxyApi, "ultra", "Ultra"),
+        ] {
+            app.config.kind = kind;
+            app.models.options.reasoning_effort = Some(effort.into());
+            let shown = menu(&app);
+            assert_eq!(shown.iter().filter(|label| label.as_str() == "●").count(), 1, "{shown:?}");
+            assert!(shown.windows(2).any(|row| row == ["●", title]), "{shown:?}");
+            if title == "High" {
+                assert!(shown.iter().any(|label| label == "Ultra"), "{shown:?}");
+            }
+        }
     });
 }
 
@@ -1074,4 +1125,215 @@ async fn composer_context_menu_actions() {
     assert_eq!(window.app.composer.text().trim_end(), "current chat");
 
     let _ = root;
+}
+
+#[test]
+fn a_redirected_remote_reply_streams_into_its_own_entry() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.history.turns.push(hermes_engine::Turn {
+            attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
+            entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
+            status: hermes_engine::Status::Running,
+        });
+        app.rebuild_markdown();
+        let event = |kind: &str, payload: Value| remote::Update::Event(json!({"type": kind, "payload": payload}));
+        let _ = app.gateway_update(event("message.correction", json!({"text": "Keep it short", "segment": 0})));
+        let _ = app.gateway_update(event("message.delta", json!({"text": "Short.", "segment": 1, "offset": 0})));
+        let entries = &app.history.turns[0].entries;
+        assert!(matches!(&entries[1], Entry::User { text } if text == "Keep it short"), "{entries:?}");
+        assert!(matches!(&entries[2], Entry::Assistant { text, .. } if text == "Short."), "{entries:?}");
+        assert_eq!(app.rendered[0].len(), entries.len());
+    });
+}
+
+fn compacted_history(app: &mut Hermes, summary: &str) {
+    let turn = |prompt: String, reply: &str| hermes_engine::Turn {
+        attachments: vec![], prompt, context: String::new(), model: "m".into(),
+        entries: vec![
+            Entry::Tool { id: "t".into(), name: "clock".into(), approved: true, result: "12345678".into(), content: None },
+            Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] },
+        ],
+        status: hermes_engine::Status::Complete,
+    };
+    app.history.turns = vec![turn("a".repeat(4000), &"b".repeat(4000)), turn("p".repeat(1000), "done")];
+    if !summary.is_empty() {
+        let mut saved = serde_json::to_value(&app.history).unwrap();
+        saved["summary"] = json!({"through": 1, "text": summary});
+        app.history = serde_json::from_value(saved).unwrap();
+    }
+}
+
+#[test]
+fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        compacted_history(&mut app, &"s".repeat(400));
+        assert_eq!(app.context_parts(), [("Your messages", 250), ("Replies", 1), ("Tool results", 2), ("Summary", 100)]);
+    });
+}
+
+#[test]
+fn the_context_popup_reports_the_share_used_and_lists_a_summary_only_when_there_is_one() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        app.statusbar.preferences.hidden.remove("context-usage");
+        // 2,251 tokens of 9,004: exactly a quarter.
+        app.models.catalog = vec![hermes_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), context_length: Some(9004), ..Default::default() }];
+        app.statusbar.menu = Some(statusbar::Menu::Context);
+        compacted_history(&mut app, "");
+        for turn in &mut app.history.turns { turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. })); }
+        let shown = texts(&app);
+        assert!(shown.iter().any(|text| text == "2.3k / 9.0k · 25%"), "{shown:?}");
+        assert!(shown.iter().any(|text| text == "~25% full"), "{shown:?}");
+        assert!(shown.iter().any(|text| text == "Tool results"), "a kind with nothing in it still has its row");
+        assert!(!shown.iter().any(|text| text == "Summary"));
+        compacted_history(&mut app, &"s".repeat(400));
+        assert!(texts(&app).iter().any(|text| text == "Summary"));
+    });
+}
+
+#[test]
+fn the_composer_offers_reasoning_for_a_model_that_supports_either_parameter() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        let label = app.models.reasoning_label(app.config.kind).to_owned();
+        let count = |app: &Hermes| texts(app).iter().filter(|text| **text == label).count();
+        let model = |parameter: &str| hermes_engine::models::Model { id: app.config.model.clone(), name: "Fixture".into(), supported_parameters: vec![parameter.into()], ..Default::default() };
+        app.models.catalog = vec![model("temperature")];
+        let without = count(&app);
+        for parameter in ["reasoning", "reasoning_effort"] {
+            app.models.catalog = vec![model(parameter)];
+            assert_eq!(count(&app), without + 1, "{parameter}");
+        }
+    });
+}
+
+#[test]
+fn scrolling_back_to_the_bottom_reanchors_once() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let offset = widget::scrollable::AbsoluteOffset { x: 0.0, y: 400.0 };
+        app.follow_stream = false;
+        let resumed = app.update_inner(Message::Scrolled(false, true, offset));
+        assert!(app.follow_stream);
+        assert!(iced_runtime::task::into_stream(resumed).is_some(), "the view snaps to the end");
+        let following = app.update_inner(Message::Scrolled(false, true, offset));
+        assert!(iced_runtime::task::into_stream(following).is_none(), "already anchored");
+    });
+}
+
+#[test]
+fn a_finished_reply_is_read_while_the_wake_listener_holds_the_microphone() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.voice.voices = vec![voice::Voice { id: "v".into(), name: "Fixture".into() }];
+        let reads = |app: &mut Hermes, edit: &dyn Fn(&mut voice::State)| {
+            let voice = &mut app.voice;
+            (voice.preferences.auto_read, voice.conversation, voice.recording, voice.authorizing, voice.finishing, voice.wake_listening) =
+                (false, false, false, false, false, false);
+            edit(voice);
+            app.reads_replies_now()
+        };
+        assert!(reads(&mut app, &|v| v.preferences.auto_read = true));
+        assert!(reads(&mut app, &|v| v.conversation = true));
+        assert!(!reads(&mut app, &|_| {}));
+        assert!(!reads(&mut app, &|v| { v.preferences.auto_read = true; v.recording = true; }), "dictation is not talked over");
+        assert!(!reads(&mut app, &|v| { v.preferences.auto_read = true; v.authorizing = true; }));
+        assert!(!reads(&mut app, &|v| { v.preferences.auto_read = true; v.finishing = true; }));
+        assert!(reads(&mut app, &|v| { v.preferences.auto_read = true; v.recording = true; v.wake_listening = true; }));
+    });
+}
+
+#[test]
+fn a_new_window_carries_the_remote_scope_of_the_chat_it_opens() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.chat.scope = Some("p1".into());
+        assert_eq!(app.window_scope("chat"), WindowScope::default(), "a local chat has no remote scope");
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.connections.config.mode = connections::Mode::Remote;
+        let origin = "http://127.0.0.1:1";
+        app.connections.config.url = origin.into();
+        connections::save_test_token(&root, origin, "test-token").unwrap();
+        app.refresh_gateway_route();
+        let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
+        let summary = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a"})).unwrap();
+        app.open_gateway_chat(summary.clone());
+        app.chat.scope = Some("p1".into());
+        let group = hermes_library::RosterAudience::Group { group_id: "g1".into() };
+        app.sessions = vec![SessionSummary { id: "group-chat".into(), roster_audience: Some(group.clone()), ..summary }];
+        assert_eq!(app.window_scope("group-chat"), WindowScope { project: None, roster: Some(group) });
+        let project = app.window_scope("remote-a");
+        assert_eq!(project, WindowScope { project: Some("p1".into()), roster: None });
+        assert_eq!(WindowScope::default().args("s1"), ["--open-session", "s1"]);
+        assert_eq!(project.args("s1")[2], "--open-scope");
+    });
+}
+#[test]
+fn a_prompt_is_not_queued_without_its_loading_attachment() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.running = true;
+        app.draft_files.pending = 1;
+        app.composer = text_editor::Content::with_text("What is in this file?");
+        let _task = app.update(Message::QueueCurrent);
+        assert_eq!(app.composer.text().trim(), "What is in this file?");
+        assert!(app.chat.pending_queue.is_empty() && !app.chat.submitting);
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("attachment")));
+        app.banner = None;
+        app.draft_files.pending = 0;
+        let _task = app.update(Message::QueueCurrent);
+        assert!(!app.banner.as_ref().is_some_and(|banner| banner.text.contains("Wait for the attachment")));
+    });
+}
+
+#[test]
+fn a_draft_with_only_a_finished_file_can_be_sent_from_the_button() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        assert!(!app.composer_has_payload());
+        let dir = tempfile::tempdir().unwrap();
+        let file = hermes_engine::Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"fixture notes").unwrap();
+        app.draft_files.files.push(file);
+        assert!(app.composer_has_payload());
+    });
+}
+
+#[test]
+fn a_new_window_starts_in_the_scope_of_the_chat_it_opens() {
+    let group = WindowScope { project: None, roster: Some(hermes_library::RosterAudience::Group { group_id: "g1".into() }) };
+    let project = WindowScope { project: Some("p1".into()), roster: None };
+    for scope in [group, project] {
+        let args = ["mercury", "--open-session", "s1", "--open-scope"].map(String::from).into_iter()
+            .chain([serde_json::to_string(&scope).unwrap()]);
+        assert_eq!(WindowScope::from_args(args), scope);
+    }
+    assert_eq!(WindowScope::from_args(["mercury", "--open-session", "s1"].map(String::from)), WindowScope::default());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_files_pane_follows_a_switch_to_another_chat() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let mut window = Window::new();
+    let library = window.app.library.as_ref().unwrap();
+    let chat = |name: &str| {
+        let workspace = library.root().join(name);
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join(format!("{name}.txt")), "fixture").unwrap();
+        let project = library.add_project(&workspace).unwrap();
+        library.create_session(Some(&project.id), Some(name)).unwrap()
+    };
+    let (a, b) = (chat("first"), chat("second"));
+    window.app.sessions = vec![a.clone(), b.clone()];
+    window.dispatch(Message::SelectChat(a.id));
+    window.dispatch(Message::Navigate(Screen::Files));
+    window.until(|app| texts(app).iter().any(|text| text == "first.txt")).await;
+    window.dispatch(Message::SelectChat(b.id.clone()));
+    assert_eq!(window.app.current.as_ref().unwrap().id, b.id);
+    window.until(|app| texts(app).iter().any(|text| text == "second.txt")).await;
 }
