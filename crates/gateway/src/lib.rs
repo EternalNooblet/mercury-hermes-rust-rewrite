@@ -3536,6 +3536,8 @@ impl Shared {
                     );
                     self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
                 }
+                // Legacy Desktop refreshes pending approval cards on session.info.
+                self.emit(session, "session.info", self.info(session));
                 let shared = self.clone();
                 let session = session.clone();
                 let cancel = cancel.clone();
