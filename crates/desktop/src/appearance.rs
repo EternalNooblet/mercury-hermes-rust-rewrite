@@ -559,6 +559,34 @@ pub(super) fn emoji_font(value: &str) -> Option<Font> {
 }
 
 #[test]
+fn a_swatch_is_painted_by_its_fill_or_the_custom_gradient_and_rung_when_selected() {
+    let fill = Color::from_rgb8(0x12, 0x34, 0x56);
+    let ring = Color::from_rgb8(0xff, 0x00, 0x00);
+    let hairline = Color::from_rgb8(0x00, 0xff, 0x00);
+    // A preset swatch is a flat fill, not a gradient.
+    let plain = swatch_style(fill, false, ring, hairline, false);
+    match plain.background {
+        Some(iced::Background::Color(color)) => assert_eq!(color, fill, "the swatch wears its own colour"),
+        ref other => panic!("a preset swatch is a flat fill, got {other:?}"),
+    }
+    // The unset custom slot wears the multi-hue gradient instead of any single colour.
+    let custom = swatch_style(fill, false, ring, hairline, true);
+    assert!(matches!(custom.background, Some(iced::Background::Gradient(_))), "the custom slot is a gradient");
+    assert_ne!(custom.background, plain.background, "the gradient is not the picked colour");
+    // The border is always drawn: the ring when selected, else the hairline that keeps a pale swatch visible.
+    assert_eq!(plain.border.color, hairline, "an unselected swatch wears the hairline");
+    assert_eq!(plain.border.width, 2.0);
+    assert_eq!(plain.border.radius, iced::border::Radius::from(12.0));
+    let selected = swatch_style(fill, true, ring, hairline, false);
+    assert_eq!(selected.border.color, ring, "the selected swatch wears its ring");
+    assert_ne!(selected.border.color, hairline);
+    // A selected custom swatch keeps the ring and the gradient.
+    let selected_custom = swatch_style(fill, true, ring, hairline, true);
+    assert_eq!(selected_custom.border.color, ring);
+    assert!(matches!(selected_custom.background, Some(iced::Background::Gradient(_))));
+}
+
+#[test]
 fn system_mode_follows_the_os_theme() {
     let preferences = Preferences::default();
     assert_eq!(preferences.mode, Mode::System);
@@ -1179,20 +1207,26 @@ fn font_row(app: &Hermes, terminal: bool) -> Element<'_, Message> {
     .into()
 }
 
+/// The swatch style: the gradient for the unset custom slot, else the given fill, plus its ring.
+fn swatch_style(fill: Color, selected: bool, ring: Color, hairline: Color, custom: bool) -> button::Style {
+    let border = iced::Border { color: if selected { ring } else { hairline }, width: 2.0, radius: 12.0.into() };
+    button::Style {
+        background: if custom {
+            Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_4))
+                .add_stop(0.0, Color::from_rgb8(0xb0, 0x12, 0x4f)).add_stop(0.33, Color::from_rgb8(0xf2, 0xf2, 0x00))
+                .add_stop(0.66, Color::from_rgb8(0x00, 0xf2, 0x79)).add_stop(1.0, Color::from_rgb8(0x00, 0x00, 0xf2)))))
+        } else { Some(fill.into()) },
+        border, ..Default::default()
+    }
+}
+
 /// A 22px colour swatch button. `fill` paints it; a `custom` one wears a multi-hue gradient.
 /// `hairline` draws an always-present outline so a pale swatch stays visible on a pale card.
 fn swatch(fill: Color, selected: bool, ring: Color, hairline: Color, custom: bool, on_press: Message) -> Element<'static, Message> {
-    let border = iced::Border { color: if selected { ring } else { hairline }, width: 2.0, radius: 12.0.into() };
     button(Space::new().width(22).height(22)).padding(0)
         .on_press(on_press)
-        .style(move |_, _| button::Style {
-            background: if custom {
-                Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_4))
-                    .add_stop(0.0, Color::from_rgb8(0xb0, 0x12, 0x4f)).add_stop(0.33, Color::from_rgb8(0xf2, 0xf2, 0x00))
-                    .add_stop(0.66, Color::from_rgb8(0x00, 0xf2, 0x79)).add_stop(1.0, Color::from_rgb8(0x00, 0x00, 0xf2)))))
-            } else { Some(fill.into()) },
-            border, ..Default::default()
-        }).into()
+        .style(move |_, _| swatch_style(fill, selected, ring, hairline, custom))
+        .into()
 }
 
 /// "Make it yours" (discovery/make-it-yours.tsx): accent, background, light or dark, artwork.
@@ -1211,7 +1245,7 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
     // The custom slot opens the picker and wears the current custom colour (or the rainbow when unset).
-    swatches = swatches.push(widget::tooltip(swatch(accent.fill(), accent.is_custom(), p.foreground, hairline, !accent.is_custom(), Message::ColorPicker(Picker::Open(Which::Accent))),
+    swatches = swatches.push(widget::tooltip(swatch(accent.fill(), accent.is_custom(), p.foreground, hairline, accent.shows_rainbow(), Message::ColorPicker(Picker::Open(Which::Accent))),
         text("Custom…").size(11), widget::tooltip::Position::Top));
 
     let current = super::shell_art::chosen_ground();
@@ -1221,7 +1255,7 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
         grounds = grounds.push(widget::tooltip(swatch(fill, choice == current, p.foreground, hairline, false, Message::PortalBackground(choice)),
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
-    grounds = grounds.push(widget::tooltip(swatch(current.colors(app.dark).base, current.is_custom(), p.foreground, hairline, !current.is_custom(), Message::ColorPicker(Picker::Open(Which::Background))),
+    grounds = grounds.push(widget::tooltip(swatch(current.colors(app.dark).base, current.is_custom(), p.foreground, hairline, current.shows_rainbow(), Message::ColorPicker(Picker::Open(Which::Background))),
         text("Custom…").size(11), widget::tooltip::Position::Top));
 
     let painted = app.artwork.map(|a| super::shell_art::for_mode(a, app.dark));

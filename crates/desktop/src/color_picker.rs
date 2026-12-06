@@ -186,6 +186,30 @@ fn sv_at(relative: Point, size: iced::Size) -> (f32, f32) {
     (s, v)
 }
 
+/// The band count across each axis of the square.
+const STEPS: u32 = 24;
+
+/// The value a row stands for: it falls from 1 at the top to 0 at the bottom.
+fn band_value(row: u32) -> f32 { 1.0 - row as f32 / (STEPS - 1) as f32 }
+
+/// The saturation a column stands for: it sweeps from 0 at the left to 1 at the right.
+fn band_saturation(col: u32) -> f32 { col as f32 / (STEPS - 1) as f32 }
+
+/// The top-left corner of a band in a square of `size`: each band starts one step along.
+fn band_origin(size: iced::Size, row: u32, col: u32) -> Point {
+    Point::new(size.width * col as f32 / STEPS as f32, size.height * row as f32 / STEPS as f32)
+}
+
+/// One band's size: a step across plus a pixel, so neighbouring bands meet without a seam.
+fn band_size(size: iced::Size) -> iced::Size {
+    iced::Size::new(size.width / STEPS as f32 + 1.0, size.height / STEPS as f32 + 1.0)
+}
+
+/// Where the ring marking the current saturation/value sits in a square of `size`.
+fn marker(hsv: Hsv, size: iced::Size) -> Point {
+    Point::new(hsv.s * size.width, (1.0 - hsv.v) * size.height)
+}
+
 impl canvas::Program<super::Message> for SvSquare {
     type State = Drag;
 
@@ -215,22 +239,17 @@ impl canvas::Program<super::Message> for SvSquare {
 
     fn draw(&self, _state: &Drag, renderer: &iced::Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let steps = 24u32;
         // Value falls as thin horizontal bands; saturation sweeps left→right across each.
-        for row in 0..steps {
-            let v = 1.0 - row as f32 / (steps - 1) as f32;
-            let y = bounds.height * row as f32 / steps as f32;
-            let h = bounds.height / steps as f32 + 1.0;
-            for col in 0..steps {
-                let s = col as f32 / (steps - 1) as f32;
+        for row in 0..STEPS {
+            let v = band_value(row);
+            for col in 0..STEPS {
+                let s = band_saturation(col);
                 let color = Hsv { h: self.hsv.h, s, v }.to_color();
-                let x = bounds.width * col as f32 / steps as f32;
-                let w = bounds.width / steps as f32 + 1.0;
-                frame.fill(&canvas::Path::rectangle(Point::new(x, y), iced::Size::new(w, h)), color);
+                frame.fill(&canvas::Path::rectangle(band_origin(bounds.size(), row, col), band_size(bounds.size())), color);
             }
         }
         // A ring marking the current sat/value.
-        let marker = Point::new(self.hsv.s * bounds.width, (1.0 - self.hsv.v) * bounds.height);
+        let marker = marker(self.hsv, bounds.size());
         frame.stroke(&canvas::Path::circle(marker, 6.0), canvas::Stroke::default().with_color(Color::WHITE).with_width(2.0));
         frame.stroke(&canvas::Path::circle(marker, 7.0), canvas::Stroke::default().with_color(Color::BLACK).with_width(1.0));
         vec![frame.into_geometry()]
@@ -244,8 +263,83 @@ impl canvas::Program<super::Message> for SvSquare {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interaction_tests::isolated_ui_test;
+    use crate::Message;
 
     fn close(a: Color, b: Color) -> bool { (a.r - b.r).abs() < 0.01 && (a.g - b.g).abs() < 0.01 && (a.b - b.b).abs() < 0.01 }
+
+    #[test]
+    fn the_picker_edits_its_slot_and_apply_saves_the_picked_colour() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+
+            // Opening the accent slot seeds it from the active accent and marks it open.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
+            assert!(app.color_picker.is_open(Which::Accent));
+            assert_eq!(app.color_picker.hex, shell_art::hex(shell_art::Accent::Blue.fill()), "seeded from the accent");
+
+            // Dragging the square and moving the hue both rewrite the hex field and clear an error.
+            app.color_picker.hex_error = true;
+            let _ = app.update(Message::ColorPicker(Action::Sv(0.5, 0.5)));
+            assert_eq!((app.color_picker.hsv.s, app.color_picker.hsv.v), (0.5, 0.5));
+            assert!(!app.color_picker.hex_error, "a drag clears the invalid-hex warning");
+            assert_eq!(app.color_picker.hex, shell_art::hex(app.color_picker.hsv.to_color()));
+            let _ = app.update(Message::ColorPicker(Action::Hue(120.0)));
+            assert_eq!(app.color_picker.hsv.h, 120.0);
+            let _ = app.update(Message::ColorPicker(Action::Hue(-60.0)));
+            assert_eq!(app.color_picker.hsv.h, 300.0, "the hue wraps into range");
+
+            // A typed colour replaces the hsv; a bad one only records an error.
+            let _ = app.update(Message::ColorPicker(Action::Hex("#123456".into())));
+            assert_eq!(app.color_picker.hex, "#123456");
+            assert!(app.color_picker.is_open(Which::Accent), "typing does not close the picker");
+            let _ = app.update(Message::ColorPicker(Action::Hex("#nope".into())));
+            assert!(app.color_picker.hex_error, "an unparseable value is refused");
+            let _ = app.update(Message::ColorPicker(Action::Hex("".into())));
+            assert!(!app.color_picker.hex_error, "an empty field is an unfinished colour, not an error");
+
+            // Apply writes the accent slot and closes the picker.
+            let _ = app.update(Message::ColorPicker(Action::Hex("#123456".into())));
+            let _ = app.update(Message::ColorPicker(Action::Apply));
+            assert!(!app.color_picker.is_open(Which::Accent), "Apply closes the picker");
+            let saved = shell_art::load_choices(&root);
+            assert_eq!(saved.accent, "custom");
+            assert_eq!(saved.accent_custom.as_deref(), Some("#123456"));
+            assert_eq!(shell_art::accent(), shell_art::Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56)));
+
+            // The background slot is independent: opening it seeds from the ground, Apply saves a
+            // custom background, and the accent is left where it was.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Background)));
+            assert!(app.color_picker.is_open(Which::Background) && !app.color_picker.is_open(Which::Accent));
+            assert_eq!(app.color_picker.hex, shell_art::hex(shell_art::ground(app.dark).base));
+            let _ = app.update(Message::ColorPicker(Action::Hex("#0a0b0c".into())));
+            let _ = app.update(Message::ColorPicker(Action::Apply));
+            let saved = shell_art::load_choices(&root);
+            assert_eq!(saved.background, "custom");
+            assert_eq!(saved.background_custom.as_deref(), Some("#0a0b0c"));
+            assert_eq!(saved.accent_custom.as_deref(), Some("#123456"), "the accent survives a background change");
+            assert_eq!(shell_art::chosen_ground(), shell_art::Ground::Custom(Color::from_rgb8(0x0a, 0x0b, 0x0c)));
+
+            // Reset returns each slot to its preset and closes the picker.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Background)));
+            let _ = app.update(Message::ColorPicker(Action::Reset));
+            assert!(!app.color_picker.is_open(Which::Background));
+            assert_eq!(shell_art::chosen_ground(), shell_art::Ground::Navy, "Background resets to Navy");
+            assert_eq!(shell_art::load_choices(&root).background, "navy");
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
+            let _ = app.update(Message::ColorPicker(Action::Reset));
+            assert_eq!(shell_art::accent(), shell_art::Accent::Blue, "Accent resets to Blue");
+            assert_eq!(shell_art::load_choices(&root).accent, "blue");
+            assert_eq!(shell_art::load_choices(&root).background, "navy", "resetting the accent keeps the background");
+
+            // Close leaves the saving alone.
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
+            let _ = app.update(Message::ColorPicker(Action::Close));
+            assert!(!app.color_picker.is_open(Which::Accent) && !app.color_picker.is_open(Which::Background));
+            assert_eq!(shell_art::accent(), shell_art::Accent::Blue, "Close saves nothing");
+        });
+    }
 
     #[test]
     fn a_click_maps_the_cursor_to_the_square_not_the_window() {
@@ -262,6 +356,153 @@ mod tests {
         // A click far inside the window still resolves inside the square.
         let (s, v) = sv_at(Point::new(33.0, 120.0), size);
         assert!(s > 0.0 && s < 1.0 && v > 0.0 && v < 1.0, "got ({s}, {v})");
+    }
+
+    #[test]
+    fn one_slot_is_open_at_a_time_and_seeding_fills_the_editor() {
+        let mut state = State::default();
+        assert!(!state.is_open(Which::Accent) && !state.is_open(Which::Background), "nothing is open at first");
+        state.seed(Which::Accent, Color::from_rgb8(0x12, 0x34, 0x56));
+        assert!(state.is_open(Which::Accent), "the seeded slot is the open one");
+        assert!(!state.is_open(Which::Background), "and only that slot");
+        assert_eq!(state.hex, "#123456", "the field shows the seeded colour");
+        state.seed(Which::Background, Color::from_rgb8(0x0a, 0x0b, 0x0c));
+        assert!(state.is_open(Which::Background) && !state.is_open(Which::Accent), "seeding moves the open slot");
+        assert!(!state.hex_error);
+        state.open = None;
+        assert!(!state.is_open(Which::Accent) && !state.is_open(Which::Background), "closing leaves no slot open");
+    }
+
+    #[test]
+    fn each_hue_sector_paints_the_expected_channels() {
+        // Full saturation and value put one or two channels at 1 and the rest at 0, so a deleted
+        // or swapped arm changes the colour.
+        let at = |h: f32| Hsv { h, s: 1.0, v: 1.0 }.to_color();
+        for (h, expected) in [
+            (0.0, Color::from_rgb8(255, 0, 0)),
+            (60.0, Color::from_rgb8(255, 255, 0)),
+            (120.0, Color::from_rgb8(0, 255, 0)),
+            (180.0, Color::from_rgb8(0, 255, 255)),
+            (240.0, Color::from_rgb8(0, 0, 255)),
+            (300.0, Color::from_rgb8(255, 0, 255)),
+            (360.0, Color::from_rgb8(255, 0, 0)),
+        ] {
+            assert!(close(at(h), expected), "hue {h} painted {:?}", at(h));
+        }
+        // Between the primary sectors the shared channel falls while the third rises.
+        for hue in [30.0, 90.0, 150.0, 210.0, 270.0, 330.0] {
+            let color = at(hue);
+            let high = [color.r, color.g, color.b].iter().filter(|c| **c > 0.99).count();
+            assert_eq!(high, 1, "hue {hue} mixes two sectors: {color:?}");
+        }
+    }
+
+    #[test]
+    fn from_color_reads_the_hue_from_whichever_channel_dominates() {
+        // Each primary lands on its own sector, which pins which branch ran and its sign.
+        for (color, hue) in [
+            (Color::from_rgb8(255, 0, 0), 0.0),
+            (Color::from_rgb8(0, 255, 0), 120.0),
+            (Color::from_rgb8(0, 0, 255), 240.0),
+            // Red is the largest channel and blue exceeds green, so the hue wraps below zero.
+            (Color::from_rgb8(255, 0, 255), 300.0),
+            // Green is the largest channel here; blue above red is a third of the way to cyan.
+            (Color::from_rgb8(0, 255, 128), 150.0),
+            // Blue is the largest channel; red above green is five sixths of the way to magenta.
+            (Color::from_rgb8(64, 0, 255), 255.0),
+        ] {
+            let hsv = Hsv::from_color(color);
+            assert!((hsv.h - hue).abs() < 0.01, "{color:?} read as hue {} not {hue}", hsv.h);
+        }
+        // A colour spread across all three channels still resolves a hue between its extremes.
+        let mid = Hsv::from_color(Color::from_rgb8(128, 128, 0));
+        assert!((mid.h - 60.0).abs() < 0.01, "yellow-ish reads as {}", mid.h);
+        // Greys have no hue at all.
+        for grey in [Color::BLACK, Color::WHITE, Color::from_rgb8(0x80, 0x80, 0x80)] {
+            let hsv = Hsv::from_color(grey);
+            assert_eq!((hsv.h, hsv.s), (0.0, 0.0), "{grey:?} is not tinted");
+            assert!((hsv.v - grey.r).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_square_samples_on_press_and_while_held_but_not_after_release() {
+        use canvas::Program;
+        let bounds = Rectangle::new(Point::new(100.0, 50.0), iced::Size::new(220.0, 150.0));
+        let square = SvSquare { hsv: Hsv { h: 120.0, s: 0.2, v: 0.8 } };
+        // The cursor at the square's centre, in window coordinates.
+        let inside = mouse::Cursor::Available(Point::new(210.0, 125.0));
+        let pressed = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let released = canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let moved = canvas::Event::Mouse(mouse::Event::CursorMoved { position: Point::new(210.0, 125.0) });
+        let published = |action: canvas::Action<crate::Message>| action.into_inner().0;
+
+        let mut drag = Drag::default();
+        let action = square.update(&mut drag, &pressed, bounds, inside).expect("a press inside samples");
+        assert!(drag.holding, "a press starts the drag");
+        match published(action).expect("the press publishes a sample") {
+            crate::Message::ColorPicker(Action::Sv(s, v)) => assert!((s - 0.5).abs() < 1e-6 && (v - 0.5).abs() < 1e-6, "sampled at the centre: ({s}, {v})"),
+            other => panic!("expected an sv sample, got {other:?}"),
+        }
+
+        // A held move keeps sampling, even outside the square where `sv_at` clamps.
+        let action = square.update(&mut drag, &moved, bounds, inside).expect("a held move samples");
+        assert!(published(action).is_some());
+        let outside = mouse::Cursor::Available(Point::new(400.0, 300.0));
+        let action = square.update(&mut drag, &moved, bounds, outside).expect("a held move past the edge still samples");
+        match published(action).expect("the clamped move publishes") {
+            crate::Message::ColorPicker(Action::Sv(s, v)) => assert_eq!((s, v), (1.0, 0.0), "past the corner clamps to full saturation, no value"),
+            other => panic!("expected an sv sample, got {other:?}"),
+        }
+
+        // Releasing ends the drag and publishes nothing.
+        assert!(square.update(&mut drag, &released, bounds, inside).is_none(), "a release samples nothing");
+        assert!(!drag.holding, "a release ends the drag");
+
+        // With no drag in flight a move is ignored, as is any other event.
+        assert!(square.update(&mut drag, &moved, bounds, inside).is_none(), "a move with no drag does nothing");
+        let wheel = canvas::Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 } });
+        assert!(square.update(&mut drag, &wheel, bounds, inside).is_none());
+        assert!(square.update(&mut drag, &canvas::Event::Mouse(mouse::Event::CursorLeft), bounds, inside).is_none());
+    }
+
+    #[test]
+    fn the_square_draws_its_bands_and_marks_the_current_point() {
+        let size = iced::Size::new(220.0, 150.0);
+        // Each row/column stands for its own share of the range, so the corners are the extremes.
+        assert_eq!(band_value(0), 1.0, "the top row is full value");
+        assert_eq!(band_value(STEPS - 1), 0.0, "the bottom row is no value");
+        assert_eq!(band_saturation(0), 0.0, "the left column is un-saturated");
+        assert_eq!(band_saturation(STEPS - 1), 1.0, "the right column is full saturation");
+        // Mid-way is half, not a clamped or scaled corner.
+        let mid = (STEPS - 1) / 2;
+        assert!((band_value(mid) - 0.5).abs() < 0.03, "row {mid} is {}", band_value(mid));
+        assert!((band_saturation(mid) - 0.5).abs() < 0.03, "column {mid} is {}", band_saturation(mid));
+
+        // Bands step across the square and overlap by one pixel so no seam shows.
+        assert_eq!(band_origin(size, 0, 0), Point::new(0.0, 0.0));
+        assert_eq!(band_origin(size, 0, STEPS - 1), Point::new(220.0 * (STEPS - 1) as f32 / STEPS as f32, 0.0));
+        assert_eq!(band_size(size), iced::Size::new(220.0 / STEPS as f32 + 1.0, 150.0 / STEPS as f32 + 1.0));
+        // The last band reaches past the edge, so the square has no unpainted rim.
+        let last = band_origin(size, STEPS - 1, STEPS - 1);
+        assert!(last.x + band_size(size).width > size.width && last.y + band_size(size).height > size.height);
+
+        // The marker sits at the current saturation/value: left-top is no sat / full value.
+        assert_eq!(marker(Hsv { h: 0.0, s: 0.0, v: 1.0 }, size), Point::new(0.0, 0.0));
+        assert_eq!(marker(Hsv { h: 0.0, s: 1.0, v: 0.0 }, size), Point::new(220.0, 150.0));
+        assert_eq!(marker(Hsv { h: 0.0, s: 0.5, v: 0.5 }, size), Point::new(110.0, 75.0));
+    }
+
+    #[test]
+    fn the_square_shows_a_crosshair_only_under_the_pointer() {
+        use canvas::Program;
+        let bounds = Rectangle::new(Point::new(10.0, 20.0), iced::Size::new(220.0, 150.0));
+        let square = SvSquare { hsv: Hsv::default() };
+        let drag = Drag::default();
+        let over = mouse::Cursor::Available(Point::new(100.0, 100.0));
+        let away = mouse::Cursor::Available(Point::new(500.0, 500.0));
+        assert_eq!(square.mouse_interaction(&drag, bounds, over), mouse::Interaction::Crosshair);
+        assert_eq!(square.mouse_interaction(&drag, bounds, away), mouse::Interaction::default());
     }
 
     #[test]

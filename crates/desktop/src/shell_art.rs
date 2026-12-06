@@ -83,19 +83,26 @@ pub(super) fn for_launch(root: &Path) -> Artwork {
     next
 }
 
+/// The ground and veil the layer paints for an artwork in a mode. Light always paints the canvas;
+/// dark keeps each artwork's own ground for the stock look and repaints it only once the user
+/// picks a background.
+fn layer_fill(artwork: Artwork, dark: bool) -> (Color, f32) {
+    let mut place = artwork.placement();
+    if !dark {
+        place.ground = ground(false).canvas;
+        place.over = if artwork == Artwork::Vanilla { 0.951 } else { 0.85 };
+    } else if chosen_ground() != Ground::Navy {
+        place.ground = ground(true).canvas;
+    }
+    (place.ground, place.over)
+}
+
 /// The window-filling art layer: the ground, the picture where Figma places
 /// it (scaled to cover, shifted beside a docked sidebar), and its tint.
 pub(super) fn layer<'a, M: 'a>(artwork: Artwork, dark: bool) -> Element<'a, M> {
     responsive(move |size| {
-        let mut place = artwork.placement();
-        // Light always paints the canvas; dark keeps each artwork's own ground for the stock look
-        // and repaints it only once the user picks a background.
-        if !dark {
-            place.ground = ground(false).canvas;
-            place.over = if artwork == Artwork::Vanilla { 0.951 } else { 0.85 };
-        } else if chosen_ground() != Ground::Navy {
-            place.ground = ground(true).canvas;
-        }
+        let place = artwork.placement();
+        let (ground_paint, over) = layer_fill(artwork, dark);
         let unit = (size.width / 1280.0).max(size.height / 880.0);
         let docked = if size.width >= 1024.0 { 1.0 } else { 0.0 };
         let x = size.width / 2.0 + (place.x + place.shift * docked - 635.0) * unit;
@@ -106,11 +113,10 @@ pub(super) fn layer<'a, M: 'a>(artwork: Artwork, dark: bool) -> Element<'a, M> {
             (None, Some(handle)) => svg(handle).width(w).height(h).into(),
             _ => Space::new().into(),
         };
-        let ground = place.ground; let over = place.over;
         stack![
-            container(Space::new().width(Length::Fill).height(Length::Fill)).style(move |_| container::Style { background: Some(ground.into()), ..Default::default() }),
+            container(Space::new().width(Length::Fill).height(Length::Fill)).style(move |_| container::Style { background: Some(ground_paint.into()), ..Default::default() }),
             pin(picture).x(x).y(y),
-            container(Space::new().width(Length::Fill).height(Length::Fill)).style(move |_| container::Style { background: (over > 0.0).then(|| Color { a: over, ..ground }.into()), ..Default::default() }),
+            container(Space::new().width(Length::Fill).height(Length::Fill)).style(move |_| container::Style { background: (over > 0.0).then(|| Color { a: over, ..ground_paint }.into()), ..Default::default() }),
         ].width(Length::Fill).height(Length::Fill).into()
     }).into()
 }
@@ -164,6 +170,8 @@ impl Accent {
     pub fn label(self) -> &'static str { match self { Self::Blue => "Blue", Self::Violet => "Violet", Self::Pink => "Pink", Self::Red => "Red", Self::Orange => "Orange", Self::Yellow => "Yellow", Self::Green => "Green", Self::Cyan => "Cyan", Self::Custom(_) => "Custom" } }
     /// Whether this accent carries a typeable colour (the custom slot).
     pub fn is_custom(self) -> bool { matches!(self, Self::Custom(_)) }
+    /// The custom slot's swatch wears the rainbow gradient only until a colour is picked.
+    pub fn shows_rainbow(self) -> bool { !self.is_custom() }
     /// --portal-raw-accent: brand fills (buttons, switches, selection). A custom colour is the fill.
     pub fn fill(self) -> Color { match self { Self::Blue => rgb(0, 0, 242), Self::Violet => rgb(0x6d, 0x28, 0xd9), Self::Pink => rgb(0xb0, 0x12, 0x4f), Self::Red => rgb(0xc4, 0x0d, 0x0d),
         Self::Orange => rgb(0xa3, 0x3f, 0x00), Self::Yellow => rgb(0xf2, 0xf2, 0x00), Self::Green => rgb(0x00, 0xf2, 0x79), Self::Cyan => rgb(0x00, 0xf2, 0xf2), Self::Custom(c) => c } }
@@ -186,18 +194,20 @@ impl Accent {
     }
 }
 
+/// WCAG contrast ratio between two opaque colours, with the lighter one always on top.
+fn contrast(a: Color, b: Color) -> f32 {
+    let (la, lb) = (luminance(a) + 0.05, luminance(b) + 0.05);
+    if la > lb { la / lb } else { lb / la }
+}
+
 /// Nudge `color` away from `ground` (toward white in dark, black in light) until its contrast
 /// clears 3:1, so a custom accent used as a ring or link stays visible on any background. This only
 /// touches the brand-ink role, never the foreground text, which stays exactly as the skin sets it.
 fn legible(color: Color, ground: Color, dark: bool) -> Color {
     let target = if dark { Color::WHITE } else { Color::BLACK };
-    let ratio = |a: Color, b: Color| {
-        let (la, lb) = (luminance(a) + 0.05, luminance(b) + 0.05);
-        if la > lb { la / lb } else { lb / la }
-    };
     let mut out = color;
     for step in 1..=10 {
-        if ratio(out, ground) >= 3.0 {
+        if contrast(out, ground) >= 3.0 {
             break;
         }
         let t = step as f32 / 10.0;
@@ -236,6 +246,8 @@ impl Ground {
     pub fn id(self) -> &'static str { match self { Self::Navy => "navy", Self::Charcoal => "charcoal", Self::Slate => "slate", Self::Graphite => "graphite", Self::Plum => "plum", Self::Teal => "teal", Self::Forest => "forest", Self::Espresso => "espresso", Self::Custom(_) => "custom" } }
     pub fn label(self) -> &'static str { match self { Self::Navy => "Navy", Self::Charcoal => "Charcoal", Self::Slate => "Slate", Self::Graphite => "Graphite", Self::Plum => "Plum", Self::Teal => "Teal", Self::Forest => "Forest", Self::Espresso => "Espresso", Self::Custom(_) => "Custom" } }
     pub fn is_custom(self) -> bool { matches!(self, Self::Custom(_)) }
+    /// The custom slot's swatch wears the rainbow gradient only until a colour is picked.
+    pub fn shows_rainbow(self) -> bool { !self.is_custom() }
     /// The light/dark base of a preset. Each light variant is a visible step down from the Navy
     /// paper canvas and keeps its own tint, or the swatch row reads as one flat white in light
     /// mode; brightness stays high enough for the dark ink ladder to survive.
@@ -486,7 +498,260 @@ mod ground_tests {
         set_ground(Ground::Navy);
     }
 
+    #[test]
+    fn the_veil_is_the_dark_base_at_its_alpha_and_white_in_light() {
+        // Dark keeps the ground's colour and only drops its alpha, which is what the browser paints.
+        let dark = Ground::Navy.colors(true).veil();
+        assert_eq!((dark.r, dark.g, dark.b), (roles::NAVY_STAGE.r, roles::NAVY_STAGE.g, roles::NAVY_STAGE.b));
+        assert!((dark.a - 0.943).abs() < 1e-6, "dark veils at .943, not {}", dark.a);
+        // Light veils white instead of the pale base, so the stage reads as paper, not a grey wash.
+        let light = Ground::Navy.colors(false).veil();
+        assert_eq!((light.r, light.g, light.b, light.a), (1.0, 1.0, 1.0, 0.80));
+        // A custom bright ground counts as light; a dark one keeps its own colour.
+        let bright = Ground::Custom(Color::from_rgb8(0xF0, 0xF0, 0xF0)).veil();
+        assert_eq!((bright.r, bright.a), (1.0, 0.80));
+        let dim = Ground::Custom(Color::from_rgb8(0x10, 0x10, 0x10)).veil();
+        assert!((dim.a - 0.943).abs() < 1e-6 && dim.r < 0.1);
+        // The role helper resolves the active ground for the mode.
+        set_ground(Ground::Plum);
+        assert_eq!(roles::stage_veil(false), Ground::Plum.colors(false).veil());
+        assert_eq!(roles::stage_veil(true), Ground::Plum.colors(true).veil());
+        set_ground(Ground::Navy);
+    }
+
+    #[test]
+    fn mix_blends_in_srgb_and_stays_opaque() {
+        let ground = Color::from_rgb8(0, 0, 0);
+        assert_eq!(mix(ground, Color::WHITE, 0.0), ground, "no alpha keeps the ground");
+        assert_eq!(mix(ground, Color::WHITE, 1.0), Color::WHITE, "full alpha is the ink");
+        let half = mix(ground, Color::WHITE, 0.5);
+        assert!((half.r - 0.5).abs() < 1e-6 && (half.g - 0.5).abs() < 1e-6 && (half.b - 0.5).abs() < 1e-6);
+        assert_eq!(half.a, 1.0, "the mix is opaque, never translucent");
+        // Each channel mixes on its own, so a tinted ink only moves the channels it differs on.
+        let tinted = mix(Color::from_rgb8(0, 0, 0), Color::from_rgb8(255, 0, 128), 0.5);
+        assert!((tinted.r - 0.5).abs() < 1e-6 && tinted.g == 0.0 && (tinted.b - (128.0 / 255.0 / 2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn luminance_weighs_the_channels_by_perceived_brightness() {
+        assert_eq!(luminance(Color::BLACK), 0.0);
+        assert!((luminance(Color::WHITE) - 1.0).abs() < 1e-6);
+        // Rec. 709: green reads brightest, then red, then blue.
+        let (r, g, b) = (luminance(rgb(255, 0, 0)), luminance(rgb(0, 255, 0)), luminance(rgb(0, 0, 255)));
+        assert!((r - 0.2126).abs() < 1e-6 && (g - 0.7152).abs() < 1e-6 && (b - 0.0722).abs() < 1e-6, "got {r}, {g}, {b}");
+        assert!(g > r && r > b, "green outranks red outranks blue");
+    }
+
+    #[test]
+    fn contrast_puts_the_lighter_colour_on_top_and_is_symmetric() {
+        let white = Color::WHITE;
+        let black = Color::BLACK;
+        // (1 + .05) / (0 + .05) = 21:1, the WCAG maximum.
+        assert!((contrast(white, black) - 21.0).abs() < 1e-5);
+        assert!((contrast(black, white) - 21.0).abs() < 1e-5, "the order of the pair does not matter");
+        assert!((contrast(white, white) - 1.0).abs() < 1e-6, "a colour against itself is 1:1");
+        let grey = Color::from_rgb8(0x80, 0x80, 0x80);
+        assert!(contrast(white, grey) < 21.0 && contrast(white, grey) > 1.0);
+    }
+
+    #[test]
+    fn legible_keeps_a_readable_colour_and_lifts_one_that_is_not() {
+        // Already clear of the ground: the picked colour is applied exactly.
+        let clear = rgb(0xff, 0xff, 0xff);
+        assert_eq!(legible(clear, Color::BLACK, true), clear, "a readable ink is untouched");
+        // Too close to the ground: it is nudged toward white in dark mode until it clears 3:1.
+        let quiet = rgb(0x30, 0x30, 0x30);
+        let lifted = legible(quiet, rgb(0x20, 0x20, 0x20), true);
+        assert!(contrast(lifted, rgb(0x20, 0x20, 0x20)) >= 3.0, "dark mode lifts toward white");
+        assert!(lifted.r > quiet.r && (lifted.r - lifted.g).abs() < 1e-6, "and moves all channels together");
+        // Light mode moves toward black instead, so a pale ink darkens.
+        let pale = rgb(0xfa, 0xfa, 0xfa);
+        let deepened = legible(pale, rgb(0xff, 0xff, 0xff), false);
+        assert!(contrast(deepened, rgb(0xff, 0xff, 0xff)) >= 3.0, "light mode darkens toward black");
+        assert!(deepened.r < pale.r);
+        // A colour that never clears 3:1 still takes all ten steps rather than stopping early.
+        let hopeless = rgb(0x00, 0x00, 0x00);
+        let stepped = legible(hopeless, rgb(0x01, 0x01, 0x01), true);
+        assert!(stepped.r > 0.0, "ten tenths of the way to white: {}", stepped.r);
+        assert!((stepped.r - 0.0).abs() > 1e-6 || (stepped.g - 0.0).abs() > 1e-6, "it did move off black");
+    }
+
+    #[test]
+    fn a_custom_accent_uses_its_legible_ink_on_each_mode() {
+        set_ground(Ground::Navy);
+        let picked = Ground::Navy.colors(true).sidebar;
+        // Against the sidebar the picked colour is invisible, so the dark ink is lifted away from it.
+        let dark_ink = Accent::Custom(picked).ink(true);
+        assert!(contrast(dark_ink, picked) >= 3.0, "the dark ring clears 3:1 on the sidebar");
+        assert_ne!(dark_ink, picked, "the ring is not the fill itself");
+        let light_picked = Ground::Navy.colors(false).sidebar;
+        let light_ink = Accent::Custom(light_picked).ink(false);
+        assert!(contrast(light_ink, light_picked) >= 3.0, "the light ring clears 3:1 on the sidebar");
+    }
+
+    #[test]
+    fn every_choice_has_its_own_id_label_and_custom_flag() {
+        // A label is what the swatch tooltip shows; "" or a placeholder would leave it unnamed.
+        let mut accents = Vec::new();
+        for accent in ACCENTS {
+            assert!(!accent.id().is_empty() && !accent.label().is_empty(), "{:?} is unnamed", accent);
+            assert!(!accent.is_custom(), "{accent:?} is a preset, not the custom slot");
+            assert_eq!(accent.label().to_ascii_lowercase(), accent.id(), "{accent:?} label and id disagree");
+            accents.push(accent.id());
+        }
+        accents.push(Accent::Custom(Color::WHITE).id());
+        let total = accents.len();
+        let mut unique = accents.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), total, "two accents share an id: {accents:?}");
+        let custom = Accent::Custom(Color::WHITE);
+        assert_eq!((custom.id(), custom.label(), custom.is_custom()), ("custom", "Custom", true));
+
+        let mut grounds = Vec::new();
+        for ground in GROUNDS {
+            assert!(!ground.id().is_empty() && !ground.label().is_empty(), "{ground:?} is unnamed");
+            assert!(!ground.is_custom(), "{ground:?} is a preset, not the custom slot");
+            assert_eq!(ground.label().to_ascii_lowercase(), ground.id(), "{ground:?} label and id disagree");
+            grounds.push(ground.id());
+        }
+        grounds.push(Ground::Custom(Color::WHITE).id());
+        let total = grounds.len();
+        let mut unique = grounds;
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), total, "two grounds share an id");
+        let custom = Ground::Custom(Color::WHITE);
+        assert_eq!((custom.id(), custom.label(), custom.is_custom()), ("custom", "Custom", true));
+    }
+
+    #[test]
+    fn brand_fills_put_dark_ink_on_the_bright_ones_only() {
+        // The three bright brands invert to navy ink; the rest keep white, so no label sinks in.
+        for accent in [Accent::Yellow, Accent::Green, Accent::Cyan] {
+            assert_eq!(accent.on(), NAVY, "{accent:?} is bright");
+        }
+        for accent in [Accent::Blue, Accent::Violet, Accent::Pink, Accent::Red, Accent::Orange] {
+            assert_eq!(accent.on(), Color::WHITE, "{accent:?} is dark");
+        }
+        // A preset's ink is its own fill in light and a lifted variant on dark.
+        assert_eq!(Accent::Blue.ink(false), Accent::Blue.fill(), "light brand ink is the fill");
+        for accent in ACCENTS {
+            assert_ne!(accent.ink(true), Color::TRANSPARENT, "{accent:?} needs a dark-mode ink");
+        }
+        assert_eq!(Accent::Red.ink(false), rgb(0xb0, 0x0c, 0x0c), "light red is darkened for text");
+    }
+
+    #[test]
+    fn saved_choices_resolve_by_id_and_fall_back_when_unknown() {
+        // A known id resolves to that preset, whatever the custom hex says.
+        assert_eq!(saved_accent("violet", None), Accent::Violet);
+        assert_eq!(saved_ground("plum", None), Ground::Plum);
+        // An unknown or empty id falls back rather than panicking.
+        assert_eq!(saved_accent("", None), Accent::Blue);
+        assert_eq!(saved_accent("not-an-accent", None), Accent::Blue);
+        assert_eq!(saved_ground("", None), Ground::Navy);
+        assert_eq!(saved_ground("not-a-ground", None), Ground::Navy);
+        // The custom id always reads its hex; a missing or bad one falls back to the default fill.
+        assert_eq!(saved_accent("custom", Some("#123456")), Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56)));
+        assert_eq!(saved_accent("custom", None), Accent::Custom(rgb(0, 0, 242)));
+        assert_eq!(saved_accent("custom", Some("garbage")), Accent::Custom(rgb(0, 0, 242)));
+        assert_eq!(saved_ground("custom", Some("#0a0b0c")), Ground::Custom(Color::from_rgb8(0x0a, 0x0b, 0x0c)));
+        assert_eq!(saved_ground("custom", None), Ground::Custom(roles::NAVY_STAGE));
+        // A custom id never resolves to a preset, even when the hex is unusable.
+        assert!(saved_accent("custom", Some("garbage")).is_custom());
+        assert!(saved_ground("custom", Some("garbage")).is_custom());
+    }
+
+    #[test]
+    fn a_saved_artwork_resolves_by_id_and_an_unknown_one_is_none() {
+        let artwork = |id: &str| Choices { artwork: Some(id.into()), ..Default::default() };
+        assert_eq!(chosen_artwork(&artwork("ascend")), Some(Artwork::Ascend));
+        assert_eq!(chosen_artwork(&artwork("vanilla")), Some(Artwork::Vanilla));
+        assert_eq!(chosen_artwork(&artwork("not-an-artwork")), None);
+        assert_eq!(chosen_artwork(&Choices::default()), None, "no saved artwork is no pick");
+        // Every artwork id round-trips, so none is unreachable from the file.
+        for one in ARTWORKS {
+            assert_eq!(chosen_artwork(&artwork(one.id())), Some(one), "{} does not round-trip", one.id());
+        }
+    }
+
+    #[test]
+    fn parse_hex_keeps_each_digit_in_its_own_channel() {
+        // 0x123456: red 0x12, green 0x34, blue 0x56. A bitwise-or or shifted mask mixes them.
+        assert_eq!(parse_hex("#123456"), Some(Color::from_rgb8(0x12, 0x34, 0x56)));
+        assert_eq!(parse_hex("#0f0f0f"), Some(Color::from_rgb8(0x0f, 0x0f, 0x0f)));
+        // Each 3-digit nibble doubles to its channel and nothing else.
+        assert_eq!(parse_hex("#f00"), Some(Color::from_rgb8(0xff, 0x00, 0x00)));
+        assert_eq!(parse_hex("#0f0"), Some(Color::from_rgb8(0x00, 0xff, 0x00)));
+        assert_eq!(parse_hex("#00f"), Some(Color::from_rgb8(0x00, 0x00, 0xff)));
+        assert_eq!(parse_hex("#abc"), Some(Color::from_rgb8(0xaa, 0xbb, 0xcc)));
+        // Whitespace is trimmed around the whole value only.
+        assert_eq!(parse_hex("  #123456  "), Some(Color::from_rgb8(0x12, 0x34, 0x56)));
+        assert_eq!(parse_hex("#12345g"), None, "a non-hex digit rejects the whole value");
+        assert_eq!(parse_hex("#"), None);
+        assert_eq!(parse_hex(""), None);
+    }
+
+    #[test]
+    fn the_layer_paints_the_ground_the_chosen_preset_asks_for() {
+        set_ground(Ground::Navy);
+        // Dark keeps each artwork's own stock ground, so the default look is byte-identical.
+        for artwork in ARTWORKS {
+            let (ground, _) = layer_fill(artwork, true);
+            assert_eq!(ground, artwork.placement().ground, "{} repainted its stock ground", artwork.id());
+        }
+        // Light always paints the canvas and veils the wing ghost less than the photos.
+        assert_eq!(layer_fill(Artwork::Ascend, false), (ground(false).canvas, 0.85));
+        assert_eq!(layer_fill(Artwork::Vanilla, false), (ground(false).canvas, 0.951), "the ghost is veiled lighter");
+        assert_ne!(layer_fill(Artwork::Vanilla, false).1, layer_fill(Artwork::Ascend, false).1);
+
+        // Picking a preset in dark repaints the canvas with that preset's shade.
+        set_ground(Ground::Plum);
+        let (ground, over) = layer_fill(Artwork::Ascend, true);
+        assert_eq!(ground, Ground::Plum.colors(true).canvas, "the picked preset covers the photo");
+        assert_ne!(ground, Artwork::Ascend.placement().ground, "and no longer the artwork's own ground");
+        assert_eq!(over, Artwork::Ascend.placement().over, "the veil is the artwork's own");
+        // A custom ground is painted the same way.
+        let picked = Color::from_rgb8(0x0a, 0x0b, 0x0c);
+        set_ground(Ground::Custom(picked));
+        assert_eq!(layer_fill(Artwork::Wing, true).0, picked);
+        // Vanilla is still only veiled at its own rate under a preset.
+        assert_eq!(layer_fill(Artwork::Vanilla, true).1, Artwork::Vanilla.placement().over);
+        set_ground(Ground::Navy);
+    }
+
+    #[test]
+    fn for_mode_limits_light_to_the_two_light_artworks() {
+        // Light offers only Vanilla and Ascend; anything else falls back to Vanilla.
+        assert_eq!(for_mode(Artwork::Ascend, false), Artwork::Ascend);
+        assert_eq!(for_mode(Artwork::Vanilla, false), Artwork::Vanilla);
+        assert_eq!(for_mode(Artwork::Forest, false), Artwork::Vanilla, "a photo falls back in light");
+        assert_eq!(for_mode(Artwork::Wing, false), Artwork::Vanilla, "even the vector wing");
+        // Dark keeps whatever was chosen.
+        for artwork in ARTWORKS {
+            assert_eq!(for_mode(artwork, true), artwork);
+        }
+        // The chooser's list agrees with the fallback.
+        let light = artworks_for(false);
+        assert_eq!(light, [Artwork::Vanilla, Artwork::Ascend]);
+        for artwork in ARTWORKS {
+            assert_eq!(light.contains(&artwork), for_mode(artwork, false) == artwork, "{} is offered but not shown", artwork.id());
+        }
+        assert_eq!(artworks_for(true), ARTWORKS, "dark offers every artwork in launch order");
+    }
+
     fn ground_of(hexcode: &str) -> Ground { Ground::Custom(parse_hex(hexcode).unwrap()) }
+
+    #[test]
+    fn the_custom_swatch_wears_the_rainbow_only_until_a_colour_is_picked() {
+        let custom_accent = Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56));
+        assert!(!custom_accent.shows_rainbow(), "a picked accent shows its own colour");
+        assert!(Accent::Cyan.shows_rainbow(), "an unset custom slot shows the rainbow");
+        let custom_ground = ground_of("#0a0b0c");
+        assert!(!custom_ground.shows_rainbow(), "a picked background shows its own colour");
+        assert!(Ground::Espresso.shows_rainbow(), "the unset background slot shows the rainbow");
+    }
 
     #[test]
     fn the_hex_helpers_round_trip_and_reject_garbage() {
