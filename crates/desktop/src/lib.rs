@@ -328,7 +328,7 @@ enum Message {
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), JumpToLatest, ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
     Files(files::Action), Git(git::GitMessage), Import(imports::Message), Close,
-    SystemTheme(iced::theme::Mode), ToggleSidebar, ToggleChatSearch, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
+    SystemTheme(iced::theme::Mode), SystemThemePoll, ToggleSidebar, ToggleChatSearch, FlipPanes, ToggleLayout, ToggleAttach, DragWindow,
     SettingsView(settings::View), ToggleSettingsNavigation, HandoffTick,
     /// A frame while a floating surface's reveal is in flight (motion.rs).
     Frame(std::time::Instant),
@@ -384,7 +384,7 @@ impl fmt::Debug for Message {
             Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::JumpToLatest => "JumpToLatest", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
-            Self::SystemTheme(_) => "SystemTheme", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
+            Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
             Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
@@ -465,6 +465,9 @@ struct Hermes {
     cron_ui: CronSidebar,
     statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, bot_screen: bot_screen::State,
     appearance: appearance::State, system_dark: bool, color_picker: color_picker::State,
+    /// The last mode the portal reported, kept as the fallback for when KDE's
+    /// scheme file becomes unavailable.
+    portal_dark: bool,
     tabs: tabs::State,
     commands: commands::Commands, palette_open_folder: bool,
     shortcuts: shortcuts::State,
@@ -501,7 +504,7 @@ impl Hermes {
             session_menu: None, composer_menu: false, message_menu: None, pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), bot_screen: bot_screen::State::default(),
-            appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(),
+            appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(), palette_open_folder: false,
             shortcuts: shortcuts::State::default(),
@@ -550,7 +553,7 @@ impl Hermes {
             }
             Err(error) => app.error(format!("Could not open your chat library: {error:#}")),
         }
-        let mut initial = vec![widget::operation::focus(COMPOSER_ID), iced::system::theme().map(Message::SystemTheme)];
+        let mut initial = vec![];
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }
         let voice_events = iced::futures::stream::unfold(app.voice.events(), |receiver| async move { receiver.recv().await.ok().map(|event| (event, receiver)) });
         initial.push(Task::run(voice_events, |(epoch, signal)| Message::Voice(voice::Action::Signal(epoch, signal))));
@@ -560,7 +563,10 @@ impl Hermes {
         if !app.secondary { app.quick_entry.register(); initial.push(updates::at_startup(&mut app)); initial.push(capabilities::at_launch(&app)); }
         let (main_window, open) = iced::window::open(window_settings());
         app.webview.window = Some(main_window);
-        initial.insert(0, open.map(|id| Message::WindowId(Some(id))));
+        // Resolve the OS theme before the first window exists, so the first frame
+        // already uses the system light/dark choice instead of repainting after
+        // the theme query returns.
+        initial.insert(0, iced::system::theme().map(Message::SystemTheme).chain(open.map(|id| Message::WindowId(Some(id)))));
         #[cfg(feature = "ui-test")]
         if std::env::var_os("HERMES_RUST_OPEN_ARTIFACT").is_some() {
             app.onboarding.open = false;
@@ -619,10 +625,13 @@ impl Hermes {
         let maintain=if self.profile_settings.saved.auto_archive {iced::time::every(std::time::Duration::from_secs(3600)).map(|_|Message::ProfileSetting(profile_settings::Action::Maintain))}else{Subscription::none()};
         let memory=if self.statusbar.preferences.visible && self.statusbar.shows("system-resources") {iced::time::every(std::time::Duration::from_secs(3)).map(|_|Message::Statusbar(statusbar::Action::Memory(None)))}else{Subscription::none()};
         let clock=if self.statusbar.preferences.visible && ((self.running && self.statusbar.shows("running-timer")) || self.statusbar.shows("session-timer")) {iced::time::every(std::time::Duration::from_secs(1)).map(|_|Message::Statusbar(statusbar::Action::Tick))}else{Subscription::none()};
+        // KDE's portal can stay stale for the whole session, so keep reading the
+        // active scheme while the app follows the system appearance.
+        let system_theme=if self.appearance.preferences.mode==appearance::Mode::System && appearance::kde_session() {iced::time::every(std::time::Duration::from_secs(5)).map(|_|Message::SystemThemePoll)}else{Subscription::none()};
         let preview=if self.screen==Screen::Artifacts && self.artifacts.html_preview().is_some() {iced::time::every(std::time::Duration::from_millis(500)).map(|_|Message::WebviewTick)}else{Subscription::none()};
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
     }
     fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -1087,6 +1096,12 @@ impl Hermes {
         if bounds { return task; }
         let wake = overlays::sync_wake(self);
         Task::batch([task, self.sync_webview(), wake])
+    }
+    /// Recompute the system tone from the KDE scheme, falling back to the last
+    /// mode the portal reported.
+    fn apply_system_dark(&mut self) {
+        self.system_dark = appearance::system_dark(self.portal_dark);
+        self.dark = self.appearance.preferences.dark(self.system_dark);
     }
     fn sync_webview(&mut self) -> Task<Message> {
         // Hidden unless the Artifacts preview is on screen and nothing covers it.
@@ -1964,14 +1979,17 @@ impl Hermes {
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
-                self.system_dark = mode == iced::theme::Mode::Dark;
+                self.portal_dark = mode == iced::theme::Mode::Dark;
+                self.apply_system_dark();
                 #[cfg(feature = "ui-test")]
                 if std::env::var_os("HERMES_RUST_TEST_CAPTURE").is_some() {
                     if let Ok(preference) = std::env::var("HERMES_RUST_TEST_THEME") {
                         match preference.as_str() { "light" => { self.dark = false; return Task::none(); }, "dark" => { self.dark = true; return Task::none(); }, _ => {} }
                     }
                 }
-                self.dark = self.appearance.preferences.dark(self.system_dark);
+            }
+            Message::SystemThemePoll => {
+                if self.appearance.preferences.mode == appearance::Mode::System { self.apply_system_dark(); }
             }
             Message::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Message::WindowMinimized(revision, minimized) => {
@@ -2097,17 +2115,23 @@ impl Hermes {
             Message::Hud(action) => { let window = self.webview.window; if matches!(action, hud::Action::Toggle) && !self.hud.on { self.screen = Screen::Chat; } let busy = self.running || !self.approvals.is_empty(); return self.hud.update(window, busy, action, Message::Hud); }
             // Only the app window hosts the preview webview; the HUD band never does.
             Message::WindowId(id) => {
+                let was_ready = self.main_window_ready;
                 if id.is_some() && (self.webview.window.is_none() || self.webview.window == id) {
                     self.main_window_ready = true;
                 }
+                // Iced only applies widget operations to interfaces that already
+                // exist, so the composer can take focus only once the main window is
+                // open. The theme lookup delays the open, so the focus task cannot
+                // ride along with the rest of the startup batch.
+                let focus = if self.main_window_ready && !was_ready { widget::operation::focus(COMPOSER_ID) } else { Task::none() };
                 // The first window: come forward like any launched app (Electron does), so the window
                 // opens on the Space the user is looking at instead of behind a full-screen app.
                 if self.webview.window.is_none() && let Some(main) = id {
                     self.webview.window = id;
                     quick_entry::activate_app();
-                    return Task::batch([iced::window::gain_focus(main), self.sync_webview()]);
+                    return Task::batch([focus, iced::window::gain_focus(main), self.sync_webview()]);
                 }
-                return self.sync_webview();
+                return Task::batch([focus, self.sync_webview()]);
             }
             Message::WindowClose(id) if self.overlays.pet == Some(id) => return self.update(Message::Overlay(overlays::Action::TogglePet)),
             Message::WindowClose(id) if self.overlays.wake == Some(id) => return Task::none(),
@@ -2255,6 +2279,89 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(test)]
+    fn isolated(run: impl FnOnce()) {
+        if interaction_tests::in_isolated_profile() {
+            run();
+        }
+    }
+    #[test]
+    fn the_system_theme_poll_follows_the_kde_scheme_only_in_system_mode() {
+        isolated(|| {
+            let config = tempfile::tempdir().unwrap();
+            std::fs::write(config.path().join("kdeglobals"), "[Colors:Window]\nBackgroundNormal=0,0,0\n").unwrap();
+            unsafe {
+                std::env::set_var("XDG_CONFIG_HOME", config.path());
+                std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+                std::env::remove_var("KDE_FULL_SESSION");
+            }
+            let (mut app, _boot) = Hermes::new();
+            app.appearance.preferences.mode = appearance::Mode::System;
+            app.system_dark = false;
+            app.dark = false;
+            let _ = app.update(Message::SystemThemePoll);
+            assert!(app.system_dark && app.dark, "a dark KDE scheme applies while following the system");
+
+            std::fs::write(config.path().join("kdeglobals"), "[Colors:Window]\nBackgroundNormal=255,255,255\n").unwrap();
+            let _ = app.update(Message::SystemThemePoll);
+            assert!(!app.system_dark && !app.dark, "a light KDE scheme replaces the dark one");
+
+            app.appearance.preferences.mode = appearance::Mode::Light;
+            std::fs::write(config.path().join("kdeglobals"), "[Colors:Window]\nBackgroundNormal=0,0,0\n").unwrap();
+            let _ = app.update(Message::SystemThemePoll);
+            assert!(!app.system_dark, "a fixed preference ignores KDE's scheme");
+        });
+    }
+    #[test]
+    fn subscriptions_follow_the_system_theme_only_on_kde_in_system_mode() {
+        isolated(|| {
+            unsafe {
+                std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+                std::env::remove_var("KDE_FULL_SESSION");
+            }
+            let (mut app, _boot) = Hermes::new();
+            app.appearance.preferences.mode = appearance::Mode::System;
+            let system = app.subscription().units();
+            app.appearance.preferences.mode = appearance::Mode::Light;
+            let light = app.subscription().units();
+            assert_eq!(system, light + 1, "following the system adds the KDE poll");
+
+            unsafe { std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME") };
+            app.appearance.preferences.mode = appearance::Mode::System;
+            let other_system = app.subscription().units();
+            app.appearance.preferences.mode = appearance::Mode::Light;
+            let other_light = app.subscription().units();
+            assert_eq!(other_system, other_light, "only KDE needs the poll");
+        });
+    }
+    #[test]
+    fn subscriptions_start_and_stop_with_the_wake_word_and_automatic_update_checking() {
+        isolated(|| {
+            let (mut app, _boot) = Hermes::new();
+            let units = |app: &Hermes| app.subscription().units();
+
+            app.voice.preferences.wake_word = false;
+            app.voice.wake_listening = false;
+            let quiet = units(&app);
+            app.voice.preferences.wake_word = true;
+            assert_eq!(units(&app), quiet + 1, "the wake word adds the rearm poll");
+            app.voice.wake_listening = true;
+            assert_eq!(units(&app), quiet, "an armed listener does not add another poll");
+            app.voice.preferences.wake_word = false;
+            assert_eq!(units(&app), quiet, "turning the wake word off stops the poll");
+
+            app.updates.at_startup = false;
+            app.secondary = false;
+            let quiet = units(&app);
+            app.updates.at_startup = true;
+            assert_eq!(units(&app), quiet + 1, "automatic checking adds the recheck timer");
+            app.secondary = true;
+            assert_eq!(units(&app), quiet, "a secondary window does not check for updates");
+            app.updates.at_startup = false;
+            app.secondary = false;
+            assert_eq!(units(&app), quiet, "turning automatic checking off stops the timer");
+        });
+    }
     /// The child is this test again, started as `<tests> gateway <this test> --exact`: `run` then
     /// reads a gateway command whose first option is the test's name, which the gateway refuses.
     #[test]
