@@ -32,6 +32,9 @@ pub struct Model {
     /// The protocol OpenCode serves natively for this model, when the catalog says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended_api: Option<String>,
+    /// Provider-advertised route suffixes for this model, e.g. `["/chat/completions","/responses"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_endpoints: Vec<String>,
     /// Per-protocol native endpoints and compatibility notes from the catalog.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub api: BTreeMap<String, ModelApi>,
@@ -78,12 +81,59 @@ impl Model {
             .and_then(|api| api.compatibility.reasoning_field.as_deref())
     }
 
+    /// The native protocol to prefer for a catalog row that only advertises route suffixes
+    /// (`supported_endpoints`). Mirrors Command Code's documented split: Responses for `gpt-*`,
+    /// Messages for `claude-*`, Chat Completions otherwise.
+    pub(crate) fn derived_api(&self) -> Option<&'static str> {
+        derive_supported_api(&self.id, &self.supported_endpoints)
+    }
+
     pub fn for_provider_group(mut self, group: Option<&str>) -> Self {
         if let Some(metadata) = group.and_then(|group| self.group_metadata.get(group)).cloned() {
             metadata.apply(&mut self);
         }
         self
     }
+}
+
+/// Choose a native route from a model's advertised endpoint suffixes. Returns Mercury's protocol
+/// ids (`chat-completions`, `responses`, `messages`), matching the catalog's `recommended_api`.
+fn derive_supported_api(model_id: &str, endpoints: &[String]) -> Option<&'static str> {
+    let has = |suffix: &str| endpoints.iter().any(|endpoint| endpoint == suffix);
+    let chat = has("/chat/completions");
+    let responses = has("/responses");
+    let messages = has("/messages");
+    let listed = [chat, responses, messages].into_iter().filter(|value| *value).count();
+    if listed == 0 {
+        return None;
+    }
+    if listed == 1 {
+        return Some(if chat {
+            "chat-completions"
+        } else if responses {
+            "responses"
+        } else {
+            "messages"
+        });
+    }
+    let id = model_id.to_ascii_lowercase();
+    let gpt = id.starts_with("gpt-");
+    let claude = id.starts_with("claude-");
+    // Messages is preferred over the other routes only for Claude models.
+    if messages && claude {
+        return Some("messages");
+    }
+    // Responses is preferred over Chat Completions only for GPT models.
+    if responses && gpt {
+        return Some("responses");
+    }
+    if chat {
+        return Some("chat-completions");
+    }
+    if responses {
+        return Some("responses");
+    }
+    Some("messages")
 }
 
 /// One entry in a catalog model's `api` map. `base_url` is the native endpoint base;
@@ -233,7 +283,7 @@ impl ModelMetadata {
 /// The provider-native route chosen for one model: the wire protocol, the catalog's base URL,
 /// and the reasoning field/efforts the catalog declares for that protocol. It is persisted with
 /// the saved endpoint so sessions created without desktop options still route natively.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +294,31 @@ pub struct NativeRoute {
     pub reasoning_field: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
+    /// Route this endpoint's requests only through a zero-data-retention upstream. Command Code
+    /// enables ZDR per request via a header, so it is carried with the saved route (not `Config`)
+    /// to survive restart and reach a remote gateway. Defaults to true for a new endpoint.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub zdr: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for NativeRoute {
+    fn default() -> Self {
+        Self {
+            protocol: None,
+            base_url: None,
+            reasoning_field: None,
+            reasoning_efforts: Vec::new(),
+            zdr: true,
+        }
+    }
 }
 
 impl NativeRoute {
@@ -252,6 +327,7 @@ impl NativeRoute {
             && self.base_url.is_none()
             && self.reasoning_field.is_none()
             && self.reasoning_efforts.is_empty()
+            && self.zdr
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -285,7 +361,7 @@ impl NativeRoute {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationOptions {
     pub temperature: Option<f64>,
@@ -312,11 +388,33 @@ pub struct GenerationOptions {
     /// The catalog's supported reasoning efforts for the selected model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<String>,
+    /// Command Code zero-data-retention routing, carried with the native route. Defaults on.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub zdr: bool,
     /// OpenCode Go conversation identity for `x-opencode-session`. Runtime data only: it is
     /// derived per conversation and never serialized with saved options or turn records.
     #[serde(skip)]
     #[doc(hidden)]
     pub session_id: String,
+}
+impl Default for GenerationOptions {
+    fn default() -> Self {
+        Self {
+            temperature: None,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            provider_group: None,
+            fast: false,
+            reasoning_object: false,
+            max_completion_tokens: false,
+            api_protocol: None,
+            api_base_url: None,
+            reasoning_field: None,
+            reasoning_efforts: Vec::new(),
+            zdr: true,
+            session_id: String::new(),
+        }
+    }
 }
 impl GenerationOptions {
     pub fn validate(&self) -> Result<()> {
@@ -352,6 +450,7 @@ impl GenerationOptions {
             base_url: self.api_base_url.clone(),
             reasoning_field: self.reasoning_field.clone(),
             reasoning_efforts: self.reasoning_efforts.clone(),
+            zdr: self.zdr,
         }
     }
 
@@ -361,6 +460,7 @@ impl GenerationOptions {
         self.api_base_url.clone_from(&route.base_url);
         self.reasoning_field.clone_from(&route.reasoning_field);
         self.reasoning_efforts.clone_from(&route.reasoning_efforts);
+        self.zdr = route.zdr;
     }
 
     /// Fill native route fields that are absent, keeping an explicit per-session choice.
@@ -369,6 +469,8 @@ impl GenerationOptions {
         if route.is_empty() {
             return;
         }
+        // ZDR is an endpoint-wide privacy posture, not a per-protocol one: take it always.
+        self.zdr = route.zdr;
         if self.api_protocol.is_none() {
             self.set_native_route(route);
             return;
@@ -593,7 +695,20 @@ async fn read_catalog_response(
                 .or_else(|| value.get("models").and_then(Value::as_array))
         }.context("Provider returned no model list")?;
         total_bytes += bytes.len();
-        models.extend(catalog_entries(entries, group, authoritative)?);
+        let mut entries = catalog_entries(entries, group, authoritative)?;
+        if kind.is_commandcode() {
+            // The catalog carries no capability block, so advertise reasoning to show the
+            // standard effort menu; the per-route wire translation clamps on send.
+            for model in &mut entries {
+                if model.model_type.is_none() {
+                    model.supports_reasoning.get_or_insert(true);
+                    if !model.supported_parameters.iter().any(|p| p == "reasoning_effort") {
+                        model.supported_parameters.push("reasoning_effort".into());
+                    }
+                }
+            }
+        }
+        models.extend(entries);
         ensure!(models.len() <= 20_000, "Model catalog exceeded the model limit");
         if value["has_more"] != true { break; }
         let next = value["last_id"].as_str().filter(|id| !id.is_empty()).context("Missing model catalog cursor")?;
@@ -757,6 +872,23 @@ fn catalog_entries(
                 })
                 .is_some_and(|value| value == 0.0)
         };
+        // Command Code-style rows advertise only route suffixes, not `recommended_api`.
+        let supported_endpoints: Vec<String> = entry
+            .get("supported_endpoints")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|endpoint| matches!(*endpoint, "/chat/completions" | "/responses" | "/messages"))
+            .take(8)
+            .map(str::to_owned)
+            .collect();
+        let recommended_api = entry
+            .get("recommended_api")
+            .and_then(Value::as_str)
+            .filter(|api| api.len() < 64)
+            .map(str::to_owned)
+            .or_else(|| derive_supported_api(id, &supported_endpoints).map(str::to_owned));
         models.push(Model {
             id: id.into(),
             name: entry
@@ -772,11 +904,8 @@ fn catalog_entries(
                 .and_then(Value::as_str)
                 .filter(|kind| kind.len() < 64)
                 .map(str::to_owned),
-            recommended_api: entry
-                .get("recommended_api")
-                .and_then(Value::as_str)
-                .filter(|api| api.len() < 64)
-                .map(str::to_owned),
+            recommended_api,
+            supported_endpoints,
             api,
             go,
             supports_vision,
@@ -798,7 +927,7 @@ fn catalog_entries(
                 .and_then(Value::as_u64),
             max_output_tokens,
             supported_parameters,
-            free: zero("prompt") && zero("completion"),
+            free: (zero("prompt") && zero("completion")) || id.to_ascii_lowercase().ends_with(":free"),
             ..Model::default()
         });
     }
@@ -1262,6 +1391,7 @@ mod opencode_go_usage_tests {
             base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
         });
         assert_eq!(options.api_protocol.as_deref(), Some("responses"));
         assert_eq!(options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
@@ -1277,6 +1407,7 @@ mod opencode_go_usage_tests {
             base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["max".into()],
+            ..Default::default()
         });
         assert_eq!(same.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
         assert_eq!(same.reasoning_field.as_deref(), Some("reasoning_content"));
@@ -1294,6 +1425,7 @@ mod opencode_go_usage_tests {
             base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["high".into()],
+            ..Default::default()
         });
         assert_eq!(different.api_protocol.as_deref(), Some("messages"));
         assert_eq!(different.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/anthropic/v1"));

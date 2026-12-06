@@ -294,6 +294,7 @@ struct FakeProvider {
     model: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     path: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    zdr: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -309,6 +310,7 @@ struct Capture {
     model: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     path: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    zdr: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 fn capture_request(capture: &Capture, headers: &axum::http::HeaderMap, path: &str, request: &Value) {
@@ -322,6 +324,10 @@ fn capture_request(capture: &Capture, headers: &axum::http::HeaderMap, path: &st
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     *capture.path.lock().unwrap() = Some(path.to_owned());
+    *capture.zdr.lock().unwrap() = headers
+        .get("x-cmd-zdr")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
 }
 
 async fn completion(
@@ -373,6 +379,7 @@ impl FakeProvider {
             model: Default::default(),
             session: Default::default(),
             path: Default::default(),
+            zdr: Default::default(),
         };
         let state = capture.clone();
         let task = tokio::spawn(async move {
@@ -383,6 +390,9 @@ impl FakeProvider {
                     // OpenCode Go's documented native paths on a custom proxy.
                     .route("/openai/v1/chat/completions", post(completion))
                     .route("/openai/v1/responses", post(response_completion))
+                    // Command Code's three wires under the provider prefix.
+                    .route("/provider/v1/chat/completions", post(completion))
+                    .route("/provider/v1/responses", post(response_completion))
                     .with_state(state),
             )
             .await
@@ -394,6 +404,7 @@ impl FakeProvider {
             model: capture.model,
             session: capture.session,
             path: capture.path,
+            zdr: capture.zdr,
             task,
         }
     }
@@ -614,6 +625,143 @@ async fn opencode_go_remote_native_protocol_routes_to_responses() {
         .unwrap()
         .as_deref()
         .is_some_and(|session| session.starts_with("ses_")));
+
+    gateway_client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_set_accepts_commandcode_with_native_route_and_zdr() {
+    let provider = FakeProvider::start().await;
+    let dir = TempDir::new().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config()))
+        .await
+        .unwrap();
+    let gateway_client = client();
+    gateway_client
+        .connect_native(&gateway.http_url(), gateway.token())
+        .await
+        .unwrap();
+    let saved = gateway_client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": format!("http://{}/provider/v1", provider.address),
+                "model": "claude-sonnet-5-5",
+                "api_key": "cc-remote-key",
+                "kind": "commandcode",
+                "protocol": "messages",
+                "reasoning_efforts": ["low", "high"],
+                "zdr": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["kind"], "commandcode");
+    assert_eq!(saved["protocol"], "messages");
+    assert_eq!(saved["zdr"], false);
+    assert!(!saved.to_string().contains("cc-remote-key"));
+
+    let current = gateway_client.request("provider.get", json!({})).await.unwrap();
+    assert_eq!(current["kind"], "commandcode");
+    assert_eq!(current["reasoning_efforts"], json!(["low", "high"]));
+    assert_eq!(current["zdr"], false);
+
+    gateway_client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn commandcode_remote_turn_sends_zdr_bearer_and_route() {
+    use hermes_gateway::client::ClientMessage;
+    let provider = FakeProvider::start().await;
+    let dir = TempDir::new().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config()))
+        .await
+        .unwrap();
+    let gateway_client = client();
+    gateway_client
+        .connect_native(&gateway.http_url(), gateway.token())
+        .await
+        .unwrap();
+    gateway_client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": format!("http://{}/provider/v1", provider.address),
+                "model": "gpt-6-luna",
+                "api_key": "cc-remote-key",
+                "kind": "commandcode",
+                "protocol": "responses",
+                // zdr omitted: defaults on for a new endpoint.
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway_client.request("provider.get", json!({})).await.unwrap()["zdr"],
+        true,
+    );
+
+    let mut events = gateway_client.subscribe();
+    let sid = gateway_client
+        .request("session.create", json!({"source":"gui"}))
+        .await
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    gateway_client
+        .request("prompt.submit", json!({"session_id":sid,"submission_id":"cc-turn","text":"hello"}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Ok(ClientMessage::Event(event)) = events.recv().await else { continue };
+            if event["type"] == "message.complete" { break; }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(provider.path.lock().unwrap().as_deref(), Some("/provider/v1/responses"));
+    assert_eq!(provider.authorization.lock().unwrap().as_deref(), Some("Bearer cc-remote-key"));
+    assert_eq!(provider.model.lock().unwrap().as_deref(), Some("gpt-6-luna"));
+    assert_eq!(provider.zdr.lock().unwrap().as_deref(), Some("1"), "ZDR on sends x-cmd-zdr: 1");
+
+    gateway_client.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_usage_rejects_commandcode_with_a_clear_message() {
+    let dir = TempDir::new().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config()))
+        .await
+        .unwrap();
+    let gateway_client = client();
+    gateway_client
+        .connect_native(&gateway.http_url(), gateway.token())
+        .await
+        .unwrap();
+    gateway_client
+        .request(
+            "provider.set",
+            json!({
+                "base_url": format!("http://{}", "127.0.0.1:1/provider/v1"),
+                "model": "claude-sonnet-5-5",
+                "api_key": "cc-remote-key",
+                "kind": "commandcode",
+            }),
+        )
+        .await
+        .unwrap();
+    let error = gateway_client
+        .request("provider.usage", json!({}))
+        .await
+        .unwrap_err();
+    let text = format!("{error}");
+    assert!(text.contains("OpenCode Go"), "{text}");
 
     gateway_client.close();
     gateway.shutdown().await.unwrap();

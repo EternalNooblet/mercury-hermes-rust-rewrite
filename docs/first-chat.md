@@ -27,6 +27,14 @@ When a model whose native API is Responses or Messages has to use the Chat Compl
 
 OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace without Go, or a model outside the plan stops the turn instead of retrying another provider.
 
+## Use Command Code
+
+**Settings → Providers → Accounts → Command Code** (or **API keys → Command Code**) opens the Command Code key form. Model discovery reads `https://api.commandcode.ai/provider/v1/models`, which is public, so **Discover models** works before a key is entered; saving a key is still required to chat. Each model advertises `supported_endpoints` (`/chat/completions`, `/responses`, `/messages`) and Mercury picks the matching native route — Responses for `gpt-*`, Messages for `claude-*`, Chat Completions otherwise — and saves it with the endpoint. Command Code authenticates with `Authorization: Bearer` on every route, including the Anthropic Messages wire, so it never sends `x-api-key`.
+
+**Zero Data Retention** is a labeled switch on the Command Code provider page, **on by default** for a new endpoint. When on, Mercury sends `x-cmd-zdr: 1` on every inference, compaction, plugin-structured, and delegated request, so only upstreams that store nothing and never train on your prompts serve them. Some models cost more under ZDR, and a model with no ZDR-capable upstream **refuses** the request with `422 cmd_zdr_no_providers`; Mercury shows that message naming the model, with a link to the ZDR docs, instead of silently downgrading. Turn the switch off for that model, or pick another. ZDR also only allows client-executed `function` tools, which is what Mercury sends.
+
+Command Code publishes no usage or balance API, so the Go-style meters are not shown; billing and usage live in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
+
 ## Respond to a tool approval
 
 Choose **Manual**, **Smart**, or **Off** in **Settings → Safety → Approval mode** to set the local profile’s tool approval policy.

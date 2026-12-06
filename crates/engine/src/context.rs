@@ -184,10 +184,10 @@ pub async fn compress_history_with_group(
     compress_history_with_options(history, config, profile, session, options).await
 }
 
-/// The saved native route for a Go endpoint, for callers that have no desktop options bag.
+/// The saved native route for a catalog-routed endpoint, for callers that have no desktop options bag.
 fn saved_native_options(config: &Config, profile: Option<&Path>) -> crate::models::GenerationOptions {
     let mut options = crate::models::GenerationOptions::default();
-    if config.kind.is_opencode_go()
+    if config.kind.uses_catalog_route()
         && let Some(profile) = profile
         && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&profile.join("providers"))
             .and_then(|store| store.native_route_for_config(config))

@@ -9,7 +9,7 @@ use hermes_engine::{
 };
 use iced::{
     Alignment, Border, Element, Fill, Font, Length, Task,
-    widget::{Space, button, column, container, responsive, row, scrollable, text_input},
+    widget::{Space, button, column, container, responsive, row, scrollable, text_input, toggler},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Write, path::PathBuf};
@@ -41,6 +41,7 @@ pub(super) enum Action {
     Reasoning(String),
     SaveOptions,
     ResetOptions,
+    ToggleZdr,
     RefreshUsage,
     UsageLoaded(Result<hermes_engine::models::GoUsage, String>),
     ProviderPushed(Result<serde_json::Value, String>),
@@ -58,6 +59,7 @@ pub(super) enum Preset {
     OpenAi,
     Anthropic,
     OpenCodeGo,
+    CommandCode,
     Local,
     CliProxyApi,
 }
@@ -69,6 +71,7 @@ impl Preset {
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::OpenCodeGo => "OpenCode Go",
+            Self::CommandCode => "Command Code",
             Self::Local => "Local / custom endpoint",
             Self::CliProxyApi => "CLIProxyAPI",
         }
@@ -80,6 +83,7 @@ impl Preset {
             Self::OpenAi => hermes_engine::OPENAI,
             Self::Anthropic => hermes_engine::ANTHROPIC,
             Self::OpenCodeGo => OPENCODE_GO,
+            Self::CommandCode => hermes_engine::COMMANDCODE,
             Self::Local => "http://localhost:11434/v1",
             Self::CliProxyApi => CLIPROXYAPI,
         }
@@ -166,9 +170,9 @@ impl Default for State {
 /// How preferences name a chosen account sign-in, beside saved endpoint IDs.
 pub(super) fn account_choice(id: &str) -> String { format!("account:{id}") }
 
-/// The `provider.set` body for a remote gateway. An OpenCode Go selection carries the whole
-/// native route so sessions created without desktop options keep the catalog's base URL and
-/// reasoning metadata, not just the protocol.
+/// The `provider.set` body for a remote gateway. A catalog-routed selection (OpenCode Go,
+/// Command Code) carries the whole native route so sessions created without desktop options keep
+/// the catalog's base URL and reasoning metadata, not just the protocol.
 fn remote_provider_payload(config: &Config, options: &GenerationOptions) -> serde_json::Value {
     let mut body = serde_json::json!({
         "base_url": config.base_url.clone(),
@@ -176,7 +180,7 @@ fn remote_provider_payload(config: &Config, options: &GenerationOptions) -> serd
         "api_key": config.api_key.clone(),
         "kind": config.kind,
     });
-    if config.kind == ProviderKind::OpenCodeGo {
+    if config.kind.uses_catalog_route() {
         let route = options.native_route();
         if let Some(protocol) = route.protocol {
             body["protocol"] = serde_json::json!(protocol);
@@ -189,6 +193,9 @@ fn remote_provider_payload(config: &Config, options: &GenerationOptions) -> serd
         }
         if !route.reasoning_efforts.is_empty() {
             body["reasoning_efforts"] = serde_json::json!(route.reasoning_efforts);
+        }
+        if config.kind.is_commandcode() {
+            body["zdr"] = serde_json::json!(route.zdr);
         }
     }
     body
@@ -265,7 +272,7 @@ impl State {
         }
         state.restore_catalog(config);
         state.load_options(config);
-        if config.kind == ProviderKind::OpenCodeGo
+        if config.kind.uses_catalog_route()
             && let Some(profile) = state.selected_endpoint.as_ref()
                 .and_then(|id| state.endpoints.iter().find(|profile| &profile.id == id))
         {
@@ -335,9 +342,9 @@ impl State {
                     .and_then(|selected| selected.group.clone());
                 GenerationOptions { provider_group, ..Default::default() }
             });
-        // The catalog is authoritative for a Go model's native protocol. Keep a saved
-        // protocol when no catalog is loaded yet; clear a stale one once the list is known.
-        if config.kind == ProviderKind::OpenCodeGo && !self.catalog.is_empty() {
+        // The catalog is authoritative for a catalog-routed model's native protocol. Keep a
+        // saved protocol when no catalog is loaded yet; clear a stale one once the list is known.
+        if config.kind.uses_catalog_route() && !self.catalog.is_empty() {
             let route = self.catalog.iter().find(|model| model.id == config.model).and_then(|model| {
                 let protocol = model.recommended_api.clone();
                 protocol.map(|protocol| {
@@ -600,7 +607,7 @@ impl Hermes {
                         self.models.catalog_scope = Some(source);
                         self.models.error = None;
                         self.portal_connected = portal::is_available();
-                        if self.config.kind == ProviderKind::OpenCodeGo {
+                        if self.config.kind.uses_catalog_route() {
                             let mut route_changed = false;
                             if let Some(model) = self.models.catalog.iter().find(|model| model.id == self.config.model) {
                                 let protocol = model.recommended_api.clone();
@@ -655,7 +662,7 @@ impl Hermes {
                     self.models.options.provider_group = group;
                     let restore = self.close_model_picker();
                     let result = self.persist_provider(false).and_then(|()| {
-                        if matches!(self.config.kind, ProviderKind::CliProxyApi | ProviderKind::OpenCodeGo) {
+                        if matches!(self.config.kind, ProviderKind::CliProxyApi) || self.config.kind.uses_catalog_route() {
                             self.models.save_options(&self.config)?;
                         }
                         Ok(())
@@ -685,6 +692,7 @@ impl Hermes {
                     kind: match preset {
                         Preset::CliProxyApi => ProviderKind::CliProxyApi,
                         Preset::OpenCodeGo => ProviderKind::OpenCodeGo,
+                        Preset::CommandCode => ProviderKind::CommandCode,
                         _ => ProviderKind::Auto,
                     },
                     cliproxyapi: None,
@@ -743,7 +751,7 @@ impl Hermes {
                         self.models.invalidate();
                         self.models.restore_catalog(&self.config);
                         self.models.load_options(&self.config);
-                        if self.config.kind == ProviderKind::OpenCodeGo
+                        if self.config.kind.uses_catalog_route()
                             && let Some(profile) = self.models.endpoints.iter().find(|profile| profile.id == id)
                         {
                             self.models.options.fill_native_route(&saved_native_route(profile));
@@ -843,6 +851,7 @@ impl Hermes {
                     api_base_url: self.models.options.api_base_url.take(),
                     reasoning_field: self.models.options.reasoning_field.take(),
                     reasoning_efforts: std::mem::take(&mut self.models.options.reasoning_efforts),
+                    zdr: self.models.options.zdr,
                     ..Default::default()
                 };
                 self.models.temperature.clear();
@@ -853,6 +862,22 @@ impl Hermes {
                 } else {
                     self.note("Model defaults restored");
                 }
+            }
+            Action::ToggleZdr if !self.running && self.config.kind.is_commandcode() => {
+                self.models.error = None;
+                self.models.options.zdr = !self.models.options.zdr;
+                if let Err(error) = self.models.save_options(&self.config) {
+                    self.models.error = Some(error);
+                } else if let (Some(vault), Some(id)) =
+                    (self.models.vault.clone(), self.models.selected_endpoint.clone())
+                {
+                    let route = self.models.options.native_route();
+                    if let Err(error) = vault.set_route(&id, Some(&route)) {
+                        self.models.error = Some(error.to_string());
+                    }
+                }
+                let push = self.push_provider_to_remote();
+                return push;
             }
             Action::SaveOptions if !self.running => {
                 self.models.error = None;
@@ -915,6 +940,7 @@ impl Hermes {
                         api_base_url: self.models.options.api_base_url.clone(),
                         reasoning_field: self.models.options.reasoning_field.clone(),
                         reasoning_efforts: self.models.options.reasoning_efforts.clone(),
+                        zdr: self.models.options.zdr,
                         session_id: String::new(),
                     };
                     self.models.save_options(&self.config)
@@ -962,7 +988,7 @@ impl Hermes {
             let saved = vault
                 .save(self.models.selected_endpoint.as_deref(), name, &self.config)
                 .map_err(|e| e.to_string())?;
-            let route = (self.config.kind == ProviderKind::OpenCodeGo)
+            let route = self.config.kind.uses_catalog_route()
                 .then(|| self.models.options.native_route())
                 .unwrap_or_default();
             vault.set_route(&saved.id, (!route.is_empty()).then_some(&route)).map_err(|e| e.to_string())?;
@@ -1037,15 +1063,20 @@ pub(super) fn picker(app: &Hermes) -> Element<'_, Message> {
     } else if count == 0 {
         list = list.push(text("No matching models.").size(12).color(p.muted));
     }
-    let footer = row![
+    let mut footer = row![
         text(provider_label(app)).size(11).color(p.muted),
-        Space::new().width(Fill),
+    ]
+    .spacing(6);
+    if app.config.kind.is_commandcode() {
+        footer = footer.push(zdr_badge(app));
+    }
+    footer = footer.push(Space::new().width(Fill)).push(
         button(text("Manage providers").size(11))
             .on_press(Message::SettingsView(settings::View::Accounts))
             .padding(5)
-            .style(button::text)
-    ]
-    .align_y(Alignment::Center);
+            .style(button::text),
+    );
+    let footer = footer.align_y(Alignment::Center);
     container(column![head, header, scrollable(list).height(360), footer].spacing(12))
         .padding(18)
         .width(680)
@@ -1094,6 +1125,57 @@ fn model_detail_lines(model: &Model) -> Vec<String> {
 
 fn shows_opencode_go_usage(kind: ProviderKind) -> bool {
     kind == ProviderKind::OpenCodeGo
+}
+
+/// Command Code has no usage/balance API; billing lives in Command Code Studio.
+fn shows_commandcode_studio_note(kind: ProviderKind) -> bool {
+    kind.is_commandcode()
+}
+
+/// The visible ZDR posture beside the provider label: "ZDR enforced" (accent) or "ZDR off".
+fn zdr_badge<'a>(app: &'a Hermes) -> Element<'a, Message> {
+    let p = ui::palette(app.dark);
+    if app.models.options.zdr {
+        text("ZDR enforced").size(11).color(p.accent).into()
+    } else {
+        text("ZDR off").size(11).color(p.muted).into()
+    }
+}
+
+/// The Command Code Zero Data Retention switch. Default on; a labeled control rather than a raw
+/// `x-cmd-zdr` header field, with the plain-language guarantee, cost note, and fail-closed warning.
+fn zdr_control<'a>(app: &'a Hermes) -> Element<'a, Message> {
+    let p = ui::palette(app.dark);
+    let on = app.models.options.zdr;
+    let badge = if on {
+        text("ZDR enforced").size(11).color(p.accent)
+    } else {
+        text("ZDR off").size(11).color(p.muted)
+    };
+    let toggle = if app.running {
+        toggler(on).size(17)
+    } else {
+        toggler(on).size(17).on_toggle(|_| Message::Models(Action::ToggleZdr))
+    };
+    column![
+        row![
+            text("Zero Data Retention").size(12),
+            Space::new().width(Fill),
+            badge,
+            toggle,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text(
+            "Only route this provider's requests through upstreams that store nothing and never \
+             train on your prompts. Some models cost more under ZDR, and a model with no ZDR \
+             upstream will refuse the request."
+        )
+        .size(11)
+        .color(p.muted),
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn should_push_provider_route(route_changed: bool, has_endpoint: bool) -> bool {
@@ -1209,6 +1291,16 @@ pub(super) fn model_rows<'a>(app: &'a Hermes, compact: bool) -> Element<'a, Mess
     })
     .height(Length::Shrink);
     let mut content = column![fields].spacing(8);
+    if app.config.kind.is_commandcode() {
+        content = content.push(zdr_control(app));
+    }
+    if shows_commandcode_studio_note(app.config.kind) {
+        content = content.push(
+            text("Billing and usage are in Command Code Studio · https://commandcode.ai/studio")
+                .size(11)
+                .color(p.muted),
+        );
+    }
     if let Some(model) = app.models.current_model(&app.config) {
         for line in model_detail_lines(&model) {
             content = content.push(text(line).size(11).color(p.muted));
@@ -1388,6 +1480,8 @@ pub(super) fn provider_label(app: &Hermes) -> &str {
             "CLIProxyAPI"
         } else if app.config.kind == ProviderKind::OpenCodeGo {
             "OpenCode Go"
+        } else if app.config.kind.is_commandcode() {
+            "Command Code"
         } else if app.is_portal() {
             "Nous Portal"
         } else if app.config.base_url.contains("openrouter.ai") {
@@ -1497,7 +1591,8 @@ fn catalog_groups(app: &Hermes) -> Vec<(Option<&str>, Vec<&Model>)> {
     let mut default = Vec::new();
     for model in &app.models.catalog {
         // The Go catalog also lists decision and embedding models; the chat picker
-        // only offers text chat models.
+        // only offers text chat models. Command Code's catalog carries no `type`, so keep
+        // every row (future-proof for a `type` field).
         if app.config.kind == ProviderKind::OpenCodeGo && !model.is_chat() {
             continue;
         }
@@ -1541,6 +1636,7 @@ mod tests {
         assert_eq!((Preset::OpenAi.name(), Preset::OpenAi.base()), ("OpenAI", hermes_engine::OPENAI));
         assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", hermes_engine::ANTHROPIC));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
+        assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", hermes_engine::COMMANDCODE));
         assert_eq!((Preset::Local.name(), Preset::Local.base()), ("Local / custom endpoint", "http://localhost:11434/v1"));
         assert_eq!((Preset::CliProxyApi.name(), Preset::CliProxyApi.base()), ("CLIProxyAPI", CLIPROXYAPI));
     }
@@ -1791,6 +1887,7 @@ mod tests {
             base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
         })).unwrap();
         let profile = vault.list().unwrap().into_iter().find(|profile| profile.id == saved.id).unwrap();
         assert_eq!(profile.protocol.as_deref(), Some("messages"));
@@ -2020,12 +2117,100 @@ mod tests {
             for (preset, kind) in [
                 (Preset::CliProxyApi, ProviderKind::CliProxyApi),
                 (Preset::OpenCodeGo, ProviderKind::OpenCodeGo),
+                (Preset::CommandCode, ProviderKind::CommandCode),
                 (Preset::Local, ProviderKind::Auto),
             ] {
                 let (mut app, _) = crate::Hermes::new();
                 let _ = app.update(Message::Models(Action::Preset(preset)));
                 assert_eq!(app.config.kind, kind, "{preset:?}");
             }
+        });
+    }
+
+    #[test]
+    fn a_commandcode_preset_starts_with_zdr_on() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            let _ = app.update(Message::Models(Action::Preset(Preset::CommandCode)));
+            assert_eq!(app.config.kind, ProviderKind::CommandCode);
+            assert_eq!(app.config.base_url, hermes_engine::COMMANDCODE);
+            assert!(app.models.options.zdr, "a new Command Code endpoint is ZDR-enabled");
+        });
+    }
+
+    #[test]
+    fn commandcode_payload_carries_route_and_zdr() {
+        let config = Config {
+            base_url: hermes_engine::COMMANDCODE.into(),
+            model: "claude-sonnet-5-5".into(),
+            api_key: "cc-fixture-key".into(),
+            kind: ProviderKind::CommandCode,
+            cliproxyapi: None,
+        };
+        let options = GenerationOptions {
+            api_protocol: Some("messages".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            zdr: false,
+            ..Default::default()
+        };
+        let body = remote_provider_payload(&config, &options);
+        assert_eq!(body["kind"], "commandcode");
+        assert_eq!(body["protocol"], "messages");
+        assert_eq!(body["reasoning_efforts"], serde_json::json!(["low", "high"]));
+        assert_eq!(body["zdr"], false);
+    }
+
+    #[test]
+    fn commandcode_provider_label_and_studio_note() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.models.selected_endpoint = None;
+            app.config.kind = ProviderKind::CommandCode;
+            app.config.base_url = hermes_engine::COMMANDCODE.into();
+            assert_eq!(provider_label(&app), "Command Code");
+            assert!(shows_commandcode_studio_note(ProviderKind::CommandCode));
+            assert!(!shows_commandcode_studio_note(ProviderKind::OpenCodeGo));
+            assert!(!shows_opencode_go_usage(ProviderKind::CommandCode), "Command Code hides Go meters");
+        });
+    }
+
+    #[test]
+    fn commandcode_catalog_keeps_rows_with_only_supported_endpoints() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config.kind = ProviderKind::CommandCode;
+            app.models.catalog = vec![
+                Model { id: "claude-sonnet-5-5".into(), supported_endpoints: vec!["/messages".into()], ..Default::default() },
+                Model { id: "gpt-6-luna".into(), supported_endpoints: vec!["/chat/completions".into(), "/responses".into()], ..Default::default() },
+            ];
+            let groups = catalog_groups(&app);
+            let default = groups.iter().find(|(group, _)| group.is_none()).unwrap();
+            assert_eq!(default.1.len(), 2, "no OpenCode `is_chat` filter drops Command Code rows");
+        });
+    }
+
+    #[test]
+    fn toggling_zdr_persists_it_to_the_saved_endpoint() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let config = Config {
+                base_url: hermes_engine::COMMANDCODE.into(),
+                model: "claude-sonnet-5-5".into(),
+                api_key: "cc-fixture-key".into(),
+                kind: ProviderKind::CommandCode,
+                cliproxyapi: None,
+            };
+            let saved = vault.save(None, "Command Code", &config).unwrap();
+            app.config = config;
+            app.models.vault = Some(vault.clone());
+            app.models.selected_endpoint = Some(saved.id.clone());
+            app.models.options.zdr = true;
+            let _ = app.update(Message::Models(Action::ToggleZdr));
+            assert!(!app.models.options.zdr);
+            let route = vault.native_route(&saved.id).unwrap().unwrap();
+            assert!(!route.zdr, "the toggle writes the saved endpoint's route");
         });
     }
 

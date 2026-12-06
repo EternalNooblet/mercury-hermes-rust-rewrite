@@ -155,6 +155,24 @@ Native clients can list the current provider and saved CLIProxyAPI endpoints wit
 
 Mercury saves the catalog after discovery, including group membership, model limits, and routing metadata. Startup loads it from disk. A new billing route can reuse the source catalog when it shares the proxy URL, client key, and management key. Opening the model picker or calling `model.options` refreshes a catalog after 30 seconds, with the saved list available if the refresh fails. A successful empty catalog clears the old models. When moving from Python, run discovery once to warm Mercury's credential-scoped cache. Choose **Refresh** in the model picker or pass `{"refresh":true}` to `model.options` to reload immediately.
 
+## Command Code
+
+Under **Providers → Accounts → Command Code** (or **API keys → Command Code**), paste a Command Code API key and choose **Discover models**. The catalog at `https://api.commandcode.ai/provider/v1/models` is public, so discovery works before a key is entered; inference still requires one. Each model lists `supported_endpoints` (`/chat/completions`, `/responses`, `/messages`) and Mercury routes to the matching native wire — Responses for `gpt-*`, Messages for `claude-*`, Chat Completions otherwise — and saves that route with the endpoint so compaction, plugin inference, and remote sessions reuse it. A `400 unsupported_model` re-resolves the route once from the catalog. Command Code takes `Authorization: Bearer` on every route, including Messages, and Mercury adds `anthropic-version` there.
+
+### Zero Data Retention
+
+Command Code only enables Zero Data Retention per request through an `x-cmd-zdr: 1` header; without it the default retains prompts for up to 30 days and free models may be used for training. Mercury therefore exposes a labeled **Zero Data Retention** switch, **on by default** for a new endpoint, and sends the header on every inference, compaction, plugin-structured, and delegated request. The provider label and model rows show **ZDR enforced** or **ZDR off**. Because ZDR is fail-closed, a model with no ZDR-capable upstream refuses the request with `422 cmd_zdr_no_providers`; Mercury names the model, links the ZDR docs, and lets you turn ZDR off for that model or pick another — it never silently downgrades. On some models ZDR routes to a pricier upstream at pass-through cost and meters at default plan usage, and it only accepts client-executed `function` tools (all Mercury sends). The setting travels to a remote gateway through `provider.set` and survives a restart.
+
+```bash
+# Headless: ZDR is on unless disabled.
+HERMES_RUST_PROVIDER_KIND=commandcode
+HERMES_RUST_API_KEY=...                     # or COMMAND_CODE_API_KEY / CMD_API_KEY
+HERMES_RUST_MODEL=claude-sonnet-5-5         # default: deepseek/deepseek-v4.1-flash
+HERMES_RUST_COMMANDCODE_ZDR=0               # or CMD_ZDR=0 to accept the default retention posture
+```
+
+`HERMES_RUST_COMMANDCODE_ZDR` wins over `CMD_ZDR`. There is no usage or credits API; `provider.usage` reports that it is unavailable and billing lives in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
+
 ### Provider fallbacks
 
 In **Settings → Model → Provider fallbacks**, add backup models in priority order for chat, messaging, and scheduled jobs. Room model pins and scheduled job provider pins take precedence. A fallback can use the current provider or a saved endpoint with its own credentials. For CLIProxyAPI routes, choose a provider group to use its credentials and routing settings. Leave the protocol on **Discover automatically** to use model discovery or choose the protocol explicitly. Delegation can inherit the chat chain or have its own.

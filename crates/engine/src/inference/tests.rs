@@ -334,6 +334,7 @@ async fn a_saved_go_endpoint_route_drives_structured_inference() {
                 base_url: Some(format!("{base}/anthropic/v1")),
                 reasoning_field: Some("reasoning_content".into()),
                 reasoning_efforts: vec!["low".into(), "high".into()],
+                zdr: true,
             }),
         )
         .unwrap();

@@ -121,6 +121,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             ("Fireworks", "Fast open models with one API key", Message::SettingsView(settings::View::ApiKeys)),
             ("OpenRouter", "One key, hundreds of models — a solid default", Message::SettingsView(settings::View::ApiKeys)),
             ("OpenCode Go", "An OpenCode Go subscription — paste its API key", Message::Models(super::models::Action::Preset(super::models::Preset::OpenCodeGo))),
+            ("Command Code", "Paste your Command Code API key", Message::Models(super::models::Action::Preset(super::models::Preset::CommandCode))),
         ] {
             col = col.push(provider_row(name, hint.into(), None, Some(press), app.dark));
         }
