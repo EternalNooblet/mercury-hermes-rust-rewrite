@@ -901,8 +901,9 @@ fn font_row(app: &Hermes, terminal: bool) -> Element<'_, Message> {
 }
 
 /// A 22px colour swatch button. `fill` paints it; a `custom` one wears a multi-hue gradient.
-fn swatch(fill: Color, selected: bool, ring: Color, custom: bool, on_press: Message) -> Element<'static, Message> {
-    let border = iced::Border { color: if selected { ring } else { Color::TRANSPARENT }, width: 2.0, radius: 12.0.into() };
+/// `hairline` draws an always-present outline so a pale swatch stays visible on a pale card.
+fn swatch(fill: Color, selected: bool, ring: Color, hairline: Color, custom: bool, on_press: Message) -> Element<'static, Message> {
+    let border = iced::Border { color: if selected { ring } else { hairline }, width: 2.0, radius: 12.0.into() };
     button(Space::new().width(22).height(22)).padding(0)
         .on_press(on_press)
         .style(move |_, _| button::Style {
@@ -923,23 +924,25 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
     let prefs = &app.appearance.preferences;
     // "Make it yours" (discovery/make-it-yours.tsx): accent, background, light or dark, artwork.
     let accent = super::shell_art::accent();
+    // A hairline keeps a pale swatch (light-mode grounds) visible on the pale settings card.
+    let hairline = p.ink(0.18);
     let mut swatches = row![].spacing(10);
     for choice in super::shell_art::ACCENTS {
-        swatches = swatches.push(widget::tooltip(swatch(choice.fill(), choice == accent, p.foreground, false, Message::PortalAccent(choice)),
+        swatches = swatches.push(widget::tooltip(swatch(choice.fill(), choice == accent, p.foreground, hairline, false, Message::PortalAccent(choice)),
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
     // The custom slot opens the picker and wears the current custom colour (or the rainbow when unset).
-    swatches = swatches.push(widget::tooltip(swatch(accent.fill(), accent.is_custom(), p.foreground, !accent.is_custom(), Message::ColorPicker(Picker::Open(Which::Accent))),
+    swatches = swatches.push(widget::tooltip(swatch(accent.fill(), accent.is_custom(), p.foreground, hairline, !accent.is_custom(), Message::ColorPicker(Picker::Open(Which::Accent))),
         text("Custom…").size(11), widget::tooltip::Position::Top));
 
     let current = super::shell_art::chosen_ground();
     let mut grounds = row![].spacing(10);
     for choice in super::shell_art::GROUNDS {
         let fill = choice.colors(app.dark).base;
-        grounds = grounds.push(widget::tooltip(swatch(fill, choice == current, p.foreground, false, Message::PortalBackground(choice)),
+        grounds = grounds.push(widget::tooltip(swatch(fill, choice == current, p.foreground, hairline, false, Message::PortalBackground(choice)),
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
-    grounds = grounds.push(widget::tooltip(swatch(current.colors(app.dark).base, current.is_custom(), p.foreground, !current.is_custom(), Message::ColorPicker(Picker::Open(Which::Background))),
+    grounds = grounds.push(widget::tooltip(swatch(current.colors(app.dark).base, current.is_custom(), p.foreground, hairline, !current.is_custom(), Message::ColorPicker(Picker::Open(Which::Background))),
         text("Custom…").size(11), widget::tooltip::Position::Top));
 
     let painted = app.artwork.map(|a| super::shell_art::for_mode(a, app.dark));

@@ -245,19 +245,19 @@ impl Ground {
             (Self::Navy, true) => roles::NAVY_STAGE,
             (Self::Navy, false) => rgb(0xFA, 0xFA, 0xFA),
             (Self::Charcoal, true) => rgb(0x14, 0x14, 0x16),
-            (Self::Charcoal, false) => rgb(0xF5, 0xF5, 0xF7),
+            (Self::Charcoal, false) => rgb(0xEC, 0xEC, 0xEE),
             (Self::Slate, true) => rgb(0x18, 0x1C, 0x24),
-            (Self::Slate, false) => rgb(0xEE, 0xF1, 0xF6),
+            (Self::Slate, false) => rgb(0xE1, 0xE6, 0xEF),
             (Self::Graphite, true) => rgb(0x1B, 0x1A, 0x18),
-            (Self::Graphite, false) => rgb(0xF6, 0xF4, 0xF0),
+            (Self::Graphite, false) => rgb(0xEE, 0xE9, 0xE1),
             (Self::Plum, true) => rgb(0x1E, 0x12, 0x30),
-            (Self::Plum, false) => rgb(0xF5, 0xEF, 0xFA),
+            (Self::Plum, false) => rgb(0xEC, 0xE2, 0xF5),
             (Self::Teal, true) => rgb(0x0D, 0x22, 0x26),
-            (Self::Teal, false) => rgb(0xED, 0xF6, 0xF6),
+            (Self::Teal, false) => rgb(0xDD, 0xEC, 0xEC),
             (Self::Forest, true) => rgb(0x12, 0x1F, 0x17),
-            (Self::Forest, false) => rgb(0xF0, 0xF5, 0xF0),
+            (Self::Forest, false) => rgb(0xE2, 0xEC, 0xE1),
             (Self::Espresso, true) => rgb(0x24, 0x18, 0x13),
-            (Self::Espresso, false) => rgb(0xF8, 0xF1, 0xEA),
+            (Self::Espresso, false) => rgb(0xF3, 0xE6, 0xD9),
             (Self::Custom(c), _) => c,
         }
     }
@@ -393,6 +393,19 @@ mod ground_tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), dark.len(), "presets share a dark base");
+    }
+
+    #[test]
+    fn every_light_preset_is_visibly_distinct_from_the_navy_canvas() {
+        // Regression: the light presets were all F5..FA near-white, so the swatch row read as one
+        // flat white. Each must differ from the default Navy light base by a visible step.
+        let navy = Ground::Navy.colors(false).base;
+        for preset in GROUNDS {
+            if preset == Ground::Navy { continue; }
+            let base = preset.colors(false).base;
+            let delta = (base.r - navy.r).abs().max((base.g - navy.g).abs()).max((base.b - navy.b).abs());
+            assert!(delta >= 0.03, "{} is only {:.3} from Navy in light", preset.id(), delta);
+        }
     }
 
     #[test]
