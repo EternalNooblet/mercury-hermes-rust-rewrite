@@ -236,28 +236,28 @@ impl Ground {
     pub fn id(self) -> &'static str { match self { Self::Navy => "navy", Self::Charcoal => "charcoal", Self::Slate => "slate", Self::Graphite => "graphite", Self::Plum => "plum", Self::Teal => "teal", Self::Forest => "forest", Self::Espresso => "espresso", Self::Custom(_) => "custom" } }
     pub fn label(self) -> &'static str { match self { Self::Navy => "Navy", Self::Charcoal => "Charcoal", Self::Slate => "Slate", Self::Graphite => "Graphite", Self::Plum => "Plum", Self::Teal => "Teal", Self::Forest => "Forest", Self::Espresso => "Espresso", Self::Custom(_) => "Custom" } }
     pub fn is_custom(self) -> bool { matches!(self, Self::Custom(_)) }
-    /// The light/dark base of a preset. Neutrals stay near-grey (channel spread ≤ 18) so they do not
-    /// tint a chosen accent; tinted grounds are an analogous/complementary partner of an accent hue
-    /// and are held far from mid-grey so the accent fill and its ink keep their contrast.
+    /// The light/dark base of a preset. Each light variant is a visible step down from the Navy
+    /// paper canvas and keeps its own tint, or the swatch row reads as one flat white in light
+    /// mode; brightness stays high enough for the dark ink ladder to survive.
     fn base(self, dark: bool) -> Color {
         match (self, dark) {
             // Stock navy: base = stage, sidebar = the sidebar role, card = the composer role.
             (Self::Navy, true) => roles::NAVY_STAGE,
             (Self::Navy, false) => rgb(0xFA, 0xFA, 0xFA),
             (Self::Charcoal, true) => rgb(0x14, 0x14, 0x16),
-            (Self::Charcoal, false) => rgb(0xEC, 0xEC, 0xEE),
+            (Self::Charcoal, false) => rgb(0xE2, 0xE2, 0xE6),
             (Self::Slate, true) => rgb(0x18, 0x1C, 0x24),
-            (Self::Slate, false) => rgb(0xE1, 0xE6, 0xEF),
+            (Self::Slate, false) => rgb(0xBF, 0xCF, 0xEE),
             (Self::Graphite, true) => rgb(0x1B, 0x1A, 0x18),
-            (Self::Graphite, false) => rgb(0xEE, 0xE9, 0xE1),
+            (Self::Graphite, false) => rgb(0xDC, 0xD3, 0xC4),
             (Self::Plum, true) => rgb(0x1E, 0x12, 0x30),
-            (Self::Plum, false) => rgb(0xEC, 0xE2, 0xF5),
+            (Self::Plum, false) => rgb(0xE5, 0xC8, 0xF0),
             (Self::Teal, true) => rgb(0x0D, 0x22, 0x26),
-            (Self::Teal, false) => rgb(0xDD, 0xEC, 0xEC),
+            (Self::Teal, false) => rgb(0xB9, 0xE5, 0xE0),
             (Self::Forest, true) => rgb(0x12, 0x1F, 0x17),
-            (Self::Forest, false) => rgb(0xE2, 0xEC, 0xE1),
+            (Self::Forest, false) => rgb(0xBF, 0xDD, 0xB6),
             (Self::Espresso, true) => rgb(0x24, 0x18, 0x13),
-            (Self::Espresso, false) => rgb(0xF3, 0xE6, 0xD9),
+            (Self::Espresso, false) => rgb(0xEC, 0xD0, 0xA9),
             (Self::Custom(c), _) => c,
         }
     }
@@ -398,13 +398,32 @@ mod ground_tests {
     #[test]
     fn every_light_preset_is_visibly_distinct_from_the_navy_canvas() {
         // Regression: the light presets were all F5..FA near-white, so the swatch row read as one
-        // flat white. Each must differ from the default Navy light base by a visible step.
+        // flat white. A 3% step was still invisible at swatch size, so each preset must now sit a
+        // clear step away from the Navy canvas and keep its own distinguishable tint.
         let navy = Ground::Navy.colors(false).base;
+        let mut light = Vec::new();
         for preset in GROUNDS {
             if preset == Ground::Navy { continue; }
             let base = preset.colors(false).base;
             let delta = (base.r - navy.r).abs().max((base.g - navy.g).abs()).max((base.b - navy.b).abs());
-            assert!(delta >= 0.03, "{} is only {:.3} from Navy in light", preset.id(), delta);
+            assert!(delta >= 0.08, "{} is only {:.3} from Navy in light", preset.id(), delta);
+            // Light presets stay light: the darkest channel is still pale enough for dark ink.
+            let lum = base.r * 0.2126 + base.g * 0.7152 + base.b * 0.0722;
+            assert!(lum >= 0.65, "{} light base is too dark at {:.3}", preset.id(), lum);
+            light.push(hex(base));
+        }
+        light.sort();
+        let total = light.len();
+        light.dedup();
+        assert_eq!(light.len(), total, "light presets share a base");
+
+        // No two swatches may look alike: every pair differs by a visible step on some channel.
+        for i in 0..GROUNDS.len() {
+            for j in (i + 1)..GROUNDS.len() {
+                let (a, b) = (GROUNDS[i].colors(false).base, GROUNDS[j].colors(false).base);
+                let delta = (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs());
+                assert!(delta >= 0.05, "{} and {} read the same in light", GROUNDS[i].id(), GROUNDS[j].id());
+            }
         }
     }
 
