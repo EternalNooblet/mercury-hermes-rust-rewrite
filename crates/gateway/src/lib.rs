@@ -3812,9 +3812,25 @@ async fn upgrade(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(shared.address, &headers, remote) {
-        Ok(audience) => audience,
-        Err(status) => return status.into_response(),
+    let (audience, desktop_access) = match shared.auth.audience(shared.address, &headers, remote) {
+        Ok(audience) => (audience, None),
+        Err(status) => {
+            // Stock Desktop's file-origin socket uses a single query token and the legacy protocol.
+            let access = if query.ticket.is_none()
+                && query.native_dial.is_none()
+                && !headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+                && auth::credential_count(&headers) == 0
+                && let Some(token) = query.token.as_deref()
+            {
+                shared.auth.authorize_stock_desktop_socket(&headers, remote, token)
+            } else {
+                None
+            };
+            let Some(access) = access else {
+                return status.into_response();
+            };
+            (access.audience, Some(access))
+        }
     };
     if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -3852,7 +3868,9 @@ async fn upgrade(
     if sources != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let ticket = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
+    let ticket = if let Some(access) = desktop_access {
+        Some(auth::Ticket::from_access(access, &shared.profile_id))
+    } else if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
         let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)).filter(|ticket| shared.auth.permits_ticket(ticket)) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
