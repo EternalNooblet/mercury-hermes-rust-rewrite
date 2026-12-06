@@ -1213,6 +1213,90 @@ fn transcript_text_is_paced_for_voice_and_hidden_windows() {
     });
 }
 
+#[tokio::test]
+async fn the_composer_takes_focus_only_after_the_main_window_opens() {
+    if !in_isolated_profile() { return; }
+    let (mut app, boot) = Hermes::new();
+    let main = app.webview.window.expect("startup reserves the main window");
+    // The boot batch runs every startup task in parallel, so walk it only up to
+    // the window-open acknowledgement.
+    let mut stream = iced_runtime::task::into_stream(boot).expect("boot runs tasks");
+    let mut opened = false;
+    while !opened {
+        let Some(action) = tokio::time::timeout(Duration::from_secs(30), stream.next()).await.transpose() else {
+            panic!("the startup batch never opened the window. Last banner: {:?}", app.banner.as_ref().map(|b| &b.text));
+        };
+        let action = action.expect("the startup batch opened the window");
+        match action {
+            iced_runtime::Action::Widget(_) => panic!("a widget operation ran before the window opened"),
+            iced_runtime::Action::Window(iced_runtime::window::Action::Open(..)) => opened = true,
+            _ => {}
+        }
+    }
+    drop(stream);
+
+    let widget_operations = |task: Task<Message>| {
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else { return vec![] };
+        let mut operations = vec![];
+        while let Some(action) = iced::futures::executor::block_on(stream.next()) {
+            if let iced_runtime::Action::Widget(operation) = action { operations.push(operation) }
+        }
+        operations
+    };
+    assert!(!app.main_window_ready);
+    assert!(widget_operations(app.update(Message::WindowId(Some(iced::window::Id::unique())))).is_empty(), "another window does not acknowledge the main window");
+    let mut focus = widget_operations(app.update(Message::WindowId(Some(main))));
+    assert_eq!(focus.len(), 1, "the open acknowledgement focuses the composer");
+    assert!(focuses_composer(&mut focus[0]), "and the operation targets {COMPOSER_ID}");
+    assert!(widget_operations(app.update(Message::WindowId(Some(main)))).is_empty(), "a later window event does not steal focus");
+
+    use iced_core::widget::{Id, Operation, operation::Focusable};
+    struct Probe { focused: bool, unfocused: bool }
+    impl Focusable for Probe {
+        fn is_focused(&self) -> bool { self.focused }
+        fn focus(&mut self) { self.focused = true; }
+        fn unfocus(&mut self) { self.unfocused = true; }
+    }
+    fn focuses_composer(operation: &mut Box<dyn Operation>) -> bool {
+        let mut probe = Probe { focused: false, unfocused: false };
+        operation.focusable(Some(&Id::new(COMPOSER_ID)), iced::Rectangle::default(), &mut probe);
+        probe.focused && !probe.unfocused
+    }
+}
+
+#[test]
+fn the_portal_theme_returns_when_the_kde_scheme_disappears() {
+    isolated_ui_test(|| {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".config")).unwrap();
+        let scheme = home.path().join(".config/kdeglobals");
+        std::fs::write(&scheme, "[Colors:Window]\nBackgroundNormal=0,0,0\n").unwrap();
+        unsafe {
+            std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("KDE_FULL_SESSION");
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        let (mut app, _boot) = Hermes::new();
+        app.appearance.preferences.mode = appearance::Mode::System;
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Light));
+        assert!(app.system_dark, "the KDE scheme overrides the light portal event");
+        assert!(app.dark);
+
+        std::fs::remove_file(&scheme).unwrap();
+        let _ = app.update(Message::SystemThemePoll);
+        assert!(!app.system_dark, "the poll falls back to the retained portal mode");
+        assert!(!app.dark);
+
+        std::fs::write(&scheme, "[General]\nColorScheme=BreezeDark\n").unwrap();
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Light));
+        std::fs::remove_file(&scheme).unwrap();
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Dark));
+        assert!(app.portal_dark, "the latest portal event is retained");
+        assert!(app.system_dark, "and is used once the file is gone");
+    });
+}
+
 #[test]
 fn a_focus_change_probes_the_window_with_a_new_revision_and_only_real_windows_are_ready() {
     isolated_ui_test(|| {
