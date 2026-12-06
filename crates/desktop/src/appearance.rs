@@ -169,13 +169,9 @@ impl Preferences {
 
 /// Resolve the OS theme. KDE's portal can report no preference, or the wrong
 /// value, while the session is still starting, so on KDE read the active color
-/// scheme directly and use the portal only as a fallback.
-pub(super) fn system_dark(mode: iced::theme::Mode) -> bool {
-    if let Some(dark) = kde_dark_mode() {
-        return dark;
-    }
-
-    mode == iced::theme::Mode::Dark
+/// scheme directly and fall back to the last mode the portal reported.
+pub(super) fn system_dark(portal: bool) -> bool {
+    kde_dark_mode().unwrap_or(portal)
 }
 
 /// Whether this process runs inside a KDE session.
@@ -189,11 +185,23 @@ pub(super) fn kde_dark_mode() -> Option<bool> {
         return None;
     }
 
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")))?;
+    let base = config_home()?;
     let contents = std::fs::read_to_string(base.join("kdeglobals")).ok()?;
     parse_kde_dark(&contents)
+}
+
+/// `$XDG_CONFIG_HOME` when it is an absolute path, otherwise `$HOME/.config`.
+/// The XDG Base Directory specification treats empty and relative values as
+/// unset, so they must not resolve against the launch directory.
+fn config_home() -> Option<PathBuf> {
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|config| config.is_absolute())
+    {
+        return Some(config);
+    }
+
+    std::env::var_os("HOME").map(|home| Path::new(&home).join(".config"))
 }
 
 /// Read the active scheme from `kdeglobals`. `BackgroundNormal` is the
@@ -243,15 +251,14 @@ fn parse_kde_dark(contents: &str) -> Option<bool> {
 fn parse_kde_color_dark(value: &str) -> Option<bool> {
     let value = value.trim();
     let (r, g, b) = if let Some(hex) = value.strip_prefix('#') {
-        if hex.len() != 6 {
+        // `hex.len()` counts bytes, not characters, so a multibyte character can
+        // put the fixed offsets off a char boundary. Require exactly six ASCII
+        // hex digits before slicing.
+        if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-
-        (
-            u8::from_str_radix(&hex[0..2], 16).ok()? as f32,
-            u8::from_str_radix(&hex[2..4], 16).ok()? as f32,
-            u8::from_str_radix(&hex[4..6], 16).ok()? as f32,
-        )
+        let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).ok().map(f32::from);
+        (channel(0..2)?, channel(2..4)?, channel(4..6)?)
     } else {
         let mut channels = value.split(',').map(|part| part.trim().parse::<u8>().ok());
         (
@@ -600,6 +607,14 @@ fn kde_color_scheme_reports_dark_and_light() {
 }
 
 #[test]
+fn kde_color_rejects_malformed_hex_instead_of_panicking() {
+    for value in ["#é12345", "#12é456", "#ab😀cd", "#", "#12345", "#1234567", "#gggggg", "#12 456"] {
+        assert_eq!(parse_kde_color_dark(value), None, "{value}");
+    }
+    assert_eq!(parse_kde_color_dark("#ABCDEF"), Some(false), "uppercase hex still parses");
+}
+
+#[test]
 fn kde_background_luminance_weighs_its_channels() {
     for (value, dark) in [
         ("#ff0000", true),
@@ -669,6 +684,30 @@ fn kde_dark_mode_reads_the_active_scheme_from_kdeglobals() {
 }
 
 #[test]
+fn kde_config_home_ignores_an_empty_or_relative_value() {
+    isolated(|| {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".config")).unwrap();
+        std::fs::write(home.path().join(".config/kdeglobals"), "[General]\nColorScheme=BreezeDark\n").unwrap();
+        unsafe {
+            std::env::set_var("KDE_FULL_SESSION", "true");
+            std::env::remove_var("XDG_CURRENT_DESKTOP");
+            std::env::set_var("HOME", home.path());
+        }
+
+        for value in ["", "relative/config", "./also-relative"] {
+            unsafe { std::env::set_var("XDG_CONFIG_HOME", value) };
+            assert_eq!(kde_dark_mode(), Some(true), "XDG_CONFIG_HOME={value:?} falls back to HOME/.config");
+        }
+
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("kdeglobals"), "[General]\nColorScheme=Breeze\n").unwrap();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
+        assert_eq!(kde_dark_mode(), Some(false), "an absolute XDG_CONFIG_HOME is used as-is");
+    });
+}
+
+#[test]
 fn system_dark_prefers_the_kde_scheme_over_the_portal() {
     isolated(|| {
         unsafe {
@@ -676,8 +715,8 @@ fn system_dark_prefers_the_kde_scheme_over_the_portal() {
             std::env::remove_var("XDG_CURRENT_DESKTOP");
             std::env::remove_var("XDG_CONFIG_HOME");
         }
-        assert!(!system_dark(iced::theme::Mode::Light));
-        assert!(system_dark(iced::theme::Mode::Dark));
+        assert!(!system_dark(false));
+        assert!(system_dark(true));
 
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir(home.path().join(".config")).unwrap();
@@ -686,7 +725,11 @@ fn system_dark_prefers_the_kde_scheme_over_the_portal() {
             std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
             std::env::set_var("HOME", home.path());
         }
-        assert!(system_dark(iced::theme::Mode::Light), "the KDE scheme wins over the portal");
+        assert!(system_dark(false), "the KDE scheme wins over the portal");
+
+        std::fs::remove_file(home.path().join(".config/kdeglobals")).unwrap();
+        assert!(!system_dark(false), "without the file the retained portal mode returns");
+        assert!(system_dark(true), "including the last dark portal choice");
     });
 }
 

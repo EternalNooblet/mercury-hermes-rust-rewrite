@@ -464,6 +464,9 @@ struct Hermes {
     cron_ui: CronSidebar,
     statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, bot_screen: bot_screen::State,
     appearance: appearance::State, system_dark: bool,
+    /// The last mode the portal reported, kept as the fallback for when KDE's
+    /// scheme file becomes unavailable.
+    portal_dark: bool,
     tabs: tabs::State,
     commands: commands::Commands, palette_open_folder: bool,
     shortcuts: shortcuts::State,
@@ -500,7 +503,7 @@ impl Hermes {
             session_menu: None, composer_menu: false, message_menu: None, pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), bot_screen: bot_screen::State::default(),
-            appearance: appearance::State::default(), system_dark: false,
+            appearance: appearance::State::default(), system_dark: false, portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(), palette_open_folder: false,
             shortcuts: shortcuts::State::default(),
@@ -549,7 +552,7 @@ impl Hermes {
             }
             Err(error) => app.error(format!("Could not open your chat library: {error:#}")),
         }
-        let mut initial = vec![widget::operation::focus(COMPOSER_ID)];
+        let mut initial = vec![];
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }
         let voice_events = iced::futures::stream::unfold(app.voice.events(), |receiver| async move { receiver.recv().await.ok().map(|event| (event, receiver)) });
         initial.push(Task::run(voice_events, |(epoch, signal)| Message::Voice(voice::Action::Signal(epoch, signal))));
@@ -1092,6 +1095,12 @@ impl Hermes {
         if bounds { return task; }
         let wake = overlays::sync_wake(self);
         Task::batch([task, self.sync_webview(), wake])
+    }
+    /// Recompute the system tone from the KDE scheme, falling back to the last
+    /// mode the portal reported.
+    fn apply_system_dark(&mut self) {
+        self.system_dark = appearance::system_dark(self.portal_dark);
+        self.dark = self.appearance.preferences.dark(self.system_dark);
     }
     fn sync_webview(&mut self) -> Task<Message> {
         // Hidden unless the Artifacts preview is on screen and nothing covers it.
@@ -1969,23 +1978,17 @@ impl Hermes {
                 return iced::exit();
             }
             Message::SystemTheme(mode) => {
-                self.system_dark = appearance::system_dark(mode);
+                self.portal_dark = mode == iced::theme::Mode::Dark;
+                self.apply_system_dark();
                 #[cfg(feature = "ui-test")]
                 if std::env::var_os("HERMES_RUST_TEST_CAPTURE").is_some() {
                     if let Ok(preference) = std::env::var("HERMES_RUST_TEST_THEME") {
                         match preference.as_str() { "light" => { self.dark = false; return Task::none(); }, "dark" => { self.dark = true; return Task::none(); }, _ => {} }
                     }
                 }
-                self.dark = self.appearance.preferences.dark(self.system_dark);
             }
             Message::SystemThemePoll => {
-                if self.appearance.preferences.mode == appearance::Mode::System
-                    && let Some(dark) = appearance::kde_dark_mode()
-                    && dark != self.system_dark
-                {
-                    self.system_dark = dark;
-                    self.dark = self.appearance.preferences.dark(dark);
-                }
+                if self.appearance.preferences.mode == appearance::Mode::System { self.apply_system_dark(); }
             }
             Message::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Message::WindowMinimized(revision, minimized) => {
@@ -2111,17 +2114,23 @@ impl Hermes {
             Message::Hud(action) => { let window = self.webview.window; if matches!(action, hud::Action::Toggle) && !self.hud.on { self.screen = Screen::Chat; } let busy = self.running || !self.approvals.is_empty(); return self.hud.update(window, busy, action, Message::Hud); }
             // Only the app window hosts the preview webview; the HUD band never does.
             Message::WindowId(id) => {
+                let was_ready = self.main_window_ready;
                 if id.is_some() && (self.webview.window.is_none() || self.webview.window == id) {
                     self.main_window_ready = true;
                 }
+                // Iced only applies widget operations to interfaces that already
+                // exist, so the composer can take focus only once the main window is
+                // open. The theme lookup delays the open, so the focus task cannot
+                // ride along with the rest of the startup batch.
+                let focus = if self.main_window_ready && !was_ready { widget::operation::focus(COMPOSER_ID) } else { Task::none() };
                 // The first window: come forward like any launched app (Electron does), so the window
                 // opens on the Space the user is looking at instead of behind a full-screen app.
                 if self.webview.window.is_none() && let Some(main) = id {
                     self.webview.window = id;
                     quick_entry::activate_app();
-                    return Task::batch([iced::window::gain_focus(main), self.sync_webview()]);
+                    return Task::batch([focus, iced::window::gain_focus(main), self.sync_webview()]);
                 }
-                return self.sync_webview();
+                return Task::batch([focus, self.sync_webview()]);
             }
             Message::WindowClose(id) if self.overlays.pet == Some(id) => return self.update(Message::Overlay(overlays::Action::TogglePet)),
             Message::WindowClose(id) if self.overlays.wake == Some(id) => return Task::none(),
