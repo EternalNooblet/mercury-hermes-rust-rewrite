@@ -11,10 +11,10 @@
 //! internals fall back to the installed Hermes Python agent. The bridge loads them with
 //! Hermes's own PluginManager.
 use crate::mcp::{Mcp, Stdio};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, path::{Component, Path, PathBuf}, process::Command};
+use std::{collections::BTreeMap, fs, path::{Component, Path, PathBuf}, process::Command};
 
 mod provenance;
 mod python_packages;
@@ -470,6 +470,14 @@ pub fn signed_in(root: &Path, name: &str) -> bool {
 /// One `extensions.com.nousresearch.hermes.config_schema` field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field { pub key: String, pub kind: String, pub description: String, pub default: String, pub secret: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretState {
+    Unset,
+    Saved,
+    Unreadable,
+}
+
 pub fn config_schema(root: &Path, name: &str) -> Vec<Field> {
     let Ok(bytes) = fs::read(dir(root).join(name).join("plugin.json")) else { return vec![] };
     let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else { return vec![] };
@@ -481,6 +489,164 @@ pub fn config_schema(root: &Path, name: &str) -> Vec<Field> {
         Some(Field { key: key.clone(), kind, description: spec.get("description").and_then(Value::as_str).unwrap_or_default().into(), default, secret })
     }).collect()).unwrap_or_default()
 }
+
+pub fn secret_states(root: &Path, name: &str) -> BTreeMap<String, SecretState> {
+    let saved = saved_config(root, name);
+    config_schema(root, name)
+        .into_iter()
+        .filter(|field| field.secret)
+        .map(|field| {
+            let state = match saved.get(&field.key).and_then(Value::as_str) {
+                Some(text) if text.trim().is_empty() => SecretState::Unset,
+                Some(text) if crate::secret::is_sealed(text) => {
+                    if crate::secret::unseal(text).is_ok() { SecretState::Saved } else { SecretState::Unreadable }
+                }
+                Some(_) => SecretState::Saved,
+                None => SecretState::Unset,
+            };
+            (field.key, state)
+        })
+        .collect()
+}
+
+fn parse_field_str(field: &Field, raw: &str) -> Result<Option<Value>> {
+    let trimmed = raw.trim();
+    if field.secret {
+        return Ok((!trimmed.is_empty()).then(|| Value::String(raw.to_owned())));
+    }
+    match field.kind.as_str() {
+        "bool" | "boolean" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.eq_ignore_ascii_case("true") {
+                Ok(Some(Value::Bool(true)))
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Ok(Some(Value::Bool(false)))
+            } else {
+                bail!("{}: expected true or false", field.key);
+            }
+        }
+        "int" | "integer" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed = trimmed
+                .parse::<i64>()
+                .map_err(|_| anyhow!("{}: expected an integer", field.key))?;
+            Ok(Some(Value::Number(parsed.into())))
+        }
+        "float" | "number" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed = trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .and_then(serde_json::Number::from_f64)
+                .ok_or_else(|| anyhow!("{}: expected a number", field.key))?;
+            Ok(Some(Value::Number(parsed)))
+        }
+        "list" | "array" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let value: Value = serde_json::from_str(trimmed)
+                .map_err(|_| anyhow!("{}: expected a valid JSON array", field.key))?;
+            ensure!(value.is_array(), "{}: expected a JSON array", field.key);
+            Ok(Some(value))
+        }
+        "dict" | "object" | "map" | "mapping" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let value: Value = serde_json::from_str(trimmed)
+                .map_err(|_| anyhow!("{}: expected a valid JSON object", field.key))?;
+            ensure!(value.is_object(), "{}: expected a JSON object", field.key);
+            Ok(Some(value))
+        }
+        _ => Ok(Some(Value::String(raw.to_owned()))),
+    }
+}
+
+fn validate_field_value(field: &Field, value: &Value) -> Result<Option<Value>> {
+    if field.secret {
+        return match value {
+            Value::Null => Ok(None),
+            Value::String(text) => parse_field_str(field, text),
+            _ => bail!("{}: expected a string", field.key),
+        };
+    }
+    if value.is_null() {
+        return Ok(None);
+    }
+    if let Some(raw) = value.as_str() {
+        return parse_field_str(field, raw);
+    }
+    match field.kind.as_str() {
+        "bool" | "boolean" => {
+            ensure!(value.is_boolean(), "{}: expected true or false", field.key);
+            Ok(Some(value.clone()))
+        }
+        "int" | "integer" => {
+            ensure!(value.as_i64().is_some(), "{}: expected an integer", field.key);
+            Ok(Some(value.clone()))
+        }
+        "float" | "number" => {
+            ensure!(value.as_f64().is_some_and(f64::is_finite), "{}: expected a number", field.key);
+            Ok(Some(value.clone()))
+        }
+        "list" | "array" => {
+            ensure!(value.is_array(), "{}: expected a JSON array", field.key);
+            Ok(Some(value.clone()))
+        }
+        "dict" | "object" | "map" | "mapping" => {
+            ensure!(value.is_object(), "{}: expected a JSON object", field.key);
+            Ok(Some(value.clone()))
+        }
+        _ => Ok(Some(value.clone())),
+    }
+}
+
+/// Validate and coerce string form inputs against a plugin's declared `config_schema`.
+pub fn parse_config_form(
+    schema: &[Field],
+    inputs: &BTreeMap<String, String>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let by_key: BTreeMap<&str, &Field> = schema.iter().map(|f| (f.key.as_str(), f)).collect();
+    for (key, raw) in inputs {
+        if let Some(field) = by_key.get(key.as_str()) {
+            if let Some(value) = parse_field_str(field, raw)? {
+                out.insert(key.clone(), value);
+            }
+        } else {
+            out.insert(key.clone(), Value::String(raw.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// Validate and coerce a JSON settings map against a plugin's declared `config_schema`.
+pub fn validate_config(
+    schema: &[Field],
+    values: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let by_key: BTreeMap<&str, &Field> = schema.iter().map(|f| (f.key.as_str(), f)).collect();
+    for (key, value) in values {
+        if let Some(field) = by_key.get(key.as_str()) {
+            if let Some(coerced) = validate_field_value(field, value)? {
+                out.insert(key.clone(), coerced);
+            }
+        } else {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(out)
+}
+
 fn config_path(root: &Path, name: &str) -> PathBuf { root.join("plugin-data").join(name).join("config.json") }
 fn saved_config(root: &Path, name: &str) -> serde_json::Map<String, Value> {
     fs::read(config_path(root, name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -498,29 +664,84 @@ fn open_config(values: serde_json::Map<String, Value>) -> serde_json::Map<String
 }
 pub fn set_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>) -> Result<()> {
     ensure!(valid_name(name), "That plugin name is not valid");
-    let path = config_path(root, name);
-    if config(root, name) != *values {
+    let schema = config_schema(root, name);
+    let validated = validate_config(&schema, values)?;
+    write_sealed_config(root, name, &schema, &validated, None)
+}
+
+/// Validate and save string form inputs (desktop UI or CLI), preserving any previously saved
+/// secrets left blank unless explicitly listed in `cleared_secrets`.
+pub fn save_config_form(
+    root: &Path,
+    name: &str,
+    inputs: &BTreeMap<String, String>,
+    cleared_secrets: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    ensure!(valid_name(name), "That plugin name is not valid");
+    let schema = config_schema(root, name);
+    let validated = parse_config_form(&schema, inputs)?;
+    write_sealed_config(root, name, &schema, &validated, Some(cleared_secrets))
+}
+
+fn write_sealed_config(
+    root: &Path,
+    name: &str,
+    schema: &[Field],
+    validated: &serde_json::Map<String, Value>,
+    cleared_secrets: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
+    let before = saved_config(root, name);
+    if open_config(before.clone()) != open_config(next_sealed.clone()) || before != next_sealed {
         crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
     }
+    let path = config_path(root, name);
     fs::create_dir_all(path.parent().context("No data directory")?)?;
     let temp = tempfile::NamedTempFile::new_in(path.parent().context("No data directory")?)?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?; }
-    serde_json::to_writer_pretty(temp.as_file(), &sealed_config(root, name, values)?)?;
+    serde_json::to_writer_pretty(temp.as_file(), &next_sealed)?;
     temp.persist(path)?;
     Ok(())
 }
-/// `values` with the plugin's secrets encrypted. One that could not be opened is kept as it is.
-fn sealed_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>) -> Result<serde_json::Map<String, Value>> {
+
+/// `values` with the plugin's secrets encrypted. Blank secrets are never persisted; an unreadable
+/// secret (and any untouched saved secret when saving a form) is preserved unless explicitly cleared.
+fn sealed_config(
+    root: &Path,
+    name: &str,
+    schema: &[Field],
+    values: &serde_json::Map<String, Value>,
+    cleared_secrets: Option<&std::collections::BTreeSet<String>>,
+) -> Result<serde_json::Map<String, Value>> {
     let mut sealed = values.clone();
     let before = saved_config(root, name);
-    for field in config_schema(root, name).into_iter().filter(|field| field.secret) {
-        match sealed.get(&field.key).and_then(Value::as_str).filter(|text| !text.is_empty()) {
+    for field in schema.iter().filter(|field| field.secret) {
+        let cleared = cleared_secrets.is_some_and(|set| set.contains(&field.key));
+        if cleared {
+            sealed.remove(&field.key);
+            continue;
+        }
+        match sealed.get(&field.key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()) {
             Some(text) => {
                 let text = crate::secret::seal(root, text)?;
-                sealed.insert(field.key, text.into());
+                sealed.insert(field.key.clone(), text.into());
             }
-            None => if let Some(kept) = before.get(&field.key).filter(|value| value.as_str().is_some_and(|text| crate::secret::is_sealed(text) && crate::secret::unseal(text).is_err())) {
-                sealed.insert(field.key, kept.clone());
+            None => {
+                sealed.remove(&field.key);
+                let preserve_existing = before.get(&field.key).filter(|value| {
+                    let Some(text) = value.as_str() else { return false };
+                    if text.trim().is_empty() {
+                        return false;
+                    }
+                    if cleared_secrets.is_some() {
+                        true
+                    } else {
+                        crate::secret::is_sealed(text) && crate::secret::unseal(text).is_err()
+                    }
+                });
+                if let Some(kept) = preserve_existing {
+                    sealed.insert(field.key.clone(), kept.clone());
+                }
             }
         }
     }
@@ -1307,6 +1528,123 @@ def register(ctx):
         assert!(!config(root.path(), "kit").contains_key("api_key"));
         set_config(root.path(), "kit", serde_json::json!({"volume":"quiet"}).as_object().unwrap()).unwrap();
         assert_eq!(saved_config(root.path(), "kit")["api_key"], serde_json::from_str::<Value>(&damaged).unwrap()["api_key"]);
+    }
+
+    #[test]
+    fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".sealed-in-tests"), "").unwrap();
+        let package = dir(root.path()).join("kit");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("plugin.json"),
+            r#"{
+                "name": "kit",
+                "extensions": {
+                    "com.nousresearch.hermes": {
+                        "config_schema": {
+                            "api_key": { "type": "str", "secret": true },
+                            "enabled": { "type": "bool" },
+                            "retries": { "type": "int" },
+                            "ratio": { "type": "float" },
+                            "tags": { "type": "list" },
+                            "headers": { "type": "dict" },
+                            "label": { "type": "str" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 1. Valid form inputs save as their declared JSON types, and a blank secret is omitted.
+        let mut form = BTreeMap::from([
+            ("api_key".into(), "   ".into()),
+            ("enabled".into(), "true".into()),
+            ("retries".into(), "3".into()),
+            ("ratio".into(), "0.75".into()),
+            ("tags".into(), r#"["a", "b"]"#.into()),
+            ("headers".into(), r#"{"x-env":"prod"}"#.into()),
+            ("label".into(), "hello".into()),
+        ]);
+        let empty_clears = std::collections::BTreeSet::new();
+        save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+        let saved = config(root.path(), "kit");
+        assert!(!saved.contains_key("api_key"), "blank secret must not be persisted");
+        assert_eq!(saved["enabled"], Value::Bool(true));
+        assert_eq!(saved["retries"], serde_json::json!(3));
+        assert_eq!(saved["ratio"], serde_json::json!(0.75));
+        assert_eq!(saved["tags"], serde_json::json!(["a", "b"]));
+        assert_eq!(saved["headers"], serde_json::json!({"x-env": "prod"}));
+        assert_eq!(saved["label"], serde_json::json!("hello"));
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
+
+        // 2. Malformed list/dict/int/bool/float fail with a field error without touching disk.
+        let before_bytes = fs::read(config_path(root.path(), "kit")).unwrap();
+        for (field, bad) in [
+            ("tags", "[1, 2"),
+            ("tags", r#"{"not":"a list"}"#),
+            ("headers", r#"["not", "a dict"]"#),
+            ("headers", "{broken"),
+            ("retries", "3.5"),
+            ("enabled", "maybe"),
+            ("ratio", "NaN"),
+        ] {
+            let mut broken = form.clone();
+            broken.insert(field.into(), bad.into());
+            let err = save_config_form(root.path(), "kit", &broken, &empty_clears)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "error should name {field}: {err}");
+            assert_eq!(fs::read(config_path(root.path(), "kit")).unwrap(), before_bytes);
+        }
+
+        // 3. Pre-existing string values in config.json coerce cleanly to typed JSON when re-saved.
+        fs::write(
+            config_path(root.path(), "kit"),
+            r#"{"enabled":"false","retries":"7","tags":"[\"legacy\"]","headers":"{\"k\":\"v\"}"}"#,
+        )
+        .unwrap();
+        let legacy = config(root.path(), "kit");
+        set_config(root.path(), "kit", &legacy).unwrap();
+        let migrated = config(root.path(), "kit");
+        assert_eq!(migrated["enabled"], Value::Bool(false));
+        assert_eq!(migrated["retries"], serde_json::json!(7));
+        assert_eq!(migrated["tags"], serde_json::json!(["legacy"]));
+        assert_eq!(migrated["headers"], serde_json::json!({"k": "v"}));
+
+        // 4. Saving a secret seals it; leaving it blank in a later form save preserves it;
+        //    explicitly clearing removes it (even if unreadable).
+        form.insert("api_key".into(), "super-secret".into());
+        save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Saved);
+        assert_eq!(config(root.path(), "kit")["api_key"], serde_json::json!("super-secret"));
+
+        // Blank input without clear preserves the saved secret.
+        form.insert("api_key".into(), String::new());
+        form.insert("label".into(), "updated".into());
+        save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+        assert_eq!(config(root.path(), "kit")["api_key"], serde_json::json!("super-secret"));
+        assert_eq!(config(root.path(), "kit")["label"], serde_json::json!("updated"));
+
+        // Deliberate clear removes the saved secret.
+        let clears = std::collections::BTreeSet::from(["api_key".to_owned()]);
+        save_config_form(root.path(), "kit", &form, &clears).unwrap();
+        assert!(!saved_config(root.path(), "kit").contains_key("api_key"));
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
+
+        // Unreadable secret is reported as Unreadable, preserved on normal save, and removed on deliberate clear.
+        form.insert("api_key".into(), "another-secret".into());
+        save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+        let raw = fs::read_to_string(config_path(root.path(), "kit")).unwrap();
+        let damaged = raw.replace("hermes-sealed:1:", "hermes-sealed:1:AAAA");
+        fs::write(config_path(root.path(), "kit"), &damaged).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unreadable);
+        form.insert("api_key".into(), String::new());
+        save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unreadable);
+        save_config_form(root.path(), "kit", &form, &clears).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
     }
 
     fn shout_plugin(root: &Path, code: &str) {
