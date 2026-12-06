@@ -968,7 +968,7 @@ impl Inner {
             response,
         });
     }
-    fn frame(self: &Arc<Self>, generation: u64, frame: Value) {
+    fn frame(self: &Arc<Self>, generation: u64, mut frame: Value) {
         let _processing = lock(&self.processing);
         if lock(&self.connection)
             .as_ref()
@@ -976,8 +976,10 @@ impl Inner {
         {
             return;
         }
-        if frame["method"] == "event" && frame["params"]["type"].is_string() {
-            if frame["params"]["type"] == "gateway.ready" && self.options.server_requests {
+        if frame["method"] == "event"
+            && let Some(event) = frame.get_mut("params").filter(|p| p["type"].is_string())
+        {
+            if event["type"] == "gateway.ready" && self.options.server_requests {
                 let inner = self.clone();
                 tokio::spawn(async move {
                     let _ = inner
@@ -990,10 +992,7 @@ impl Inner {
                         .await;
                 });
             }
-            // `frame` is owned and not used again, so hand the event over instead of cloning it.
-            let mut frame = frame;
-            let event = frame.get_mut("params").map(Value::take).unwrap_or(Value::Null);
-            let actions = lock(&self.replay).live(event);
+            let actions = lock(&self.replay).live(event.take());
             self.apply(actions);
             return;
         }
