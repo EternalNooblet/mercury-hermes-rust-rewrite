@@ -146,6 +146,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "display.thumbnail"
         | "session.search"
         | "session.search.rebuild"
+        | "onboarding.state"
         | "free_tier.status"
         | "free_tier.provision"
         | "free_tier.ack_notice"
