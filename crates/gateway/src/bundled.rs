@@ -60,7 +60,7 @@ impl GatewayHost {
 pub mod owner {
     pub use hermes_gateway_core::owner::{
         OwnerConnection, ScopedSessionTicket, discover, dispatch_role, ensure_configured,
-        ensure_local, profile_id,
+        ensure_local, operator_error_json, profile_id,
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {

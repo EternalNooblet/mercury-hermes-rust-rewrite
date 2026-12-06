@@ -45,6 +45,32 @@ Status reports private readiness and any storage, configuration, disk or messagi
 
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
 
+### Chat and administration from a terminal
+
+`gateway chat` and `gateway admin` use the running owner; they do not start a second gateway. For a local profile, pass `--data-dir PATH` or use the default home. Add `--profile NAME` to select a named profile under that home. To connect to a configured deployment instead, use `--url URL --token-file PATH` and, for a private CA, `--tls-ca PATH`. The endpoint and its credentials determine which profile and actions are available.
+
+```sh
+hermes-gateway gateway chat --data-dir "$home" --profile research --title 'Clock check' 'What time is it?'
+hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
+```
+
+Chat writes one JSON record per line. Save the `session_id` and, when following events, the latest `seq` and `replay_epoch`. Exiting the terminal client disconnects the viewer; it does not cancel the turn. `--resume` attaches without submitting the message again. Pass the saved cursor to recover missed events, or omit it to get the current snapshot. A pending approval is not a second prompt to the model: inspect the request and explicitly send its prompt ID, execution generation and your decision.
+
+```sh
+hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
+  --respond "$prompt_id" --generation "$generation" --choice deny
+```
+
+Administration prints the owner's JSON reply. `commands` lists the shared command registry; `command` runs a supported registry command. The `profiles`, `settings`, `sessions`, and `routines` groups expose the corresponding owner actions. For example:
+
+```sh
+hermes-gateway gateway admin --data-dir "$home" --profile research settings show
+hermes-gateway gateway admin --data-dir "$home" --profile research sessions list
+hermes-gateway gateway admin --url https://gateway.example.com --token-file "$token_file" routines list
+```
+
+Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. Failures exit nonzero and print a JSON error on stderr. Connection failures identify the startup stage; when the owner refuses an RPC, the error preserves its code and data.
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
