@@ -1980,6 +1980,46 @@ async fn legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_oper
 }
 
 #[tokio::test]
+async fn legacy_desktop_refreshes_and_answers_live_tool_approval() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut desktop = Client::legacy(&gateway).await;
+    let session = desktop.ok("session.create", json!({"source":"gui"})).await;
+    let sid = session["session_id"].as_str().unwrap();
+    desktop
+        .ok("prompt.submit", json!({"session_id":sid,"text":"Read the clock"}))
+        .await;
+
+    let approval = desktop.event("approval.request").await;
+    let approval_seq = approval["seq"].as_u64().unwrap();
+    loop {
+        let info = desktop.event("session.info").await;
+        if info["seq"].as_u64().unwrap() > approval_seq {
+            assert_eq!(info["session_id"], sid);
+            break;
+        }
+    }
+
+    let pending = desktop.ok("approval.pending", json!({"session_id":sid})).await;
+    let request_id = approval["payload"]["request_id"].as_str().unwrap();
+    assert_eq!(pending["approvals"][0]["request_id"], request_id);
+    assert_eq!(
+        desktop
+            .ok("approval.respond", json!({"session_id":sid,"request_id":request_id,"choice":"once"}))
+            .await["resolved"],
+        1
+    );
+    let tool = desktop.event("tool.complete").await;
+    assert!(tool["payload"]["result"]["utc"].is_string());
+    let complete = desktop.event("message.complete").await;
+    assert_eq!(complete["payload"]["status"], "complete");
+
+    desktop.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_slash_commands_preserve_busy_and_approval_controls() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
