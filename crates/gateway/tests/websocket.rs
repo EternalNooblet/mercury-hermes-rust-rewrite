@@ -1727,6 +1727,42 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
 }
 
 #[tokio::test]
+async fn legacy_desktop_reads_readiness_before_opening_a_session() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut desktop = Client::legacy(&gateway).await;
+
+    let setup = desktop.ok("setup.status", json!({})).await;
+    assert_eq!(setup["provider_configured"], true);
+    assert_eq!(setup["ready"], true);
+
+    let runtime = desktop.ok("setup.runtime_check", json!({})).await;
+    assert_eq!(runtime["ok"], true);
+    assert_eq!(runtime["model"], "fixture-model");
+    assert_eq!(
+        desktop
+            .ok("onboarding.state", json!({"assume_fresh":true}))
+            .await,
+        json!({"run":false,"eligible":false})
+    );
+
+    let wrong_profile = desktop.call("setup.status", json!({"profile":"another"})).await;
+    assert_eq!(
+        wrong_profile["error"]["data"]["reason"],
+        "unsupported_profile"
+    );
+    let profile_config = desktop.call("config.show", json!({})).await;
+    assert_eq!(
+        profile_config["error"]["data"]["reason"],
+        "unsupported_control"
+    );
+
+    desktop.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_turn_survives_reconnect_approval_and_restart_with_rust_history() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
