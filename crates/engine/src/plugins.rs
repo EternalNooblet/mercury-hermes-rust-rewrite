@@ -692,7 +692,7 @@ fn write_sealed_config(
 ) -> Result<()> {
     let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
     let before = saved_config(root, name);
-    if open_config(before.clone()) != open_config(next_sealed.clone()) || before != next_sealed {
+    if before != next_sealed {
         crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
     }
     let path = config_path(root, name);
@@ -1645,6 +1645,48 @@ def register(ctx):
         assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unreadable);
         save_config_form(root.path(), "kit", &form, &clears).unwrap();
         assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
+
+        // 5. Legacy blank and plaintext secret entries report Unset vs Saved accurately.
+        fs::write(config_path(root.path(), "kit"), r#"{"api_key":"   "}"#).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
+        fs::write(config_path(root.path(), "kit"), r#"{"api_key":"plaintext-key"}"#).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Saved);
+
+        // 6. Direct set_config accepts Null for secrets, rejects wrong non-string JSON types,
+        //    and removes a readable secret when omitted (unlike unreadable secrets).
+        set_config(root.path(), "kit", serde_json::json!({"api_key": null, "label": "ok"}).as_object().unwrap()).unwrap();
+        assert!(!saved_config(root.path(), "kit").contains_key("api_key"));
+
+        for (field, wrong) in [
+            ("enabled", serde_json::json!(1)),
+            ("retries", serde_json::json!(true)),
+            ("ratio", serde_json::json!(false)),
+            ("tags", serde_json::json!({"a": 1})),
+            ("headers", serde_json::json!([1, 2])),
+        ] {
+            let mut map = serde_json::Map::new();
+            map.insert(field.into(), wrong);
+            let err = set_config(root.path(), "kit", &map).unwrap_err().to_string();
+            assert!(err.contains(field), "expected {field} in type error: {err}");
+        }
+
+        // Readable sealed secret is removed by set_config when omitted (only unreadable ones are preserved).
+        set_config(root.path(), "kit", serde_json::json!({"api_key": "readable-secret", "label": "a"}).as_object().unwrap()).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Saved);
+        set_config(root.path(), "kit", serde_json::json!({"label": "b"}).as_object().unwrap()).unwrap();
+        assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
+
+        // 7. Changing config bumps memory_provider_revision; saving identical config does not.
+        let mut patch = serde_json::Map::new();
+        patch.insert("memory_provider".into(), Value::String("plugin:kit".into()));
+        let initial = crate::settings::ProfileSettings::update(root.path(), &patch).unwrap();
+        assert_eq!(initial.memory_provider, crate::settings::MemoryProvider::Plugin("kit".into()));
+        // Identical save keeps memory_provider_revision unchanged.
+        set_config(root.path(), "kit", serde_json::json!({"label": "b"}).as_object().unwrap()).unwrap();
+        assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, initial.memory_provider_revision);
+        // Changed save bumps memory_provider_revision.
+        set_config(root.path(), "kit", serde_json::json!({"label": "c"}).as_object().unwrap()).unwrap();
+        assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, initial.memory_provider_revision + 1);
     }
 
     fn shout_plugin(root: &Path, code: &str) {

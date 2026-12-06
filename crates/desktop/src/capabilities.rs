@@ -649,6 +649,24 @@ fn detail<'a>(app: &'a Hermes, id: &'a str) -> Element<'a, Message> {
 
 fn display(plugin: &Plugin) -> String { if plugin.entry.title.is_empty() { plugin.name.clone() } else { plugin.entry.title.clone() } }
 
+fn plugin_field_placeholder<'a>(
+    field: &'a hermes_engine::plugins::Field,
+    secret_state: Option<hermes_engine::plugins::SecretState>,
+    clearing: bool,
+) -> &'a str {
+    if field.secret && clearing {
+        "will clear on save"
+    } else if secret_state == Some(hermes_engine::plugins::SecretState::Unreadable) {
+        "saved (unreadable) · paste to replace"
+    } else if secret_state == Some(hermes_engine::plugins::SecretState::Saved) {
+        "saved · paste to replace"
+    } else if field.default.is_empty() {
+        &field.kind
+    } else {
+        &field.default
+    }
+}
+
 fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let root = app.library.as_ref().map(|l| l.root().to_owned()).unwrap_or_default();
@@ -679,18 +697,8 @@ fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
             let value = state.plugin_form.get(&field.key).cloned().unwrap_or_default();
             let key = field.key.clone();
             let secret_state = field.secret.then(|| secret_states.get(&field.key).copied().unwrap_or(hermes_engine::plugins::SecretState::Unset));
-            let clearing = field.secret && state.plugin_clear_secrets.contains(&field.key);
-            let placeholder = if clearing {
-                "will clear on save"
-            } else if secret_state == Some(hermes_engine::plugins::SecretState::Unreadable) {
-                "saved (unreadable) · paste to replace"
-            } else if secret_state == Some(hermes_engine::plugins::SecretState::Saved) {
-                "saved · paste to replace"
-            } else if field.default.is_empty() {
-                &field.kind
-            } else {
-                &field.default
-            };
+            let clearing = state.plugin_clear_secrets.contains(&field.key);
+            let placeholder = plugin_field_placeholder(&field, secret_state, clearing);
             let input = text_input(placeholder, &value).secure(field.secret).size(13).padding([6, 9]).width(320)
                 .on_input(move |v| pressed(Action::PluginField(key.clone(), v)));
             let mut control = row![input].spacing(8).align_y(Alignment::Center);
@@ -901,5 +909,71 @@ mod catalog_tests {
         assert!(!can_discover(&state));
         state.token.clear();
         assert!(can_discover(&state));
+    }
+
+    #[test]
+    fn plugin_settings_form_validates_saves_and_clears_secrets() {
+        use hermes_engine::plugins::{Field, SecretState, config, secret_states};
+
+        // Cover every placeholder state branch.
+        let secret_field = Field { key: "api_key".into(), kind: "str".into(), description: String::new(), default: String::new(), secret: true };
+        let plain_field = Field { key: "retries".into(), kind: "int".into(), description: String::new(), default: "3".into(), secret: false };
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Saved), true), "will clear on save");
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Unreadable), false), "saved (unreadable) · paste to replace");
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Saved), false), "saved · paste to replace");
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Unset), false), "str");
+        assert_eq!(plugin_field_placeholder(&plain_field, None, true), "3");
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            std::fs::write(root.join(".sealed-in-tests"), "").unwrap();
+            let package = root.join("plugins").join("kit");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("plugin.json"),
+                r#"{"name":"kit","extensions":{"com.nousresearch.hermes":{"config_schema":{"api_key":{"type":"str","secret":true},"tags":{"type":"list"},"retries":{"type":"int","default":2}}}}}"#,
+            ).unwrap();
+
+            // Open loads defaults and keeps secrets blank.
+            let _ = update(&mut app, Action::PluginOpen("kit".into()));
+            assert_eq!(app.capabilities.plugin_detail.as_deref(), Some("kit"));
+            assert_eq!(app.capabilities.plugin_form["retries"], "2");
+            assert_eq!(app.capabilities.plugin_form["api_key"], "");
+
+            // Invalid list edit fails before saving.
+            let _ = update(&mut app, Action::PluginField("tags".into(), "[broken".into()));
+            let _ = update(&mut app, Action::PluginSaveConfig);
+            assert!(app.capabilities.error.as_deref().is_some_and(|e| e.contains("tags")));
+
+            // Valid typed values + secret save cleanly, clearing secret input buffer.
+            let _ = update(&mut app, Action::PluginField("tags".into(), r#"["a"]"#.into()));
+            let _ = update(&mut app, Action::PluginField("api_key".into(), "s3cr3t".into()));
+            let _ = update(&mut app, Action::PluginSaveConfig);
+            assert!(app.capabilities.error.is_none());
+            assert_eq!(app.capabilities.plugin_form["api_key"], "");
+            assert_eq!(config(&root, "kit")["tags"], json!(["a"]));
+            assert_eq!(config(&root, "kit")["retries"], json!(2));
+            assert_eq!(secret_states(&root, "kit")["api_key"], SecretState::Saved);
+
+            // Toggle Clear on, then Undo off; typing cancels Clear; Clear + Save removes secret.
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            assert!(app.capabilities.plugin_clear_secrets.contains("api_key"));
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            assert!(!app.capabilities.plugin_clear_secrets.contains("api_key"));
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            let _ = update(&mut app, Action::PluginField("api_key".into(), "new".into()));
+            assert!(!app.capabilities.plugin_clear_secrets.contains("api_key"));
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            assert_eq!(app.capabilities.plugin_form["api_key"], "");
+            let _ = update(&mut app, Action::PluginSaveConfig);
+            assert_eq!(secret_states(&root, "kit")["api_key"], SecretState::Unset);
+
+            // Close resets detail, form, and pending clears.
+            let _ = update(&mut app, Action::PluginClose);
+            assert!(app.capabilities.plugin_detail.is_none());
+            assert!(app.capabilities.plugin_form.is_empty());
+            assert!(app.capabilities.plugin_clear_secrets.is_empty());
+        });
     }
 }
