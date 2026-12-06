@@ -91,10 +91,13 @@ fn pointer(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
 }
 
 /// The frame's buttons and grips, which get each event with its own pointer (`pointer`): a swipe
-/// that ends on Close is no press of it.
+/// that ends on Close is no press of it. Iced's buttons do not tell one finger from another, so
+/// while a finger holds a press on the frame, the frame gets no other finger's touches.
 struct Fingers<'a>(Element<'a, Message>);
 
 impl Widget<Message, Theme, Renderer> for Fingers<'_> {
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Option<touch::Finger>>() }
+    fn state(&self) -> tree::State { tree::State::new(None::<touch::Finger>) }
     fn children(&self) -> Vec<Tree> { vec![Tree::new(&self.0)] }
     fn diff(&self, tree: &mut Tree) { tree.diff_children(std::slice::from_ref(&self.0)); }
     fn size(&self) -> Size<Length> { self.0.as_widget().size() }
@@ -105,7 +108,15 @@ impl Widget<Message, Theme, Renderer> for Fingers<'_> {
         self.0.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
     }
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
+        let touch = finger(event).map(|(id, _)| id);
+        let holder = tree.state.downcast_mut::<Option<touch::Finger>>();
+        if touch.is_some() && holder.is_some() && touch != *holder { return; }
         self.0.as_widget_mut().update(&mut tree.children[0], event, layout, pointer(event, cursor), renderer, clipboard, shell, viewport);
+        match event {
+            Event::Touch(touch::Event::FingerPressed { .. }) if shell.is_event_captured() => *holder = touch,
+            Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => *holder = None,
+            _ => {}
+        }
     }
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
         self.0.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
@@ -500,6 +511,26 @@ mod tests {
         let (beside, on_button) = (Point::new(595.0, 20.0), Point::new(635.0, 20.0));
         assert!(asks_for_the_desktops(batched(&[(&[pressed(0, beside), moved(0, on_button)], on_button)])), "a pull across the button began beside it");
         assert!(matches!(batched(&[(&[pressed(0, on_button), lifted(0, on_button)], beside)]).as_slice(), [Message::Close]), "a tap on the button is the button's");
+    }
+
+    #[test]
+    fn a_press_on_the_frame_stays_with_the_finger_that_made_it() {
+        let pressed = |finger, position| Event::Touch(touch::Event::FingerPressed { id: touch::Finger(finger), position });
+        let moved = |finger, position| Event::Touch(touch::Event::FingerMoved { id: touch::Finger(finger), position });
+        let lifted = |finger, position| Event::Touch(touch::Event::FingerLifted { id: touch::Finger(finger), position });
+        let lost = |finger, position| Event::Touch(touch::Event::FingerLost { id: touch::Finger(finger), position });
+        let (close, maximize, inside) = (Point::new(WINDOW.width - 16.0, 28.0), Point::new(WINDOW.width - 36.0, 28.0), Point::new(600.0, 400.0));
+        let sent = |events: &[Event]| sent(State::default().layer(true, true), events, close).0;
+        // One finger holds Close while another swipes onto it from the middle of the window.
+        let swipe = [pressed(0, close), pressed(1, inside), moved(1, close), lifted(1, close)];
+        assert!(sent(&swipe).is_empty(), "the other finger's lift is no press of Close");
+        assert!(matches!(sent(&[swipe.as_slice(), &[lifted(0, close)]].concat()).as_slice(), [Message::Close]), "the first finger's still is");
+        assert!(matches!(sent(&[pressed(0, close), pressed(1, inside), lost(1, inside), lifted(0, close)]).as_slice(), [Message::Close]), "the other finger's lost touch takes nothing from it");
+        // The frame is the next finger's once the press is over, and was never a finger's that pressed nothing of it.
+        let then_close = |over: Event| sent(&[pressed(0, maximize), over, pressed(1, close), lifted(1, close)]);
+        assert!(matches!(then_close(lifted(0, maximize)).as_slice(), [Message::WindowFrame(Action::ToggleMaximize), Message::Close]));
+        assert!(matches!(then_close(lost(0, maximize)).as_slice(), [Message::Close]));
+        assert!(matches!(sent(&[pressed(1, inside), pressed(0, close), lifted(0, close)]).as_slice(), [Message::Close]), "a finger resting on the shell holds nothing of the frame");
     }
 
     #[test]
