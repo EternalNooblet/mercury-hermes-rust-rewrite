@@ -940,6 +940,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_route_zdr_serialization_omits_only_true() {
+        let route = NativeRoute { zdr: false, ..Default::default() };
+        let value = serde_json::to_value(&route).unwrap();
+        assert_eq!(value["zdr"], false, "false is serialized so it survives a save");
+        let route = NativeRoute::default();
+        let value = serde_json::to_value(&route).unwrap();
+        assert_eq!(value.get("zdr"), None, "true is the default and is skipped");
+        // A route without the field defaults to on.
+        let parsed: NativeRoute = serde_json::from_value(json!({})).unwrap();
+        assert!(parsed.zdr);
+        let parsed: NativeRoute = serde_json::from_value(json!({"zdr":false})).unwrap();
+        assert!(!parsed.zdr);
+    }
+
+    #[test]
     fn a_default_native_route_is_empty() {
         assert!(NativeRoute::default().is_empty());
         assert!(!NativeRoute { reasoning_efforts: vec!["low".into()], ..Default::default() }.is_empty());
@@ -962,6 +977,89 @@ mod tests {
         assert_eq!(rows.iter().filter(|model| model.id == "same").count(), 1);
         assert!(rows.iter().any(|model| model.id == "last"));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_discovery_adds_reasoning_to_models_without_a_type() {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route("/provider/v1/models", get(|| async {
+            Json(json!({"data":[
+                {"id":"typed-chat","type":"chat","supported_parameters":[]},
+                {"id":"untyped","supported_parameters":[]},
+                {"id":"already-md","supported_parameters":["reasoning_effort"]}
+            ]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let catalog = discover(Config {
+            base_url: format!("http://{address}/provider/v1"),
+            model: "claude-sonnet-5-5".into(),
+            api_key: "cc-fixture-key".into(),
+            kind: crate::ProviderKind::CommandCode,
+            ..Default::default()
+        }).await.unwrap();
+        let untyped = catalog.iter().find(|model| model.id == "untyped").unwrap();
+        assert_eq!(untyped.supports_reasoning, Some(true), "untyped Command Code rows advertise reasoning");
+        assert!(untyped.supports("reasoning_effort"));
+        let typed = catalog.iter().find(|model| model.id == "typed-chat").unwrap();
+        assert_eq!(typed.supports_reasoning, None, "a typed row is left alone");
+        assert!(!typed.supported_parameters.contains(&"reasoning_effort".to_owned()));
+        let already = catalog.iter().find(|model| model.id == "already-md").unwrap();
+        assert_eq!(already.supported_parameters.iter().filter(|p| *p == "reasoning_effort").count(), 1,
+            "an existing reasoning_effort is not duplicated");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn paginated_catalogs_accumulate_the_size_limit_across_pages() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        // Each page is under the 16 MiB cap on its own; together they exceed it.
+        let padding = "x".repeat(8_500_000);
+        let page = |name: &str, last: bool| {
+            let mut value = json!({"data":[{"id":name,"padding":&padding}],"has_more":!last});
+            if !last { value["last_id"] = json!("p1"); }
+            value
+        };
+        let first = page("first", false);
+        let second = page("second", true);
+        let app = Router::new().route("/v1/models", get(move |Query(query): Query<std::collections::HashMap<String,String>>| {
+            let body = if query.contains_key("after_id") { second.clone() } else { first.clone() };
+            async move { Json(body) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = discover(Config {
+            base_url: format!("http://{address}/v1"),
+            model: String::new(),
+            api_key: String::new(),
+            kind: Default::default(),
+            cliproxyapi: None,
+        }).await.map(|_| ()).unwrap_err();
+        assert!(format!("{error:#}").contains("maximum size"), "{error:#}");
+        server.abort();
+    }
+
+    #[test]
+    fn catalog_rows_are_free_only_when_both_prices_are_zero_or_the_id_says_so() {
+        let models = catalog_entries(json!([
+            {"id":"both-zero","pricing":{"prompt":"0","completion":"0"}},
+            {"id":"numeric-zero","pricing":{"prompt":0,"completion":0}},
+            {"id":"prompt-only","pricing":{"prompt":"0","completion":"0.000001"}},
+            {"id":"completion-only","pricing":{"prompt":"0.000001","completion":"0"}},
+            {"id":"paid","pricing":{"prompt":"1","completion":"1"}},
+            {"id":"no-pricing"},
+            {"id":"some/model:free","pricing":{"prompt":"1","completion":"1"}}
+        ]).as_array().unwrap(), &|_, _| None, true).unwrap();
+        let free = |id: &str| models.iter().find(|model| model.id == id).unwrap().free;
+        assert!(free("both-zero"));
+        assert!(free("numeric-zero"));
+        assert!(!free("prompt-only"), "one non-zero price means paid");
+        assert!(!free("completion-only"), "one non-zero price means paid");
+        assert!(!free("paid"));
+        assert!(!free("no-pricing"));
+        assert!(free("some/model:free"), "the :free suffix wins regardless of pricing");
     }
 
     #[tokio::test]

@@ -555,3 +555,34 @@ fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
     }
     col.into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_engine::ProviderKind;
+
+    #[test]
+    fn provider_label_names_every_endpoint_the_panel_can_show() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.models.selected_endpoint = None;
+            app.portal_connected = false;
+
+            app.config.kind = ProviderKind::CliProxyApi;
+            assert_eq!(provider_label(&app), "CLIProxyAPI");
+            app.config.kind = ProviderKind::CommandCode;
+            assert_eq!(provider_label(&app), "Command Code");
+
+            app.config.kind = ProviderKind::Auto;
+            for (base, label) in [
+                ("https://api.anthropic.com/v1", "Anthropic"),
+                ("https://openrouter.ai/api/v1", "OpenRouter"),
+                ("https://api.openai.com/v1", "OpenAI"),
+                ("https://example.test/v1", "Custom endpoint"),
+            ] {
+                app.config.base_url = base.into();
+                assert_eq!(provider_label(&app), label, "{base}");
+            }
+        });
+    }
+}

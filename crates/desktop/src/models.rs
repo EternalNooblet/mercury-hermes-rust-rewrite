@@ -2256,6 +2256,119 @@ mod tests {
     }
 
     #[test]
+    fn toggling_zdr_ignores_a_running_turn_and_non_commandcode_kinds() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = Config {
+                base_url: hermes_engine::COMMANDCODE.into(),
+                model: "claude-sonnet-5-5".into(),
+                api_key: "cc-fixture-key".into(),
+                kind: ProviderKind::CommandCode,
+                cliproxyapi: None,
+            };
+            app.models.options.zdr = true;
+
+            // A running turn blocks the toggle so the in-flight request keeps its setting,
+            // even though the provider is Command Code.
+            app.running = true;
+            let _ = app.update(Message::Models(Action::ToggleZdr));
+            assert!(app.models.options.zdr, "the toggle is inert while a turn runs");
+
+            // A non-Command-Code provider blocks it too, even when nothing is running.
+            app.running = false;
+            app.config.kind = ProviderKind::OpenCodeGo;
+            let _ = app.update(Message::Models(Action::ToggleZdr));
+            assert!(app.models.options.zdr, "only Command Code has a ZDR toggle");
+
+            // A non-Command-Code provider while a turn runs still blocks it.
+            app.running = true;
+            let _ = app.update(Message::Models(Action::ToggleZdr));
+            assert!(app.models.options.zdr, "both guards are required");
+            app.running = false;
+
+            app.config.kind = ProviderKind::CommandCode;
+            let _ = app.update(Message::Models(Action::ToggleZdr));
+            assert!(!app.models.options.zdr, "the toggle flips when both guards pass");
+        });
+    }
+
+    #[test]
+    fn resetting_defaults_preserves_the_zdr_choice() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config.kind = ProviderKind::CommandCode;
+            app.config.base_url = hermes_engine::COMMANDCODE.into();
+            app.models.options.zdr = false;
+            app.models.temperature = "0.7".into();
+            app.models.max_output = "4096".into();
+            app.models.reasoning = "high".into();
+            app.running = false;
+            let _ = app.update(Message::Models(Action::ResetOptions));
+            assert!(!app.models.options.zdr, "a reset keeps the user's ZDR choice");
+            assert!(app.models.temperature.is_empty());
+            assert!(app.models.max_output.is_empty());
+            assert!(app.models.reasoning.is_empty());
+        });
+    }
+
+    #[test]
+    fn selecting_a_model_saves_options_for_catalog_and_cliproxyapi_routes_only() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            // A kind that is neither catalog-routed nor CliProxyApi must not persist options.
+            let (mut app, _) = crate::Hermes::new();
+            app.running = false;
+            app.config = Config {
+                kind: ProviderKind::Auto,
+                base_url: "https://example.test/v1".into(),
+                model: "old-model".into(),
+                api_key: "fixture-key".into(),
+                cliproxyapi: None,
+            };
+            app.models.options_readable = true;
+            app.models.options.temperature = Some(0.9);
+            app.models.catalog = vec![Model { id: "plain".into(), ..Default::default() }];
+            app.models.saved.entries.clear();
+            let _ = app.update(Message::Models(Action::Select("plain".into(), None)));
+            assert_eq!(app.config.model, "plain", "the selection still applies");
+            assert!(!app.models.saved.entries.iter().any(|entry| entry.model == "plain"),
+                "a non-catalog, non-CliProxyApi route keeps no saved options");
+
+            // Command Code is catalog-routed, so the selection is persisted.
+            app.config = Config {
+                kind: ProviderKind::CommandCode,
+                base_url: hermes_engine::COMMANDCODE.into(),
+                model: "old-model".into(),
+                api_key: "cc-fixture-key".into(),
+                cliproxyapi: None,
+            };
+            app.models.catalog = vec![Model { id: "claude-sonnet-5-5".into(), ..Default::default() }];
+            app.models.saved.entries.clear();
+            let _ = app.update(Message::Models(Action::Select("claude-sonnet-5-5".into(), None)));
+            assert_eq!(app.config.model, "claude-sonnet-5-5");
+            assert!(app.models.saved.entries.iter().any(|entry| entry.model == "claude-sonnet-5-5"),
+                "a catalog-routed selection saves its options");
+
+            // CliProxyApi is persisted by its own endpoint-scoped branch.
+            let (mut app, _) = crate::Hermes::new();
+            app.running = false;
+            app.config = Config {
+                kind: ProviderKind::CliProxyApi,
+                base_url: hermes_engine::CLIPROXYAPI.into(),
+                model: "old-model".into(),
+                api_key: "cpa-fixture-key".into(),
+                cliproxyapi: None,
+            };
+            app.models.options_readable = true;
+            app.models.catalog = vec![Model { id: "cpa-model".into(), ..Default::default() }];
+            app.models.saved.entries.clear();
+            let _ = app.update(Message::Models(Action::Select("cpa-model".into(), None)));
+            assert_eq!(app.config.model, "cpa-model");
+            assert!(app.models.saved.entries.iter().any(|entry| entry.model == "cpa-model"),
+                "a CliProxyApi selection saves its options");
+        });
+    }
+
+    #[test]
     fn resetting_model_defaults_keeps_the_native_route() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Hermes::new();

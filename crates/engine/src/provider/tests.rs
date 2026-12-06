@@ -2366,6 +2366,79 @@ mod commandcode_tests {
     }
 
     #[test]
+    fn commandcode_unsupported_model_needs_both_commandcode_and_a_400_rejection() {
+        let provider = |kind: ProviderKind| Provider::new_with_options(
+            Config { kind, ..cc_config("https://api.commandcode.ai/provider/v1") },
+            crate::models::GenerationOptions::default(),
+        ).unwrap();
+        let failure = |status: Option<StatusCode>, kind: FailureKind| -> anyhow::Error {
+            ProviderFailure {
+                message: "fixture".into(),
+                kind,
+                status,
+                retry_until: None,
+                cooldown_route: None,
+                committed: false,
+            }.into()
+        };
+        let cc = provider(ProviderKind::CommandCode);
+        assert!(cc.unsupported_model(&failure(Some(StatusCode::BAD_REQUEST), FailureKind::Rejection)));
+        assert!(!cc.unsupported_model(&failure(Some(StatusCode::BAD_REQUEST), FailureKind::Transient)));
+        assert!(!cc.unsupported_model(&failure(Some(StatusCode::FORBIDDEN), FailureKind::Rejection)));
+        assert!(!cc.unsupported_model(&failure(None, FailureKind::Rejection)));
+        assert!(!cc.unsupported_model(&anyhow!("plain error")));
+        let opencode = provider(ProviderKind::OpenCodeGo);
+        assert!(!opencode.unsupported_model(&failure(Some(StatusCode::BAD_REQUEST), FailureKind::Rejection)),
+            "only Command Code re-resolves its route");
+    }
+
+    #[test]
+    fn commandcode_keeps_response_reasoning_only_for_responses_on_supported_kinds() {
+        let kind = |kind: ProviderKind| {
+            let mut provider = Provider::new_with_options(
+                Config { kind, ..cc_config("https://api.commandcode.ai/provider/v1") },
+                crate::models::GenerationOptions::default(),
+            ).unwrap();
+            provider.protocol = Protocol::Responses;
+            provider.keeps_response_reasoning()
+        };
+        assert!(kind(ProviderKind::CommandCode));
+        assert!(kind(ProviderKind::CliProxyApi));
+        assert!(!kind(ProviderKind::OpenCodeGo));
+        assert!(!kind(ProviderKind::Auto));
+
+        let mut provider = Provider::new_with_options(cc_config("https://api.commandcode.ai/provider/v1"), crate::models::GenerationOptions::default()).unwrap();
+        for (protocol, expected) in [
+            (Protocol::OpenAi, false),
+            (Protocol::Anthropic, false),
+            (Protocol::Responses, true),
+        ] {
+            provider.protocol = protocol;
+            assert_eq!(provider.keeps_response_reasoning(), expected, "{protocol:?}");
+        }
+        // Only OpenAi and response-reasoning routes carry a continuation.
+        provider.protocol = Protocol::Anthropic;
+        assert_eq!(provider.continuation_route(), None);
+        provider.protocol = Protocol::OpenAi;
+        assert!(provider.continuation_route().is_some());
+        provider.protocol = Protocol::Responses;
+        assert!(provider.continuation_route().is_some());
+    }
+
+    #[test]
+    fn commandcode_official_key_env_covers_both_provider_paths() {
+        for base in [
+            "https://api.commandcode.ai/provider",
+            "https://api.commandcode.ai/provider/",
+            "https://api.commandcode.ai/provider/v1",
+            "https://api.commandcode.ai/provider/v1/",
+        ] {
+            assert_eq!(official_key_env(base), Some("COMMAND_CODE_API_KEY"), "{base}");
+        }
+        assert_eq!(official_key_env("https://api.commandcode.ai/provider/v2"), None);
+    }
+
+    #[test]
     fn commandcode_kind_serializes_and_reports_its_names() {
         assert_eq!(ProviderKind::CommandCode.as_str(), "commandcode");
         assert!(ProviderKind::CommandCode.is_commandcode());
@@ -2475,6 +2548,66 @@ mod commandcode_tests {
         let mut anthropic = json!({"max_tokens": 100_000});
         apply_commandcode_anthropic_reasoning(&mut anthropic, "none", &[]);
         assert!(anthropic.get("thinking").is_none(), "unknown capability omits the disable value");
+    }
+
+    #[test]
+    fn commandcode_anthropic_budgets_scale_with_each_effort_arm() {
+        let budget = |effort: &str| {
+            let mut body = json!({"max_tokens": 100_000, "temperature": 0.5});
+            apply_commandcode_anthropic_reasoning(&mut body, effort, &[]);
+            (body["thinking"]["type"].clone(), body["thinking"]["budget_tokens"].clone(), body.get("temperature").cloned())
+        };
+        assert_eq!(budget("minimal"), (json!("enabled"), json!(1_024), None));
+        assert_eq!(budget("low"), (json!("enabled"), json!(1_024), None));
+        assert_eq!(budget("medium"), (json!("enabled"), json!(4_096), None));
+        assert_eq!(budget("high"), (json!("enabled"), json!(10_240), None));
+        assert_eq!(budget("max"), (json!("enabled"), json!(24_576), None));
+        assert_eq!(budget("ultra"), (json!("enabled"), json!(24_576), None), "unknown efforts fall to the largest budget");
+        // The budget never exceeds the response limit.
+        let mut body = json!({"max_tokens": 2_000});
+        apply_commandcode_anthropic_reasoning(&mut body, "high", &[]);
+        assert_eq!(body["thinking"]["budget_tokens"], json!(1_999));
+        // Below the minimum the thinking block is omitted entirely.
+        let mut body = json!({"max_tokens": 1_000});
+        apply_commandcode_anthropic_reasoning(&mut body, "low", &[]);
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn commandcode_effort_clamps_down_and_never_invents_a_value() {
+        let efforts = |list: &[&str]| list.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+        assert_eq!(commandcode_effort("none"), "off");
+        assert_eq!(commandcode_effort("ultra"), "max");
+        assert_eq!(commandcode_effort("medium"), "medium");
+        assert_eq!(commandcode_clamp_effort("ultra", &efforts(&["low", "medium"])), "medium");
+        assert_eq!(commandcode_clamp_effort("low", &efforts(&["low", "medium"])), "low");
+        assert_eq!(commandcode_clamp_effort("high", &efforts(&[])), "high", "an empty list keeps the request");
+        assert_eq!(commandcode_clamp_effort("max", &efforts(&["off", "low"])), "low");
+        assert_eq!(commandcode_clamp_effort("minimal", &efforts(&["high"])), "high", "falls back to the first advertised level");
+        assert_eq!(commandcode_clamp_effort("nonsense", &efforts(&["low", "high"])), "low", "unknown ranks clamp as if medium");
+
+        let mut body = json!({"model":"m"});
+        apply_commandcode_chat_reasoning(&mut body, "medium", &efforts(&["low", "medium", "high"]));
+        assert_eq!(body["reasoning_effort"], "medium");
+        let mut body = json!({"model":"m"});
+        apply_commandcode_chat_reasoning(&mut body, "high", &efforts(&["low"]));
+        assert_eq!(body["reasoning_effort"], "low", "chat clamps down too");
+    }
+
+    #[test]
+    fn commandcode_overflow_needs_either_a_413_or_a_known_too_large_code() {
+        for (status, body) in [
+            (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({})),
+            (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"request_too_large"}})),
+            (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"request_too_large"}})),
+            (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"payload_too_large"}})),
+            (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"content_too_large"}})),
+        ] {
+            assert_eq!(classify_failure(status, &body, "", true), FailureKind::Overflow, "{status:?} {body}");
+        }
+        // A 413 with no recognized code still overflows; a 400 with an unrelated code does not.
+        assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &json!({"error":{"code":"invalid_request_error"}}), "", true), FailureKind::Rejection);
+        assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &json!({}), "", true), FailureKind::Rejection);
     }
 
     fn apply_generation_options_for_test(body: &mut Value, protocol: Protocol, effort: &str, efforts: &[&str]) {
@@ -2732,6 +2865,192 @@ mod commandcode_tests {
         provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one attempt on the stale wire");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_stream_with_replay_sets_the_route_only_on_continuation_wires() {
+        let router = Router::new()
+            .route("/provider/v1/chat/completions", post(|| async { sse(OPENAI_TEXT) }))
+            .route("/provider/v1/responses", post(|| async { sse(RESPONSES_TEXT) }))
+            .route("/provider/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }));
+        let (base, server) = serve(router).await;
+        for (protocol, expect_route) in [
+            (Protocol::OpenAi, true),
+            (Protocol::Responses, true),
+            (Protocol::Anthropic, false),
+        ] {
+            let config = Config { model: "gpt-6-luna".into(), ..cc_config(format!("{base}/provider/v1")) };
+            let provider = Provider::new_with_options(config, crate::models::GenerationOptions {
+                api_protocol: Some(commandcode_protocol_id(protocol).to_owned()),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(provider.protocol, protocol, "{protocol:?} honoured the saved route");
+            let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+            assert_eq!(output.replay_route.is_some(), expect_route, "{protocol:?} replay route");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_retries_on_the_responses_wire() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat = calls.clone();
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"gpt-6-luna","supported_endpoints":["/chat/completions","/responses"]}]}))
+            }))
+            .route("/provider/v1/chat/completions", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async move { (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"use /responses"}}))) }
+            }))
+            .route("/provider/v1/responses", post(|| async { sse(RESPONSES_TEXT) }));
+        let (base, server) = serve(router).await;
+        // A `gpt-*` model that lists both wires derives Responses, so the saved chat route drifts.
+        let config = Config { model: "gpt-6-luna".into(), ..cc_config(format!("{base}/provider/v1")) };
+        let provider = Provider::new_with_options(config, crate::models::GenerationOptions {
+            api_protocol: Some("chat-completions".into()),
+            ..Default::default()
+        }).unwrap();
+        let mut text = String::new();
+        provider.stream_with_evidence(user_messages(), &[], |delta| { text.push_str(delta); Ok(()) }).await.unwrap();
+        assert!(!text.is_empty(), "the retry produced the streamed text");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one attempt on the stale wire");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_to_chat_completions_still_records_the_replay_route() {
+        // Responses -> Chat Completions is the case where `keep_items` is false on the retry and
+        // only the OpenAi half of the replay-route condition can be true.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat = calls.clone();
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"deepseek/deepseek-v4.1-flash","supported_endpoints":["/chat/completions"]}]}))
+            }))
+            .route("/provider/v1/responses", post(|| async {
+                (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"use chat"}})))
+            }))
+            .route("/provider/v1/chat/completions", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async { sse(OPENAI_TEXT) }
+            }));
+        let (base, server) = serve(router).await;
+        let config = Config { model: "deepseek/deepseek-v4.1-flash".into(), ..cc_config(format!("{base}/provider/v1")) };
+        let provider = Provider::new_with_options(config, crate::models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        }).unwrap();
+        let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the retry used chat completions");
+        assert!(output.replay_route.is_some(), "an OpenAi-wire retry still records its route");
+        assert!(output.continuation.is_none(), "chat completions keeps no response items");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_to_messages_records_no_replay_route() {
+        // A Messages retry keeps neither response items nor an OpenAi wire, so it must not
+        // advertise a continuation route the next turn could replay against.
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"claude-sonnet-5-5","supported_endpoints":["/messages"]}]}))
+            }))
+            .route("/provider/v1/responses", post(|| async {
+                (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"use messages"}})))
+            }))
+            .route("/provider/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        }).unwrap();
+        let mut text = String::new();
+        let output = provider.stream_with_evidence(user_messages(), &[], |delta| { text.push_str(delta); Ok(()) }).await.unwrap();
+        assert!(!text.is_empty(), "the retry streamed on the messages wire");
+        assert!(output.replay_route.is_none(), "a Messages retry records no OpenAi replay route");
+        assert!(output.continuation.is_none(), "a Messages retry captures no response items");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_unsupported_model_retry_is_limited_to_commandcode() {
+        // A custom endpoint can produce the same 400/rejection shape, but it must fail after
+        // exactly one attempt instead of re-resolving a Command Code route.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let models = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (chat, catalog) = (calls.clone(), models.clone());
+        let router = Router::new()
+            .route("/v1/models", get(move || {
+                catalog.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"data":[{"id":"custom-model","supported_endpoints":["/responses"]}]})) }
+            }))
+            .route("/v1/chat/completions", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async { (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"wrong wire"}}))) }
+            }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(Config {
+            kind: ProviderKind::Auto,
+            base_url: format!("{base}/v1"),
+            model: "custom-model".into(),
+            api_key: "fixture-key".into(),
+            cliproxyapi: None,
+        }, crate::models::GenerationOptions::default()).unwrap();
+        let error = match provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await {
+            Ok(_) => panic!("the unsupported wire must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("wrong wire"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry for a non-Command-Code provider");
+        assert_eq!(models.load(Ordering::SeqCst), 0, "the catalog is never consulted");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_does_not_retry_when_the_protocol_is_unchanged() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat = calls.clone();
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"claude-sonnet-5-5","supported_endpoints":["/messages"]}]}))
+            }))
+            .route("/provider/v1/messages", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async move { (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"still unsupported"}}))) }
+            }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions {
+            api_protocol: Some("messages".into()),
+            ..Default::default()
+        }).unwrap();
+        let error = match provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await {
+            Ok(_) => panic!("the unchanged wire must report the original error"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("still unsupported"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no blind retry on the same wire");
+        server.abort();
+    }
+
+    #[test]
+    fn commandcode_zdr_env_parses_every_truthy_and_falsy_spelling() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _cmd = EnvVar::remove("CMD_ZDR");
+        for value in ["1", "true", "on", " true "] {
+            let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", value);
+            assert_eq!(commandcode_zdr_env(), Some(true), "{value}");
+        }
+        for value in ["0", "false", "off"] {
+            let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", value);
+            assert_eq!(commandcode_zdr_env(), Some(false), "{value}");
+        }
+        let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", "junk");
+        assert_eq!(commandcode_zdr_env(), None, "unrecognized values leave the default alone");
+        let _hermes = EnvVar::remove("HERMES_RUST_COMMANDCODE_ZDR");
+        assert_eq!(commandcode_zdr_env(), None);
+        let _cmd = EnvVar::set("CMD_ZDR", "on");
+        assert_eq!(commandcode_zdr_env(), Some(true), "falls back to CMD_ZDR");
     }
 
     #[test]
