@@ -222,6 +222,9 @@ mod tests {
         assert_eq!(alert(&prefs,&[],current,&done("failed")),Some("Turn failed"));
         assert_eq!(alert(&prefs,&[],current,&done("interrupted")),None);
         assert_eq!(alert(&prefs,&[],current,&remote::Update::Event(json!({"type":"message.delta","payload":{"text":"x"}}))),None);
+        let subagent=|status:&str|remote::Update::Event(json!({"type":"subagent.progress","payload":{"id":"child","delegation_id":"delegate","goal":"Subtask","status":status,"task_index":0,"task_count":1}}));
+        assert_eq!(alert(&prefs,&[],current,&subagent("completed")),None,"a subagent finishing is not this turn's completion");
+        assert_eq!(alert(&prefs,&[],current,&subagent("failed")),None,"a subagent failure is not this turn's failure");
         let quiet=Prefs{approval:false,ready:false,failed:false,..Prefs::default()};
         assert_eq!(alert(&quiet,&[],current,&snapshot(json!([{"prompt_id":"a"}]))),None);
         assert_eq!(alert(&quiet,&[],current,&done("complete")),None);
