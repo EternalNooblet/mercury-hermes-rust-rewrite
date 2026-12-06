@@ -139,23 +139,25 @@ impl Widget<Message, Theme, Renderer> for DragArea<'_> {
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
         self.0.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
         let presses = tree.state.downcast_mut::<Presses>();
-        let by = match event {
-            Event::Touch(touch::Event::FingerPressed { id, .. } | touch::Event::FingerMoved { id, .. } | touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. }) => Some(*id),
-            _ => None,
+        // A finger's event says where the finger is. The mouse's is read from the pointer, which
+        // an update of several events shows where the last of them left it.
+        let (by, at) = match *event {
+            Event::Touch(touch::Event::FingerPressed { id, position } | touch::Event::FingerMoved { id, position } | touch::Event::FingerLifted { id, position } | touch::Event::FingerLost { id, position }) => (Some(id), Some(position)),
+            _ => (None, cursor.position()),
         };
         let sent = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) | Event::Touch(touch::Event::FingerPressed { .. }) if !shell.is_event_captured() => {
-                let Some(at) = cursor.position_over(layout.bounds()) else { return };
+                let Some(at) = at.filter(|at| layout.bounds().contains(*at)) else { return };
                 shell.capture_event();
                 presses.press(by, at, Instant::now())
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Touch(touch::Event::FingerLifted { .. }) => { presses.release(by); None }
             // A touch the desktop took away was no tap for a second one to follow.
             Event::Touch(touch::Event::FingerLost { .. }) if presses.holds(by) => { *presses = Presses::default(); None }
-            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => presses.pointer(by, cursor.position()).then_some(Message::DragWindow),
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => presses.pointer(by, at).then_some(Message::DragWindow),
             // On Wayland a window's move starts from a mouse press only (winit's `drag_window`),
             // so a finger gets the desktop's title bar to move the window by.
-            Event::Touch(touch::Event::FingerMoved { .. }) => presses.pointer(by, cursor.position()).then_some(Message::WindowFrame(Action::DesktopFrame)),
+            Event::Touch(touch::Event::FingerMoved { .. }) => presses.pointer(by, at).then_some(Message::WindowFrame(Action::DesktopFrame)),
             _ => None,
         };
         if let Some(message) = sent { shell.publish(message); }
@@ -204,12 +206,13 @@ impl Widget<Message, Theme, Renderer> for Grip {
         layout::atomic(limits, self.width, self.height)
     }
     fn update(&mut self, _tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _viewport: &Rectangle) {
-        let action = match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => Action::Resize(self.direction),
-            Event::Touch(touch::Event::FingerPressed { .. }) => Action::DesktopFrame,
+        // As in a drag area, a finger's press says where it is itself.
+        let (action, at) = match *event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => (Action::Resize(self.direction), cursor.position()),
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => (Action::DesktopFrame, Some(position)),
             _ => return,
         };
-        if cursor.is_over(layout.bounds()) {
+        if at.is_some_and(|at| layout.bounds().contains(at)) {
             shell.capture_event();
             shell.publish(Message::WindowFrame(action));
         }
@@ -347,18 +350,24 @@ mod tests {
         assert!(matches!(answered, Some(Effect::Output(Message::WindowFrame(Action::Maximized(true))))));
     }
 
-    /// What a drag area sends for the mouse's `steps`, each with the pointer at its point. The
-    /// area's left half is empty and its right half a button.
+    /// What a drag area sends for `steps`, each with the pointer at its point. The area's left
+    /// half is empty and its right half a button.
     fn pulled(steps: &[(Event, Point)]) -> Vec<Message> {
+        batched(&steps.iter().map(|(step, at)| (std::slice::from_ref(step), *at)).collect::<Vec<_>>())
+    }
+
+    /// The same for updates of several events each, as the window hands over the ones that
+    /// queued up: all of an update's events see the pointer where its last one left it.
+    fn batched(updates: &[(&[Event], Point)]) -> Vec<Message> {
         let content = row![Space::new().width(Fill).height(Fill), button(Space::new().width(Fill).height(Fill)).on_press(Message::Close)];
         let area: Element<'_, Message> = Element::new(DragArea(content.into()));
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
         let mut ui = UserInterface::build(area, WINDOW, user_interface::Cache::new(), &mut renderer);
         let mut messages = Vec::new();
-        for (step, at) in steps {
+        for (events, at) in updates {
             // As the window does, which has no pointer once it has left.
-            let cursor = if *step == Event::Mouse(mouse::Event::CursorLeft) { mouse::Cursor::Unavailable } else { mouse::Cursor::Available(*at) };
-            let _ = ui.update(std::slice::from_ref(step), cursor, &mut renderer, &mut clipboard::Null, &mut messages);
+            let cursor = if events.last() == Some(&Event::Mouse(mouse::Event::CursorLeft)) { mouse::Cursor::Unavailable } else { mouse::Cursor::Available(*at) };
+            let _ = ui.update(events, cursor, &mut renderer, &mut clipboard::Null, &mut messages);
         }
         messages
     }
@@ -423,6 +432,27 @@ mod tests {
         assert!(pulled(&[down(0, spot), down(1, spot)]).is_empty(), "two fingers on one spot are no double tap");
         assert!(pulls(pulled(&[down(0, spot), down(1, away), up(1, away), moved(0, Point::new(260.0, 30.0))])));
         assert!(matches!(pulled(&[(DOWN, spot), moved(0, away), to(away)]).as_slice(), [Message::DragWindow]), "the mouse's press is the mouse's to pull");
+    }
+
+    #[test]
+    fn a_finger_is_where_its_own_event_says_when_several_arrive_at_once() {
+        let pressed = |finger, position| Event::Touch(touch::Event::FingerPressed { id: touch::Finger(finger), position });
+        let moved = |finger, position| Event::Touch(touch::Event::FingerMoved { id: touch::Finger(finger), position });
+        let lifted = |finger, position| Event::Touch(touch::Event::FingerLifted { id: touch::Finger(finger), position });
+        let (spot, away, elsewhere) = (Point::new(200.0, 20.0), Point::new(230.0, 24.0), Point::new(520.0, 400.0));
+        let asks_for_the_desktops = |sent: Vec<Message>| matches!(sent.as_slice(), [Message::WindowFrame(Action::DesktopFrame)]);
+        assert!(asks_for_the_desktops(batched(&[(&[pressed(0, spot), moved(0, away)], away)])), "the press was on its spot, not where the pull went");
+        let rests = batched(&[(&[pressed(0, spot)], spot), (&[moved(0, Point::new(spot.x + 1.0, spot.y)), pressed(1, elsewhere)], elsewhere)]);
+        assert!(rests.is_empty(), "a resting finger is not where another one comes down");
+        let taps = [pressed(0, spot), lifted(0, spot), pressed(0, spot), lifted(0, spot)];
+        assert!(matches!(batched(&[(&taps, elsewhere)]).as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]), "a double tap, wherever the pointer is");
+        assert!(batched(&[(&[pressed(0, Point::new(200.0, WINDOW.height + 10.0))], spot)]).is_empty(), "a press off the area is not the area's");
+        // The frame's grips, at the window's right edge.
+        let (edge, inside) = (Point::new(WINDOW.width - 2.0, 400.0), Point::new(600.0, 400.0));
+        let layer = || State::default().layer(false, true);
+        assert!(asks_for_the_desktops(sent(layer(), &[pressed(0, edge), moved(0, inside)], inside).0), "pressed on the edge and pulled in");
+        assert!(sent(layer(), &[pressed(0, inside), moved(0, edge)], edge).0.is_empty(), "pressed inside and pulled to the edge");
+        assert!(sent(layer(), &[DOWN, UP], Point::new(600.0, 400.0)).0.is_empty() && matches!(sent(layer(), &[DOWN], edge).0.as_slice(), [Message::WindowFrame(Action::Resize(_))]), "the mouse is where the pointer is");
     }
 
     #[test]
