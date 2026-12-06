@@ -31,7 +31,7 @@ pub(super) const SIDEBAR: f32 = 308.0;
 pub(super) const COMPOSER_WIDTH: f32 = 576.0;
 pub(super) const CONVERSATION_WIDTH: f32 = 760.0;
 
-/// Colour roles from tokens/color.css and sidebar.css, flattened over the dark navy ground.
+/// Colour roles from tokens/color.css and sidebar.css, flattened over the chosen ground.
 pub(super) mod roles {
     use iced::Color;
     const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color { Color { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a } }
@@ -39,24 +39,27 @@ pub(super) mod roles {
     /// sidebar ground the way the browser mixes it. iced blends translucent fills in linear light,
     /// where white at 5% reads nearer 25%, so the ladder is resolved to opaque colours here.
     pub fn ink(dark: bool, alpha: f32) -> Color {
-        let (ground, base) = if dark { ([9.0, 9.0, 33.0], 255.0) } else { ([247.0, 247.0, 250.0], 18.0) };
-        let mix = |g: f32| (g + (base - g) * alpha) / 255.0;
-        Color::from_rgb(mix(ground[0]), mix(ground[1]), mix(ground[2]))
+        let ground = super::shell_art::ground(dark).ink_ground;
+        if dark {
+            super::shell_art::mix(ground, Color::WHITE, alpha)
+        } else {
+            // The stock light ladder mixes toward the 18-level ink, not pure black.
+            let ink = Color { r: 18.0 / 255.0, g: 18.0 / 255.0, b: 18.0 / 255.0, a: 1.0 };
+            super::shell_art::mix(ground, ink, alpha)
+        }
     }
-    /// --portal-sidebar-background, a touch translucent so the frame's artwork edge stays soft.
-    pub fn sidebar(dark: bool) -> Color { if dark { rgba(9, 9, 33, 1.0) } else { rgba(247, 247, 250, 1.0) } }
+    /// --portal-sidebar-background.
+    pub fn sidebar(dark: bool) -> Color { super::shell_art::ground(dark).sidebar }
     /// --portal-surface-stage-veil-conversation.
     /// `color` at `alpha` over the sidebar ground, mixed in sRGB (see `ink`).
-    pub fn over(dark: bool, color: Color, alpha: f32) -> Color {
-        let ground = if dark { [9.0 / 255.0, 9.0 / 255.0, 33.0 / 255.0] } else { [247.0 / 255.0, 247.0 / 255.0, 250.0 / 255.0] };
-        Color::from_rgb(ground[0] + (color.r - ground[0]) * alpha, ground[1] + (color.g - ground[1]) * alpha, ground[2] + (color.b - ground[2]) * alpha)
-    }
+    pub fn over(dark: bool, color: Color, alpha: f32) -> Color { super::shell_art::mix(super::shell_art::ground(dark).sidebar, color, alpha) }
     /// Lighter than the conversation veil, so the artwork shows through as it does in Electron.
-    pub fn stage(dark: bool) -> Color { if dark { rgba(14, 14, 35, 0.90) } else { rgba(255, 255, 255, 0.86) } }
+    pub fn stage(dark: bool) -> Color { Color { a: if dark { 0.90 } else { 0.86 }, ..super::shell_art::ground(dark).base } }
     /// --portal-rail-fill / -hover / -selected on the canvas.
     pub fn rail_fill(dark: bool, step: u8) -> Color {
-        if dark { [rgba(22, 22, 52, 0.70), rgba(30, 30, 70, 0.78), rgba(40, 40, 92, 0.86)][step.min(2) as usize] }
-        else { [rgba(0, 0, 0, 0.03), rgba(0, 0, 0, 0.06), rgba(0, 0, 0, 0.09)][step.min(2) as usize] }
+        let base = super::shell_art::ground(dark).rail_base;
+        let ink = if dark { Color::WHITE } else { Color::BLACK };
+        super::shell_art::mix(base, ink, [0.04, 0.08, 0.12][step.min(2) as usize])
     }
     /// --portal-status-online: the connected ink.
     /// --portal-status-error-ink: a soft red on dark, the deep danger red on light.
@@ -65,7 +68,7 @@ pub(super) mod roles {
     pub fn pending(dark: bool) -> Color { if dark { rgba(0xf2, 0x79, 0x00, 1.0) } else { rgba(0xa9, 0x55, 0x00, 1.0) } }
     pub fn online(dark: bool) -> Color { if dark { rgba(0, 242, 121, 0.6) } else { rgba(31, 138, 101, 1.0) } }
     /// --portal-composer-fill.
-    pub fn composer(dark: bool) -> Color { if dark { super::super::shell_art::roles::COMPOSER } else { Color::WHITE } }
+    pub fn composer(dark: bool) -> Color { super::shell_art::ground(dark).card }
     /// The composer's spectrum edge (906:19872): brand blue → red → yellow.
     pub const SPECTRUM: [Color; 3] = [rgba(0, 0, 242, 1.0), rgba(170, 21, 21, 1.0), rgba(221, 214, 28, 1.0)];
 }
