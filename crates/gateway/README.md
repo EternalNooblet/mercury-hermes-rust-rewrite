@@ -60,6 +60,8 @@ The server selects only `hermes-gateway-v1`. Tickets expire after 30 seconds and
 
 For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `native_dial`, or send the token in the upgrade's bearer/session-token header. The legacy `?token=` path is also supported for existing clients; prefer a one-use ticket so the reusable credential does not enter a URL.
 
+Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. `onboarding.state` reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
+
 The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
 
 Private local discovery advertises `session-authority-v1` for the running owner. Identify, profile resolution, ticket minting and `runtime.describe` share the same profile, instance and persistent authority epoch. The epoch advances on owner restart. The private control socket mints interactive WebSocket tickets scoped to its profile.
@@ -84,7 +86,7 @@ After authenticating, read `/api/profiles` or `/api/profiles/active` to identify
 
 Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and Desktop clients can dial with `?ticket=...`. Android-style clients can offer both WebSocket subprotocols without an Origin. Terminal tickets use `POST /api/webapp/socket-ticket?socket=host-terminal` and are redeemed only on the terminal route. Remote upgrades require a remote ticket, including when the underlying peer is a local proxy.
 
-A published native socket can create, attach to, and control sessions according to its grants. Profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
+A published native socket can create, attach to, and control sessions according to its grants. Most profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
 
 ### HTTP runs
 
