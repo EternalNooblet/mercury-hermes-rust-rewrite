@@ -179,23 +179,34 @@ struct SvSquare { hsv: Hsv }
 #[derive(Default)]
 struct Drag { holding: bool }
 
+/// Map a cursor position *relative to the square's top-left* to (saturation, value).
+fn sv_at(relative: Point, size: iced::Size) -> (f32, f32) {
+    let s = (relative.x / size.width.max(1.0)).clamp(0.0, 1.0);
+    let v = 1.0 - (relative.y / size.height.max(1.0)).clamp(0.0, 1.0);
+    (s, v)
+}
+
 impl canvas::Program<super::Message> for SvSquare {
     type State = Drag;
 
     fn update(&self, state: &mut Drag, event: &canvas::Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<super::Message>> {
-        let sample = |position: Point| {
-            let s = ((position.x - bounds.x) / bounds.width).clamp(0.0, 1.0);
-            let v = 1.0 - ((position.y - bounds.y) / bounds.height).clamp(0.0, 1.0);
+        // `position_in`/`position_from` both return coordinates *relative* to the canvas origin,
+        // so the sample must not subtract `bounds` again.
+        let sample = |relative: Point| {
+            let (s, v) = sv_at(relative, bounds.size());
             canvas::Action::publish(super::Message::ColorPicker(Action::Sv(s, v))).and_capture()
         };
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(position) = cursor.position_in(bounds) { state.holding = true; Some(sample(position)) } else { None }
+                // `position_in` returns the point relative to the canvas, already bounds-checked.
+                let position = cursor.position_in(bounds)?;
+                state.holding = true;
+                Some(sample(position))
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => { state.holding = false; None }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.holding => {
-                // Keep sampling while held, even past the edge (the sample clamps).
-                let position = cursor.position().unwrap_or(Point::ORIGIN);
+                // Track while held even past the square's edge; `sv_at` clamps to the range.
+                let position = cursor.position_from(bounds.position())?;
                 Some(sample(position))
             }
             _ => None,
@@ -235,6 +246,23 @@ mod tests {
     use super::*;
 
     fn close(a: Color, b: Color) -> bool { (a.r - b.r).abs() < 0.01 && (a.g - b.g).abs() < 0.01 && (a.b - b.b).abs() < 0.01 }
+
+    #[test]
+    fn a_click_maps_the_cursor_to_the_square_not_the_window() {
+        // Regression: the sample once subtracted the canvas offset twice, so any click at a real
+        // on-screen position clamped to saturation 0 / value 1 and always picked white.
+        let size = iced::Size::new(220.0, 150.0);
+        // Top-left of the square is saturation 0, value 1 (white).
+        assert_eq!(sv_at(Point::new(0.0, 0.0), size), (0.0, 1.0));
+        // Bottom-right is full saturation, no value (black).
+        assert_eq!(sv_at(Point::new(220.0, 150.0), size), (1.0, 0.0));
+        // The middle is half/half, not a clamped corner.
+        let (s, v) = sv_at(Point::new(110.0, 75.0), size);
+        assert!((s - 0.5).abs() < 1e-6 && (v - 0.5).abs() < 1e-6, "got ({s}, {v})");
+        // A click far inside the window still resolves inside the square.
+        let (s, v) = sv_at(Point::new(33.0, 120.0), size);
+        assert!(s > 0.0 && s < 1.0 && v > 0.0 && v < 1.0, "got ({s}, {v})");
+    }
 
     #[test]
     fn hsv_round_trips_through_rgb() {
