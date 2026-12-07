@@ -220,6 +220,21 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_first_line_cannot_return_an_empty_successful_page() {
+        let settings = ProfileSettings {
+            tool_output_line_length: 4,
+            ..Default::default()
+        };
+        let source = json!({"offset":5,"content":"12345\n","total_lines":5,"lines_returned":1});
+        let result = bound_tool("skill_view", source.to_string(), &settings);
+        let page: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(
+            page["error"],
+            "Skill line 5 exceeds the configured output limit"
+        );
+    }
+
+    #[test]
     fn refuses_a_single_unrepresentable_line() {
         let settings = ProfileSettings {
             tool_output_bytes: 512,
