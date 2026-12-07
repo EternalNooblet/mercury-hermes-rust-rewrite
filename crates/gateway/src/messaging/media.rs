@@ -161,7 +161,13 @@ impl AudioService for LocalAudio {
                 .map(|word| i16::from_le_bytes([word[0], word[1]])).collect();
             let token = tokio_util::sync::CancellationToken::new();
             let _cancel_on_drop = token.clone().drop_guard();
-            db(self.0.transcribe(profile.to_path_buf(), samples, String::new(), token).await)
+            let result = self.0.transcribe(profile.to_path_buf(), samples, String::new(), token).await;
+            match result {
+                Err(error) if error.is::<hermes_engine::transcribe::ModelUnavailable>() => {
+                    Err(GatewayError::Unsupported)
+                }
+                result => db(result),
+            }
         })
     }
     fn synthesize<'a>(

@@ -5,6 +5,7 @@ use mercury_native_speech::Recognizer;
 pub use mercury_native_speech::wake_command;
 use ring::digest::{Context as Hasher, SHA256};
 use std::{
+    fmt,
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -50,6 +51,16 @@ const ASSETS: &[Asset] = &[
 #[derive(Clone, Default)]
 pub struct Speech(Arc<Mutex<Option<Recognizer>>>);
 
+/// The local model could not be prepared or loaded.
+#[derive(Debug)]
+pub struct ModelUnavailable;
+
+impl fmt::Display for ModelUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("The local speech model is unavailable")
+    }
+}
+
 impl Speech {
     pub async fn transcribe(
         &self,
@@ -71,12 +82,13 @@ impl Speech {
                 return Ok(String::new());
             }
             if recognizer.is_none() {
-                let dir = runtime.block_on(prepare_model(&data, &cancelled))?;
+                let dir = runtime
+                    .block_on(prepare_model(&data, &cancelled))
+                    .context(ModelUnavailable)?;
                 if cancelled.is_cancelled() {
                     return Ok(String::new());
                 }
-                *recognizer =
-                    Some(Recognizer::load(&dir).context("Could not load the local speech model")?);
+                *recognizer = Some(Recognizer::load(&dir).context(ModelUnavailable)?);
             }
             recognizer
                 .as_mut()
@@ -303,6 +315,28 @@ mod tests {
             assert_eq!(transcript, "");
         }
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn model_setup_errors_keep_their_kind_and_diagnostic() -> Result<()> {
+        if std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_some() {
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        fs::write(home.path().join("speech-models"), b"blocked model directory")?;
+        let error = Speech::default()
+            .transcribe(
+                home.path().to_path_buf(),
+                vec![512; 500],
+                "en".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.is::<ModelUnavailable>());
+        assert_eq!(error.to_string(), "The local speech model is unavailable");
+        assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+        Ok(())
     }
 
     #[tokio::test]
