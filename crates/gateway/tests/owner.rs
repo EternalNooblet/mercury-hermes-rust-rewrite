@@ -876,3 +876,111 @@ async fn private_owner_reports_saved_approval_mode_for_attached_session() {
     client.close();
     owner.stop().await.unwrap();
 }
+
+/// The real binary for `root` on an explicit port, with the fixture provider.
+fn command(root: &Path, port: u16) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    command
+        .args(["gateway", "run", "--ephemeral-token", "--port"])
+        .arg(port.to_string())
+        .arg("--data-dir")
+        .arg(root)
+        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("HERMES_RUST_MODEL", "owner-test")
+        .env_remove("HERMES_RUST_API_KEY")
+        .stdin(Stdio::null());
+    command
+}
+
+fn read_announcement(child: &mut Child) -> (String, u16) {
+    use std::io::BufRead;
+    let stdout = child.stdout.take().expect("piped startup announcement");
+    let mut line = String::new();
+    std::io::BufReader::new(stdout)
+        .read_line(&mut line)
+        .unwrap();
+    let announced: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let origin = announced["http_url"].as_str().unwrap().to_owned();
+    let port = origin.rsplit(':').next().unwrap().parse().unwrap();
+    (origin, port)
+}
+
+#[tokio::test]
+async fn a_bind_failure_names_the_address_and_an_unrelated_listener() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let output = command(directory.path(), port).output().unwrap();
+    assert!(!output.status.success(), "a held address must fail the startup");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Could not bind gateway to 127.0.0.1:{port}")),
+        "the attempted address is named: {stderr}"
+    );
+    assert!(stderr.contains("occupied by another process"), "{stderr}");
+    assert!(
+        !stderr.contains("Mercury gateway for profile"),
+        "an unrelated listener is not attributed to a profile: {stderr}"
+    );
+    assert!(stderr.contains("os error"), "the OS socket error is preserved: {stderr}");
+    drop(held);
+}
+
+#[test]
+fn a_shared_listener_bind_failure_names_the_address() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let output = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        .args(["gateway", "host", "--port"])
+        .arg(port.to_string())
+        .arg("--profile")
+        .arg(directory.path())
+        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("HERMES_RUST_MODEL", "owner-test")
+        .env_remove("HERMES_RUST_API_KEY")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "a held address must fail the shared bind");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Could not bind gateway to 127.0.0.1:{port}")),
+        "the attempted address is named: {stderr}"
+    );
+    assert!(stderr.contains("occupied by another process"), "{stderr}");
+    assert!(stderr.contains("os error"), "the OS socket error is preserved: {stderr}");
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_bind_failure_names_the_sibling_owner_and_its_readiness() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("profiles");
+    let first = store.join("first");
+    let second = store.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let mut owner = command(&first, 0).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+    let (origin, port) = read_announcement(&mut owner);
+    let mut owner = Process(owner);
+    // The announcement follows the bound listener; wait until the private owner answers.
+    let connection = ready(&first).await;
+    assert_eq!(connection.api_base_url(), origin);
+
+    let output = command(&second, port).output().unwrap();
+    assert!(!output.status.success(), "the second profile cannot share the address");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Could not bind gateway to 127.0.0.1:{port}")),
+        "the attempted address is named: {stderr}"
+    );
+    assert!(stderr.contains("Mercury gateway for profile 'first'"), "{stderr}");
+    assert!(stderr.contains("state: ready"), "the owner's readiness is shown: {stderr}");
+    assert!(stderr.contains(&origin), "the owner's listener is shown: {stderr}");
+    assert!(stderr.contains("os error"), "the OS socket error is preserved: {stderr}");
+
+    connection.stop().await.unwrap();
+    let _ = owner.0.kill();
+    let _ = owner.0.wait();
+}
