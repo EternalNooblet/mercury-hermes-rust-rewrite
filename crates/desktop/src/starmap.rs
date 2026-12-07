@@ -83,6 +83,11 @@ struct Map<'a> { graph: &'a Graph, revision: u64, selected: Option<&'a str>, dar
 struct Hover { revision: u64, index: Option<usize> }
 
 impl Map<'_> {
+    fn edge_indices(&self, a: &str, b: &str) -> Option<(usize, usize)> {
+        let index = |id: &str| self.graph.nodes.iter().position(|node| node.id == id);
+        Some((index(a)?, index(b)?))
+    }
+
     fn hovered(&self, state: &Hover) -> Option<usize> {
         // Canvas retains its state when a shared map replaces the one being drawn.
         // An index from that map must not select a node in its replacement.
@@ -121,11 +126,10 @@ impl canvas::Program<Message> for Map<'_> {
         frame.fill(&canvas::Path::circle(center, 7.0), p.accent);
         frame.fill_text(canvas::Text { content: "Hermes".into(), position: center + Vector::new(0.0, 12.0), color: p.muted, size: 11.0.into(),
             align_x: iced::advanced::text::Alignment::Center, ..Default::default() });
-        let index = |id: &str| self.graph.nodes.iter().position(|n| n.id == id);
         let hovered = self.hovered(state);
         let focus = hovered.map(|i| self.graph.nodes[i].id.as_str()).or(self.selected);
         for (a, b) in &self.graph.edges {
-            let (Some(i), Some(j)) = (index(a), index(b)) else { continue };
+            let Some((i, j)) = self.edge_indices(a, b) else { continue };
             let lit = edge_lit(focus, a, b);
             frame.stroke(&canvas::Path::line(positions[i].0, positions[j].0), canvas::Stroke::default().with_width(if lit { 1.4 } else { 0.8 })
                 .with_color(Color { a: if lit { 0.7 } else { 0.16 }, ..p.accent }));
@@ -298,6 +302,16 @@ mod tests {
             mouse::Interaction::default()
         );
         hover(&state, &mut tree, 0, bounds);
+    }
+
+    #[test]
+    fn edges_join_the_named_nodes_and_skip_missing_endpoints() {
+        let mut state = State::default();
+        state.replace_graph(graph("skill", 3));
+        let map = state.map(false);
+        assert_eq!(map.edge_indices("skill-2", "skill-0"), Some((2, 0)));
+        assert_eq!(map.edge_indices("missing", "skill-1"), None);
+        assert_eq!(map.edge_indices("skill-1", "missing"), None);
     }
 
     #[test]

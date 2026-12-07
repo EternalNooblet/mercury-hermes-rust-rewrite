@@ -679,6 +679,20 @@ fn element_texts(element: Element<'_, Message>) -> Vec<String> {
 }
 
 #[test]
+fn agents_overview_is_drawn_once_in_both_shells() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.current = None;
+        app.screen = Screen::Agents;
+        for artwork in [None, Some(shell_art::Artwork::Ascend)] {
+            app.artwork = artwork;
+            let labels = texts(&app);
+            assert_eq!(labels.iter().filter(|label| *label == "No session selected.").count(), 1);
+        }
+    });
+}
+
+#[test]
 fn connections_opens_webhooks_from_the_default_shell() {
     use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
 
@@ -1280,6 +1294,105 @@ fn transcript_text_is_paced_for_voice_and_hidden_windows() {
         app.voice.wake_listening = false;
         app.minimized = false;
         assert_eq!(mode(&mut app), Mode::Visible);
+    });
+}
+
+/// The widget operations a task yields, drained while the runtime keeps running. A blocking drain
+/// (a nested `futures::executor::block_on`) parks this single-threaded test's only worker, so the
+/// first task that awaits runtime I/O never completes: on Linux, OS notification delivery opens a
+/// D-Bus connection. The bound covers a task that never answers at all: it is not a widget
+/// operation, and the mutation shards rerun this suite once per broken line.
+async fn widget_operations(task: Task<Message>) -> Vec<Box<dyn iced_core::widget::Operation>> {
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else { return vec![] };
+    let mut operations = vec![];
+    while let Ok(Some(action)) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+        if let iced_runtime::Action::Widget(operation) = action { operations.push(operation) }
+    }
+    operations
+}
+
+/// Pins the drain above: this task only finishes if the runtime advances while the stream is
+/// drained, so a blocking drain hangs here instead of in the focus fixture that a mutation shard
+/// reruns.
+#[tokio::test]
+async fn draining_a_task_that_awaits_runtime_io_does_not_deadlock() {
+    let task = Task::perform(async { tokio::time::sleep(Duration::from_millis(20)).await }, |_| Message::Frame(std::time::Instant::now()));
+    assert!(widget_operations(task).await.is_empty(), "a pending task is not a widget operation");
+}
+
+#[tokio::test]
+async fn the_composer_takes_focus_only_after_the_main_window_opens() {
+    if !in_isolated_profile() { return; }
+    let (mut app, boot) = Hermes::new();
+    let main = app.webview.window.expect("startup reserves the main window");
+    // The boot batch runs every startup task in parallel, so walk it only up to
+    // the window-open acknowledgement.
+    let mut stream = iced_runtime::task::into_stream(boot).expect("boot runs tasks");
+    let mut opened = false;
+    while !opened {
+        let Some(action) = tokio::time::timeout(Duration::from_secs(30), stream.next()).await.transpose() else {
+            panic!("the startup batch never opened the window. Last banner: {:?}", app.banner.as_ref().map(|b| &b.text));
+        };
+        let action = action.expect("the startup batch opened the window");
+        match action {
+            iced_runtime::Action::Widget(_) => panic!("a widget operation ran before the window opened"),
+            iced_runtime::Action::Window(iced_runtime::window::Action::Open(..)) => opened = true,
+            _ => {}
+        }
+    }
+    drop(stream);
+
+    assert!(!app.main_window_ready);
+    assert!(widget_operations(app.update(Message::WindowId(Some(iced::window::Id::unique())))).await.is_empty(), "another window does not acknowledge the main window");
+    let mut focus = widget_operations(app.update(Message::WindowId(Some(main)))).await;
+    assert_eq!(focus.len(), 1, "the open acknowledgement focuses the composer");
+    assert!(focuses_composer(&mut focus[0]), "and the operation targets {COMPOSER_ID}");
+    assert!(widget_operations(app.update(Message::WindowId(Some(main)))).await.is_empty(), "a later window event does not steal focus");
+
+    use iced_core::widget::{Id, Operation, operation::Focusable};
+    struct Probe { focused: bool, unfocused: bool }
+    impl Focusable for Probe {
+        fn is_focused(&self) -> bool { self.focused }
+        fn focus(&mut self) { self.focused = true; }
+        fn unfocus(&mut self) { self.unfocused = true; }
+    }
+    fn focuses_composer(operation: &mut Box<dyn Operation>) -> bool {
+        let mut probe = Probe { focused: false, unfocused: false };
+        operation.focusable(Some(&Id::new(COMPOSER_ID)), iced::Rectangle::default(), &mut probe);
+        probe.focused && !probe.unfocused
+    }
+}
+
+#[test]
+fn the_portal_theme_returns_when_the_kde_scheme_disappears() {
+    isolated_ui_test(|| {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".config")).unwrap();
+        let scheme = home.path().join(".config/kdeglobals");
+        std::fs::write(&scheme, "[Colors:Window]\nBackgroundNormal=0,0,0\n").unwrap();
+        unsafe {
+            std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("KDE_FULL_SESSION");
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        let (mut app, _boot) = Hermes::new();
+        app.appearance.preferences.mode = appearance::Mode::System;
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Light));
+        assert!(app.system_dark, "the KDE scheme overrides the light portal event");
+        assert!(app.dark);
+
+        std::fs::remove_file(&scheme).unwrap();
+        let _ = app.update(Message::SystemThemePoll);
+        assert!(!app.system_dark, "the poll falls back to the retained portal mode");
+        assert!(!app.dark);
+
+        std::fs::write(&scheme, "[General]\nColorScheme=BreezeDark\n").unwrap();
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Light));
+        std::fs::remove_file(&scheme).unwrap();
+        let _ = app.update(Message::SystemTheme(iced::theme::Mode::Dark));
+        assert!(app.portal_dark, "the latest portal event is retained");
+        assert!(app.system_dark, "and is used once the file is gone");
     });
 }
 
