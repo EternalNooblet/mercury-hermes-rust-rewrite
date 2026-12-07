@@ -635,6 +635,12 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     Ok(history)
 }
 
+/// The turn a frame belongs to. Gateways older than the execution generation omit it, so a frame
+/// without one belongs to the turn the chat is already on.
+pub(super) fn frame_generation(frame: &Value, current: u64) -> u64 {
+    frame["execution_generation"].as_u64().unwrap_or(current)
+}
+
 pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
     Some(match payload["status"].as_str()? {
         "complete" | "completed" => Status::Complete,
