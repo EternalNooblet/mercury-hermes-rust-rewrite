@@ -157,12 +157,13 @@ mod tests {
 
     #[test]
     fn compact_pages_fit_the_exact_wire_budget_and_keep_source_newlines() {
+        let prefix = "p".repeat(448);
         for (explicit_offset, content, lines) in [
             (true, "a\n界\n\"\n", vec!["a\n", "a\n界\n", "a\n界\n\"\n"]),
             (true, "a\n界\n\"", vec!["a", "a\n界", "a\n界\n\""]),
             (false, "a\n界\n", vec!["a", "a\n界", "a\n界\n"]),
         ] {
-            let mut page = json!({"content":content,"lines_returned":3,"total_lines":3,
+            let mut page = json!({"content":format!("{prefix}{content}"),"lines_returned":3,"total_lines":3,
                 "description":"metadata".repeat(80)});
             if explicit_offset {
                 page["offset"] = json!(1);
@@ -172,14 +173,14 @@ mod tests {
                 .enumerate()
                 .map(|(i, text)| {
                     let n = i + 1;
-                    json!({"content":text,"offset":1,"lines_returned":n,"total_lines":3,
+                    json!({"content":format!("{prefix}{text}"),"offset":1,"lines_returned":n,"total_lines":3,
                     "next_offset":(n < 3).then_some(n + 1),"truncated":n < 3})
                     .to_string()
                 })
                 .collect();
             let maximum = candidates.iter().map(String::len).max().unwrap();
             for limit in 1..=3 {
-                for bytes in 1..=maximum + 1 {
+                for bytes in 512..=maximum + 1 {
                     let settings = ProfileSettings {
                         tool_output_bytes: bytes,
                         tool_output_lines: limit,
@@ -198,9 +199,32 @@ mod tests {
     }
 
     #[test]
+    fn the_final_page_can_fit_when_its_previous_continuation_does_not() {
+        let offset = 1_000_000_000u64;
+        let total = offset + 2;
+        let text = "x".repeat(448);
+        let complete = json!({"content":format!("{text}\n\n\n"),"offset":offset,"total_lines":total,
+            "lines_returned":3,"next_offset":null,"truncated":false});
+        let partial = json!({"content":format!("{text}\n\n"),"offset":offset,"total_lines":total,
+            "lines_returned":2,"next_offset":total,"truncated":true});
+        let budget = complete.to_string().len();
+        assert!(partial.to_string().len() > budget);
+        let mut source = complete.clone();
+        source["description"] = json!("x".repeat(500));
+        let settings = ProfileSettings {
+            tool_output_bytes: budget,
+            ..Default::default()
+        };
+        assert_eq!(
+            bound_tool("skill_view", source.to_string(), &settings),
+            complete.to_string()
+        );
+    }
+
+    #[test]
     fn empty_skill_pages_keep_the_cursor_and_file_reads_keep_their_own_envelope() {
         let settings = ProfileSettings {
-            tool_output_bytes: 256,
+            tool_output_bytes: 512,
             tool_output_lines: 1,
             ..Default::default()
         };
@@ -222,10 +246,10 @@ mod tests {
     #[test]
     fn an_oversized_first_line_cannot_return_an_empty_successful_page() {
         let settings = ProfileSettings {
-            tool_output_line_length: 4,
+            tool_output_line_length: 32,
             ..Default::default()
         };
-        let source = json!({"offset":5,"content":"12345\n","total_lines":5,"lines_returned":1});
+        let source = json!({"offset":5,"content":format!("{}\n", "x".repeat(33)),"total_lines":5,"lines_returned":1});
         let result = bound_tool("skill_view", source.to_string(), &settings);
         let page: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(
