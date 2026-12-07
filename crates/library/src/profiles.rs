@@ -100,12 +100,34 @@ impl Library {
         let (a, b) = (self.profile_path(from)?, self.profile_path(to)?);
         ensure!(a.is_dir(), "No such profile");
         ensure!(!b.exists(), "A profile with that name already exists");
-        let previous = rebind_projection(&a, &b)?;
-        if let Err(error) = fs::rename(&a, &b) {
-            if let Some(previous) = previous { let _ = set_projection_owner(&a, &previous); }
-            return Err(error.into());
+        // The projection is read, never written, before the move: one this app cannot bind
+        // refuses the rename while the profile is still where it is.
+        let projection = projection_owner(&a)?.is_some();
+        fs::rename(&a, &b)?;
+        // The move is the commit point, so binding after it leaves the profile's old folder named
+        // in the projection only when the process stops in between; the next open repairs that.
+        if projection {
+            bind_projection(&b).context("Profile renamed, but its memory session projection could not be bound; reopening the profile repairs it")?;
         }
         Ok(())
+    }
+
+    /// Bind a projection left naming a folder this store no longer has. A rename binds the
+    /// projection after it moves the folder, so a process that stops in between leaves the old
+    /// name behind and the memory host then refuses the profile. Only this app's projection, only
+    /// a name inside this profile store, and only while nothing sits at the recorded name: a
+    /// profile copied from another installation, or a name another profile still uses, stays as
+    /// it is for the host to refuse. Repeating the recovery does nothing.
+    pub fn recover_projection_binding(&self) -> Result<()> {
+        if name_for_home(self.root()) == "default" { return Ok(()) }
+        let Some(owner) = projection_owner(self.root())? else { return Ok(()) };
+        let (owner, home) = (ordinary(Path::new(&owner)), ordinary(self.root()));
+        if owner == home { return Ok(()) }
+        let Some(parent) = home.parent() else { return Ok(()) };
+        let recorded = owner.parent().and_then(|parent| fs::canonicalize(parent).ok()).map(|parent| ordinary(&parent));
+        if recorded.as_deref() != Some(parent) { return Ok(()) }
+        if owner.exists() { return Ok(()) }
+        bind_projection(self.root())
     }
     pub fn profile_path_for_deletion(&self, name: &str) -> Result<PathBuf> {
         ensure!(name != "default", "The default profile can't be deleted");
@@ -234,42 +256,60 @@ impl Library {
             }
         }
         let profile = self.profiles_dir().join(name);
-        rebind_projection(&unpacked, &profile)?;
+        let projection = projection_owner(&unpacked)?.is_some();
         fs::rename(&unpacked, &profile).context("Could not add the imported profile")?;
+        if projection {
+            bind_projection(&profile).context("Could not bind the imported profile's memory session projection")?;
+        }
         Ok(name.to_string())
     }
 }
 
 /// The Python memory host's session projection (`state.db`) records the profile folder it belongs
-/// to and refuses to open anywhere else. When a profile moves from `from` to `to`, a projection
-/// this app made is pointed at the new folder; any other file there is left for the host to refuse.
-/// Returns the folder it named before.
-fn rebind_projection(from: &Path, to: &Path) -> Result<Option<String>> {
-    let path = from.join("state.db");
+/// to and refuses to open anywhere else. Reading it never changes it, so a move can validate the
+/// projection first and bind it afterwards. `None` means no file, or one this app did not make:
+/// both are left where they are for the host to refuse.
+fn projection_owner(profile: &Path) -> Result<Option<String>> {
+    let path = profile.join("state.db");
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) { return Ok(None) }
-    let db = rusqlite::Connection::open(&path).context("Could not read the memory session projection")?;
-    let owned = db.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))? == PROJECTION_APPLICATION_ID
-        && db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == PROJECTION_VERSION;
-    let owners: Vec<String> = if owned {
-        db.prepare("SELECT home FROM projection_owner")
-            .and_then(|mut rows| rows.query_map([], |row| row.get(0))?.collect())
-            .unwrap_or_default()
-    } else { Vec::new() };
-    let [previous] = owners.as_slice() else { return Ok(None) };
-    let previous = previous.clone();
-    drop(db);
-    // The host compares against the profile's canonical folder; `to` exists once moved, so its
-    // parent is resolved instead.
-    let parent = to.parent().context("Invalid profile folder")?;
-    let home = fs::canonicalize(parent)?.join(to.file_name().context("Invalid profile folder")?);
-    set_projection_owner(from, &home.to_string_lossy())?;
-    Ok(Some(previous))
+    // A damaged file is not a projection this app can bind; the host refuses it either way.
+    let Ok(db) = rusqlite::Connection::open(&path) else { return Ok(None) };
+    let owned = db.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0)).is_ok_and(|id| id == PROJECTION_APPLICATION_ID)
+        && db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).is_ok_and(|version| version == PROJECTION_VERSION);
+    if !owned { return Ok(None) }
+    let owners: Vec<String> = db.prepare("SELECT home FROM projection_owner")
+        .and_then(|mut rows| rows.query_map([], |row| row.get(0))?.collect())
+        .unwrap_or_default();
+    // One row is the host's own invariant; binding a projection that names no single folder would
+    // leave it silent about where the profile now lives.
+    let [owner] = owners.as_slice() else { bail!("The memory session projection does not name exactly one profile") };
+    Ok(Some(owner.clone()))
 }
 
-fn set_projection_owner(profile: &Path, home: &str) -> Result<()> {
+/// Point an app-owned projection at the folder it occupies now.
+fn bind_projection(profile: &Path) -> Result<()> {
+    let home = ordinary(&fs::canonicalize(profile)?);
     let db = rusqlite::Connection::open(profile.join("state.db")).context("Could not update the memory session projection")?;
-    db.execute("UPDATE projection_owner SET home = ?1", [home]).context("Could not update the memory session projection")?;
+    db.execute("UPDATE projection_owner SET home = ?1", [home.to_string_lossy()]).context("Could not update the memory session projection")?;
     Ok(())
+}
+
+/// Windows canonicalizes to the verbatim `\\?\C:\…` form while the memory host stores and
+/// compares the ordinary drive or UNC path.
+fn ordinary(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{}", &raw[8..]));
+        }
+        if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() > 2 && bytes[1] == b':' && bytes[2] == b'\\' { return PathBuf::from(rest) }
+        }
+    }
+    path.to_owned()
 }
 
 /// Give every hard-linked file in the tree a copy of its own, so writing one name never changes
@@ -335,6 +375,9 @@ fn only_folders_and_files(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn listed(library: &Library) -> Vec<String> {
+        library.profiles().unwrap().into_iter().map(|profile| profile.name).collect()
+    }
     #[test]
     fn import_at_the_original_path_leaves_native_memory_ready_for_fresh_enrollment() {
         let root = tempfile::tempdir().unwrap();
@@ -569,30 +612,146 @@ mod tests {
         assert_eq!(journal, "wal");
     }
 
+    /// The projection this app writes, naming one folder, as the memory host reads it.
+    fn owned_projection(home: &Path, owner: impl AsRef<Path>) {
+        let db = rusqlite::Connection::open(home.join("state.db")).unwrap();
+        db.execute_batch(&format!("PRAGMA application_id={PROJECTION_APPLICATION_ID}; PRAGMA user_version={PROJECTION_VERSION}; CREATE TABLE projection_owner (home TEXT NOT NULL);")).unwrap();
+        db.execute("INSERT INTO projection_owner VALUES (?1)", [owner.as_ref().to_string_lossy()]).unwrap();
+    }
+    fn claimed(home: &Path) -> String {
+        rusqlite::Connection::open(home.join("state.db")).unwrap().query_row("SELECT home FROM projection_owner", [], |row| row.get(0)).unwrap()
+    }
+
     #[test]
     fn a_moved_profile_keeps_its_python_memory_projection() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
         let named = library.create_profile("work").unwrap();
-        let projection = |home: &Path| rusqlite::Connection::open(home.join("state.db")).unwrap();
-        let db = projection(&named.path);
-        db.execute_batch(&format!("PRAGMA application_id={PROJECTION_APPLICATION_ID}; PRAGMA user_version={PROJECTION_VERSION}; CREATE TABLE projection_owner (home TEXT NOT NULL);")).unwrap();
-        db.execute("INSERT INTO projection_owner VALUES (?1)", [fs::canonicalize(&named.path).unwrap().to_string_lossy()]).unwrap();
-        drop(db);
-        let owner = |home: &Path| projection(home).query_row("SELECT home FROM projection_owner", [], |row| row.get::<_, String>(0)).unwrap();
+        owned_projection(&named.path, &named.path);
         library.rename_profile("work", "office").unwrap();
         let moved = library.profile_path("office").unwrap();
-        assert_eq!(owner(&moved), fs::canonicalize(&moved).unwrap().to_string_lossy());
+        assert_eq!(claimed(&moved), ordinary(&fs::canonicalize(&moved).unwrap()).to_string_lossy());
         let archive = dir.path().join("office.tar.gz");
         library.export_profile("office", &archive).unwrap();
         let target = Library::open(dir.path().join("elsewhere")).unwrap();
         target.import_profile(&archive).unwrap();
         let imported = target.profile_path("office").unwrap();
-        assert_eq!(owner(&imported), fs::canonicalize(&imported).unwrap().to_string_lossy());
+        assert_eq!(claimed(&imported), ordinary(&fs::canonicalize(&imported).unwrap()).to_string_lossy());
         // A file the app did not make is left for the memory host to refuse.
         let foreign = target.create_profile("foreign").unwrap();
-        projection(&foreign.path).execute_batch("CREATE TABLE projection_owner (home TEXT NOT NULL); INSERT INTO projection_owner VALUES ('/elsewhere');").unwrap();
+        rusqlite::Connection::open(foreign.path.join("state.db")).unwrap().execute_batch("CREATE TABLE projection_owner (home TEXT NOT NULL); INSERT INTO projection_owner VALUES ('/elsewhere');").unwrap();
         target.rename_profile("foreign", "kept").unwrap();
-        assert_eq!(owner(&target.profile_path("kept").unwrap()), "/elsewhere");
+        assert_eq!(claimed(&target.profile_path("kept").unwrap()), "/elsewhere");
+    }
+
+    #[test]
+    fn a_rename_interrupted_after_the_move_binds_the_projection_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let office = library.profile_path("office").unwrap();
+        // The folder moved and the process stopped before the projection was bound: the state the
+        // old order left when it wrote the owner first and stopped before fs::rename.
+        let previous = ordinary(&work.path);
+        fs::rename(&work.path, &office).unwrap();
+        owned_projection(&office, &previous);
+        assert_eq!(claimed(&office), previous.to_string_lossy(), "the projection names the folder that moved away");
+        Library::open(&office).unwrap();
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy(), "the projection follows the folder that exists");
+        Library::open(&office).unwrap();
+        assert_eq!(listed(&library), ["default", "office"], "one usable profile under the new name");
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy(), "recovery repeats without changing anything");
+    }
+
+    #[test]
+    fn a_rename_interrupted_before_the_move_binds_the_projection_to_the_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, dir.path().join("profiles").join("office"));
+        assert!(!library.profile_path("office").unwrap().exists(), "the destination the projection names was never created");
+        Library::open(&work.path).unwrap();
+        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy(), "the projection comes back to the folder that exists");
+        Library::open(&work.path).unwrap();
+        assert_eq!(listed(&library), ["default", "work"]);
+        // A rename after the repair still moves the profile and binds the projection.
+        library.rename_profile("work", "home").unwrap();
+        let home = library.profile_path("home").unwrap();
+        assert_eq!(claimed(&home), ordinary(&fs::canonicalize(&home).unwrap()).to_string_lossy());
+    }
+
+    #[test]
+    fn a_destination_conflict_leaves_both_profiles_bound_to_their_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let office = library.create_profile("office").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        owned_projection(&office.path, ordinary(&office.path));
+        assert_eq!(library.rename_profile("work", "office").unwrap_err().to_string(), "A profile with that name already exists");
+        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy(), "the refused rename wrote nothing");
+        assert_eq!(claimed(&office.path), ordinary(&office.path).to_string_lossy());
+        assert_eq!(listed(&library), ["default", "office", "work"]);
+        // Neither profile is left asking for a repair.
+        Library::open(&work.path).unwrap();
+        Library::open(&office.path).unwrap();
+        assert_eq!(claimed(&office.path), ordinary(&office.path).to_string_lossy());
+    }
+
+    #[test]
+    fn a_projection_that_names_another_profile_is_never_rebound() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        // A copy inside this store still names the folder it was copied from, so the host refuses it.
+        let copy = library.create_profile("copied").unwrap();
+        owned_projection(&copy.path, ordinary(&work.path));
+        Library::open(&copy.path).unwrap();
+        assert_eq!(claimed(&copy.path), ordinary(&work.path).to_string_lossy());
+        // A profile restored from another installation names a folder outside this store.
+        let elsewhere = library.create_profile("elsewhere").unwrap();
+        owned_projection(&elsewhere.path, dir.path().join("other").join("profiles").join("elsewhere"));
+        Library::open(&elsewhere.path).unwrap();
+        assert_eq!(claimed(&elsewhere.path), ordinary(&dir.path().join("other").join("profiles").join("elsewhere")).to_string_lossy());
+    }
+
+    #[test]
+    fn a_projection_naming_no_single_folder_refuses_the_rename_before_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, &work.path);
+        rusqlite::Connection::open(work.path.join("state.db")).unwrap().execute("INSERT INTO projection_owner VALUES ('/second')", []).unwrap();
+        assert!(library.rename_profile("work", "office").unwrap_err().to_string().contains("does not name exactly one profile"));
+        assert!(work.path.is_dir() && !library.profile_path("office").unwrap().exists(), "the refusal leaves the folder where it was");
+        // Opening the profile neither fails on the ambiguity nor clears it behind the host's back.
+        Library::open(&work.path).unwrap();
+        let rows = rusqlite::Connection::open(work.path.join("state.db")).unwrap().query_row("SELECT count(*) FROM projection_owner", [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn a_damaged_projection_does_not_block_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::write(work.path.join("state.db"), "not a database").unwrap();
+        library.rename_profile("work", "office").unwrap();
+        assert_eq!(fs::read_to_string(library.profile_path("office").unwrap().join("state.db")).unwrap(), "not a database", "a file the app did not make moves untouched");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_profile_keeps_its_name_and_its_projection() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        let _held = fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(work.path.join("held.txt")).unwrap();
+        assert!(library.rename_profile("work", "office").is_err(), "the move fails while a file inside the folder is held");
+        assert!(work.path.is_dir() && !library.profile_path("office").unwrap().exists());
+        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy(), "nothing was written before the move");
     }
 }
