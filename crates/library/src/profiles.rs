@@ -422,6 +422,24 @@ mod tests {
     }
 
     #[test]
+    fn default_and_named_profiles_see_the_same_registry_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let default = Library::open(root.path().join("owner/library")).unwrap();
+        let work = Library::open(default.create_profile("work").unwrap().path).unwrap();
+        let sibling = default.create_profile("sibling").unwrap();
+
+        for (caller, library) in [("default", &default), ("work", &work)] {
+            let profiles = library.registry().unwrap().profiles().unwrap();
+            let observed = profiles.iter().find(|profile| profile.name == sibling.name);
+            assert_eq!(
+                observed.map(|profile| &profile.path),
+                Some(&sibling.path),
+                "{caller} should see the owning registry's sibling",
+            );
+        }
+    }
+
+    #[test]
     fn simultaneous_profile_creates_publish_one_profile() {
         let root = tempfile::tempdir().unwrap();
         let first = Library::open(root.path()).unwrap();
