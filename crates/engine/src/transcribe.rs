@@ -290,6 +290,38 @@ mod tests {
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
     }
 
+    #[tokio::test]
+    async fn loaded_speech_model_transcribes_pcm_without_writing_a_recording() -> Result<()> {
+        let Some(dir) = std::env::var_os("MERCURY_TEST_WHISPER_MODEL") else {
+            return Ok(());
+        };
+        let model = Recognizer::load(Path::new(&dir))?;
+        let speech = Speech(Arc::new(Mutex::new(Some(model))));
+        let home = tempfile::tempdir()?;
+        let samples = include_bytes!("../../native-speech/tests/fixtures/1.pcm")
+            .chunks_exact(2)
+            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+            .collect();
+        let transcript = speech
+            .transcribe(
+                home.path().to_path_buf(),
+                samples,
+                "en".into(),
+                CancellationToken::new(),
+            )
+            .await?;
+        let command = wake_command("hey jerry", &transcript)
+            .with_context(|| format!("expected the fixture wake phrase in {transcript:?}"))?;
+        assert_eq!(
+            command
+                .trim_end_matches(|ch: char| !ch.is_alphanumeric())
+                .to_ascii_lowercase(),
+            "turn down the volume"
+        );
+        assert_eq!(fs::read_dir(home.path())?.count(), 0);
+        Ok(())
+    }
+
     #[test]
     fn validation_distinguishes_missing_bad_cancelled_and_unreadable_assets() {
         let dir = tempfile::tempdir().unwrap();

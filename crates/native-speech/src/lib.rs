@@ -23,6 +23,7 @@ const HOP: usize = 160;
 const SHORT_CONTEXT_FRAMES: usize = 1600;
 const FFT: usize = 400;
 const SPECTRUM_BINS: usize = FFT / 2 + 1;
+const PROMPT_TOKENS: usize = 4;
 
 pub struct Recognizer {
     encoder: AudioEncoder,
@@ -56,23 +57,18 @@ impl Recognizer {
                 .token_to_id(t)
                 .with_context(|| format!("Missing Whisper token {t}"))
         };
+        let eot = token("<|endoftext|>")?;
+        ensure!(eot == 50_257, "Expected the Whisper base tokenizer");
         let mut suppressed = vec![false; config.vocab_size];
+        let (text, special) = suppressed.split_at_mut(eot as usize);
+        // Keep EOT available and block the remaining special tokens.
+        special[1..].fill(true);
         for &id in &config.suppress_tokens {
-            if let Some(value) = suppressed.get_mut(id as usize) {
+            if let Some(value) = text.get_mut(id as usize) {
                 *value = true;
             }
         }
         let no_timestamps = token("<|notimestamps|>")?;
-        for value in suppressed.iter_mut().skip(no_timestamps as usize) {
-            *value = true;
-        }
-        let eot = token("<|endoftext|>")?;
-        // Only normal text and EOT may be generated in this mode.
-        for value in suppressed.iter_mut().skip(eot as usize + 1) {
-            *value = true;
-        }
-        ensure!(eot == 50_257, "Expected the Whisper base tokenizer");
-        suppressed[eot as usize] = false;
         let (sot, transcribe, no_speech) = (
             token("<|startoftranscript|>")?,
             token("<|transcribe|>")?,
@@ -138,29 +134,18 @@ impl Recognizer {
             let language = if let Some(language) = lang {
                 language
             } else {
-                // In the pinned multilingual base tokenizer, language tokens are the
-                // 99 entries after SOT. Resolve once, from the first non-silent window.
+                // Resolve once, from the first non-silent window.
                 self.decoder.reset();
                 let hidden = self.decoder.forward(&[self.sot], &features)?;
                 let logits = self.decoder.logits(&hidden)?.i(0)?.i(0)?;
-                let start = self.sot + 1;
-                let values = logits.narrow(0, start as usize, 99)?.to_vec1::<f32>()?;
-                let best = values
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .context("Whisper returned no language scores")?
-                    .0;
-                let language = start + best as u32;
+                let language = language_token(self.sot, &logits)?;
                 lang = Some(language);
                 language
             };
             let mut tokens = vec![self.sot, language, self.transcribe, self.no_timestamps];
             self.decoder.reset();
-            let mut no_speech = 0.0;
-            let mut sum_logprob = 0.0;
-            // Limit the work of a looping decoder on noise or short clips.
-            let max_tokens = (24 + pcm.len() * 7 / SAMPLE_RATE).min(self.max_target_positions / 2);
+            let mut confidence = WindowConfidence::default();
+            let max_tokens = decoder_token_budget(pcm.len(), self.max_target_positions);
             for step in 0..max_tokens {
                 if cancelled() {
                     return Ok(String::new());
@@ -171,54 +156,106 @@ impl Recognizer {
                     &tokens[tokens.len() - 1..]
                 };
                 let hidden = self.decoder.forward(input, &features)?;
-                if step == 0 {
-                    let first = self.decoder.logits(&hidden.narrow(1, 0, 1)?)?.i(0)?.i(0)?;
-                    no_speech = softmax(&first, 0)?
-                        .i(self.no_speech as usize)?
-                        .to_scalar::<f32>()?;
-                }
                 let last = self
                     .decoder
                     .logits(&hidden.narrow(1, input.len() - 1, 1)?)?
                     .i(0)?
                     .i(0)?;
                 let mut logits = last.to_vec1::<f32>()?;
-                for (id, logit) in logits.iter_mut().enumerate() {
-                    if self.suppressed[id] || (step == 0 && (id == self.eot as usize || id == 220))
-                    {
-                        *logit = f32::NEG_INFINITY;
-                    }
-                }
-                let (next, peak) = logits
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .context("Whisper returned no scores")?;
-                ensure!(peak.is_finite(), "Whisper returned invalid scores");
-                sum_logprob -= logits.iter().map(|x| (x - peak).exp()).sum::<f32>().ln();
-                if next as u32 == self.eot {
+                let (next, log_probability) =
+                    select_token(&mut logits, &self.suppressed, self.eot, step)?;
+                confidence.observe(log_probability, || {
+                    let first = self.decoder.logits(&hidden.narrow(1, 0, 1)?)?.i(0)?.i(0)?;
+                    let probability = softmax(&first, 0)?
+                        .i(self.no_speech as usize)?
+                        .to_scalar::<f32>()?;
+                    Ok(probability)
+                })?;
+                if next == self.eot {
                     break;
                 }
-                tokens.push(next as u32);
-                if let Some(repeat) = repetition_start(&tokens[4..]) {
-                    tokens.truncate(4 + repeat);
+                tokens.push(next);
+                if truncate_repeated_tail(&mut tokens) {
                     break;
                 }
             }
-            let count = (tokens.len() - 4).max(1);
-            if reject_no_speech(no_speech, sum_logprob, count) {
+            let generated = &tokens[PROMPT_TOKENS..];
+            if confidence.rejects(generated.len().max(1)) {
                 continue;
             }
             let text = self
                 .tokenizer
-                .decode(&tokens[4..], true)
+                .decode(generated, true)
                 .map_err(anyhow::Error::msg)?;
             if !text.trim().is_empty() {
                 parts.push(text.trim().to_owned());
             }
         }
         Ok(parts.join(" "))
+    }
+}
+
+fn language_token(sot: u32, logits: &Tensor) -> Result<u32> {
+    // The pinned tokenizer places 99 language tokens immediately after SOT.
+    let start = sot + 1;
+    let scores = logits.narrow(0, start as usize, 99)?.to_vec1::<f32>()?;
+    let best = scores
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .context("Whisper returned no language scores")?
+        .0;
+    Ok(start + best as u32)
+}
+
+fn select_token(
+    logits: &mut [f32],
+    suppressed: &[bool],
+    eot: u32,
+    step: usize,
+) -> Result<(u32, f32)> {
+    for (id, logit) in logits.iter_mut().enumerate() {
+        if suppressed[id] || (step == 0 && (id == eot as usize || id == 220)) {
+            *logit = f32::NEG_INFINITY;
+        }
+    }
+    let (next, peak) = logits
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .context("Whisper returned no scores")?;
+    ensure!(peak.is_finite(), "Whisper returned invalid scores");
+    let log_probability = -logits
+        .iter()
+        .map(|score| (score - peak).exp())
+        .sum::<f32>()
+        .ln();
+    Ok((next as u32, log_probability))
+}
+
+#[derive(Default)]
+struct WindowConfidence {
+    no_speech: Option<f32>,
+    total_log_probability: f32,
+}
+
+impl WindowConfidence {
+    fn observe(
+        &mut self,
+        log_probability: f32,
+        no_speech: impl FnOnce() -> Result<f32>,
+    ) -> Result<()> {
+        if self.no_speech.is_none() {
+            self.no_speech = Some(no_speech()?);
+        }
+        self.total_log_probability += log_probability;
+        Ok(())
+    }
+
+    fn rejects(&self, token_count: usize) -> bool {
+        self.no_speech.unwrap_or_default() > 0.6
+            && self.total_log_probability / (token_count as f32) < -1.0
     }
 }
 
@@ -287,18 +324,27 @@ fn active_frames(samples: usize, frames: usize) -> usize {
     frames.min((samples + FFT / 2).div_ceil(HOP))
 }
 
-fn too_quiet(samples: &[i16]) -> bool {
-    samples.iter().all(|sample| sample.unsigned_abs() < 32)
+fn decoder_token_budget(samples: usize, max_target_positions: usize) -> usize {
+    // Limit the work of a looping decoder on noise or short clips.
+    (24 + samples * 7 / SAMPLE_RATE).min(max_target_positions / 2)
 }
 
-fn reject_no_speech(no_speech: f32, total_log_probability: f32, token_count: usize) -> bool {
-    no_speech > 0.6 && total_log_probability / (token_count as f32) < -1.0
+fn too_quiet(samples: &[i16]) -> bool {
+    samples.iter().all(|sample| sample.unsigned_abs() < 32)
 }
 
 fn context_frames(samples: usize) -> usize {
     SHORT_CONTEXT_FRAMES
         .max(samples.div_ceil(HOP) + 25)
         .min(WINDOW / HOP)
+}
+
+fn truncate_repeated_tail(tokens: &mut Vec<u32>) -> bool {
+    let Some(start) = repetition_start(&tokens[PROMPT_TOKENS..]) else {
+        return false;
+    };
+    tokens.truncate(PROMPT_TOKENS + start);
+    true
 }
 
 // Stop a stuck decoder rather than repeating the same words until the token limit.
@@ -365,6 +411,62 @@ pub fn wake_command<'a>(phrase: &str, transcript: &'a str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_detection_searches_only_language_tokens() -> Result<()> {
+        let sot = 2;
+        for language in [3u32, 64, 101] {
+            let mut logits = [0.0f32; 103];
+            logits[sot as usize] = 100.0;
+            logits[102] = 200.0;
+            logits[language as usize] = 10.0;
+            assert_eq!(
+                language_token(sot, &Tensor::new(&logits, &Device::Cpu)?)?,
+                language
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decoding_blocks_special_tokens_and_scores_the_remaining_distribution() -> Result<()> {
+        let mut logits = [f32::NEG_INFINITY; 221];
+        logits[1] = 3.0;
+        logits[2] = 1.0;
+        logits[3] = 100.0;
+        logits[4] = 200.0;
+        logits[220] = 90.0;
+        let mut suppressed = [false; 221];
+        suppressed[4] = true;
+        let mut first = logits;
+        let (token, score) = select_token(&mut first, &suppressed, 3, 0)?;
+        assert_eq!(token, 1);
+        assert!(
+            (score + (1.0 + (-2.0f32).exp()).ln()).abs() < 1e-6,
+            "{score}"
+        );
+
+        let (token, _) = select_token(&mut logits, &suppressed, 3, 1)?;
+        assert_eq!(token, 3);
+        assert_eq!(logits[220], 90.0);
+        assert!(
+            select_token(&mut logits, &[true; 221], 3, 1).is_err(),
+            "an empty distribution cannot produce a token"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn confidence_keeps_the_first_no_speech_estimate_and_totals_each_token() -> Result<()> {
+        let mut confidence = WindowConfidence::default();
+        confidence.observe(-0.5, || Ok(0.75))?;
+        assert!(!confidence.rejects(1));
+        confidence.observe(-2.0, || {
+            panic!("no-speech scores only come from the first token")
+        })?;
+        assert!(confidence.rejects(2));
+        Ok(())
+    }
 
     #[test]
     fn wake_phrase_only_matches_whole_words_at_the_start() {
@@ -511,6 +613,15 @@ mod tests {
     }
 
     #[test]
+    fn decode_budget_grows_with_audio_and_respects_context_limit() {
+        assert_eq!(decoder_token_budget(1, 448), 24);
+        assert_eq!(decoder_token_budget(SAMPLE_RATE / 2, 448), 27);
+        assert_eq!(decoder_token_budget(SAMPLE_RATE, 448), 31);
+        assert_eq!(decoder_token_budget(10 * SAMPLE_RATE, 448), 94);
+        assert_eq!(decoder_token_budget(WINDOW, 448), 224);
+    }
+
+    #[test]
     fn the_fft_stops_when_windows_only_contain_right_padding() {
         assert_eq!(active_frames(120, 10), 2);
         assert_eq!(active_frames(121, 10), 3);
@@ -525,11 +636,18 @@ mod tests {
         assert!(!too_quiet(&[0, -32]));
         assert!(!too_quiet(&[i16::MIN]));
 
-        assert!(reject_no_speech(0.61, -3.01, 3));
-        assert!(!reject_no_speech(0.60, -3.01, 3));
-        assert!(!reject_no_speech(0.61, -3.00, 3));
-        assert!(!reject_no_speech(0.61, -2.99, 3));
-        assert!(!reject_no_speech(0.1, -40.0, 4));
+        let rejects = |no_speech, total_log_probability, count| {
+            WindowConfidence {
+                no_speech: Some(no_speech),
+                total_log_probability,
+            }
+            .rejects(count)
+        };
+        assert!(rejects(0.61, -3.01, 3));
+        assert!(!rejects(0.60, -3.01, 3));
+        assert!(!rejects(0.61, -3.00, 3));
+        assert!(!rejects(0.61, -2.99, 3));
+        assert!(!rejects(0.1, -40.0, 4));
     }
 
     #[test]
@@ -546,6 +664,16 @@ mod tests {
         }
         let block: Vec<_> = (0..9).collect();
         assert_eq!(repetition_start(&block.repeat(4)), None);
+    }
+
+    #[test]
+    fn repeated_tail_is_removed_without_truncating_the_decoder_prompt() {
+        let mut tokens = vec![1, 2, 3, 4, 8, 9, 8, 9, 8, 9, 8];
+        assert!(!truncate_repeated_tail(&mut tokens));
+        assert_eq!(tokens, [1, 2, 3, 4, 8, 9, 8, 9, 8, 9, 8]);
+        tokens.push(9);
+        assert!(truncate_repeated_tail(&mut tokens));
+        assert_eq!(tokens, [1, 2, 3, 4, 8, 9]);
     }
 
     #[test]
