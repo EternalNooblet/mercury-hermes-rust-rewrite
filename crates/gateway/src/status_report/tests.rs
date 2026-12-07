@@ -119,9 +119,10 @@ fn stamp_validation_and_per_destination_election() {
     let dir = tempfile::tempdir().unwrap();
     let lock = first.try_lease(dir.path()).unwrap();
     assert!(rotated.try_lease(dir.path()).is_err());
-    let _other_lock = other.try_lease(dir.path()).unwrap();
+    let other_lock = other.try_lease(dir.path()).unwrap();
     drop(lock);
     assert!(rotated.try_lease(dir.path()).is_ok());
+    drop(other_lock);
     for file in std::fs::read_dir(dir.path()).unwrap() {
         let file = file.unwrap();
         assert_eq!(file.file_name().len(), 64);

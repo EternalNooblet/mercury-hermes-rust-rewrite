@@ -86,10 +86,11 @@ impl Shared {
         };
         let store = Store::new(&root);
         let prepared_store = store.clone();
+        let prepared_root = root.clone();
         let prepared_request = request.clone();
         let prepared_target = target_name.map(str::to_owned);
         let (retained, target, description_limit) = tokio::task::spawn_blocking(move || {
-            let description_limit = hermes_engine::managed_skills::description_limit(&root);
+            let description_limit = hermes_engine::managed_skills::description_limit(&prepared_root);
             if let Some((key, fingerprint)) = &prepared_request
                 && let Some(review) = prepared_store
                     .command_review(key, fingerprint)
@@ -97,7 +98,7 @@ impl Shared {
             {
                 return Ok((Some(review), None, description_limit));
             }
-            if !ProfileSettings::load(&root)
+            if !ProfileSettings::load(&prepared_root)
                 .map_err(RpcError::internal)?
                 .tool_enabled("skill_manage")
             {
@@ -172,7 +173,7 @@ impl Shared {
         let draft = tokio::time::timeout(DRAFT_TIMEOUT, async {
             let source = if learn {
                 let request_line = material.lines().next().unwrap_or_default();
-                let selected = hermes_engine::references::expand_selected(request_line, &workspace)
+                let selected = hermes_engine::references::expand_selected(request_line, &workspace, &root)
                     .await
                     .map_err(RpcError::invalid)?;
                 json!({"material":material, "references":selected})
