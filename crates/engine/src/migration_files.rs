@@ -33,10 +33,16 @@ impl ProfileHomes {
 
     pub(crate) fn contains_migration_file(&self, path: &Path) -> bool {
         self.0.iter().any(|home| {
-            let Ok(relative) = path.strip_prefix(home) else {
+            let mut parts = path.iter();
+            // A workspace can sit above the registry. On a case-insensitive
+            // volume callers may spell any component of that path differently.
+            if !home.iter().all(|expected| {
+                parts
+                    .next()
+                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            }) {
                 return false;
-            };
-            let mut parts = relative.iter();
+            }
             let Some(mut store) = parts.next() else {
                 return false;
             };
