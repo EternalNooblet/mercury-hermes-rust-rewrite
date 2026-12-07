@@ -31,7 +31,7 @@ pub(super) enum Action {
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
-    CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String),
+    CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
     ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
     ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
     ProviderSave, ProviderSaved(u64, Result<serde_json::Value, String>),
@@ -72,6 +72,8 @@ pub(super) struct State {
     signing_in: bool, confirm_reset: bool, pub(super) handoff_uri: String,
     pending_enrollment: Option<(String, String)>,
     cloud: Option<Result<hermes_engine::portal::CloudDiscovery, String>>, cloud_loading: bool, cloud_org: Option<String>,
+    pub stock_profiles: Vec<super::remote::StockProfile>,
+    stock_profile: Option<String>,
     provider: ProviderForm, provider_revision: u64,
 }
 
@@ -130,6 +132,10 @@ fn migrate_token(root: &Path) -> Result<(), String> {
 }
 
 impl State {
+    pub fn stock_profile(&self) -> &str {
+        self.stock_profile.as_deref().unwrap_or("default")
+    }
+
     pub fn load(root: &Path) -> Self {
         // Protect a token saved by a version that stored it as text.
         let _ = migrate_token(root);
@@ -209,6 +215,10 @@ impl State {
             && let Some(tunnel) = self.tunnel.take()
         {
             std::thread::spawn(move || tunnel.close());
+        }
+        if config.mode != self.config.mode || config.url != self.config.url {
+            self.stock_profiles.clear();
+            self.stock_profile = None;
         }
         self.config = config;
         Ok(())
@@ -412,6 +422,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.cloud = Some(result);
         }
         Action::CloudLoaded(..) => changed = false,
+        Action::StockProfile(profile) => {
+            if state.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+                state.stock_profile = Some(profile);
+            }
+            return Task::none();
+        }
         Action::CloudConnect(url) | Action::GatewaySignIn(url) => {
             // An agent's gateway is a remote gateway: point Remote at it and sign in
             // with its native OAuth flow (one browser approval, then it is silent).
@@ -438,6 +454,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 Ok(()) => delete_token(&root, &url).and_then(|()| {
                     state.token.clear();
                     state.has_token = false;
+                    state.stock_profiles.clear();
+                    state.stock_profile = None;
                     state.save_selected(&root).map(|_| format!("Signed in to {url}."))
                 }),
                 Err(e) if e.starts_with("TEAM_REQUEST:") => {
@@ -453,7 +471,14 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let url = state.draft_url.clone();
             return Task::perform({ let url = url.clone(); async move { gateway_oauth::sign_out(&root, &url).await } }, move |r| Message::Connection(Action::GatewaySignedOut(url.clone(), r)));
         }
-        Action::GatewaySignedOut(_, result) => { changed = false; state.result = Some(result.map(|_| "Signed out of this gateway.".into())); }
+        Action::GatewaySignedOut(url, result) => {
+            changed = false;
+            if result.is_ok() && url.trim().trim_end_matches('/') == state.config.url.trim().trim_end_matches('/') {
+                state.stock_profiles.clear();
+                state.stock_profile = None;
+            }
+            state.result = Some(result.map(|_| "Signed out of this gateway.".into()));
+        }
         Action::CopyEnrollmentCode => {
             if let Some((url, code))=&state.pending_enrollment && url.trim().trim_end_matches('/')==state.config.url.trim().trim_end_matches('/') { return iced::clipboard::write(code.clone()); }
             return Task::none();

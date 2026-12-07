@@ -152,6 +152,7 @@ impl crate::Hermes {
                     let scope = if let Some(audience) = &self.chat.roster_audience { serde_json::to_string(audience).ok()? }
                         else { self.chat.scope.as_deref().map(|id| format!("project:{id}")).unwrap_or_else(|| "general".into()) };
                     let route = format!("{}:scope:{scope}", selected.view_key()?);
+                    let auth_origin = selected.auth_origin()?.to_owned();
                     let (url, token, tls_ca, tls_pin) = match selected {
                         crate::remote::Route::Local => return None,
                         crate::remote::Route::Remote { origin, token, tls_ca, tls_pin, .. } => (origin, token, tls_ca, tls_pin),
@@ -161,6 +162,7 @@ impl crate::Hermes {
                         Access::Remote {
                             root: root.clone(),
                             url,
+                            auth_origin,
                             token,
                             tls_ca,
                             tls_pin,

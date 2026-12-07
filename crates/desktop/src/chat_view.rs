@@ -121,8 +121,8 @@ impl Hermes {
         if !self.gateway_pool.contains_key(&route) { return Task::none(); }
         let selected = self.chat.connection.as_ref().is_some_and(|connection| connection.route == route);
         if withdrawn {
-            if let (Some(library), remote::Route::Remote { origin, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
-                if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), origin, binding) { self.error(error); }
+            if let (Some(library), remote::Route::Remote { origin, stock_base, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
+                if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), stock_base.as_deref().unwrap_or(origin), binding) { self.error(error); }
             }
             if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
         }
@@ -300,8 +300,13 @@ impl Hermes {
         self.send()
     }
     pub(super) fn pooled_gateway(&mut self, root: PathBuf, route: remote::Route) -> Arc<remote::Connection> {
-        if let remote::Route::Remote { origin, .. } = &route {
-            let stale: Vec<_> = self.gateway_pool.keys().filter(|key| matches!(key, remote::Route::Remote { origin: other, .. } if other == origin) && **key != route).cloned().collect();
+        if let remote::Route::Remote { origin, binding, tls_ca, tls_pin, .. } = &route {
+            let stale: Vec<_> = self.gateway_pool.keys().filter(|key| {
+                key.auth_origin() == route.auth_origin() && **key != route && matches!(
+                    key, remote::Route::Remote { origin: old, binding: old_binding, tls_ca: old_ca, tls_pin: old_pin, .. }
+                        if old == origin || old_binding != binding || old_ca != tls_ca || old_pin != tls_pin
+                )
+            }).cloned().collect();
             for key in stale { if let Some(connection) = self.gateway_pool.remove(&key) { connection.close(); } }
         }
         if let Some(connection) = self.gateway_pool.get(&route) { return connection.clone(); }
@@ -564,7 +569,8 @@ impl Hermes {
         self.chat.tasks.push(Task::perform(
             async move {
                 let created = conn.request("session.create", params).await?;
-                created["session_id"]
+                let key = if conn.route.is_stock() { "stored_session_id" } else { "session_id" };
+                created[key]
                     .as_str()
                     .map(str::to_owned)
                     .ok_or_else(|| "The gateway returned no session ID".into())
@@ -583,7 +589,15 @@ impl Hermes {
         };
         let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
         let epoch = self.run_id;
-        if matches!(&conn.route, remote::Route::Remote { .. }) {
+        if conn.route.is_stock() {
+            if self.connections.stock_profiles.is_empty() {
+                let profiles = conn.clone();
+                self.chat.tasks.push(Task::perform(
+                    async move { profiles.stock_profiles().await },
+                    move |result| Message::Gateway(epoch, remote::Update::StockProfiles(result)),
+                ));
+            }
+        } else if matches!(&conn.route, remote::Route::Remote { .. }) {
             let projects = conn.clone();
             self.chat.tasks.push(Task::perform(async move { projects.request("projects.list", json!({})).await }, move |result| Message::Gateway(epoch, remote::Update::Projects(result))));
         }
@@ -754,9 +768,16 @@ impl Hermes {
                         let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;
                         let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
                             "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
-                        refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
+                        if conn.route.is_stock() {
+                            let reference = upload["ref_text"].as_str().filter(|reference| !reference.is_empty())
+                                .ok_or("Gateway returned no staged attachment reference")?;
+                            let text = params["text"].as_str().unwrap_or_default();
+                            params["text"] = json!(format!("{text}\n{reference}"));
+                        } else {
+                            refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
+                        }
                     }
-                    params["attachments"] = Value::Array(refs);
+                    if !refs.is_empty() { params["attachments"] = Value::Array(refs); }
                 }
                 if local { conn.submit_selected(&sid, params, &provider, &options, selection, explicit).await }
                 else { conn.request("prompt.submit", params).await }
@@ -873,13 +894,15 @@ impl Hermes {
                 }
             }
             Update::Listed(result) => {
-                if self.chat.is_remote() && !self.chat.connected() { return Task::none(); }
                 let Ok(rows) = result else {
                     if let Err(e) = result {
-                        self.error(e);
+                        if e.contains("TLS_CERT_REQUIRED:") || !self.chat.is_remote() || self.chat.connected() {
+                            self.error(e);
+                        }
                     }
                     return Task::none();
                 };
+                if self.chat.is_remote() && !self.chat.connected() { return Task::none(); }
                 let Some(library) = &self.library else {
                     return Task::none();
                 };
@@ -888,12 +911,19 @@ impl Hermes {
                 {
                     self.chat.audience_available = rows["audience_available"] == true;
                     self.chat.scopes_available = rows["project_scope_available"] == true && self.chat.audience_available;
+                    let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.route.is_stock());
+                    let search = self.search.trim().to_lowercase();
                     let sessions: Vec<_> = rows["sessions"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter(|row| !self.chat.audience_available || remote::in_project_scope(row,None)
                             || row["project_id"].as_str().is_some_and(|id| remote::in_project_scope(row,Some(id))))
+                        .filter(|row| {
+                            !stock || [row["title"].as_str(), row["preview"].as_str()].into_iter()
+                                .flatten().any(|text| text.to_lowercase().contains(&search))
+                                || search.is_empty()
+                        })
                         .filter_map(|row| remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), row))
                         .collect();
                     if self.chat.scopes_available {
@@ -902,6 +932,13 @@ impl Hermes {
                         }
                         self.sessions = remote::scoped_sessions(sessions, self.chat.scope.as_deref());
                     } else { self.chat.scope = None; self.sessions = sessions; }
+                    if stock {
+                        self.sessions.retain(|session| match self.archive_filter {
+                            ArchiveFilter::Active => !session.archived,
+                            ArchiveFilter::Archived => session.archived,
+                            ArchiveFilter::All => true,
+                        });
+                    }
                     // Launch lists before creating, so a window with no chat to reopen gets a new
                     // one in the scope the gateway reports. Without it the composer can never send.
                     if self.current.is_none() && self.chat.roster_audience.is_none() {
@@ -913,6 +950,11 @@ impl Hermes {
                     }
                 }
             }
+            Update::StockProfiles(result) => match result {
+                Ok(profiles) => self.connections.stock_profiles = profiles,
+                Err(error) if self.chat.connected() => self.error(error),
+                Err(_) => {}
+            },
             Update::Projects(result) => {
                 if let Ok(rows) = result {
                     for row in rows["projects"].as_array().into_iter().flatten() {
@@ -1230,6 +1272,26 @@ mod transcript_resend_tests {
             let entries = &app.history.turns.last().unwrap().entries;
             assert!(matches!(&entries[..], [Entry::Assistant { text: first, .. }, Entry::User { text: correction }, Entry::Assistant { text: next, .. }]
                 if first == "🌒 reply" && correction == "update" && next == "new"));
+        });
+    }
+
+    #[test]
+    fn the_first_remote_session_list_can_request_certificate_trust() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let origin = "https://stock-gateway.example";
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = origin.into();
+            crate::gateway_oauth::save_stock_fixture_login(&root, origin);
+            app.refresh_gateway_route();
+            assert!(app.chat.is_remote() && !app.chat.connected());
+
+            crate::tls_trust::save_pending(&root, origin, "fixture-fingerprint", b"fixture-cert").unwrap();
+            let _ = app.gateway_update(remote::Update::Listed(Err(format!("TLS_CERT_REQUIRED:{origin}"))));
+            assert!(app.tls_prompt.is_some());
+            let _ = app.update(Message::Tls(crate::tls_prompt::Action::Accept));
+            assert_eq!(crate::tls_trust::pin(&root, origin).as_deref(), Some(b"fixture-cert".as_slice()));
         });
     }
 

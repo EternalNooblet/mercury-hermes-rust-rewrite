@@ -267,7 +267,10 @@ impl Hermes {
             head_button("search", "Search chats", Message::ToggleChatSearch),
         ].spacing(6).align_y(Alignment::Start);
 
-        let agent = profiles::current_name();
+        let stock = self.connections.config.mode == connections::Mode::Cloud
+            || self.chat.connection().is_some_and(|conn| conn.route.is_stock());
+        let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
+        let manage_agents = (!stock).then_some(Message::Navigate(Screen::Profiles));
         let pill = agent.chars().take(3).collect::<String>().to_uppercase();
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
@@ -279,23 +282,23 @@ impl Hermes {
         if !self.running { new_chat = new_chat.on_press(Message::NewChat); }
         let agent_pill = button(container(row![container(text(pill).size(11).font(mono())).padding([2, 6]).style(move |_| panel(roles::ink(dark, 0.08), 2.0, None)),
             icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 10])
-            .on_press(Message::Navigate(Screen::Profiles)).style(move |_, status| button::Style {
+            .on_press_maybe(manage_agents.clone()).style(move |_, status| button::Style {
                 background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
                 border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
         let actions = row![new_chat, container(Space::new().width(1).height(44)).style(move |_| panel(roles::ink(dark, 0.08), 0.0, None)), agent_pill];
 
         let agents = self.profiles.agents();
-        let count = agents.len().max(1);
+        let count = if stock { self.connections.stock_profiles.len() } else { agents.len().max(1) };
         let agents_head = row![
             button(row![text("Agents").size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
-                .on_press(Message::Navigate(Screen::Profiles)),
+                .on_press_maybe(manage_agents.clone()),
             Space::new().width(Fill),
             container(text(count.to_string()).size(11).font(mono()).color(shell_art::accent().ink(dark))).padding([1, 7])
                 .style(move |_| panel(roles::over(dark, shell_art::accent().fill(), 0.25), 9.0, None)),
-            button(icon("add", 15, muted)).padding(3).style(quiet_button).on_press(Message::Navigate(Screen::Profiles)),
+            button(icon("add", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents),
         ].spacing(8).align_y(Alignment::Center).padding([0, 8]);
 
-        let connected = self.library.is_some() && self.chat.ready;
+        let connected = if stock { self.chat.connected() } else { self.library.is_some() && self.chat.ready };
         let machine_head = row![
             container(Space::new().width(5).height(5)).style(move |_| panel(if connected { roles::online(dark) } else { quiet }, 3.0, None)),
             text(if self.connections.config.mode == connections::Mode::Local { "This device" } else { "Remote machine" }).size(14).font(medium()),
@@ -305,10 +308,23 @@ impl Hermes {
         ].spacing(10).align_y(Alignment::Center).padding([0, 10]).height(44);
         let mut machine = column![machine_head].spacing(6);
         let current_chats = self.sessions.iter().filter(|s| !s.archived).count();
-        machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, None));
-        for other in agents.iter().filter(|a| a.name != agent) {
-            let detail = if other.is_bot { "Bot".to_owned() } else if other.model.is_empty() { format!("{} chats", other.sessions) } else { other.model.clone() };
-            machine = machine.push(self.agent_card(&other.name, &detail, false, Some(Message::Profile(profiles::Action::Open(other.name.clone())))));
+        if !stock || connected || self.connections.stock_profiles.iter().any(|profile| profile.name == agent) {
+            machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, None));
+        }
+        if stock {
+            for other in self.connections.stock_profiles.iter().filter(|profile| profile.name != agent) {
+                machine = machine.push(self.agent_card(
+                    &other.name,
+                    other.model.as_deref().unwrap_or(""),
+                    false,
+                    Some(Message::Connection(connections::Action::StockProfile(other.name.clone()))),
+                ));
+            }
+        } else {
+            for other in agents.iter().filter(|a| a.name != agent) {
+                let detail = if other.is_bot { "Bot".to_owned() } else if other.model.is_empty() { format!("{} chats", other.sessions) } else { other.model.clone() };
+                machine = machine.push(self.agent_card(&other.name, &detail, false, Some(Message::Profile(profiles::Action::Open(other.name.clone())))));
+            }
         }
         let machine = container(machine).padding(5).width(Fill).style(move |_| panel(roles::ink(dark, 0.02), 12.0, None));
 
