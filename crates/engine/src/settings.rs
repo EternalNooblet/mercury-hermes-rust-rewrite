@@ -85,6 +85,7 @@ pub struct ProfileSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
     pub delegation_fallback_providers: Option<Vec<crate::fallback::FallbackProvider>>,
+    pub delegation: crate::subagents::DelegationSettings,
     pub memory_provider: MemoryProvider,
     pub memory_provider_revision: u64,
     /// Reserve this profile's HTTP MCP connector for the External memory setting.
@@ -151,6 +152,7 @@ impl Default for ProfileSettings {
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
+        delegation: crate::subagents::DelegationSettings::default(),
         auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true }}
 }
 impl ProfileSettings {
@@ -174,6 +176,7 @@ impl ProfileSettings {
         if let Some(routes) = &self.delegation_fallback_providers {
             crate::fallback::validate(routes)?;
         }
+        self.delegation.validate()?;
         ensure!((1..=100).contains(&self.checkpoint_max_snapshots),"Checkpoint retention must be between 1 and 100 snapshots");
         ensure!(self.personality=="default" || PERSONALITIES.contains_key(&self.personality),"Unknown assistant personality");
         ensure!(self.timezone.is_empty() || self.timezone.parse::<chrono_tz::Tz>().is_ok(),"Enter an IANA timezone, for example Australia/Sydney");

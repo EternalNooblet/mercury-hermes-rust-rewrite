@@ -622,6 +622,93 @@ async fn delegation_runs_children_and_returns_their_answers() {
     assert_eq!(std::fs::read_dir(dir.path().join("subagents")).unwrap().count(), 2, "each child keeps its own session");
 }
 
+#[tokio::test]
+async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_only_one_child() {
+    #[derive(Clone, Default)]
+    struct Fixture {
+        first_started: Arc<Notify>,
+        child_requests: Requests,
+    }
+
+    async fn model(State(fixture): State<Fixture>, Json(body): Json<Value>) -> Response {
+        let messages = body["messages"].as_array().unwrap();
+        if body["model"] == "parent-model" {
+            if messages.iter().any(|message| message["role"] == "tool") {
+                return model_reply(json!({"content":"The parent can keep going."}), "stop");
+            }
+            let arguments = json!({"background":true,"tasks":[
+                {"goal":"Wait for an operator","role":"research","route":"notes"},
+                {"goal":"Return the second answer","role":"research","route":"notes"}
+            ]});
+            return model_reply(json!({"tool_calls":[{
+                "index":0,"id":"background-pair","type":"function",
+                "function":{"name":"delegate_task","arguments":arguments.to_string()}
+            }]}), "tool_calls");
+        }
+        assert_eq!(body["model"], "child-model");
+        assert_eq!(body["max_tokens"], 128);
+        let offered = body["tools"].as_array().into_iter().flatten()
+            .any(|tool| tool["function"]["name"] == "terminal");
+        assert!(!offered, "the role withdrew terminal tools");
+        let holds = messages.iter().any(|message| message["role"] == "user"
+            && message["content"].as_str().is_some_and(|text| text.contains("Wait for an operator")));
+        fixture.child_requests.lock().unwrap().push(body);
+        if holds {
+            fixture.first_started.notify_one();
+            return std::future::pending::<Response>().await;
+        }
+        model_reply(json!({"content":"The second answer."}), "stop")
+    }
+
+    let fixture = Fixture::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new().route("/v1/chat/completions", post(model)).with_state(fixture.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let profile = tempdir().unwrap();
+    let changes = json!({"delegation":{
+        "routes":{"notes":{"provider":"chat","model":"child-model"}},
+        "roles":{"research":{"routes":["notes"],"allow_background":true,
+            "max_concurrent":1,"max_turns":2,"timeout_seconds":10,"max_output_tokens":128,
+            "terminal_tools":false}}
+    }});
+    hermes_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
+    let directory = profile.path().join("parent");
+    let mut session = Session::open_for_profile(&directory, Some(profile.path()), profile.path()).unwrap();
+    let controls = session.delegation_controls();
+    let (events, _receiver) = async_channel::unbounded();
+    let config = Config { base_url, model:"parent-model".into(), api_key:String::new(),
+        kind:Default::default(), cliproxyapi:None };
+    tokio::time::timeout(Duration::from_secs(5),
+        session.turn(config, "Start two background children.".into(), events, CancellationToken::new()))
+        .await.expect("the parent must not wait for background work").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), fixture.first_started.notified()).await.unwrap();
+    let progress = controls.list(None);
+    assert_eq!((progress[0].status.as_str(), progress[1].status.as_str()), ("running", "queued"));
+    assert_eq!(fixture.child_requests.lock().unwrap().len(), 1);
+    assert_eq!(controls.cancel(Some(&progress[0].id)).unwrap(), 1);
+    tokio::time::timeout(Duration::from_secs(5), controls.wait_idle()).await.unwrap();
+    let result = controls.list(Some(&progress[0].delegation_id));
+    assert_eq!((result[0].status.as_str(), result[1].status.as_str()), ("interrupted", "completed"));
+    assert_eq!(result[1].summary.as_deref(), Some("The second answer."));
+    assert_eq!(fixture.child_requests.lock().unwrap().len(), 2);
+
+    drop(session);
+    let reopened = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(session) = Session::open_for_profile(&directory, Some(profile.path()), profile.path()) {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(reopened.delegation_controls().list(None), result);
+    let other = Session::open_for_profile(&profile.path().join("other"), Some(profile.path()), profile.path()).unwrap();
+    assert!(other.delegation_controls().list(Some(&result[1].id)).is_empty());
+    assert_eq!(other.delegation_controls().cancel(Some(&result[1].id)).unwrap(), 0);
+    server.abort();
+}
+
 /// The endpoint reports no window and refuses long requests, as local model servers do.
 #[tokio::test]
 async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
