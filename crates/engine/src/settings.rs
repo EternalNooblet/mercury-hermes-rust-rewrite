@@ -309,40 +309,210 @@ impl ProfileSettings {
             user_char_limit: self.user_char_limit,
         }
     }
+    /// Compose the preview of one tool result within the profile's output budget.
+    ///
+    /// A bounded result keeps both ends of every oversized field, so a failing
+    /// command's last diagnostic is not the part the preview drops. The byte
+    /// limit applies to the serialized preview, elision markers included, and a
+    /// marker names the retained process log only when the result carries a
+    /// handle `process_manage` accepts.
     pub(crate) fn bound_tool_result(&self,text:String)->String {
-        let Ok(mut data)=serde_json::from_str::<serde_json::Value>(&text) else {return text;};
-        fn clip(value:&mut serde_json::Value, settings:&ProfileSettings, clipped:&mut bool){
-            match value {
-                serde_json::Value::String(content) => {
-                    if content.lines().count()<=settings.tool_output_lines && content.lines().all(|line|line.chars().count()<=settings.tool_output_line_length){return}
-                    *content=content.lines().take(settings.tool_output_lines).map(|line|line.chars().take(settings.tool_output_line_length).collect::<String>()).collect::<Vec<_>>().join("\n");
-                    *clipped=true;
+        let Ok(data)=serde_json::from_str::<serde_json::Value>(&text) else {
+            return self.preview_text(&text,self.tool_output_bytes,None).unwrap_or(text);
+        };
+        if text.len()<=self.tool_output_bytes && self.within_limits(&data) { return text; }
+        let hint=log_hint(&data);
+        // The keys, the scalars and the JSON syntax keep their bytes; the rest
+        // of the budget is split between the text fields by size, so the
+        // largest output keeps the largest window.
+        let text_bytes=string_bytes(&data);
+        let mut available=self.tool_output_bytes.saturating_sub(overhead(&data));
+        for _ in 0..8 {
+            let encoded=self.windowed(&data,available,text_bytes,hint.as_deref()).to_string();
+            if encoded.len()<=self.tool_output_bytes { return encoded; }
+            // Escaping scales with the text kept and whole lines only move the
+            // envelope in line-sized steps, so step below the overrun.
+            let over=encoded.len()-self.tool_output_bytes;
+            available=available.saturating_sub(over+over/8).saturating_sub(available/32).saturating_sub(1);
+            if available<=PREVIEW_MARKER_BYTES { break; }
+        }
+        self.compact(&data,hint.as_deref())
+    }
+    fn within_limits(&self,value:&serde_json::Value)->bool {
+        match value {
+            serde_json::Value::String(text)=>text.len()<=self.tool_output_bytes
+                && text.lines().count()<=self.tool_output_lines
+                && text.lines().all(|line|line.chars().count()<=self.tool_output_line_length),
+            serde_json::Value::Array(values)=>values.iter().all(|value|self.within_limits(value)),
+            serde_json::Value::Object(values)=>values.iter().all(|(key,value)|{
+                // A terminal ID is a continuation handle, even below its 43-character width.
+                matches!(key.as_str(),"session_id"|"terminal_id") && value.as_str().is_some_and(crate::herdr::valid_id)
+                    || self.within_limits(value)
+            }),
+            _=>true,
+        }
+    }
+    /// Rewrite every oversized field into a head-and-tail window whose size is
+    /// its share of `available`.
+    fn windowed(&self,value:&serde_json::Value,available:usize,text_bytes:usize,hint:Option<&str>)->serde_json::Value {
+        match value {
+            serde_json::Value::String(text)=>{
+                let share=share_of(text.len(),available,text_bytes,hint);
+                self.preview_text(text,share,hint).map_or_else(||value.clone(),serde_json::Value::String)
+            }
+            serde_json::Value::Array(values)=>serde_json::Value::Array(values.iter()
+                .map(|value|self.windowed(value,available,text_bytes,hint)).collect()),
+            serde_json::Value::Object(values)=>serde_json::Value::Object(values.iter().map(|(key,value)|{
+                // A terminal ID is a continuation handle, even below its 43-character width.
+                if matches!(key.as_str(),"session_id"|"terminal_id") && value.as_str().is_some_and(crate::herdr::valid_id) {
+                    return (key.clone(),value.clone());
                 }
-                serde_json::Value::Array(values)=>for value in values{clip(value,settings,clipped)},
-                serde_json::Value::Object(values)=>for (key,value) in values.iter_mut(){
-                    // A terminal ID is a continuation handle, even below its 43-character width.
-                    if matches!(key.as_str(),"session_id"|"terminal_id") && value.as_str().is_some_and(crate::herdr::valid_id){continue}
-                    clip(value,settings,clipped)
-                },
-                _=>{}
+                (key.clone(),self.windowed(value,available,text_bytes,hint))
+            }).collect()),
+            _=>value.clone(),
+        }
+    }
+    /// The visible window over one text field, or `None` when the whole field fits.
+    fn preview_text(&self,text:&str,window:usize,hint:Option<&str>)->Option<String> {
+        let lines:Vec<&str>=text.split_inclusive('\n').collect();
+        let over_lines=lines.len()>self.tool_output_lines;
+        let over_columns=lines.iter().any(|line|line.trim_end_matches('\n').chars().count()>self.tool_output_line_length);
+        if !over_lines && !over_columns && text.len()<=window { return None; }
+        let hint=hint.map(|hint|format!("; {hint}")).unwrap_or_default();
+        let budget=window.saturating_sub(PREVIEW_MARKER_BYTES+hint.len());
+        // The end of the output carries the diagnostic and the start its
+        // provenance, so the window is split instead of truncated at the head.
+        let tail_cap=if over_lines {(self.tool_output_lines/PREVIEW_TAIL_SHARE).max(1)}else{usize::MAX};
+        // The marker takes a line of its own below the configured line limit.
+        let head_cap=if over_lines {self.tool_output_lines.saturating_sub(tail_cap.min(self.tool_output_lines)+1)}else{lines.len()};
+        let tail_budget=budget/PREVIEW_TAIL_SHARE;
+        let head_budget=budget-tail_budget;
+        let (mut head,mut kept)=(String::new(),0);
+        for line in lines.iter().take(head_cap.min(lines.len())) {
+            let line=clip_line(line,self.tool_output_line_length);
+            if head.len()+line.len()>head_budget { break; }
+            head.push_str(&line);kept+=1;
+        }
+        let (mut tail,mut kept_tail)=(String::new(),0);
+        for line in lines.iter().rev().take(tail_cap.min(lines.len()-kept)) {
+            let line=clip_line(line,self.tool_output_line_length);
+            if tail.len()+line.len()>tail_budget { break; }
+            tail.insert_str(0,&line);kept_tail+=1;
+        }
+        if tail.is_empty() && !head.is_empty() && head.len()+tail_budget<text.len() {
+            // The last line alone outgrew the window: its end carries the diagnostic.
+            tail=tail_of(text,tail_budget).to_owned();
+        }
+        let omitted=text.len().saturating_sub(head.len()+tail.len());
+        let skipped=lines.len()-kept-kept_tail;
+        let mut marker=String::new();
+        if !head.is_empty() && !head.ends_with('\n') { marker.push('\n'); }
+        marker.push_str(&format!("[… {omitted} bytes"));
+        if skipped>0 { marker.push_str(&format!(" ({skipped} of {} lines)",lines.len())); }
+        marker.push_str(" omitted");
+        marker.push_str(&hint);
+        marker.push_str(" …]\n");
+        let preview=format!("{head}{marker}{tail}");
+        // A marker longer than the field it replaces hides more than it shows.
+        if preview.len()>=text.len() { return None; }
+        Some(preview)
+    }
+    /// A budget too small for per-field windows still keeps the identity, the
+    /// exit status and the head of the largest text field, and says what it cut.
+    fn compact(&self,data:&serde_json::Value,hint:Option<&str>)->String {
+        let mut object=serde_json::Map::new();
+        for (key,value) in data.as_object().into_iter().flatten() {
+            if !value.is_string() || matches!(key.as_str(),"session_id"|"terminal_id") {
+                object.insert(key.clone(),value.clone());
             }
         }
-        let mut clipped=false;clip(&mut data,self,&mut clipped);
-        let encoded=if clipped {serde_json::json!({"truncated":true,"result":data}).to_string()}else{text};
-        if encoded.len()<=self.tool_output_bytes { return encoded; }
-        // Measure the escaped prefix against the serialized envelope. A quote,
-        // backslash or control character can expand when embedded in JSON.
-        let mut result=serde_json::json!({"truncated":true,"output":"","original_bytes":encoded.len()});
-        let available=self.tool_output_bytes.saturating_sub(result.to_string().len());
-        let mut used=0;
-        let mut prefix=String::new();
-        for ch in encoded.chars() {
-            let bytes=match ch { '"' | '\\' | '\n' | '\r' | '\t' | '\u{0008}' | '\u{000c}'=>2, c if c<' '=>6, c=>c.len_utf8() };
-            if used+bytes>available {break;}
-            prefix.push(ch);used+=bytes;
+        object.insert("truncated".into(),serde_json::Value::Bool(true));
+        let text=largest_text(data);
+        let room=self.tool_output_bytes.saturating_sub(serde_json::Value::Object(object.clone()).to_string().len());
+        let preview=self.preview_text(&text,room,hint).unwrap_or_else(||head_of(&text,room).to_owned());
+        object.insert("output".into(),serde_json::Value::String(preview));
+        serde_json::Value::Object(object).to_string()
+    }
+}
+
+/// Bytes a mid-field elision marker adds beyond the counts it interpolates.
+const PREVIEW_MARKER_BYTES:usize=128;
+/// The share of a window kept for the end of the output.
+const PREVIEW_TAIL_SHARE:usize=5;
+
+/// One field's share of the room left for text, never less than its marker.
+fn share_of(length:usize,available:usize,text_bytes:usize,hint:Option<&str>)->usize {
+    let marker=PREVIEW_MARKER_BYTES+hint.map_or(0,str::len);
+    available.saturating_mul(length).checked_div(text_bytes).unwrap_or_default().max(marker)
+}
+
+/// Bytes every string in a value holds: the denominator of the shares.
+fn string_bytes(value:&serde_json::Value)->usize {
+    match value {
+        serde_json::Value::String(text)=>text.len(),
+        serde_json::Value::Array(values)=>values.iter().map(string_bytes).sum(),
+        serde_json::Value::Object(values)=>values.values().map(string_bytes).sum(),
+        _=>0,
+    }
+}
+
+/// The serialized envelope with every string emptied: the bytes no window can use.
+fn overhead(value:&serde_json::Value)->usize {
+    fn blank(value:&serde_json::Value)->serde_json::Value {
+        match value {
+            serde_json::Value::String(_)=>String::new().into(),
+            serde_json::Value::Array(values)=>values.iter().map(blank).collect::<Vec<_>>().into(),
+            serde_json::Value::Object(values)=>values.iter()
+                .map(|(key,value)|(key.clone(),blank(value))).collect::<serde_json::Map<_,_>>().into(),
+            _=>value.clone(),
         }
-        result["output"]=prefix.into();
-        result.to_string()
+    }
+    blank(value).to_string().len()
+}
+
+/// One line within the profile's character limit, both of its ends kept.
+fn clip_line(line:&str,columns:usize)->String {
+    let body=line.trim_end_matches('\n');
+    if body.chars().count()<=columns { return line.to_owned(); }
+    let keep=columns.saturating_sub(1);
+    let head:String=body.chars().take(keep*3/4).collect();
+    let tail:String=body.chars().rev().take(keep-keep*3/4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{head}…{tail}{}",if line.ends_with('\n'){"\n"}else{""})
+}
+
+/// The first `bytes` of `text`, never inside a character.
+fn head_of(text:&str,bytes:usize)->&str {
+    let mut end=bytes.min(text.len());
+    while !text.is_char_boundary(end) { end-=1; }
+    &text[..end]
+}
+
+/// The last `bytes` of `text`, never inside a character.
+fn tail_of(text:&str,bytes:usize)->&str {
+    let mut start=text.len().saturating_sub(bytes);
+    while !text.is_char_boundary(start) { start+=1; }
+    &text[start..]
+}
+
+/// Name the retained process log only when the result carries a handle
+/// `process_manage` accepts and an outcome that exists to page. A terminal
+/// result is committed to its receipt before it is returned, so the handle is
+/// the evidence that the log survived the result.
+fn log_hint(data:&serde_json::Value)->Option<String> {
+    let id=data.get("session_id")?.as_str()?;
+    let handle=id.strip_prefix("proc_").is_some_and(|token|token.len()==24&&token.bytes().all(|b|b.is_ascii_hexdigit()))
+        ||crate::herdr::valid_id(id);
+    if !handle||data.get("status").and_then(serde_json::Value::as_str)==Some("unknown") { return None; }
+    Some(format!("read the retained output with process_manage {{\"action\":\"log\",\"session_id\":\"{id}\"}}"))
+}
+
+/// The longest string anywhere in a result: the output worth keeping.
+fn largest_text(value:&serde_json::Value)->String {
+    match value {
+        serde_json::Value::String(text)=>text.clone(),
+        serde_json::Value::Array(values)=>values.iter().map(largest_text).max_by_key(String::len).unwrap_or_default(),
+        serde_json::Value::Object(values)=>values.values().map(largest_text).max_by_key(String::len).unwrap_or_default(),
+        _=>String::new(),
     }
 }
 
@@ -447,5 +617,112 @@ mod approval_tests {
         s.approval_mode="manual".into(); assert!(s.needs_approval("get_current_time",false,false));
         s.approval_mode="off".into(); assert!(!s.needs_approval("write_file",true,true));
         s.approval_mode="sometimes".into(); assert!(s.validate().is_err());
+    }
+}
+#[cfg(test)]
+mod tool_result_preview_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const HANDLE: &str = "proc_0123456789abcdef01234567";
+
+    fn terminal(output: &str, exit_code: i64) -> String {
+        json!({"output":output,"stdout":output,"stderr":"","truncated":false,
+            "session_id":HANDLE,"pid":4242,"status":"exited","exit_code":exit_code,"cwd":"C:\\work"}).to_string()
+    }
+
+    /// The ends a preview kept and the counts its marker claims they left out.
+    fn elision(text: &str) -> (String, usize, String, String) {
+        let open = text.find("[… ").expect("elision marker");
+        let close = open + text[open..].find(" …]\n").expect("closed marker");
+        let marker = &text[open + "[… ".len()..close];
+        let omitted = marker.split(' ').next().unwrap().replace(',', "").parse::<usize>().expect("omitted bytes");
+        let end = close + " …]\n".len();
+        (text[..open].to_owned(), omitted, marker.to_owned(), text[end..].to_owned())
+    }
+
+    #[test]
+    fn a_long_failing_command_keeps_both_ends_the_exit_status_and_the_log_handle() {
+        let settings = ProfileSettings::default();
+        let mut output = String::new();
+        for i in 1..=2600 { output.push_str(&format!("compiling crate number {i}\n")); }
+        output.push_str("error: could not compile `mercury` (bin \"hermes-desktop\")\n");
+        let bounded = settings.bound_tool_result(terminal(&output, 1));
+        assert!(bounded.len() <= settings.tool_output_bytes, "{} bytes exceeds {}", bounded.len(), settings.tool_output_bytes);
+        let shown: Value = serde_json::from_str(&bounded).expect("the preview is one JSON result");
+        assert_eq!(shown["exit_code"], 1, "the exit status is not part of the preview");
+        assert_eq!(shown["session_id"], HANDLE, "the process handle survives the preview");
+        let text = shown["output"].as_str().expect("visible output");
+        assert!(text.starts_with("compiling crate number 1\n"), "the beginning is kept");
+        assert!(text.ends_with("error: could not compile `mercury` (bin \"hermes-desktop\")\n"),
+            "the diagnostic at the end is kept");
+        let (head, omitted, marker, tail) = elision(text);
+        assert!(output.starts_with(&head) && output.ends_with(&tail), "the ends are the command's own bytes");
+        assert_eq!(head.len() + tail.len() + omitted, output.len(), "the marker counts every byte it dropped");
+        assert!(marker.contains("process_manage") && marker.contains(HANDLE), "the retained log is named: {marker}");
+        assert!(shown["stdout"].as_str().is_some_and(|stdout| stdout.len() < output.len()),
+            "the alias field is bounded with the same rules");
+    }
+
+    #[test]
+    fn a_short_result_is_returned_byte_for_byte() {
+        let settings = ProfileSettings::default();
+        let text = terminal("ok\n", 0);
+        assert_eq!(settings.bound_tool_result(text.clone()), text, "an ordinary result is untouched");
+        let plain = settings.bound_tool_result("plain tool text".into());
+        assert_eq!(plain, "plain tool text", "a non-JSON result below the budget is untouched");
+    }
+
+    #[test]
+    fn multibyte_and_escaped_output_keeps_both_ends_inside_the_byte_budget() {
+        let settings = ProfileSettings { tool_output_bytes: 2048, ..Default::default() };
+        let mut output = String::from("開始: ビルド\n");
+        for i in 0..400 { output.push_str(&format!("行 {i} \"quoted\" \\ backslash \t tab\n")); }
+        output.push_str("失敗: 診断はここ\n");
+        let bounded = settings.bound_tool_result(terminal(&output, 101));
+        assert!(bounded.len() <= 2048, "{} bytes exceeds the serialized budget", bounded.len());
+        let shown: Value = serde_json::from_str(&bounded).expect("escaped output stays one JSON result");
+        assert_eq!(shown["exit_code"], 101, "the exit status survives escaping");
+        assert_eq!(shown["session_id"], HANDLE, "the handle survives escaping");
+        let text = shown["output"].as_str().expect("visible output");
+        assert!(text.starts_with("開始: ビルド\n"), "the multibyte beginning is kept");
+        assert!(text.ends_with("失敗: 診断はここ\n"), "the multibyte diagnostic is kept");
+    }
+
+    #[test]
+    fn a_result_without_a_process_handle_names_no_log() {
+        let settings = ProfileSettings::default();
+        let mut output = String::new();
+        for i in 1..=2600 { output.push_str(&format!("line {i}\n")); }
+        let bounded = settings.bound_tool_result(json!({"output":output,"exit_code":1,"timed_out":false}).to_string());
+        assert!(bounded.len() <= settings.tool_output_bytes);
+        assert!(bounded.contains("omitted"), "the elision is still marked");
+        assert!(!bounded.contains("process_manage"), "no retained result means no log to name");
+    }
+
+    #[test]
+    fn an_unconfirmed_owner_names_no_log() {
+        let settings = ProfileSettings::default();
+        let mut output = String::new();
+        for i in 1..=2600 { output.push_str(&format!("line {i}\n")); }
+        let bounded = settings.bound_tool_result(json!({"output":output,"session_id":HANDLE,"status":"unknown"}).to_string());
+        assert!(bounded.contains("omitted"));
+        assert!(!bounded.contains("process_manage"), "an unknown outcome has no log to page");
+    }
+
+    #[test]
+    fn the_line_and_character_limits_keep_both_ends_of_each_field() {
+        let settings = ProfileSettings { tool_output_lines: 8, tool_output_line_length: 40, ..Default::default() };
+        let mut output = String::new();
+        for i in 1..=40 { output.push_str(&format!("line {i}\n")); }
+        output.push_str(&format!("{}TAILTOKEN", "x".repeat(150)));
+        let bounded = settings.bound_tool_result(json!({"output":output}).to_string());
+        let shown: Value = serde_json::from_str(&bounded).unwrap();
+        let text = shown["output"].as_str().expect("visible output");
+        assert!(text.starts_with("line 1\n"), "the beginning is kept");
+        assert!(text.ends_with("TAILTOKEN"), "the end of the last line is kept");
+        assert!(text.lines().all(|line| line.chars().count() <= 40), "every retained line obeys the character limit");
+        assert!(text.lines().count() <= settings.tool_output_lines, "the line limit holds");
+        assert!(text.contains("omitted"), "the elision is marked");
     }
 }
