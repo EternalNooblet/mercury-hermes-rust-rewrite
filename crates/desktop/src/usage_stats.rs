@@ -159,10 +159,20 @@ fn mark_sent(saved: &mut Saved, id: &str, day: NaiveDate) {
     }
 }
 
+/// The architecture `std::env::consts::ARCH` names, as the shared-metrics resource spells it.
+fn architecture(arch: &str) -> &'static str {
+    match arch { "aarch64" => "arm64", "x86_64" => "x86_64", "x86" => "x86", "arm" => "arm", _ => "unknown" }
+}
+
+/// The OS `std::env::consts::OS` names, as the shared-metrics resource spells it.
+fn os_family(os: &str) -> &'static str {
+    match os { "macos" => "macos", "linux" => "linux", "windows" => "windows", _ => "unknown" }
+}
+
 /// The client resource both shared-metrics packages carry; no field identifies the machine.
 pub(super) fn resource() -> Value {
-    let architecture = match std::env::consts::ARCH { "aarch64" => "arm64", "x86_64" => "x86_64", "x86" => "x86", "arm" => "arm", _ => "unknown" };
-    let os_family = match std::env::consts::OS { "macos" => "macos", "linux" => "linux", "windows" => "windows", _ => "unknown" };
+    let architecture = architecture(std::env::consts::ARCH);
+    let os_family = os_family(std::env::consts::OS);
     json!({ "architecture": architecture, "hermes_version": format!("rust-{}", crate::updates::current()), "install_method": "unknown", "os_family": os_family })
 }
 
@@ -330,5 +340,51 @@ mod tests {
         assert!(saved.last_sent.is_none());
         mark_sent(&mut saved, &new_id, after_midnight.date_naive());
         assert!(pending_package(&mut saved, after_midnight).is_none());
+    }
+
+    #[test]
+    fn the_resource_block_names_the_client_machine_without_identifying_it() {
+        assert_eq!(architecture("aarch64"), "arm64");
+        assert_eq!(architecture("x86_64"), "x86_64");
+        assert_eq!(architecture("x86"), "x86");
+        assert_eq!(architecture("arm"), "arm");
+        assert_eq!(architecture("powerpc64"), "unknown");
+        assert_eq!(os_family("macos"), "macos");
+        assert_eq!(os_family("linux"), "linux");
+        assert_eq!(os_family("windows"), "windows");
+        assert_eq!(os_family("freebsd"), "unknown");
+
+        let block = resource();
+        assert_eq!(block["architecture"], architecture(std::env::consts::ARCH));
+        assert_eq!(block["os_family"], os_family(std::env::consts::OS));
+        assert_eq!(block["install_method"], "unknown");
+        let keys: Vec<&String> = block.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 4, "the block carries the four resource fields only: {keys:?}");
+    }
+
+    #[test]
+    fn the_install_id_is_one_random_id_per_profile_data_folder() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let first_path = first_dir.path().join("usage-stats.json");
+        let first = install_id(&first_path).unwrap();
+        assert_eq!(first.len(), 36, "{first}");
+        assert!(uuid::Uuid::parse_str(&first).is_ok(), "{first}");
+        assert_eq!(install_id(&first_path).unwrap(), first, "the same profile keeps its install ID");
+        let second_dir = tempfile::tempdir().unwrap();
+        let second = install_id(&second_dir.path().join("usage-stats.json")).unwrap();
+        assert_ne!(second, first, "another profile gets its own install ID");
+    }
+
+    #[tokio::test]
+    async fn a_package_is_not_sent_after_the_shared_answer_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage-stats.json");
+        change_saved(&path, |saved| {
+            saved.answer = Some(Answer::Declined);
+            saved.package_id = Some("pending-package".into());
+        }).unwrap();
+        let body = package("install", "pending-package", Utc::now());
+        let result = post(&path, "pending-package", body, "http://127.0.0.1:9/v1/telemetry").await;
+        assert!(result.is_err(), "an opt-out that landed mid-flight cancels the send: {result:?}");
     }
 }

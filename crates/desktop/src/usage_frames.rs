@@ -340,8 +340,12 @@ impl State {
             if self.live.day.is_empty() {
                 self.live.day = since.date_naive().to_string();
             }
+            // A span longer than the tick period plus slack means no beat ran, so the machine slept
+            // with the window up: none of it was foreground time. A span of zero or less means the
+            // clock did not move forward, so there is nothing to credit either. Written as one range
+            // so both edges of the rule are testable.
             let span = (now - since).num_milliseconds();
-            if span > 0 && span <= MAX_CREDIT_MS {
+            if (1..=MAX_CREDIT_MS).contains(&span) {
                 self.live.visible_ms = self.live.visible_ms.saturating_add(span as u64);
             }
         }
@@ -878,5 +882,269 @@ mod tests {
         assert_eq!(bodies.len(), 2, "{bodies:?}");
         assert_eq!(bodies[0]["schema_version"], "hermes.shared_metrics.v4");
         assert_eq!(bodies[1]["schema_version"], "hermes.shared_metrics.v3");
+    }
+
+    #[test]
+    fn only_a_beat_no_longer_than_two_tick_periods_is_foreground_time() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        state.tick(at("2026-12-05T10:00:00Z"), true);
+        // 90 s is longer than the tick period and shorter than the slack a beat without a sleep
+        // covers, so the whole span was foreground time.
+        state.tick(at("2026-12-05T10:01:30Z"), true);
+        assert_eq!(state.live.visible_ms, 90_000, "{:?}", state.live);
+        // 121 s with no beat in between means the machine slept: none of that span is credited.
+        state.tick(at("2026-12-05T10:03:31Z"), true);
+        assert_eq!(state.live.visible_ms, 90_000, "{:?}", state.live);
+        // A span exactly at the limit still counts.
+        state.tick(at("2026-12-05T10:03:31Z"), true);
+        state.tick(at("2026-12-05T10:05:31Z"), true);
+        assert_eq!(state.live.visible_ms, 210_000, "{:?}", state.live);
+    }
+
+    #[test]
+    fn a_clock_that_moved_backwards_credits_nothing() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        state.tick(at("2026-12-05T10:00:00Z"), true);
+        state.tick(at("2026-12-05T09:00:00Z"), true);
+        assert_eq!(state.live.visible_ms, 0, "{:?}", state.live);
+    }
+
+    #[test]
+    fn a_frame_started_before_a_sleep_is_not_one_the_person_sat_through() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        let (started, seen) = frame(200_000);
+        state.observe(at("2026-12-05T10:00:05Z"), true, started, seen);
+        assert_eq!(state.live.frames.get("gte_5s"), Some(&1), "a 200 s frame is inside the five minute limit");
+        let (started, seen) = frame(300_000);
+        state.observe(at("2026-12-05T10:00:06Z"), true, started, seen);
+        assert_eq!(state.live.frames.get("gte_5s"), Some(&2), "exactly five minutes still counts");
+        let (started, seen) = frame(300_001);
+        state.observe(at("2026-12-05T10:00:07Z"), true, started, seen);
+        assert_eq!(state.live.frames.get("gte_5s"), Some(&2), "five minutes and a millisecond started before a sleep");
+    }
+
+    #[test]
+    fn one_redraw_reaching_the_window_twice_is_still_one_frame() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        let (started, seen) = frame(120);
+        state.observe(at("2026-12-05T10:00:01Z"), true, started, seen);
+        state.observe(at("2026-12-05T10:00:01Z"), true, started, seen);
+        assert_eq!(state.live.frames.get("100ms_to_250ms"), Some(&1), "the same redraw is counted once");
+        assert_eq!(state.live.frames.values().sum::<u64>(), 1);
+    }
+
+    #[test]
+    fn prune_forgets_old_days_and_releases_a_claim_a_gone_window_left() {
+        let now = at("2026-12-05T10:00:00Z").timestamp();
+        let mut journal = Journal::default();
+        journal.freeze(mine("2026-11-20", 60_000, &[("gte_5s", 1)]));
+        journal.freeze(mine("2026-12-04", 60_000, &[("gte_5s", 1)]));
+        journal.reported.insert("2026-11-21".to_owned(), now);
+        journal.reported.insert("2026-12-04".to_owned(), now);
+        journal.claims.insert("2026-12-04".to_owned(), Claim { attempt: "live".to_owned(), at: now - 300 });
+        journal.claims.insert("2026-11-20".to_owned(), Claim { attempt: "gone".to_owned(), at: now - 3_600 });
+        journal.prune(now);
+
+        assert_eq!(journal.pending.len(), 1, "{journal:?}");
+        assert_eq!(journal.pending[0].day, "2026-12-04", "a day older than the kept window is forgotten");
+        let reported: Vec<&String> = journal.reported.keys().collect();
+        assert_eq!(reported, vec!["2026-12-04"], "a latch older than the kept window is forgotten");
+        assert!(journal.claims.contains_key("2026-12-04"), "a claim a window is still working on survives");
+        assert!(!journal.claims.contains_key("2026-11-20"), "a claim older than the claim window is released");
+    }
+
+    #[test]
+    fn a_bucket_the_day_never_counted_is_not_a_row() {
+        let day = mine("2026-12-05", 600_000, &[("50ms_to_100ms", 0), ("gte_5s", 2)]);
+        let body = package(&install_id(), &day, at("2026-12-06T01:00:00Z")).unwrap();
+        let metrics = body["metrics"].as_array().unwrap();
+        assert_eq!(metrics.len(), 1, "an empty bucket is not a row: {metrics:?}");
+        assert_eq!(metrics[0]["dimensions"]["frame_bucket"], "gte_5s");
+    }
+
+    #[test]
+    fn the_first_frame_after_midnight_opens_the_new_day() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T23:59:00Z"));
+        let (started, seen) = frame(120);
+        state.observe(at("2026-12-06T00:00:01Z"), true, started, seen);
+        assert_eq!(state.live.day, "2026-12-06", "the frame belongs to the new UTC day");
+        assert_eq!(state.live.frames.get("100ms_to_250ms"), Some(&1));
+    }
+
+    #[test]
+    fn a_day_a_stopped_window_left_open_is_frozen_on_the_next_start() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| {
+            journal.today = Some(mine("2026-12-04", 120_000, &[("gte_5s", 3)]));
+        }).unwrap();
+        let state = State::open(Some(path.clone()), at("2026-12-05T09:00:00Z"));
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.today, None, "the day the window stopped in is not collected again");
+        assert_eq!(journal.pending.len(), 1, "{journal:?}");
+        assert_eq!(journal.pending[0].day, "2026-12-04");
+        assert_eq!(state.live, Day::default(), "the new day starts empty");
+    }
+
+    #[test]
+    fn a_day_with_visible_time_or_long_frames_is_frozen_and_an_empty_one_is_not() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        state.freeze(mine("2026-12-04", 600_000, &[]));
+        assert_eq!(read(&journal_path(&path)).pending.len(), 1, "visible time alone is a day worth reporting");
+        state.freeze(mine("2026-12-03", 0, &[("gte_5s", 1)]));
+        assert_eq!(read(&journal_path(&path)).pending.len(), 2, "long frames alone are a day worth reporting");
+        state.freeze(Day::default());
+        assert_eq!(read(&journal_path(&path)).pending.len(), 2, "a day with nothing counted is not kept");
+    }
+
+    #[test]
+    fn only_todays_day_with_something_to_report_is_written_as_the_open_slot() {
+        let now = at("2026-12-05T10:00:00Z");
+
+        // A live day from yesterday is never written back as today's open day.
+        let (_a, stale) = scope(Some("shared"));
+        let mut state = State::open(Some(stale.clone()), now);
+        state.live = mine("2026-12-04", 60_000, &[("gte_5s", 1)]);
+        state.save(now);
+        assert_eq!(read(&journal_path(&stale)).today, None, "a finished day is not reopened");
+
+        // A day with nothing counted and no visible time is not written at all.
+        let (_b, empty) = scope(Some("shared"));
+        let mut state = State::open(Some(empty.clone()), now);
+        state.save(now);
+        assert!(!journal_path(&empty).exists(), "an empty day keeps no journal");
+
+        // Long frames without a credited span are still the open day's data.
+        let (_c, framed) = scope(Some("shared"));
+        let mut state = State::open(Some(framed.clone()), now);
+        state.live = mine("2026-12-05", 0, &[("gte_5s", 2)]);
+        state.save(now);
+        let kept = read(&journal_path(&framed)).today.and_then(|day| day.frames.get("gte_5s").copied());
+        assert_eq!(kept, Some(2), "frames without a credited span are still saved");
+
+        // An empty open slot still clears today when the journal holds another window's days.
+        let (_d, shared) = scope(Some("shared"));
+        change(&journal_path(&shared), |journal| {
+            journal.pending.push(mine("2026-12-04", 60_000, &[("gte_5s", 1)]));
+            journal.today = Some(mine("2026-12-05", 60_000, &[("gte_5s", 1)]));
+        }).unwrap();
+        let mut state = State::open(Some(shared.clone()), now);
+        state.live = Day::default();
+        state.save(now);
+        assert_eq!(read(&journal_path(&shared)).today, None, "the open slot is cleared beside a pending day");
+        assert_eq!(read(&journal_path(&shared)).pending.len(), 1, "the other window's day is kept");
+    }
+
+    #[test]
+    fn a_fresh_answer_starts_the_collector_and_a_withdrawal_drops_the_kept_day() {
+        let (_dir, path) = scope(Some("declined"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        assert!(!state.sharing());
+
+        // The profile answered Share since this window read the file: collecting starts.
+        std::fs::write(&path, json!({ "answer": "shared" }).to_string()).unwrap();
+        state.reload_at(Some(path.clone()), at("2026-12-05T10:01:00Z"));
+        assert!(state.sharing(), "a fresh Share answer starts the collector");
+
+        // A second read of the same answer changes nothing: the journal and the open day survive.
+        let (started, seen) = frame(200);
+        state.observe(at("2026-12-05T10:01:30Z"), true, started, seen);
+        state.tick(at("2026-12-05T10:02:00Z"), true);
+        assert!(journal_path(&path).exists());
+        state.reload_at(Some(path.clone()), at("2026-12-05T10:03:00Z"));
+        assert!(state.sharing() && journal_path(&path).exists(), "the same answer keeps the kept day");
+        assert_eq!(state.live.frames.get("100ms_to_250ms"), Some(&1));
+
+        // A withdrawal stops collection and drops this scope's journal.
+        std::fs::write(&path, json!({ "answer": "declined" }).to_string()).unwrap();
+        state.reload_at(Some(path.clone()), at("2026-12-05T10:04:00Z"));
+        assert!(!state.sharing());
+        assert!(!journal_path(&path).exists(), "the withdrawn scope's journal is removed");
+        assert_eq!(state.live, Day::default());
+    }
+
+    #[test]
+    fn reload_follows_the_profiles_saved_answer() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let file = crate::usage_stats::path().unwrap();
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
+            app.usage_frames.reload();
+            assert!(app.usage_frames.sharing(), "a profile that answered Share starts collecting");
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Declined)).unwrap();
+            app.usage_frames.reload();
+            assert!(!app.usage_frames.sharing(), "a profile that withdrew stops collecting");
+        });
+    }
+
+    #[test]
+    fn only_a_sharing_profile_subscribes_to_frames() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let file = crate::usage_stats::path().unwrap();
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Declined)).unwrap();
+            app.usage_stats.refresh_consent();
+            assert_eq!(subscription(&app).units(), 0, "an opted-out profile runs no frame subscription");
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
+            app.usage_stats.refresh_consent();
+            assert_eq!(subscription(&app).units(), 3, "the minute beat, the hourly beat and the redraw listener");
+        });
+    }
+
+    #[test]
+    fn the_minute_beat_credits_a_visible_window_and_asks_again_for_a_minimized_one() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let file = crate::usage_stats::path().unwrap();
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
+            app.usage_stats.refresh_consent();
+            app.usage_frames = State::load();
+            app.minimized = true;
+            let _ = app.update(Message::UsageFrames(Action::Tick));
+            assert!(app.usage_frames.since.is_none(), "a minimized window is not credited as visible");
+
+            app.minimized = false;
+            let _ = app.update(Message::UsageFrames(Action::Tick));
+            assert!(app.usage_frames.since.is_some(), "a visible window's next span is credited");
+
+            app.webview.window = Some(iced::window::Id::unique());
+            app.visibility_revision = 7;
+            let _ = app.update(Message::UsageFrames(Action::Tick));
+            assert_eq!(app.visibility_revision, 8, "each beat asks the platform about minimization again");
+        });
+    }
+
+    #[test]
+    fn a_finished_day_is_not_delivered_from_a_test_build() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let file = crate::usage_stats::path().unwrap();
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
+            app.usage_stats.refresh_consent();
+            change(&journal_path(&file), |journal| journal.freeze(mine("2026-12-04", 60_000, &[("gte_5s", 1)]))).unwrap();
+            app.usage_frames = State::load();
+            let _ = app.update(Message::UsageFrames(Action::Deliver));
+            assert!(!app.usage_frames.sending, "no request leaves a test build");
+            assert!(!read(&journal_path(&file)).claims.contains_key("2026-12-04"), "no day is claimed either");
+        });
+    }
+
+    #[test]
+    fn closing_a_minimized_window_credits_no_visible_time() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let file = crate::usage_stats::path().unwrap();
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
+            app.usage_stats.refresh_consent();
+            app.usage_frames = State::load();
+            app.minimized = true;
+            let _ = app.update(Message::Close);
+            assert!(app.usage_frames.since.is_none(), "a window closed while minimized was not visible");
+        });
     }
 }
