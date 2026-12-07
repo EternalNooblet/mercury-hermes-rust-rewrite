@@ -1,6 +1,11 @@
 use super::operator::Target;
+use crate::{
+    client::GatewayClient,
+    native_commands::{Parsed, Scope, parse},
+    required_string,
+};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 
 const HELP: &str = r#"Inspect or manage a running Mercury profile
@@ -45,15 +50,69 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     }
     let (method, params) = request(&args)?;
     let client = target.connect().await?;
-    let result = client
-        .request(method, params)
-        .await
+    let result = if method == "slash.exec"
+        && let Some((session_id, plugin)) = command_session(&params)
+    {
+        // Let the server check admission before resuming on the same socket.
+        let initial = client.request(method, params.clone()).await;
+        if matches!(&initial, Err(error) if error.reason() == Some("not_attached")) {
+            if let Some(name) = plugin {
+                resolve_plugin(&client, &name).await?;
+            }
+            client
+                .request("session.resume", json!({"session_id": session_id, "omit_messages": true}))
+                .await
+                .context("session.resume failed")?;
+            client.request(method, params).await
+        } else {
+            initial
+        }
+    } else {
+        client.request(method, params).await
+    }
         .with_context(|| format!("{method} failed"))?;
     drop(client);
 
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &result).context("Writing admin result")?;
     writeln!(stdout).context("Writing admin result")
+}
+
+fn command_session(params: &Value) -> Option<(&str, Option<String>)> {
+    let session_id = required_string(params, "session_id").ok()?;
+    let plugin = match parse(required_string(params, "command").ok()?) {
+        Parsed::Builtin { definition, .. }
+            if matches!(definition.scope, Scope::Chat | Scope::LocalChat) =>
+        {
+            None
+        }
+        Parsed::Plugin { name, .. } => Some(name),
+        _ => return None,
+    };
+    Some((session_id, plugin))
+}
+
+async fn resolve_plugin(client: &GatewayClient, name: &str) -> Result<()> {
+    // The parser treats an unreserved name as a plugin candidate, not a registered command.
+    let resolved = client.request("command.resolve", json!({"name": name})).await;
+    if matches!(&resolved, Err(error) if error.reason() == Some("unknown_command")) {
+        let catalog = client
+            .request("commands.catalog", json!({}))
+            .await
+            .context("commands.catalog failed")?;
+        // Conflicting claims aren't resolvable, but slash.exec diagnoses them after attachment.
+        if catalog["plugin_status"].as_array().into_iter().flatten().any(|plugin| {
+            plugin["conflicts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|conflict| conflict.as_str() == Some(name))
+        }) {
+            return Ok(());
+        }
+    }
+    resolved.context("command.resolve failed")?;
+    Ok(())
 }
 
 fn request(args: &[String]) -> Result<(&'static str, Value)> {

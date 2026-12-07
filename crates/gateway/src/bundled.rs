@@ -4,7 +4,7 @@ pub use hermes_gateway_core::{
     GatewayConfig, HostedRoomLease, METHODS, PeerIdentity, RunningGateway, SessionGrant,
     SessionOperation, SessionRoute, TlsConfig, client, messaging, replay, stock_plugins,
 };
-use std::{net::SocketAddr, path::Path};
+use std::{net::SocketAddr, path::Path, process::ExitCode};
 
 pub struct Gateway;
 
@@ -60,7 +60,7 @@ impl GatewayHost {
 pub mod owner {
     pub use hermes_gateway_core::owner::{
         OwnerConnection, ScopedSessionTicket, discover, dispatch_role, ensure_configured,
-        ensure_local, operator_error_json, profile_id,
+        ensure_local, profile_id,
     };
 
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
@@ -68,7 +68,8 @@ pub mod owner {
     }
 }
 
-pub fn run() -> anyhow::Result<()> {
+/// Run a packaged gateway, reporting operator failures as JSON on stderr.
+pub fn run() -> anyhow::Result<ExitCode> {
     if let Some(code) = owner::dispatch_role() {
         std::process::exit(code);
     }
@@ -76,5 +77,14 @@ pub fn run() -> anyhow::Result<()> {
     if args.peek().is_some_and(|arg| arg == "gateway") {
         args.next();
     }
-    tokio::runtime::Runtime::new()?.block_on(owner::serve(args))
+    match tokio::runtime::Runtime::new()?.block_on(owner::serve(args)) {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) => {
+            let Some(report) = hermes_gateway_core::owner::operator_error_json(&error) else {
+                return Err(error);
+            };
+            eprintln!("{report}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }

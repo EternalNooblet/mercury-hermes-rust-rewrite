@@ -61,15 +61,20 @@ hermes-gateway gateway chat --data-dir "$home" --profile research --session "$si
   --respond "$prompt_id" --generation "$generation" --choice deny
 ```
 
-Administration prints the owner's JSON reply. `commands` lists the shared command registry; `command` runs a supported registry command. The `profiles`, `settings`, `sessions`, and `routines` groups expose the corresponding owner actions. For example:
+When you send a message to a group chat, the client displays the replies from that round in order. The first bot's `message.complete` is not the end of the round. Native clients can match the receipt's `group_round_id` to the replayable `group.round.settled` event.
+
+Save `group_round_id` from the accepted prompt alongside the cursor. To finish watching just that round after a disconnect, use `--session "$sid" --resume --round "$group_round_id" --after "$seq" --epoch "$epoch"`. This stops at the saved round even if the next one is waiting for approval. Omit `--round` to resume the whole session.
+
+Administration prints the owner's JSON reply. `commands` lists the shared command registry; `command` runs a supported registry command. For a command that acts on an existing chat, pass its `session_id` in `--params`. The client attaches to that session before running the command. The `profiles`, `settings`, `sessions`, and `routines` groups expose the corresponding owner actions. For example:
 
 ```sh
 hermes-gateway gateway admin --data-dir "$home" --profile research settings show
 hermes-gateway gateway admin --data-dir "$home" --profile research sessions list
+hermes-gateway gateway admin --data-dir "$home" --profile research command '/title Clock notes' --params "{\"session_id\":\"$sid\"}"
 hermes-gateway gateway admin --url https://gateway.example.com --token-file "$token_file" routines list
 ```
 
-Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. Failures exit nonzero and print a JSON error on stderr. Connection failures identify the startup stage; when the owner refuses an RPC, the error preserves its code and data.
+Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. In both `hermes-gateway` and `hermes-cliproxyapi-gateway`, a chat or admin failure exits nonzero and prints a JSON error on stderr. Connection failures identify the startup stage; when the owner refuses an RPC, the error preserves its code and data.
 
 ## Connect
 

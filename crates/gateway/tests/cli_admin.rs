@@ -212,3 +212,78 @@ async fn admin_lists_real_sessions_and_manages_routines() {
     success(local(), &["routines", "remove", "--params", &params]).await;
     assert_eq!(success(local(), &["routines", "list"]).await["jobs"], json!([]));
 }
+
+#[tokio::test]
+async fn admin_session_command_renames_only_the_selected_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_process, _) = start_owner(root, None).await;
+    let cli = || local(root, None);
+
+    let created = success(cli(), &["command", "/new Original title"]).await;
+    let session_id = created["result"]["session_id"].as_str().unwrap();
+    let other = success(cli(), &["command", "/new Another conversation"]).await;
+    let other_id = other["result"]["session_id"].as_str().unwrap();
+    assert_ne!(session_id, other_id);
+
+    let params = json!({"session_id": session_id}).to_string();
+    let renamed = success(cli(), &["command", "/title First rename", "--params", &params]).await;
+    assert_eq!(renamed["result"]["session_id"], session_id);
+    assert_eq!(renamed["result"]["ok"], true);
+
+    let listed = success(cli(), &["sessions", "list"]).await;
+    let sessions = listed["sessions"].as_array().unwrap();
+    for (id, title) in [(session_id, "First rename"), (other_id, "Another conversation")] {
+        let session = sessions.iter().find(|session| session["id"] == id).unwrap();
+        assert_eq!(session["title"], title, "stored title for {id}");
+    }
+}
+
+#[tokio::test]
+async fn admin_commands_with_stale_session_preserve_native_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_process, _) = start_owner(root, None).await;
+    let params = r#"{"session_id":"01234567-89ab-cdef-0123-456789abcdef"}"#;
+
+    let version = success(local(root, None), &["command", "/version"]).await;
+    assert_eq!(version["type"], "exec");
+    let version_with_stale_id =
+        success(local(root, None), &["command", "/version", "--params", params]).await;
+    assert_eq!(version_with_stale_id, version);
+
+    for (command, code, reason) in [
+        ("/version unexpected", -32602, "invalid_params"),
+        ("/no-such-admin-command", 4004, "unknown_command"),
+    ] {
+        let output = invoke(local(root, None), &["command", command, "--params", params]).await;
+        assert!(!output.status.success(), "admin unexpectedly accepted {command}");
+        let refusal = parse_json(&output.stderr);
+        let error = &refusal["error"];
+        assert_eq!(error["stage"], "rpc");
+        assert_eq!(error["code"], code, "{command}: {refusal}");
+        assert_eq!(error["data"]["reason"], reason, "{command}: {refusal}");
+    }
+}
+
+#[tokio::test]
+async fn admin_session_command_preserves_gateway_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_process, _) = start_owner(root, None).await;
+
+    for (params, code, reason) in [
+        ("{}", -32602, "invalid_params"),
+        (r#"{"session_id":42}"#, -32602, "invalid_params"),
+        (r#"{"session_id":"01234567-89ab-cdef-0123-456789abcdef"}"#, 4004, "not_found"),
+    ] {
+        let output =
+            invoke(local(root, None), &["command", "/title New title", "--params", params]).await;
+        assert!(!output.status.success(), "admin unexpectedly accepted {params}");
+        let refusal = parse_json(&output.stderr);
+        let error = &refusal["error"];
+        assert_eq!(error["stage"], "rpc");
+        assert_eq!(error["code"], code);
+        assert_eq!(error["data"]["reason"], reason);
+    }
+}

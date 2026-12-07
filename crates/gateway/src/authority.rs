@@ -13,6 +13,10 @@ pub(super) struct GroupMember {
     pub(super) display: String,
     pub(super) title: String,
     pub(super) first: bool,
+    // Only the root records an error that settled the round without committing
+    // the failed claim or turn. A later successful write can save this outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settlement_error: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -154,6 +158,9 @@ impl Receipt {
             "authority_epoch":epoch,"execution_generation":self.generation,"route_generation":self.route_generation});
         if let Some(occurrence) = &self.loop_occurrence {
             result["loop_occurrence"] = json!(occurrence);
+        }
+        if let Some(group) = &self.group {
+            result["group_round_id"] = json!(group.round);
         }
         if include_result {
             result["result"] = json!(self.result);
@@ -362,6 +369,42 @@ impl Authority {
                 })
                 .collect::<Vec<_>>()
         )
+    }
+
+    pub(super) fn group_round(&self, round: &str, running: bool) -> Option<GroupRoundOutcome<'_>> {
+        let mut members = self.receipts.iter()
+            .skip_while(|receipt| receipt.id != round)
+            .take_while(|receipt| receipt.group.as_ref().is_some_and(|group| group.round == round))
+            .peekable();
+        let root = *members.peek()?;
+        if let Some(error) = root.group.as_ref().and_then(|group| group.settlement_error.as_deref()) {
+            return Some(GroupRoundOutcome::failed(error));
+        }
+        // Use the first unfinished or unsuccessful member, not the last receipt:
+        // a failure can cancel several later members in the same commit.
+        Some(members
+            .find(|member| member.outcome.as_deref() != Some("complete"))
+            .map_or(GroupRoundOutcome { status: "complete", error: None }, |member| {
+                let status = match member.status.as_str() {
+                    "queued" => "pending",
+                    "started" if running => "pending",
+                    "started" => "unknown",
+                    "terminal" => member.outcome.as_deref().unwrap_or("unknown"),
+                    status => status,
+                };
+                let error = member.result.as_ref().and_then(|value| {
+                    value["error"].as_str().or_else(|| value["reason"].as_str())
+                });
+                GroupRoundOutcome { status, error }
+            }))
+    }
+
+    pub(super) fn fail_group_round(&mut self, round: &str, error: String) -> GroupRoundOutcome<'_> {
+        let root = self.receipts.iter_mut()
+            .find(|receipt| receipt.id == round)
+            .and_then(|receipt| receipt.group.as_mut())
+            .expect("pending group round root retained");
+        GroupRoundOutcome::failed(root.settlement_error.insert(error))
     }
 
     pub(super) fn persist(
@@ -1088,7 +1131,7 @@ impl Shared {
             }
             candidate.sequence = next.receipts.len() as u64 + 1;
             if let Some((name, display)) = members.first() {
-                candidate.group = Some(GroupMember { round: candidate.id.clone(), name: name.clone(), display: display.clone(), title: summary.title.clone(), first: true });
+                candidate.group = Some(GroupMember { round: candidate.id.clone(), name: name.clone(), display: display.clone(), title: summary.title.clone(), first: true, settlement_error: None });
             }
             next.receipts.push_back(candidate.clone());
             for (name, display) in members.into_iter().skip(1) {
@@ -1102,7 +1145,7 @@ impl Shared {
                 child.rewound_attachments_digest = None;
                 child.attachments.clear();
                 child.sequence = next.receipts.len() as u64 + 1;
-                child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false });
+                child.group = Some(GroupMember { round: candidate.id.clone(), name, display, title: summary.title.clone(), first: false, settlement_error: None });
                 next.receipts.push_back(child);
             }
             // A scheduled loop submission already holds the catalog fence. A
@@ -1236,7 +1279,14 @@ impl Shared {
         }) else {
             return Ok(None);
         };
-        next.persist(&session.writer, None)?;
+        if let Err(error) = next.persist(&session.writer, None) {
+            if let Some(round) = view.pending_group_round(claim.group.as_ref().map(|group| group.round.as_str())) {
+                self.emit_group_round_failed_locked(
+                    session, &sid, &mut view, round, format!("Could not claim queued turn: {error:#}"),
+                );
+            }
+            return Err(error);
+        }
         view.authority = next;
         view.revision += 1;
         self.skill_curator.note_activity();
@@ -1414,7 +1464,7 @@ impl Shared {
                     return Err(RpcError::unsupported("Cannot expand this legacy group prompt without changing completed receipts; the prompt remains parked"));
                 }
                 let (name, display) = members.remove(0);
-                root.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: true });
+                root.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: true, settlement_error: None });
                 for (offset, (name, display)) in members.into_iter().enumerate() {
                     let mut child = root.clone();
                     child.id = new_id();
@@ -1423,7 +1473,7 @@ impl Shared {
                     child.original_text_digest = None;
                     child.rewound_attachments_digest = None;
                     child.attachments.clear();
-                    child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false });
+                    child.group = Some(GroupMember { round: root.id.clone(), name, display, title: summary.title.clone(), first: false, settlement_error: None });
                     children.push(child);
                 }
             }

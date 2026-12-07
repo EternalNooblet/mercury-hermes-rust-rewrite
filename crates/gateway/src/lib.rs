@@ -960,7 +960,34 @@ struct View {
     mutations: VecDeque<(String, String, Value)>,
 }
 
+struct GroupRoundOutcome<'a> {
+    status: &'a str,
+    error: Option<&'a str>,
+}
+
+impl<'a> GroupRoundOutcome<'a> {
+    fn failed(error: &'a str) -> Self {
+        Self { status: "error", error: Some(error) }
+    }
+
+    fn pending(&self) -> bool {
+        self.status == "pending"
+    }
+
+    fn value(&self, round: &str) -> Value {
+        json!({"group_round_id":round,"status":self.status,"error":self.error})
+    }
+}
+
+struct PendingGroupRound<'a>(&'a str);
+
 impl View {
+    fn pending_group_round<'a>(&self, round: Option<&'a str>) -> Option<PendingGroupRound<'a>> {
+        round.filter(|round| {
+            self.authority.group_round(round, self.running).is_some_and(|outcome| outcome.pending())
+        }).map(PendingGroupRound)
+    }
+
     fn replay_requires_snapshot(&self, cursor: u64, epoch: Option<&str>) -> bool {
         epoch.is_some_and(|epoch| epoch != self.replay_epoch)
             || (cursor != 0 && epoch.is_none())
@@ -1335,6 +1362,25 @@ impl Shared {
 
     fn emit_locked(&self, session: &LiveSession, id: &str, view: &mut View, kind: &str, payload: Value) {
         self.emit_scoped_locked(session, id, view, kind, payload, EventScope::ActiveAdmission);
+    }
+
+    fn emit_group_round_settled_locked(
+        &self, session: &LiveSession, id: &str, view: &mut View, round: Option<PendingGroupRound<'_>>,
+    ) {
+        if let Some(PendingGroupRound(round)) = round
+            && let Some(outcome) = view.authority.group_round(round, view.running)
+            && !outcome.pending()
+        {
+            let payload = outcome.value(round);
+            self.emit_scoped_locked(session, id, view, "group.round.settled", payload, EventScope::Session);
+        }
+    }
+
+    fn emit_group_round_failed_locked(
+        &self, session: &LiveSession, id: &str, view: &mut View, PendingGroupRound(round): PendingGroupRound<'_>, error: String,
+    ) {
+        let payload = view.authority.fail_group_round(round, error).value(round);
+        self.emit_scoped_locked(session, id, view, "group.round.settled", payload, EventScope::Session);
     }
 
     fn emit_scoped_locked(
@@ -1986,6 +2032,7 @@ impl Shared {
             .as_u64()
             .or_else(|| params["last_seen"].as_u64());
         let supplied_epoch = optional_string(params, "replay_epoch")?;
+        let group_round = optional_string(params, "group_round_id")?;
         let omit = params["omit_messages"].as_bool().unwrap_or(false);
         let detach_others = params["detach_others"] == true;
         // The table stays locked while the destination and any reclaimed slot
@@ -2017,6 +2064,12 @@ impl Shared {
             let mut snapshot_required = gap
                 || cursor.is_some_and(|cursor| view.replay_requires_snapshot(cursor, epoch));
             let mut snapshot = self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view);
+            if peer.canonical
+                && let Some(round) = group_round
+                && let Some(outcome) = view.authority.group_round(round, view.running)
+            {
+                snapshot["group_round"] = outcome.value(round);
+            }
             if !already_live {
                 let frames = match cursor {
                     Some(cursor) if !snapshot_required => view.replay_after(cursor).map(|event| {
@@ -2529,8 +2582,9 @@ impl Shared {
                 pending.outcome = Some("cancelled".into());
                 let result = pending.value(&self.profile_id, &id, self.authority_epoch, false);
                 let round = pending.group.as_ref().map(|group| group.round.clone());
+                let pending_round = view.pending_group_round(round.as_deref());
                 let occurrence = pending.loop_occurrence.clone();
-                if let Some(round) = round { next.cancel_group(&round); }
+                if let Some(round) = &round { next.cancel_group(round); }
                 if let Some(occurrence) = occurrence
                     && let Some(state) = next.session_loop.as_mut()
                 {
@@ -2541,6 +2595,7 @@ impl Shared {
                 })?;
                 view.authority = next;
                 view.revision += 1;
+                self.emit_group_round_settled_locked(&session, &id, &mut view, pending_round);
                 drop(view);
                 self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
@@ -2900,6 +2955,7 @@ impl Shared {
         let Some(claim) = peer_routes::active_claim(view, admission) else {
             return;
         };
+        let pending_round = view.pending_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
         let (reason, message) = match cause {
             HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
             HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
@@ -2927,6 +2983,7 @@ impl Shared {
             session, id, view, "message.complete",
             json!({"text":"","status":"unknown","error":message,"partial":true}),
         );
+        self.emit_group_round_settled_locked(session, id, view, pending_round);
     }
 
     async fn run_turn(
@@ -2938,8 +2995,11 @@ impl Shared {
     ) -> bool {
         let governed = self.governed_memory_selected().unwrap_or(true);
         let restricted = admission.member_turn.is_some() || governed;
+        let summary = lock(&session.summary).clone();
+        let id = summary.id.clone();
         if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
             let mut view = lock(&session.view);
+            let pending_round = view.pending_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
                 receipt.status = "parked".into();
@@ -2957,12 +3017,11 @@ impl Shared {
             view.cancel = None;
             view.started = None;
             view.corrections = None;
+            self.emit_group_round_settled_locked(&session, &id, &mut view, pending_round);
             return false;
         }
         config.model.clone_from(&admission.model);
         let judge_config = admission.loop_occurrence.as_ref().map(|_| config.clone());
-        let summary = lock(&session.summary).clone();
-        let id = summary.id.clone();
         let selected_memory = if restricted {
             profile_memory::Selected::default()
         } else {
@@ -3258,6 +3317,7 @@ impl Shared {
                 self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, cause);
                 return false;
             }
+            let pending_round = view.pending_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             view.revision += 1;
             let receipt = &mut authority.receipts[claim];
@@ -3337,6 +3397,11 @@ impl Shared {
                 // session until the owner reopens and reconciles it.
                 view.running = false;
                 view.cancel = None;
+                if let Some(round) = pending_round {
+                    self.emit_group_round_failed_locked(
+                        &session, &id, &mut view, round, format!("Could not commit turn: {error:#}"),
+                    );
+                }
                 drop(view);
                 self.emit(&session, "error", json!({"message":format!("Could not commit turn: {error:#}")}));
                 return false;
@@ -3368,6 +3433,7 @@ impl Shared {
             // to completion must see the committed receipt and consistent snapshot.
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
+            self.emit_group_round_settled_locked(&session, &id, &mut view, pending_round);
         }
         drop(committing_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }
