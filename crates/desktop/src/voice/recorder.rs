@@ -13,6 +13,8 @@ use std::{
 
 const RATE: u32 = 16_000;
 const MAX: Duration = Duration::from_secs(300);
+const WAKE_PAUSE: Duration = Duration::from_millis(650);
+const WAKE_SECONDS: usize = 10;
 const PAUSE: Duration = Duration::from_millis(1500);
 /// Louder than a quiet room, softer than speech.
 const SPEECH: f32 = 0.015;
@@ -22,22 +24,61 @@ pub(super) struct Recording {
     discard: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Dictation,
+    Conversation,
+    Wake,
+}
+
+pub(super) enum Backend {
+    Legacy(PathBuf),
+    #[cfg(all(
+        feature = "native-voice",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    Native(PathBuf, super::native::Worker),
+}
+
 impl Recording {
-    /// With `until_pause`, recording ends by itself after something was said.
-    pub(super) fn start(data: PathBuf, locale: String, until_pause: bool, epoch: u64, sender: async_channel::Sender<(u64, Signal)>) -> Self {
-        let (stop, discard) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-        let recording = Self { stop: stop.clone(), discard: discard.clone() };
+    pub(super) fn start(
+        backend: Backend,
+        locale: String,
+        mode: Mode,
+        epoch: u64,
+        sender: async_channel::Sender<(u64, Signal)>,
+    ) -> Self {
+        let (stop, discard) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let recording = Self {
+            stop: stop.clone(),
+            discard: discard.clone(),
+        };
         std::thread::spawn(move || {
-            let signal = match record(&stop, until_pause) {
-                _ if discard.load(Ordering::Acquire) => return,
-                Ok(samples) if samples.is_empty() => Signal::Transcript(String::new(), true),
-                Ok(samples) => match transcribe(&data, &locale, &samples) {
+            let result = record(&stop, mode).and_then(|samples| {
+                if samples.is_empty() || discard.load(Ordering::Acquire) {
+                    return Ok(String::new());
+                }
+                match backend {
+                    Backend::Legacy(data) => transcribe(&data, &locale, &samples),
+                    #[cfg(all(
+                        feature = "native-voice",
+                        any(target_os = "windows", target_os = "linux")
+                    ))]
+                    Backend::Native(data, worker) => {
+                        worker.transcribe(&data, &locale, &samples, &discard)
+                    }
+                }
+            });
+            if !discard.load(Ordering::Acquire) {
+                let signal = match result {
                     Ok(text) => Signal::Transcript(text, true),
                     Err(error) => Signal::Failure(error),
-                },
-                Err(error) => Signal::Failure(error),
-            };
-            let _ = sender.send_blocking((epoch, signal));
+                };
+                let _ = sender.send_blocking((epoch, signal));
+            }
         });
         recording
     }
@@ -47,10 +88,9 @@ impl Recording {
 }
 impl Drop for Recording {
     fn drop(&mut self) {
-        // A finished recording is still being transcribed; only an unfinished one is cancelled.
-        if !self.stop.swap(true, Ordering::AcqRel) {
-            self.discard.store(true, Ordering::Release);
-        }
+        // Drop also cancels decoding after Finish (for example, when changing chats).
+        self.discard.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -60,23 +100,68 @@ struct Captured {
     heard: bool,
     last_heard: Option<Instant>,
     failure: Option<String>,
+    overlong: bool,
 }
 
-fn record(stop: &AtomicBool, until_pause: bool) -> Result<Vec<i16>, String> {
-    let device = cpal::default_host().default_input_device().ok_or("No microphone was found.")?;
-    let config = device.default_input_config().map_err(|error| format!("The microphone could not be opened: {error}"))?;
-    let (rate, channels) = (config.sample_rate().0, usize::from(config.channels()).max(1));
+fn record(stop: &AtomicBool, mode: Mode) -> Result<Vec<i16>, String> {
+    let device = cpal::default_host()
+        .default_input_device()
+        .ok_or("No microphone was found.")?;
+    let config = device
+        .default_input_config()
+        .map_err(|error| format!("The microphone could not be opened: {error}"))?;
+    let (rate, channels) = (
+        config.sample_rate().0,
+        usize::from(config.channels()).max(1),
+    );
     let captured = Arc::new(Mutex::new(Captured::default()));
     let failed = captured.clone();
-    let on_error = move |error: cpal::StreamError| failed.lock().unwrap().failure = Some(format!("The microphone stopped: {error}"));
+    let on_error = move |error: cpal::StreamError| {
+        failed.lock().unwrap().failure = Some(format!("The microphone stopped: {error}"))
+    };
+    let wake = (mode == Mode::Wake).then_some(rate as usize);
     let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => stream::<f32>(&device, &config.into(), channels, captured.clone(), on_error),
-        cpal::SampleFormat::I16 => stream::<i16>(&device, &config.into(), channels, captured.clone(), on_error),
-        cpal::SampleFormat::U16 => stream::<u16>(&device, &config.into(), channels, captured.clone(), on_error),
-        cpal::SampleFormat::I32 => stream::<i32>(&device, &config.into(), channels, captured.clone(), on_error),
-        other => return Err(format!("The microphone's format ({other}) is not supported.")),
+        cpal::SampleFormat::F32 => stream::<f32>(
+            &device,
+            &config.into(),
+            channels,
+            captured.clone(),
+            on_error,
+            wake,
+        ),
+        cpal::SampleFormat::I16 => stream::<i16>(
+            &device,
+            &config.into(),
+            channels,
+            captured.clone(),
+            on_error,
+            wake,
+        ),
+        cpal::SampleFormat::U16 => stream::<u16>(
+            &device,
+            &config.into(),
+            channels,
+            captured.clone(),
+            on_error,
+            wake,
+        ),
+        cpal::SampleFormat::I32 => stream::<i32>(
+            &device,
+            &config.into(),
+            channels,
+            captured.clone(),
+            on_error,
+            wake,
+        ),
+        other => {
+            return Err(format!(
+                "The microphone's format ({other}) is not supported."
+            ));
+        }
     }?;
-    stream.play().map_err(|error| format!("The microphone could not be started: {error}"))?;
+    stream
+        .play()
+        .map_err(|error| format!("The microphone could not be started: {error}"))?;
     let started = Instant::now();
     while !stop.load(Ordering::Acquire) && started.elapsed() < MAX {
         std::thread::sleep(Duration::from_millis(50));
@@ -84,32 +169,58 @@ fn record(stop: &AtomicBool, until_pause: bool) -> Result<Vec<i16>, String> {
         if let Some(failure) = &state.failure {
             return Err(failure.clone());
         }
-        if until_pause && state.last_heard.is_some_and(|at| at.elapsed() >= PAUSE) {
+        let pause = match mode {
+            Mode::Dictation => None,
+            Mode::Conversation => Some(PAUSE),
+            Mode::Wake => Some(WAKE_PAUSE),
+        };
+        if pause.is_some_and(|pause| state.last_heard.is_some_and(|at| at.elapsed() >= pause)) {
             break;
         }
     }
     drop(stream);
     let state = std::mem::take(&mut *captured.lock().unwrap());
-    if !state.heard {
+    if !state.heard || state.overlong || (mode == Mode::Wake && started.elapsed() >= MAX) {
         return Ok(Vec::new());
     }
     Ok(resample(&state.samples, rate))
 }
 
-fn stream<T>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize, captured: Arc<Mutex<Captured>>, on_error: impl FnMut(cpal::StreamError) + Send + 'static) -> Result<cpal::Stream, String>
+fn stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: usize,
+    captured: Arc<Mutex<Captured>>,
+    on_error: impl FnMut(cpal::StreamError) + Send + 'static,
+    wake: Option<usize>,
+) -> Result<cpal::Stream, String>
 where
     T: cpal::SizedSample,
     f32: cpal::FromSample<T>,
 {
-    device.build_input_stream(config, move |data: &[T], _: &cpal::InputCallbackInfo| {
-        let mono: Vec<f32> = data.chunks(channels)
-            .map(|frame| frame.iter().map(|sample| <f32 as cpal::FromSample<T>>::from_sample_(*sample)).sum::<f32>() / frame.len() as f32)
-            .collect();
-        add(&mut captured.lock().unwrap(), &mono);
-    }, on_error, None).map_err(|error| format!("The microphone could not be opened: {error}"))
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let mono: Vec<f32> = data
+                    .chunks(channels)
+                    .map(|frame| {
+                        frame
+                            .iter()
+                            .map(|sample| <f32 as cpal::FromSample<T>>::from_sample_(*sample))
+                            .sum::<f32>()
+                            / frame.len() as f32
+                    })
+                    .collect();
+                add(&mut captured.lock().unwrap(), &mono, wake);
+            },
+            on_error,
+            None,
+        )
+        .map_err(|error| format!("The microphone could not be opened: {error}"))
 }
 
-fn add(captured: &mut Captured, mono: &[f32]) {
+fn add(captured: &mut Captured, mono: &[f32], wake: Option<usize>) {
     if mono.is_empty() {
         return;
     }
@@ -118,6 +229,26 @@ fn add(captured: &mut Captured, mono: &[f32]) {
         captured.heard = true;
         captured.last_heard = Some(Instant::now());
     }
+    if let Some(rate) = wake {
+        if captured.overlong {
+            return;
+        }
+        if captured.heard && captured.samples.len().saturating_add(mono.len()) > rate * WAKE_SECONDS
+        {
+            // Do not treat a later part of this same utterance as a fresh prefix.
+            captured.overlong = true;
+            captured.samples.clear();
+            return;
+        }
+        if !captured.heard {
+            let keep = rate / 3;
+            let mono = &mono[mono.len().saturating_sub(keep)..];
+            let trim = (captured.samples.len() + mono.len()).saturating_sub(keep);
+            captured.samples.drain(..trim);
+            captured.samples.extend_from_slice(mono);
+            return;
+        }
+    }
     captured.samples.extend_from_slice(mono);
 }
 
@@ -125,13 +256,16 @@ fn add(captured: &mut Captured, mono: &[f32]) {
 fn resample(samples: &[f32], rate: u32) -> Vec<i16> {
     let step = f64::from(rate) / f64::from(RATE);
     let count = (samples.len() as f64 / step) as usize;
-    (0..count).map(|index| {
-        let from = (index as f64 * step) as usize;
-        let to = (((index + 1) as f64 * step) as usize).clamp(from + 1, samples.len().max(from + 1));
-        let window = &samples[from.min(samples.len() - 1)..to.min(samples.len())];
-        let mean = window.iter().sum::<f32>() / window.len().max(1) as f32;
-        (mean.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
-    }).collect()
+    (0..count)
+        .map(|index| {
+            let from = (index as f64 * step) as usize;
+            let to =
+                (((index + 1) as f64 * step) as usize).clamp(from + 1, samples.len().max(from + 1));
+            let window = &samples[from.min(samples.len() - 1)..to.min(samples.len())];
+            let mean = window.iter().sum::<f32>() / window.len().max(1) as f32;
+            (mean.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
+        })
+        .collect()
 }
 
 fn wav(samples: &[i16]) -> Vec<u8> {
@@ -149,7 +283,9 @@ fn wav(samples: &[i16]) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&size.to_le_bytes());
-    samples.iter().for_each(|sample| out.extend_from_slice(&sample.to_le_bytes()));
+    samples
+        .iter()
+        .for_each(|sample| out.extend_from_slice(&sample.to_le_bytes()));
     out
 }
 
@@ -158,8 +294,14 @@ fn transcribe(data: &Path, locale: &str, samples: &[i16]) -> Result<String, Stri
         let file = tempfile::Builder::new().suffix(".wav").tempfile()?;
         std::fs::write(file.path(), wav(samples))?;
         let language = Some(locale.trim()).filter(|text| !text.is_empty());
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(hermes_engine::transcribe::transcribe(data, file.path(), language))
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(hermes_engine::transcribe::transcribe(
+            data,
+            file.path(),
+            language,
+        ))
     };
     run().map_err(|error| format!("{error:#}"))
 }
@@ -170,7 +312,9 @@ mod tests {
 
     #[test]
     fn audio_is_converted_to_what_the_recognizer_takes() {
-        let second: Vec<f32> = (0..48_000).map(|n| (n as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5).collect();
+        let second: Vec<f32> = (0..48_000)
+            .map(|n| (n as f32 / 48_000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+            .collect();
         let samples = resample(&second, 48_000);
         assert_eq!(samples.len(), 16_000);
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
@@ -183,11 +327,30 @@ mod tests {
     }
 
     #[test]
+    fn wake_capture_keeps_preroll_and_discards_overlong_utterances() {
+        let rate = 16_000;
+        let mut capture = Captured::default();
+        for _ in 0..100 {
+            add(&mut capture, &[0.002; 480], Some(rate));
+        }
+        assert_eq!(capture.samples.len(), rate / 3);
+        assert!(!capture.heard);
+        add(&mut capture, &[0.2; 480], Some(rate));
+        assert_eq!(capture.samples.len(), rate / 3 + 480);
+        for _ in 0..400 {
+            add(&mut capture, &[0.2; 480], Some(rate));
+        }
+        assert!(capture.overlong);
+        assert!(capture.samples.is_empty());
+        assert!(capture.last_heard.is_some());
+    }
+
+    #[test]
     fn quiet_rooms_are_not_speech() {
         let mut captured = Captured::default();
-        add(&mut captured, &[0.002; 480]);
+        add(&mut captured, &[0.002; 480], None);
         assert!(!captured.heard);
-        add(&mut captured, &[0.2; 480]);
+        add(&mut captured, &[0.2; 480], None);
         assert!(captured.heard && captured.last_heard.is_some());
     }
 }

@@ -9,6 +9,7 @@ default = ["reliquary"]
 reliquary = ["hermes-gateway/reliquary", "dep:hermes-reliquary-plugin"]
 embedded-herdr = ["hermes-engine/embedded-herdr"]
 ui-test = []
+native-voice = ["dep:mercury-native-speech"]
 
 [dependencies]
 global-hotkey = "0.10"
@@ -83,4 +84,5 @@ zbus = { version="5", default-features=false, features=["tokio"] }
 secret-service = { version = "=5.2.0", default-features = false, features = ["rt-tokio-crypto-rust"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+mercury-native-speech = { path = "../native-speech", optional = true }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }

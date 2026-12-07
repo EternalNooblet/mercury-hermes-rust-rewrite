@@ -49,6 +49,10 @@ Open **Settings → Keyboard Shortcuts** to view or customize the available bind
 
 ![The Keyboard Shortcuts settings page with bindings grouped by task](../assets/docs/keyboard-shortcuts.png)
 
+## Voice
+
+On Windows and Linux, a build with the native voice feature can [try local Rust dictation and a personalized wake phrase](native-voice.md).
+
 ## KDE Plasma on Wayland
 
 Right-click the composer to paste, or select text and right-click to copy or cut. Opening the menu keeps the composer’s selection.

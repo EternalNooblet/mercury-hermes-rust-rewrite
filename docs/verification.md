@@ -15,6 +15,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | Surface | Current owner | Verification |
 | --- | --- | --- |
 | Desktop windows, profile client, and settings | [Architecture](architecture.md) and [first chat](first-chat.md) | [Desktop interaction tests](../crates/desktop/src/interaction_tests.rs) and packaged startup checks in [Build](../.github/workflows/build.yml) |
+| Experimental Rust dictation and wake phrases | [Native voice setup](native-voice.md) and [recorder](../crates/desktop/src/voice/recorder.rs) | [Speech crate tests](../crates/native-speech/src/lib.rs) and [wake probe](../crates/native-speech/examples/wake_probe.rs) |
 | Engine turns, tool approvals and model adapters | [Turn ownership](architecture.md#send-run-and-save) and [engine](../crates/engine/src/lib.rs) | [Turn fixtures](../crates/engine/tests/turn.rs) |
 | Native gateway RPC, profile access and availability | [Gateway reference](../crates/gateway/README.md) and [operational recovery](local-runtime.md) | [WebSocket](../crates/gateway/tests/websocket.rs) and [owner tests](../crates/gateway/tests/owner.rs) |
 | Stock messaging and shared transport rules | [Adapter contract](../crates/gateway/ADAPTER_CONTRACT.md) | [Core conformance](../crates/gateway/src/messaging/conformance.rs) and per-adapter fixtures |

@@ -97,7 +97,7 @@ python3 benchmarks/summarize.py
   - HUD mode with native frosted glass, idle fade and click-through;
   - quick entry (⌘⇧Space);
   - a desktop pet with AI pet generation.
-- **Voice:** dictation and voice conversation, recognized on this computer. macOS uses its own recognizer. Windows and Linux download one (faster-whisper, about 400 MB) the first time. The wake word uses the "hey hermes" model when the Python agent is installed.
+- **Voice:** dictation and voice conversation, recognized on this computer. macOS uses its own recognizer. Windows and Linux download one (faster-whisper, about 400 MB) the first time. The wake word uses the "hey hermes" model when the Python agent is installed. Windows and Linux can also try [opt-in Rust speech recognition and custom wake phrases](docs/native-voice.md).
 - **Connections:** local and remote gateways (token or OAuth), SSH, Hermes Cloud discovery.
 
 [`FEATURE_PARITY.md`](FEATURE_PARITY.md) lists every screen against the Electron app and says what is verified live, covered by tests, or only built.
