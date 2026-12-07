@@ -11,6 +11,7 @@ mod hosted_effects;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 mod file_lock;
+mod migration_files;
 mod mcp;
 mod tool_media;
 pub use tool_media::ToolContent;
@@ -523,7 +524,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
-                context = references::expand(&prompt, self.tools.workspace_root()) => Some(context),
+                context = references::expand(&prompt, self.tools.workspace_root(), &self.profile_root) => Some(context),
             }
         };
         let stopped = context.is_none();
@@ -1279,11 +1280,7 @@ impl Session {
                     }
                     value.to_string()
                 } else { result };
-                let result = match call.name.as_str() {
-                    "read_file" => result,
-                    "skill_view" => skill_page::bound(result, &self.settings),
-                    _ => self.settings.bound_tool_result(result),
-                };
+                let result = skill_page::bound_tool(&call.name, result, &self.settings);
                 self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
                 self.publish(events, controls.defer_history())?;
             }

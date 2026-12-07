@@ -101,13 +101,13 @@ fn intervals<'a>(text: &'a str, offsets: &Value, count: usize) -> Vec<&'a str> {
         .collect()
 }
 
-pub(super) fn restore(history: &mut History, live: &Value, matched: bool, model: &str) {
-    let Some(prompt) = live["user"].as_str().filter(|s| !s.is_empty()) else {
-        return;
-    };
-    if live["display_kind"] == "hidden" {
-        return;
-    }
+pub(super) fn restore(
+    history: &mut History,
+    live: &Value,
+    prompt: &str,
+    matched: bool,
+    model: &str,
+) {
     if !matched {
         history.turns.push(Turn {
             prompt: prompt.into(),
@@ -180,4 +180,71 @@ pub(super) fn restore(history: &mut History, live: &Value, matched: bool, model:
         }
     }
     turn.entries.extend(saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn untagged_prompts_match_only_the_unfinished_submission() {
+        let live = json!({"user":"  repeat "});
+        let user = json!({"role":"user","text":"repeat"});
+        let check = |reply: Value| saved_prompt(&[user.clone(), reply], &live);
+        assert_eq!(
+            check(json!({"role":"assistant","text":"finished","tool_calls":[]})),
+            None
+        );
+        assert_eq!(check(json!({"role":"assistant","text":"  "})), Some(0));
+        assert_eq!(
+            check(json!({"role":"assistant","text":"working","tool_calls":[{"id":"t"}]})),
+            Some(0)
+        );
+        assert_eq!(
+            saved_prompt(&[json!({"role":"user","text":"different"})], &live),
+            None
+        );
+        assert_eq!(
+            saved_prompt(
+                &[user.clone(), json!({"role":"user","text":"other"})],
+                &live
+            ),
+            None
+        );
+        let corrected = json!({"user":"repeat","corrections":["first","pending"]});
+        assert_eq!(
+            saved_prompt(
+                &[
+                    user,
+                    json!({"role":"user","text":"first","display_kind":"steer"})
+                ],
+                &corrected
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn invisible_or_empty_live_prompts_cannot_reassign_saved_corrections() {
+        for (kind, prompt) in [("hidden", "first"), ("normal", "")] {
+            let history = super::super::history(&json!({"running":true,
+                "messages":[{"role":"user","text":prompt},{"role":"user","text":"second","display_kind":"steer"}],
+                "inflight":{"user":prompt,"display_kind":kind,"assistant":"live only","corrections":["second"]}})).unwrap();
+            assert_eq!(history.turns.len(), 2);
+            assert!(history.turns.iter().all(|turn| turn.entries.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_live_suffix_extends_the_last_saved_reply_past_blank_rounds() {
+        let history = super::super::history(&json!({"running":true,
+            "messages":[{"role":"user","text":"hello","display_metadata":{"submission_id":"id"}},
+                {"role":"assistant","text":"   "},{"role":"assistant","text":"Hello"}],
+            "inflight":{"user":"hello","display_metadata":{"submission_id":"id"},"assistant":"Hello again"}})).unwrap();
+        assert_eq!(history.turns.len(), 1);
+        assert!(matches!(&history.turns[0].entries[..], [
+            Entry::Assistant {text: blank, ..}, Entry::Assistant {text: reply, ..}
+        ] if blank == "   " && reply == "Hello again"));
+    }
 }

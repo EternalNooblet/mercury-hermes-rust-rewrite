@@ -563,8 +563,9 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
     let live = (snapshot["running"] == true).then_some(&snapshot["inflight"])
-        .filter(|live| live["display_kind"] != "hidden" && live["user"].as_str().is_some_and(|s| !s.is_empty()));
-    let saved_prompt = live.and_then(|live| inflight::saved_prompt(rows, live));
+        .filter(|live| live["display_kind"] != "hidden")
+        .and_then(|live| Some((live, live["user"].as_str().filter(|s| !s.is_empty())?)));
+    let saved_prompt = live.and_then(|(live, _)| inflight::saved_prompt(rows, live));
     for (index, row) in rows.iter().enumerate() {
         let hidden = row["display_kind"] == "hidden";
         let text = row["text"]
@@ -633,8 +634,8 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             _ => {}
         }
     }
-    if let Some(live) = live {
-        inflight::restore(&mut history, live, saved_prompt.is_some(), model);
+    if let Some((live, prompt)) = live {
+        inflight::restore(&mut history, live, prompt, saved_prompt.is_some(), model);
     }
     if let Some(last) = history.turns.last_mut() {
         if snapshot["running"] == true {

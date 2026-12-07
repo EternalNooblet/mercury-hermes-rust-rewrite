@@ -22,6 +22,10 @@ pub fn name_for_home(home: &Path) -> &str {
         .unwrap_or("default")
 }
 
+fn is_migration_store(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
+}
+
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let skill_count = hermes_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
@@ -171,11 +175,11 @@ impl Library {
             let mut members = Vec::new();
             for entry in fs::read_dir(&profile)? {
                 let entry = entry?.file_name();
-                if !entry.to_string_lossy().starts_with(hermes_engine::db::FILE) {
+                if !is_migration_store(&entry) && !entry.to_string_lossy().starts_with(hermes_engine::db::FILE) {
                     members.push(Path::new(name).join(entry));
                 }
             }
-            if members.is_empty() { members.push(PathBuf::from(name)); }
+            // The catalog lock makes the member list nonempty even for a new profile.
             // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
             let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
             let _ = fs::remove_file(&copy);
@@ -224,6 +228,13 @@ impl Library {
         // An export keeps workspace links such as npm's executable links. Followed, one could reach
         // outside the profile, so they are left out; npm recreates them.
         drop_links(&unpacked)?;
+        for entry in fs::read_dir(&unpacked)? {
+            let entry = entry?;
+            if is_migration_store(&entry.file_name()) {
+                if entry.file_type()?.is_dir() { fs::remove_dir_all(entry.path())?; }
+                else { fs::remove_file(entry.path())?; }
+            }
+        }
         separate_hard_links(&unpacked)?;
         ensure!(only_folders_and_files(&unpacked)?, "The archive holds links, which a profile archive never does");
         // The profile is finished in staging, so a failure leaves no half-imported profile blocking
@@ -372,6 +383,40 @@ mod tests {
         let listing = String::from_utf8(listing.stdout).unwrap();
         assert!(listing.lines().any(|path| path == "work/plugin-data/preferences.json"));
         assert!(!listing.lines().any(|path| path == "work/plugin-data/reliquary-storage.json"));
+    }
+
+    #[test]
+    fn profile_archives_leave_host_migration_files_at_the_source() {
+        let source = tempfile::tempdir().unwrap();
+        let receiver = tempfile::tempdir().unwrap();
+        let library = Library::open(source.path()).unwrap();
+        let profile = library.create_profile("work").unwrap().path;
+        for directory in ["backend_migration", "project/backend_migration"] {
+            fs::create_dir_all(profile.join(directory)).unwrap();
+            fs::write(profile.join(directory).join("env.bak"), directory).unwrap();
+        }
+        fs::write(profile.join("Backend_Migration.JSON"), "source state").unwrap();
+        let exported = source.path().join("export.tar.gz");
+        library.export_profile("work", &exported).unwrap();
+        let output = Command::new("tar").arg("-tzf").arg(&exported).output().unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8(output.stdout).unwrap();
+        assert!(!listing.lines().any(|line| line.to_ascii_lowercase().starts_with("work/backend_migration")));
+        assert!(!listing.lines().any(|line| line.starts_with(&format!("work/{}", hermes_engine::db::FILE))));
+        assert!(listing.lines().any(|line| line == format!("work/{EXPORTED_DATABASE}")));
+        assert!(listing.lines().any(|line| line == "work/project/backend_migration/env.bak"));
+
+        let old = source.path().join("old.tar.gz");
+        assert!(Command::new("tar").arg("-czf").arg(&old).arg("-C").arg(library.profiles_dir())
+            .arg("work").status().unwrap().success());
+        let other = Library::open(receiver.path()).unwrap();
+        other.import_profile(&old).unwrap();
+        let restored = other.profile_path("work").unwrap();
+        assert!(!restored.join("backend_migration").exists());
+        assert!(!restored.join("Backend_Migration.JSON").exists());
+        assert_eq!(fs::read_to_string(restored.join("project/backend_migration/env.bak")).unwrap(),
+            "project/backend_migration");
+        assert!(profile.join("backend_migration/env.bak").is_file());
     }
 
     #[test]

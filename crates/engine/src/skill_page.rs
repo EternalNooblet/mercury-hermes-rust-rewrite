@@ -2,7 +2,16 @@
 use crate::settings::ProfileSettings;
 use serde_json::{Value, json};
 
-pub(super) fn bound(result: String, settings: &ProfileSettings) -> String {
+/// File reads already apply their cursor and byte limits in the file tool itself.
+pub(super) fn bound_tool(name: &str, result: String, settings: &ProfileSettings) -> String {
+    match name {
+        "read_file" => result,
+        "skill_view" => bound(result, settings),
+        _ => settings.bound_tool_result(result),
+    }
+}
+
+fn bound(result: String, settings: &ProfileSettings) -> String {
     let bounded = settings.bound_tool_result(result.clone());
     if bounded == result {
         return result;
@@ -43,20 +52,18 @@ pub(super) fn bound(result: String, settings: &ProfileSettings) -> String {
                "next_offset":more.then_some(after),"truncated":more})
         .to_string()
     };
-    let (mut low, mut high) = (0, max);
-    while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        if render(mid).len() <= settings.tool_output_bytes {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
+    // At the last line next_offset becomes null, so the final envelope can be
+    // smaller than the preceding one. Check it before searching partial pages.
+    let largest = render(max);
+    if (max != 0 || count == 0) && largest.len() <= settings.tool_output_bytes {
+        return largest;
     }
-    if low == 0 && count > 0 {
-        return json!({"error":format!("Skill line {offset} exceeds the configured output limit")})
-            .to_string();
+    let partial: Vec<_> = (1..max).collect();
+    let fitting = partial.partition_point(|&n| render(n).len() <= settings.tool_output_bytes);
+    if let Some(&n) = partial[..fitting].last() {
+        return render(n);
     }
-    render(low)
+    json!({"error":format!("Skill line {offset} exceeds the configured output limit")}).to_string()
 }
 
 #[cfg(test)]
@@ -146,6 +153,70 @@ mod tests {
             }
             assert_eq!(received, content.lines().collect::<Vec<_>>(), "{name}");
         }
+    }
+
+    #[test]
+    fn compact_pages_fit_the_exact_wire_budget_and_keep_source_newlines() {
+        for (explicit_offset, content, lines) in [
+            (true, "a\n界\n\"\n", vec!["a\n", "a\n界\n", "a\n界\n\"\n"]),
+            (true, "a\n界\n\"", vec!["a", "a\n界", "a\n界\n\""]),
+            (false, "a\n界\n", vec!["a", "a\n界", "a\n界\n"]),
+        ] {
+            let mut page = json!({"content":content,"lines_returned":3,"total_lines":3,
+                "description":"metadata".repeat(80)});
+            if explicit_offset {
+                page["offset"] = json!(1);
+            }
+            let candidates: Vec<_> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let n = i + 1;
+                    json!({"content":text,"offset":1,"lines_returned":n,"total_lines":3,
+                    "next_offset":(n < 3).then_some(n + 1),"truncated":n < 3})
+                    .to_string()
+                })
+                .collect();
+            let maximum = candidates.iter().map(String::len).max().unwrap();
+            for limit in 1..=3 {
+                for bytes in 1..=maximum + 1 {
+                    let settings = ProfileSettings {
+                        tool_output_bytes: bytes,
+                        tool_output_lines: limit,
+                        ..Default::default()
+                    };
+                    let result = bound_tool("skill_view", page.to_string(), &settings);
+                    match candidates[..limit].iter().rev().find(|c| c.len() <= bytes) {
+                        Some(expected) => assert_eq!(&result, expected),
+                        None => assert!(
+                            serde_json::from_str::<Value>(&result).unwrap()["error"].is_string()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_skill_pages_keep_the_cursor_and_file_reads_keep_their_own_envelope() {
+        let settings = ProfileSettings {
+            tool_output_bytes: 256,
+            tool_output_lines: 1,
+            ..Default::default()
+        };
+        let empty = json!({"offset":4,"total_lines":3,"lines_returned":0,"content":"\n","extra":"x".repeat(512)});
+        let page: Value =
+            serde_json::from_str(&bound_tool("skill_view", empty.to_string(), &settings)).unwrap();
+        assert_eq!(
+            page,
+            json!({"content":"","offset":4,"total_lines":3,"lines_returned":0,
+            "next_offset":null,"truncated":false})
+        );
+        let read = json!({"content":"1|alpha\n2|beta\n","offset":1,"next_offset":3}).to_string();
+        assert_eq!(bound_tool("read_file", read.clone(), &settings), read);
+        let other: Value = serde_json::from_str(&bound_tool("other", read, &settings)).unwrap();
+        assert_eq!(other["truncated"], true);
+        assert_eq!(other["result"]["content"], "1|alpha");
     }
 
     #[test]
