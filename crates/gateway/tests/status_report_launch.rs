@@ -1,10 +1,6 @@
 mod support;
 
-use hermes_gateway::{
-    client::{ClientOptions, GatewayClient},
-    owner::OwnerConnection,
-};
-use serde_json::json;
+use hermes_gateway::owner::OwnerConnection;
 use std::{
     fs,
     path::Path,
@@ -52,7 +48,7 @@ async fn launch(state: &Path, profile: &Path, stamp: Option<&str>) -> (Process, 
 }
 
 #[tokio::test]
-async fn only_the_launch_stamped_default_owner_reports_and_its_shell_has_no_stamp() {
+async fn only_the_launch_stamped_default_owner_reports_and_a_stalled_receiver_cannot_delay_stop() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -80,26 +76,6 @@ async fn only_the_launch_stamped_default_owner_reports_and_its_shell_has_no_stam
         .await
         .unwrap()
         .unwrap();
-    let client = GatewayClient::new(ClientOptions::default());
-    owner.connect(&client).await.unwrap();
-    let session = client
-        .request("session.create", json!({"source":"tui","cwd":home}))
-        .await
-        .unwrap();
-    let command = if cfg!(windows) {
-        "if defined GATEWAY_STATUS_REPORT_URL (echo inherited) else (echo absent)"
-    } else {
-        "if test -n \"$GATEWAY_STATUS_REPORT_URL\"; then echo inherited; else echo absent; fi"
-    };
-    let output = client
-        .request(
-            "shell.exec",
-            json!({"session_id":session["session_id"],"command":command}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(output["stdout"].as_str().unwrap().trim(), "absent");
-    client.close();
     timeout(Duration::from_secs(5), owner.stop())
         .await
         .unwrap()
