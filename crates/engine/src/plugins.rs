@@ -605,6 +605,7 @@ fn validate_field_value(field: &Field, value: &Value) -> Result<Option<Value>> {
             ensure!(value.is_object(), "{}: expected a JSON object", field.key);
             Ok(Some(value.clone()))
         }
+        "str" | "string" => bail!("{}: expected a string", field.key),
         _ => Ok(Some(value.clone())),
     }
 }
@@ -723,8 +724,19 @@ fn sealed_config(
         }
         match sealed.get(&field.key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()) {
             Some(text) => {
-                let text = crate::secret::seal(root, text)?;
-                sealed.insert(field.key.clone(), text.into());
+                let unchanged = before
+                    .get(&field.key)
+                    .and_then(Value::as_str)
+                    .filter(|existing| {
+                        crate::secret::is_sealed(existing)
+                            && crate::secret::unseal(existing).ok().as_deref() == Some(text)
+                    });
+                if let Some(existing) = unchanged {
+                    sealed.insert(field.key.clone(), existing.into());
+                } else {
+                    let text = crate::secret::seal(root, text)?;
+                    sealed.insert(field.key.clone(), text.into());
+                }
             }
             None => {
                 sealed.remove(&field.key);
@@ -1663,11 +1675,14 @@ def register(ctx):
             ("ratio", serde_json::json!(false)),
             ("tags", serde_json::json!({"a": 1})),
             ("headers", serde_json::json!([1, 2])),
+            ("label", serde_json::json!(["not a string"])),
         ] {
             let mut map = serde_json::Map::new();
             map.insert(field.into(), wrong);
+            let before_wrong = fs::read(config_path(root.path(), "kit")).unwrap();
             let err = set_config(root.path(), "kit", &map).unwrap_err().to_string();
             assert!(err.contains(field), "expected {field} in type error: {err}");
+            assert_eq!(fs::read(config_path(root.path(), "kit")).unwrap(), before_wrong);
         }
 
         // Readable sealed secret is removed by set_config when omitted (only unreadable ones are preserved).
@@ -1676,17 +1691,28 @@ def register(ctx):
         set_config(root.path(), "kit", serde_json::json!({"label": "b"}).as_object().unwrap()).unwrap();
         assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
 
-        // 7. Changing config bumps memory_provider_revision; saving identical config does not.
+        // 7. Changing config bumps memory_provider_revision; saving identical config (including
+        //    re-submitting the same readable secret) reuses ciphertext and does not bump revision.
         let mut patch = serde_json::Map::new();
         patch.insert("memory_provider".into(), Value::String("plugin:kit".into()));
         let initial = crate::settings::ProfileSettings::update(root.path(), &patch).unwrap();
         assert_eq!(initial.memory_provider, crate::settings::MemoryProvider::Plugin("kit".into()));
-        // Identical save keeps memory_provider_revision unchanged.
-        set_config(root.path(), "kit", serde_json::json!({"label": "b"}).as_object().unwrap()).unwrap();
-        assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, initial.memory_provider_revision);
-        // Changed save bumps memory_provider_revision.
-        set_config(root.path(), "kit", serde_json::json!({"label": "c"}).as_object().unwrap()).unwrap();
-        assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, initial.memory_provider_revision + 1);
+        set_config(root.path(), "kit", serde_json::json!({"api_key": "same-secret", "label": "b"}).as_object().unwrap()).unwrap();
+        let rev_after_first = crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision;
+        assert_eq!(rev_after_first, initial.memory_provider_revision + 1);
+        let sealed_before = saved_config(root.path(), "kit")["api_key"].clone();
+        // Re-submitting the identical secret keeps the ciphertext and revision unchanged.
+        set_config(root.path(), "kit", serde_json::json!({"api_key": "same-secret", "label": "b"}).as_object().unwrap()).unwrap();
+        assert_eq!(saved_config(root.path(), "kit")["api_key"], sealed_before);
+        assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, rev_after_first);
+        // Changing the secret reseals with a new ciphertext and bumps memory_provider_revision.
+        set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap()).unwrap();
+        assert_ne!(saved_config(root.path(), "kit")["api_key"], sealed_before);
+        assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, rev_after_first + 1);
+        // Legacy plaintext secret is upgraded to sealed even when re-submitted with the same value.
+        fs::write(config_path(root.path(), "kit"), r#"{"api_key":"rotated-secret","label":"b"}"#).unwrap();
+        set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap()).unwrap();
+        assert!(crate::secret::is_sealed(saved_config(root.path(), "kit")["api_key"].as_str().unwrap()));
     }
 
     fn shout_plugin(root: &Path, code: &str) {
