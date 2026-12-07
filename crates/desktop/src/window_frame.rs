@@ -71,8 +71,10 @@ impl State {
         let top = if portal { PORTAL_TOP } else { CLASSIC_TOP };
         let controls = container(controls).width(Fill).align_right(Fill).padding(Padding { top, right: CONTROLS_RIGHT, ..Default::default() });
         let controls = Element::new(Fingers(controls.into()));
-        // A maximized window has no edge to pull, and its edges are where the pointer stops.
-        if self.maximized { controls } else { stack![grips(), controls].into() }
+        // A maximized window has no edge to pull, and its edges are where the pointer stops. The
+        // buttons stay the same layer either way, so they keep what they hold as it changes.
+        let edges = if self.maximized { Space::new().width(Fill).height(Fill).into() } else { grips() };
+        stack![edges, controls].into()
     }
 }
 
@@ -622,6 +624,18 @@ mod tests {
         // A mouse that left the window is where the window's pointer next has it.
         let back = sent(&[(&[to(maximize).0, Event::Mouse(mouse::Event::CursorLeft)], maximize), (&[DOWN, UP], close)]);
         assert!(matches!(back.as_slice(), [Message::Close]));
+        // The window is maximized, or restored, under a mouse that stays on the button it clicked.
+        let mut maximized = State::default();
+        let _ = maximized.update(Some(window::Id::unique()), Action::Maximized(true));
+        for (from, into) in [(State::default(), &maximized), (State { maximized: true, ..Default::default() }, &State::default())] {
+            let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
+            let mut messages = Vec::new();
+            let mut ui = UserInterface::build(from.layer(true, true), WINDOW, user_interface::Cache::new(), &mut renderer);
+            let _ = ui.update(&[to(maximize).0], mouse::Cursor::Available(maximize), &mut renderer, &mut clipboard::Null, &mut messages);
+            let mut ui = UserInterface::build(into.layer(true, true), WINDOW, ui.into_cache(), &mut renderer);
+            let _ = ui.update(&[DOWN, UP, moved(close)], mouse::Cursor::Available(close), &mut renderer, &mut clipboard::Null, &mut messages);
+            assert!(maximizes(messages), "the next view's buttons know where the mouse is");
+        }
     }
 
     #[test]
@@ -630,18 +644,18 @@ mod tests {
         let texts = crate::interaction_tests::element_texts(State::default().layer(true, true));
         assert!(texts.contains(&'\u{eab8}'.to_string()), "what the window looks up in its widgets is found in it");
         assert_eq!(press(State::default().layer(true, true), close).1, mouse::Interaction::Pointer, "the pointer over a button is the button's");
-        // A view whose buttons take the place of something else in the last one. Maximized, they are the whole frame.
-        let mut maximized = State::default();
-        let _ = maximized.update(Some(window::Id::unique()), Action::Maximized(true));
+        // A view in which a button takes the place of something else in the last one.
+        let held = |content: Element<'static, Message>| -> Element<'static, Message> { Element::new(Fingers(content)) };
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
-        let empty: Element<'_, Message> = Element::new(Fingers(Space::new().width(Fill).height(Fill).into()));
-        let before = UserInterface::build(empty, WINDOW, user_interface::Cache::new(), &mut renderer).into_cache();
-        let mut ui = UserInterface::build(maximized.layer(true, true), WINDOW, before, &mut renderer);
+        let before = UserInterface::build(held(Space::new().width(Fill).height(Fill).into()), WINDOW, user_interface::Cache::new(), &mut renderer).into_cache();
+        let mut ui = UserInterface::build(held(button(text("Close")).width(Fill).height(Fill).on_press(Message::Close).into()), WINDOW, before, &mut renderer);
         let mut messages = Vec::new();
-        let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
-        let _ = ui.update(&[DOWN, UP, redraw], mouse::Cursor::Available(close), &mut renderer, &mut clipboard::Null, &mut messages);
+        let _ = ui.update(&[DOWN, UP], mouse::Cursor::Available(close), &mut renderer, &mut clipboard::Null, &mut messages);
         assert!(matches!(messages.as_slice(), [Message::Close]));
         // Close under the pointer is filled, in its corner clear of the glyph.
+        let mut ui = UserInterface::build(State::default().layer(true, true), WINDOW, user_interface::Cache::new(), &mut renderer);
+        let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let _ = ui.update(&[redraw], mouse::Cursor::Available(close), &mut renderer, &mut clipboard::Null, &mut messages);
         ui.draw(&mut renderer, &Theme::Dark, &renderer::Style { text_color: iced::Color::WHITE }, mouse::Cursor::Available(close));
         let pixels = renderer.screenshot(Size::new(WINDOW.width as u32, WINDOW.height as u32), 1.0, iced::Color::BLACK);
         let pixel = |x: usize, y: usize| pixels[(y * WINDOW.width as usize + x) * 4..][..3].to_vec();
