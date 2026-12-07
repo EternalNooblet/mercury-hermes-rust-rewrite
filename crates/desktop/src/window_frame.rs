@@ -76,6 +76,9 @@ impl State {
     }
 }
 
+/// What a press is made with: the mouse, or one finger on a touchscreen.
+type Pointer = Option<touch::Finger>;
+
 /// The finger a touch event is about, and where it is.
 fn finger(event: &Event) -> Option<(touch::Finger, Point)> {
     match *event {
@@ -91,13 +94,14 @@ fn pointer(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
 }
 
 /// The frame's buttons and grips, which get each event with its own pointer (`pointer`): a swipe
-/// that ends on Close is no press of it. Iced's buttons do not tell one finger from another, so
-/// while a finger holds a press on the frame, the frame gets no other finger's touches.
+/// that ends on Close is no press of it. Iced's buttons do not tell the mouse or one finger from
+/// another, so while one of them holds a press on the frame, the frame gets no other's presses,
+/// releases or touches.
 struct Fingers<'a>(Element<'a, Message>);
 
 impl Widget<Message, Theme, Renderer> for Fingers<'_> {
-    fn tag(&self) -> tree::Tag { tree::Tag::of::<Option<touch::Finger>>() }
-    fn state(&self) -> tree::State { tree::State::new(None::<touch::Finger>) }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Option<Pointer>>() }
+    fn state(&self) -> tree::State { tree::State::new(None::<Pointer>) }
     fn children(&self) -> Vec<Tree> { vec![Tree::new(&self.0)] }
     fn diff(&self, tree: &mut Tree) { tree.diff_children(std::slice::from_ref(&self.0)); }
     fn size(&self) -> Size<Length> { self.0.as_widget().size() }
@@ -108,13 +112,17 @@ impl Widget<Message, Theme, Renderer> for Fingers<'_> {
         self.0.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
     }
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
-        let touch = finger(event).map(|(id, _)| id);
-        let holder = tree.state.downcast_mut::<Option<touch::Finger>>();
-        if touch.is_some() && holder.is_some() && touch != *holder { return; }
+        // Whose press, release or touch the event is. The rest, the pointer's moves among them, are no one's.
+        let by: Option<Pointer> = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left) | mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(None),
+            _ => finger(event).map(|(id, _)| Some(id)),
+        };
+        let holder = tree.state.downcast_mut::<Option<Pointer>>();
+        if by.is_some() && holder.is_some() && by != *holder { return; }
         self.0.as_widget_mut().update(&mut tree.children[0], event, layout, pointer(event, cursor), renderer, clipboard, shell, viewport);
         match event {
-            Event::Touch(touch::Event::FingerPressed { .. }) if shell.is_event_captured() => *holder = touch,
-            Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => *holder = None,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) | Event::Touch(touch::Event::FingerPressed { .. }) if shell.is_event_captured() => *holder = by,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => *holder = None,
             _ => {}
         }
     }
@@ -140,9 +148,6 @@ fn control<'a>(glyph: char, label: &'a str, message: Message, dark: bool) -> Ele
 pub(super) fn drag_area<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     if INTEGRATED { Element::new(DragArea(content.into())) } else { mouse_area(content).on_press(Message::DragWindow).into() }
 }
-
-/// What a press is made with: the mouse, or one finger on a touchscreen.
-type Pointer = Option<touch::Finger>;
 
 /// The presses on one drag area: the one held down and what holds it, while it has stayed on its
 /// spot, and the click a second one would follow.
@@ -410,9 +415,13 @@ mod tests {
     /// queued up: all of an update's events see the pointer where its last one left it.
     fn batched(updates: &[(&[Event], Point)]) -> Vec<Message> {
         let content = row![Space::new().width(Fill).height(Fill), button(Space::new().width(Fill).height(Fill)).on_press(Message::Close)];
-        let area: Element<'_, Message> = Element::new(DragArea(content.into()));
+        updated(Element::new(DragArea(content.into())), updates)
+    }
+
+    /// What `element` sends over `updates`, each with the pointer at its point.
+    fn updated(element: Element<'_, Message>, updates: &[(&[Event], Point)]) -> Vec<Message> {
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
-        let mut ui = UserInterface::build(area, WINDOW, user_interface::Cache::new(), &mut renderer);
+        let mut ui = UserInterface::build(element, WINDOW, user_interface::Cache::new(), &mut renderer);
         let mut messages = Vec::new();
         for (events, at) in updates {
             // As the window does, which has no pointer once it has left.
@@ -531,6 +540,34 @@ mod tests {
         assert!(matches!(then_close(lifted(0, maximize)).as_slice(), [Message::WindowFrame(Action::ToggleMaximize), Message::Close]));
         assert!(matches!(then_close(lost(0, maximize)).as_slice(), [Message::Close]));
         assert!(matches!(sent(&[pressed(1, inside), pressed(0, close), lifted(0, close)]).as_slice(), [Message::Close]), "a finger resting on the shell holds nothing of the frame");
+    }
+
+    #[test]
+    fn a_press_on_the_frame_is_the_mouses_or_a_fingers_and_not_both() {
+        let pressed = |position| Event::Touch(touch::Event::FingerPressed { id: touch::Finger(0), position });
+        let moved = |position| Event::Touch(touch::Event::FingerMoved { id: touch::Finger(0), position });
+        let lifted = |position| Event::Touch(touch::Event::FingerLifted { id: touch::Finger(0), position });
+        let (close, maximize, inside) = (Point::new(WINDOW.width - 16.0, 28.0), Point::new(WINDOW.width - 36.0, 28.0), Point::new(600.0, 400.0));
+        // Each step is an update of its own, with the mouse's pointer where the step has it.
+        let sent = |steps: &[(Event, Point)]| updated(State::default().layer(true, true), &steps.iter().map(|(step, at)| (std::slice::from_ref(step), *at)).collect::<Vec<_>>());
+        // The mouse holds Close while a finger swipes onto it from the shell.
+        let swipe = [(DOWN, close), (pressed(inside), close), (moved(close), close), (lifted(close), close)];
+        assert!(sent(&swipe).is_empty(), "the finger's lift is no press of Close");
+        assert!(matches!(sent(&[swipe.as_slice(), &[(UP, close)]].concat()).as_slice(), [Message::Close]), "the mouse's still is");
+        // The mouse is held on the shell while a finger presses Close and slides off it.
+        let slide = [(DOWN, inside), (pressed(close), inside), (moved(inside), inside), to(close), (UP, close)];
+        assert!(sent(&slide).is_empty(), "the mouse's release is no press of Close");
+        assert!(sent(&[slide.as_slice(), &[(lifted(inside), close)]].concat()).is_empty());
+        // The frame is the other's once the press is over, and was never the mouse's that pressed nothing of it.
+        let click_then_tap = [(DOWN, maximize), (UP, maximize), (pressed(close), maximize), (lifted(close), maximize)];
+        assert!(matches!(sent(&click_then_tap).as_slice(), [Message::WindowFrame(Action::ToggleMaximize), Message::Close]));
+        let tap_then_click = [(pressed(maximize), close), (lifted(maximize), close), (DOWN, close), (UP, close)];
+        assert!(matches!(sent(&tap_then_click).as_slice(), [Message::WindowFrame(Action::ToggleMaximize), Message::Close]));
+        assert!(matches!(sent(&[(DOWN, inside), (pressed(close), inside), (lifted(close), inside)]).as_slice(), [Message::Close]), "a mouse held on the shell holds nothing of the frame");
+        // Another of the mouse's buttons neither takes the frame nor gives it up.
+        let (other_down, other_up) = (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)));
+        let between = [(DOWN, close), (other_down, close), (other_up, close), (pressed(inside), close), (moved(close), close), (lifted(close), close)];
+        assert!(sent(&between).is_empty());
     }
 
     #[test]
