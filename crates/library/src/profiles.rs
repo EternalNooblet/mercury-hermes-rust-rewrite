@@ -399,20 +399,18 @@ fn finish_recorded_rename(registry: &Path, allowed: impl Fn(&RenameRecord) -> bo
     clear_rename_record(registry)
 }
 
-/// Windows canonicalizes to the verbatim `\\?\C:\…` form while the memory host stores and
-/// compares the ordinary drive or UNC path.
+/// The memory host stores and compares the ordinary drive or UNC path, while Windows canonicalizes to
+/// the verbatim `\\?\C:\...` form. No real path on another platform carries the prefix, so the rewrite
+/// runs everywhere and one test can pin it on every platform.
 fn ordinary(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let raw = path.to_string_lossy();
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"\\\\?\\UNC\\") {
-            return PathBuf::from(format!("\\\\{}", &raw[8..]));
-        }
-        if let Some(rest) = raw.strip_prefix("\\\\?\\") {
-            let bytes = rest.as_bytes();
-            if bytes.len() > 2 && bytes[1] == b':' && bytes[2] == b'\\' { return PathBuf::from(rest) }
-        }
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"\\\\?\\UNC\\") {
+        return PathBuf::from(format!("\\\\{}", &raw[8..]));
+    }
+    if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() > 2 && bytes[1] == b':' && bytes[2] == b'\\' { return PathBuf::from(rest) }
     }
     path.to_owned()
 }
@@ -954,6 +952,72 @@ mod tests {
         Library::open(&work.path).unwrap();
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
         assert!(dir.path().join(RENAME_RECORD).exists(), "the record outlives an open that cannot judge it");
+    }
+
+    #[test]
+    fn the_app_and_the_memory_host_compare_ordinary_paths() {
+        // The rewrite is idempotent wherever it runs, and every form Windows hands back maps to the
+        // path the host compares against.
+        let cases = [
+            (r"C:\Users\me\profiles\work", r"C:\Users\me\profiles\work"),
+            (r"\\?\C:\Users\me\profiles\work", r"C:\Users\me\profiles\work"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\C:", r"\\?\C:"),
+            (r"\\?\C:/Users", r"\\?\C:/Users"),
+            (r"\\?\Volume{abc}\profiles", r"\\?\Volume{abc}\profiles"),
+            (r"\\?\UNC\server\share\profiles\work", r"\\server\share\profiles\work"),
+            (r"\\?\UNC\", r"\\"),
+            ("work", "work"),
+            ("/home/me/profiles/work", "/home/me/profiles/work"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(ordinary(Path::new(raw)), PathBuf::from(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_projection_with_the_wrong_markers_is_not_app_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        // The app's id, another schema version: not a projection this app may point anywhere.
+        rusqlite::Connection::open(work.path.join("state.db")).unwrap().execute_batch(&format!(
+            "PRAGMA application_id={PROJECTION_APPLICATION_ID}; PRAGMA user_version={}; CREATE TABLE projection_owner (home TEXT NOT NULL); INSERT INTO projection_owner VALUES ('/elsewhere');",
+            PROJECTION_VERSION + 1,
+        )).unwrap();
+        library.rename_profile("work", "office").unwrap();
+        assert_eq!(claimed(&library.profile_path("office").unwrap()), "/elsewhere", "a file with the app's id and another schema version is not bound");
+        // The version, another id: likewise left for the host.
+        let other = library.create_profile("other").unwrap();
+        rusqlite::Connection::open(other.path.join("state.db")).unwrap().execute_batch(&format!(
+            "PRAGMA application_id={}; PRAGMA user_version={PROJECTION_VERSION}; CREATE TABLE projection_owner (home TEXT NOT NULL); INSERT INTO projection_owner VALUES ('/elsewhere');",
+            PROJECTION_APPLICATION_ID + 1,
+        )).unwrap();
+        library.rename_profile("other", "kept").unwrap();
+        assert_eq!(claimed(&library.profile_path("kept").unwrap()), "/elsewhere", "a file with the version and another id is not bound");
+    }
+
+    #[test]
+    fn clearing_a_rename_record_that_cannot_be_removed_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing to clear is not an error, so a finished rename can be opened again.
+        clear_rename_record(dir.path()).unwrap();
+        // A record that cannot be removed is reported instead of being swallowed as "already gone".
+        fs::create_dir(dir.path().join(RENAME_RECORD)).unwrap();
+        assert!(clear_rename_record(dir.path()).is_err(), "a record that cannot be removed is an error");
+    }
+
+    #[test]
+    fn a_record_that_names_no_valid_profile_is_dropped_without_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let office = library.create_profile("office").unwrap();
+        owned_projection(&office.path, dir.path().join("elsewhere").join("profiles").join("office"));
+        // A record this app never writes (a damaged or hand-edited file) must not drive a binding.
+        fs::write(dir.path().join(RENAME_RECORD), r#"{"from":"../work","to":"office"}"#).unwrap();
+        finish_recorded_rename(dir.path(), |_| true).unwrap();
+        assert_eq!(claimed(&office.path), ordinary(&dir.path().join("elsewhere").join("profiles").join("office")).to_string_lossy(), "an invalid record binds nothing");
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "an invalid record is dropped");
     }
 
     #[test]
