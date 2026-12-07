@@ -512,7 +512,7 @@ impl Hermes {
         }
         let dictating = self.voice.recording && !self.voice.wake_listening;
         let microphone = button(icon(if dictating { "primitive-square" } else { "mic" }, 15, if dictating { shell_art::accent().ink(dark) } else { muted })).padding(4).style(quiet_button)
-            .on_press_maybe(if dictating { Some(Message::Voice(voice::Action::StopRecord)) } else { self.voice.dictation_unavailable().is_none().then_some(Message::Voice(voice::Action::Record)) });
+            .on_press_maybe(if dictating { Some(Message::Voice(voice::Action::StopRecord)) } else { voice::dictation_unavailable().is_none().then_some(Message::Voice(voice::Action::Record)) });
         let send_ink = if has_payload || show_stop { p.foreground } else { quiet };
         let send_label = if show_stop { "Stop" } else if self.running { "Queue" } else { "Send" };
         let send = button(row![text(send_label).size(13).color(send_ink), icon(if show_stop { "primitive-square" } else { "newline" }, 13, send_ink)].spacing(6).align_y(Alignment::Center))

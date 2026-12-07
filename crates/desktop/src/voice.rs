@@ -14,6 +14,14 @@ mod system;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod recorder;
 
+#[cfg(target_os = "macos")]
+pub(super) use mac::dictation_unavailable;
+
+#[cfg(not(target_os = "macos"))]
+pub(super) const fn dictation_unavailable() -> Option<&'static str> {
+    None
+}
+
 #[derive(Clone)]
 pub(super) enum Action {
     Record,
@@ -121,6 +129,8 @@ pub(super) struct State {
     pub wake_listening: bool,
     #[cfg(not(target_os = "macos"))]
     speech: hermes_engine::transcribe::Speech,
+    #[cfg(not(target_os = "macos"))]
+    microphone: recorder::Microphone,
     wake_retry_after: Option<std::time::Instant>,
     epoch: u64,
     transcript_revision: u64,
@@ -155,6 +165,8 @@ impl Default for State {
             wake_listening: false,
             #[cfg(not(target_os = "macos"))]
             speech: hermes_engine::transcribe::Speech::default(),
+            #[cfg(not(target_os = "macos"))]
+            microphone: recorder::SYSTEM_MICROPHONE,
             wake_retry_after: None,
             epoch: 0,
             transcript_revision: 0,
@@ -173,8 +185,7 @@ impl State {
             match std::fs::read(dir.join("voice-settings.json")) {
                 Ok(bytes) => match serde_json::from_slice::<Preferences>(&bytes) {
                     Ok(p)
-                        if p.speed.is_finite()
-                            && (0.5..=2.0).contains(&p.speed)
+                        if (0.5..=2.0).contains(&p.speed)
                             && p.locale.len() <= 64
                             && p.wake_phrase.len() <= 128 =>
                     {
@@ -210,14 +221,17 @@ impl State {
     }
     fn wake_is_blocked(&self, running: bool, now: std::time::Instant) -> bool {
         !self.preferences.wake_word
-            || self.recording
-            || self.authorizing
+            || self.has_active_input()
             || self.finishing
             || self.conversation
             || self.wake_listening
             || self.speaking.is_some()
             || running
             || self.wake_retry_after.is_some_and(|retry| now < retry)
+    }
+
+    fn has_active_input(&self) -> bool {
+        self.recording || self.authorizing
     }
 
     pub fn events(&self) -> async_channel::Receiver<(u64, Signal)> {
@@ -240,16 +254,6 @@ impl State {
         }
         self.speaking = None;
         self.speech_epoch = self.speech_epoch.wrapping_add(1);
-    }
-    pub fn dictation_unavailable(&self) -> Option<&'static str> {
-        #[cfg(target_os = "macos")]
-        {
-            mac::dictation_unavailable()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
     }
     pub fn speech_unavailable(&self) -> Option<&'static str> {
         if !self.voices.is_empty() {
@@ -295,7 +299,7 @@ impl Hermes {
                 if self.voice.authorizing || self.voice.finishing {
                     return Task::none();
                 }
-                if let Some(reason) = self.voice.dictation_unavailable() {
+                if let Some(reason) = dictation_unavailable() {
                     self.voice.error = Some(reason.into());
                     return Task::none();
                 }
@@ -339,7 +343,7 @@ impl Hermes {
         }
         self.voice.error = None;
         self.voice.input = Some(recorder::Recording::start(
-            data, self.voice.speech.clone(), self.voice.preferences.locale.clone(), mode, epoch, self.voice.sender.clone(),
+            data, self.voice.speech.clone(), self.voice.preferences.locale.clone(), mode, epoch, self.voice.sender.clone(), self.voice.microphone,
         ));
         self.voice.recording = mode != recorder::Mode::Wake;
         self.voice.wake_listening = mode == recorder::Mode::Wake;
@@ -382,9 +386,9 @@ impl Hermes {
                     self.start_local_recording(recorder::Mode::Wake, self.voice.epoch);
                 }
                 #[cfg(target_os = "macos")]
-                if self.voice.dictation_unavailable().is_none() {
+                if dictation_unavailable().is_none() {
                     let record = self.voice_update_record();
-                    self.voice.wake_listening = self.voice.recording || self.voice.authorizing;
+                    self.voice.wake_listening = self.voice.has_active_input();
                     return record;
                 }
             }
@@ -421,7 +425,7 @@ impl Hermes {
                         let _ = self.voice_update(Action::CancelRecord);
                         return self.voice_update(Action::Conversation(true));
                     }
-                    if final_result || text.len() > 400 {
+                    if wake_restart_due(final_result, text.len()) {
                         // A system recognition session ends after about a minute.
                         let _ = self.voice_update(Action::CancelRecord);
                         return Task::perform(async { tokio::time::sleep(Duration::from_millis(300)).await; }, |_| Message::Voice(Action::WakeArm));
@@ -714,7 +718,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         super::settings::section_title("Dictation", app.dark)
     ]
     .spacing(12);
-    if let Some(reason) = app.voice.dictation_unavailable() {
+    if let Some(reason) = dictation_unavailable() {
         body = body.push(text(reason).size(12).color(p.muted));
     } else {
         let language = text_input(
@@ -1054,6 +1058,11 @@ fn wake_phrase(text: &str) -> bool {
     ["hey hermes", "hi hermes", "hey hermès", "hey herme s", "hay hermes", "a hermes", "hey her mees"].iter().any(|p| t.contains(p))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn wake_restart_due(final_result: bool, transcript_bytes: usize) -> bool {
+    final_result || transcript_bytes > 400
+}
+
 #[cfg(test)]
 mod wake_tests {
     #[test]
@@ -1068,7 +1077,7 @@ mod wake_tests {
     fn native_dictation_does_not_require_the_python_host() {
         let mut state = super::State::default();
         state.preferences.wake_phrase = "Hey Jerry".into();
-        assert_eq!(state.dictation_unavailable(), None);
+        assert_eq!(super::dictation_unavailable(), None);
         assert_eq!(state.preferences.active_wake_phrase(), "Hey Jerry");
     }
 
@@ -1079,11 +1088,78 @@ mod wake_tests {
         assert!(!super::wake_phrase("Hermes is a Greek god"));
         assert!(!super::wake_phrase("hey there"));
     }
+
+    #[test]
+    fn system_wake_restarts_after_a_final_result_or_a_long_transcript() {
+        assert!(super::wake_restart_due(true, 0));
+        assert!(!super::wake_restart_due(false, 400));
+        assert!(super::wake_restart_due(false, 401));
+    }
 }
 
 #[cfg(test)]
 mod conversation_tests {
     use super::*;
+
+    #[test]
+    fn saved_voice_settings_reject_invalid_values_individually() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let home = Session::default_dir().unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+            let file = home.join("voice-settings.json");
+            for invalid in [
+                Preferences { speed: 2.5, ..Preferences::default() },
+                Preferences { locale: "a".repeat(65), ..Preferences::default() },
+                Preferences { wake_phrase: "a".repeat(129), ..Preferences::default() },
+            ] {
+                std::fs::write(&file, serde_json::to_vec(&invalid).unwrap()).unwrap();
+                let state = State::open();
+                assert_eq!(state.error.as_deref(), Some("Saved voice settings could not be read."));
+                assert_eq!(state.preferences.speed, Preferences::default().speed);
+                assert_eq!(state.preferences.locale, Preferences::default().locale);
+                assert_eq!(state.preferences.wake_phrase, Preferences::default().wake_phrase);
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn native_wake_and_manual_dictation_start_the_intended_capture() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.voice.microphone = recorder::SILENT_MICROPHONE;
+            app.voice.preferences.wake_word = true;
+            app.voice.preferences.wake_phrase = "!".into();
+            let idle_epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::WakeArm);
+            assert_eq!(app.voice.epoch, idle_epoch);
+            assert!(app.voice.input.is_none());
+
+            app.banner = None;
+            let installed = hermes_engine::transcribe::installed(&Session::default_dir().unwrap());
+            let _ = app.voice_update(Action::Record);
+            assert_eq!(app.voice.epoch, idle_epoch.wrapping_add(1));
+            assert!(app.voice.recording && !app.voice.wake_listening);
+            assert!(app.voice.input.is_some());
+            if installed {
+                assert!(app.banner.is_none());
+            } else {
+                assert!(app.banner.as_ref().unwrap().text.contains("downloads its model"));
+            }
+            let _ = app.voice_update(Action::CancelRecord);
+
+            app.voice.preferences.wake_phrase = "Hey Jerry".into();
+            let _ = app.voice_update(Action::WakeArm);
+            assert!(!app.voice.recording && app.voice.wake_listening);
+            assert!(app.voice.input.is_some());
+            let wake_epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Record);
+            assert_eq!(app.voice.epoch, wake_epoch.wrapping_add(2));
+            assert!(app.voice.recording && !app.voice.wake_listening);
+            let _ = app.voice_update(Action::CancelRecord);
+        });
+    }
+
     #[test]
     fn speaking_yields_the_wake_listener_and_keeps_finished_dictation() {
         crate::interaction_tests::isolated_ui_test(|| {

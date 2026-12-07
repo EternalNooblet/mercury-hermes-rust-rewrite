@@ -1027,13 +1027,13 @@ impl Hermes {
         }
         // Wake-word listening keeps the mic open but is not dictation.
         let dictation_busy=(self.voice.recording && !self.voice.wake_listening) || (self.voice.authorizing && !self.voice.wake_listening) || self.voice.finishing;
-        let dictation_label=if self.voice.recording {"Finish dictation"} else if self.voice.authorizing || self.voice.finishing {"Cancel dictation"} else {self.voice.dictation_unavailable().unwrap_or("Dictate")};
+        let dictation_label=if self.voice.recording {"Finish dictation"} else if self.voice.authorizing || self.voice.finishing {"Cancel dictation"} else {crate::voice::dictation_unavailable().unwrap_or("Dictate")};
         let dictation_action=if self.voice.recording && !self.voice.wake_listening {voice::Action::StopRecord} else if dictation_busy {voice::Action::CancelRecord} else {voice::Action::Record};
         let microphone=button(icon(if self.voice.recording {"primitive-square"} else {"mic"},13,if dictation_busy {p.accent} else {p.muted})).padding(5).style(quiet_button)
-            .on_press_maybe((dictation_busy || self.voice.dictation_unavailable().is_none()).then_some(Message::Voice(dictation_action)));
+            .on_press_maybe((dictation_busy || crate::voice::dictation_unavailable().is_none()).then_some(Message::Voice(dictation_action)));
         controls=controls.push(tooltip(microphone,text(dictation_label).size(11),tooltip::Position::Top));
         // Empty and idle, the action is the voice-conversation button (the round waveform).
-        if !has_payload && !self.running && self.voice.dictation_unavailable().is_none() {
+        if !has_payload && !self.running && crate::voice::dictation_unavailable().is_none() {
             let on = self.voice.conversation;
             let voice = button(icon("pulse", 14, if on { shell_art::accent().on() } else { p.background })).width(26).height(26).padding(6)
                 .on_press(Message::Voice(voice::Action::Conversation(!on)))

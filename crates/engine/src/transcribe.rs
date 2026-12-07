@@ -126,16 +126,10 @@ async fn prepare_model(data: &Path, cancelled: &CancellationToken) -> Result<Pat
         .create(true)
         .truncate(false)
         .open(dir.join(".model.lock"))?;
-    loop {
-        match fs2::FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => break,
-            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                tokio::select! {
-                    _ = cancelled.cancelled() => anyhow::bail!("Speech setup cancelled"),
-                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-                }
-            }
-            Err(error) => return Err(error).context("Could not lock the local speech model"),
+    while !model_lock_acquired(fs2::FileExt::try_lock_exclusive(&lock))? {
+        tokio::select! {
+            _ = cancelled.cancelled() => anyhow::bail!("Speech setup cancelled"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
         }
     }
     let client = reqwest::Client::builder()
@@ -158,6 +152,16 @@ async fn prepare_model(data: &Path, cancelled: &CancellationToken) -> Result<Pat
         }
     }
     Ok(dir)
+}
+
+fn model_lock_acquired(result: std::io::Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(false)
+        }
+        Err(error) => Err(error).context("Could not lock the local speech model"),
+    }
 }
 
 fn matches_hash(hash: Hasher, wanted: &str) -> bool {
@@ -291,25 +295,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loaded_speech_model_transcribes_pcm_without_writing_a_recording() -> Result<()> {
+    async fn pinned_speech_model_transcribes_pcm_without_writing_a_recording() -> Result<()> {
         let Some(dir) = std::env::var_os("MERCURY_TEST_WHISPER_MODEL") else {
             return Ok(());
         };
-        let model = Recognizer::load(Path::new(&dir))?;
-        let speech = Speech(Arc::new(Mutex::new(Some(model))));
         let home = tempfile::tempdir()?;
+        let profile_model = home.path().join("speech-models").join("whisper-base-q8");
+        let use_profile = std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_none();
+        let speech = if use_profile {
+            assert_eq!(model_dir(home.path()), profile_model);
+            fs::create_dir_all(&profile_model)?;
+            for asset in ASSETS {
+                fs::copy(
+                    Path::new(&dir).join(asset.name),
+                    profile_model.join(asset.name),
+                )?;
+            }
+            Speech::default()
+        } else {
+            let model = Recognizer::load(Path::new(&dir))?;
+            Speech(Arc::new(Mutex::new(Some(model))))
+        };
         let samples = include_bytes!("../../native-speech/tests/fixtures/1.pcm")
             .chunks_exact(2)
             .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
             .collect();
-        let transcript = speech
-            .transcribe(
-                home.path().to_path_buf(),
-                samples,
-                "en".into(),
-                CancellationToken::new(),
-            )
-            .await?;
+        let cancelled = CancellationToken::new();
+        let _cancel_on_drop = cancelled.clone().drop_guard();
+        let transcript = tokio::time::timeout(
+            Duration::from_secs(60),
+            speech.transcribe(home.path().to_path_buf(), samples, "en".into(), cancelled),
+        )
+        .await??;
         let command = wake_command("hey jerry", &transcript)
             .with_context(|| format!("expected the fixture wake phrase in {transcript:?}"))?;
         assert_eq!(
@@ -318,8 +335,18 @@ mod tests {
                 .to_ascii_lowercase(),
             "turn down the volume"
         );
-        assert_eq!(fs::read_dir(home.path())?.count(), 0);
+        assert_eq!(fs::read_dir(home.path())?.count(), usize::from(use_profile));
+        if use_profile {
+            assert_eq!(fs::read_dir(profile_model)?.count(), ASSETS.len() + 1);
+        }
         Ok(())
+    }
+
+    #[test]
+    fn model_lock_retries_only_contention() {
+        assert!(model_lock_acquired(Ok(())).unwrap());
+        assert!(!model_lock_acquired(Err(fs2::lock_contended_error())).unwrap());
+        assert!(model_lock_acquired(Err(std::io::Error::other("lock unavailable"))).is_err());
     }
 
     #[test]

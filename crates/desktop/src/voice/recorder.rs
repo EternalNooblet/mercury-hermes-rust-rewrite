@@ -33,6 +33,24 @@ pub(super) enum Mode {
     Wake,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Microphone(fn(Mode, Arc<Mutex<Captured>>) -> Result<InputStream, String>);
+
+pub(super) const SYSTEM_MICROPHONE: Microphone = Microphone(open_input);
+
+#[cfg(test)]
+pub(super) const SILENT_MICROPHONE: Microphone = Microphone(|_, _| {
+    Ok(InputStream {
+        rate: RATE,
+        _stream: None,
+    })
+});
+
+struct InputStream {
+    rate: u32,
+    _stream: Option<cpal::Stream>,
+}
+
 impl Recording {
     pub(super) fn start(
         data: PathBuf,
@@ -41,6 +59,7 @@ impl Recording {
         mode: Mode,
         epoch: u64,
         sender: async_channel::Sender<(u64, Signal)>,
+        microphone: Microphone,
     ) -> Self {
         let (stop, discard) = (Arc::new(AtomicBool::new(false)), CancellationToken::new());
         let recording = Self {
@@ -48,7 +67,7 @@ impl Recording {
             discard: discard.clone(),
         };
         std::thread::spawn(move || {
-            let result = record(&stop, mode).and_then(|samples| {
+            let result = record(&stop, mode, microphone).and_then(|samples| {
                 if samples.is_empty() || discard.is_cancelled() {
                     return Ok(String::new());
                 }
@@ -56,11 +75,7 @@ impl Recording {
                     .enable_all()
                     .build()
                     .map_err(|e| e.to_string())?;
-                let locale = if mode == Mode::Wake && locale.trim().is_empty() {
-                    "en".into()
-                } else {
-                    locale
-                };
+                let locale = transcription_locale(mode, locale);
                 runtime
                     .block_on(speech.transcribe(data, samples, locale, discard.clone()))
                     .map_err(|e| format!("{e:#}"))
@@ -96,7 +111,39 @@ struct Captured {
     overlong: bool,
 }
 
-fn record(stop: &AtomicBool, mode: Mode) -> Result<Vec<i16>, String> {
+fn transcription_locale(mode: Mode, locale: String) -> String {
+    if mode == Mode::Wake && locale.trim().is_empty() {
+        "en".into()
+    } else {
+        locale
+    }
+}
+
+fn wake_sample_rate(mode: Mode, rate: u32) -> Option<usize> {
+    (mode == Mode::Wake).then_some(rate as usize)
+}
+
+fn record(stop: &AtomicBool, mode: Mode, microphone: Microphone) -> Result<Vec<i16>, String> {
+    let captured = Arc::new(Mutex::new(Captured::default()));
+    let stream = (microphone.0)(mode, captured.clone())?;
+    let started = Instant::now();
+    while !stop.load(Ordering::Acquire) && started.elapsed() < MAX {
+        std::thread::sleep(Duration::from_millis(50));
+        let state = captured.lock().unwrap();
+        if let Some(failure) = &state.failure {
+            return Err(failure.clone());
+        }
+        if pause_elapsed(mode, state.last_heard, Instant::now()) {
+            break;
+        }
+    }
+    let rate = stream.rate;
+    drop(stream);
+    let state = std::mem::take(&mut *captured.lock().unwrap());
+    Ok(captured_pcm(&state, rate, mode, started.elapsed()))
+}
+
+fn open_input(mode: Mode, captured: Arc<Mutex<Captured>>) -> Result<InputStream, String> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or("No microphone was found.")?;
@@ -107,12 +154,11 @@ fn record(stop: &AtomicBool, mode: Mode) -> Result<Vec<i16>, String> {
         config.sample_rate().0,
         usize::from(config.channels()).max(1),
     );
-    let captured = Arc::new(Mutex::new(Captured::default()));
     let failed = captured.clone();
     let on_error = move |error: cpal::StreamError| {
         failed.lock().unwrap().failure = Some(format!("The microphone stopped: {error}"))
     };
-    let wake = (mode == Mode::Wake).then_some(rate as usize);
+    let wake = wake_sample_rate(mode, rate);
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => stream::<f32>(
             &device,
@@ -155,20 +201,10 @@ fn record(stop: &AtomicBool, mode: Mode) -> Result<Vec<i16>, String> {
     stream
         .play()
         .map_err(|error| format!("The microphone could not be started: {error}"))?;
-    let started = Instant::now();
-    while !stop.load(Ordering::Acquire) && started.elapsed() < MAX {
-        std::thread::sleep(Duration::from_millis(50));
-        let state = captured.lock().unwrap();
-        if let Some(failure) = &state.failure {
-            return Err(failure.clone());
-        }
-        if pause_elapsed(mode, state.last_heard, Instant::now()) {
-            break;
-        }
-    }
-    drop(stream);
-    let state = std::mem::take(&mut *captured.lock().unwrap());
-    Ok(captured_pcm(&state, rate, mode, started.elapsed()))
+    Ok(InputStream {
+        rate,
+        _stream: Some(stream),
+    })
 }
 
 fn pause_elapsed(mode: Mode, last_heard: Option<Instant>, now: Instant) -> bool {
@@ -266,9 +302,10 @@ fn resample(samples: &[f32], rate: u32) -> Vec<i16> {
     (0..count)
         .map(|index| {
             let from = (index as f64 * step) as usize;
-            let to =
-                (((index + 1) as f64 * step) as usize).clamp(from + 1, samples.len().max(from + 1));
-            let window = &samples[from.min(samples.len() - 1)..to.min(samples.len())];
+            let to = (((index + 1) as f64 * step) as usize)
+                .max(from + 1)
+                .min(samples.len());
+            let window = &samples[from..to];
             let mean = window.iter().sum::<f32>() / window.len().max(1) as f32;
             (mean.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
         })
@@ -278,6 +315,60 @@ fn resample(samples: &[f32], rate: u32) -> Vec<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_capture_resamples_the_microphone_input() {
+        let microphone = Microphone(|mode, captured| {
+            assert!(mode == Mode::Dictation);
+            let mut captured = captured.lock().unwrap();
+            add(&mut captured, &[0.25, -0.5], None);
+            captured.failure = Some("fixture device disconnected during stop".into());
+            Ok(InputStream {
+                rate: 8_000,
+                _stream: None,
+            })
+        });
+        let stop = AtomicBool::new(true);
+        assert_eq!(
+            record(&stop, Mode::Dictation, microphone).unwrap(),
+            [8191, 8191, -16383, -16383]
+        );
+    }
+
+    #[tokio::test]
+    async fn recorder_reports_the_device_failure_to_the_current_session() {
+        let (sender, receiver) = async_channel::unbounded();
+        let _recording = Recording::start(
+            PathBuf::new(),
+            Speech::default(),
+            String::new(),
+            Mode::Wake,
+            42,
+            sender,
+            Microphone(|_, _| Err("fixture device unavailable".into())),
+        );
+        let (epoch, signal) = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(epoch, 42);
+        assert!(matches!(signal, Signal::Failure(error) if error == "fixture device unavailable"));
+    }
+
+    #[test]
+    fn only_wake_with_an_empty_locale_uses_english() {
+        assert_eq!(transcription_locale(Mode::Wake, " ".into()), "en");
+        assert_eq!(transcription_locale(Mode::Wake, "fr".into()), "fr");
+        assert_eq!(transcription_locale(Mode::Dictation, String::new()), "");
+        assert_eq!(transcription_locale(Mode::Conversation, String::new()), "");
+    }
+
+    #[test]
+    fn only_wake_capture_uses_the_wake_sample_limit() {
+        assert_eq!(wake_sample_rate(Mode::Wake, 48_000), Some(48_000));
+        assert_eq!(wake_sample_rate(Mode::Dictation, 48_000), None);
+        assert_eq!(wake_sample_rate(Mode::Conversation, 48_000), None);
+    }
 
     #[test]
     fn audio_is_converted_to_what_the_recognizer_takes() {
@@ -385,6 +476,17 @@ mod tests {
         assert!(capture.overlong);
         assert!(capture.samples.is_empty());
         assert!(capture.last_heard.is_some());
+    }
+
+    #[test]
+    fn wake_capture_accepts_exactly_ten_seconds() {
+        let mut captured = Captured::default();
+        add(&mut captured, &[0.2; 80], Some(8));
+        assert!(!captured.overlong);
+        assert_eq!(captured.samples.len(), 80);
+        add(&mut captured, &[0.2], Some(8));
+        assert!(captured.overlong);
+        assert!(captured.samples.is_empty());
     }
 
     #[test]
