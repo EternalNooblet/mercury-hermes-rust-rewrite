@@ -55,6 +55,7 @@ mod tray;
 mod agent_prefs;
 mod starter;
 mod usage_stats;
+mod usage_frames;
 mod slash;
 mod platforms;
 mod webview;
@@ -312,7 +313,7 @@ enum PinSlot { Before(String), End }
 
 #[derive(Clone)]
 enum Message {
-    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalArtwork(shell_art::Artwork), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), BotScreen(bot_screen::Action),
+    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalArtwork(shell_art::Artwork), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
     Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(remote::Route), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
@@ -385,7 +386,7 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalArtwork(_)=>"PortalArtwork", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Frame(_) => "Frame", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
@@ -462,7 +463,7 @@ struct Hermes {
     overlays: overlays::State,
     pets: pets::State,
     cron_ui: CronSidebar,
-    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, bot_screen: bot_screen::State,
+    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, usage_frames: usage_frames::State, bot_screen: bot_screen::State,
     appearance: appearance::State, system_dark: bool,
     /// The last mode the portal reported, kept as the fallback for when KDE's
     /// scheme file becomes unavailable.
@@ -502,7 +503,7 @@ impl Hermes {
             draft_files: attachments::DraftFiles::default(),
             session_menu: None, composer_menu: false, message_menu: None, pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(), palette_open_folder: false,
@@ -600,6 +601,7 @@ impl Hermes {
         }
         if app.backdrop { initial.push(Self::load_backdrop()); }
         initial.push(Task::done(Message::UsageStats(usage_stats::Action::Due)));
+        initial.push(Task::done(Message::UsageFrames(usage_frames::Action::Deliver)));
         if !app.connections.handoff_uri.is_empty() {
             app.screen = Screen::Provider; app.settings_view = settings::View::Gateways;
         }
@@ -630,7 +632,7 @@ impl Hermes {
         let preview=if self.screen==Screen::Artifacts && self.artifacts.html_preview().is_some() {iced::time::every(std::time::Duration::from_millis(500)).map(|_|Message::WebviewTick)}else{Subscription::none()};
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
     }
     fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -1966,6 +1968,7 @@ impl Hermes {
                 return Task::batch(tasks);
             }
             Message::Close => {
+                self.usage_frames.tick(chrono::Utc::now(), !self.minimized);
                 self.voice.stop_all();
                 #[cfg(target_os="macos")]
                 if let Some(library)=&self.library {if let Err(error)=window_bounds::save(library.root()){self.note(format!("Could not save window position: {error}"));}}
@@ -2005,7 +2008,7 @@ impl Hermes {
             Message::ToggleAttach => self.attach_menu = !self.attach_menu,
             Message::Reasoning(action)=>return reasoning::update(self,action),
             Message::Notification(action) => {
-                if matches!(action, notifications::Action::Focus(true)) { self.usage_stats.refresh_consent(); }
+                if matches!(action, notifications::Action::Focus(true)) { self.usage_stats.refresh_consent(); self.usage_frames.reload(); }
                 let visibility = if matches!(action, notifications::Action::Focus(_)) && let Some(main) = self.webview.window {
                     self.visibility_revision += 1;
                     let revision = self.visibility_revision;
@@ -2075,6 +2078,7 @@ impl Hermes {
             Message::Tray(action) => return tray::update(self, action),
             Message::Starter(action) => return starter::update(self, action),
             Message::UsageStats(action) => return usage_stats::update(self, action),
+            Message::UsageFrames(action) => return usage_frames::update(self, action),
             Message::BotScreen(action) => return bot_screen::update(self, action),
             Message::Slash(action)=>return slash::update(self,action),
             Message::Account(action) => return accounts::update(self, action),

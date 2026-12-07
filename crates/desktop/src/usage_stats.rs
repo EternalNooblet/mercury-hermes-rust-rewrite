@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-const ENDPOINT: &str = "https://telemetry.nousresearch.com/v1/telemetry";
+pub(super) const ENDPOINT: &str = "https://telemetry.nousresearch.com/v1/telemetry";
 const DOCS: &str = "https://hermes-agent.nousresearch.com/docs/developer-guide/relay-shared-metrics";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,13 +42,13 @@ pub(super) enum Action {
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Saved {
+pub(super) struct Saved {
     #[serde(default)]
-    answer: Option<Answer>,
+    pub(super) answer: Option<Answer>,
     #[serde(default)]
-    install_id: Option<String>,
+    pub(super) install_id: Option<String>,
     #[serde(default)]
-    package_id: Option<String>,
+    pub(super) package_id: Option<String>,
     #[serde(default)]
     package_time: Option<i64>,
     #[serde(default)]
@@ -63,7 +63,7 @@ pub(super) struct State {
     sending: bool,
 }
 
-fn path() -> Option<PathBuf> { Session::default_dir().ok().map(|dir| dir.join("usage-stats.json")) }
+pub(super) fn path() -> Option<PathBuf> { Session::default_dir().ok().map(|dir| dir.join("usage-stats.json")) }
 
 fn read_saved(path: &Path) -> Result<Saved, String> {
     match std::fs::read(path) {
@@ -73,7 +73,7 @@ fn read_saved(path: &Path) -> Result<Saved, String> {
     }
 }
 
-fn change_saved<T>(path: &Path, change: impl FnOnce(&mut Saved) -> T) -> Result<(Saved, T), String> {
+pub(super) fn change_saved<T>(path: &Path, change: impl FnOnce(&mut Saved) -> T) -> Result<(Saved, T), String> {
     let folder = path.parent().ok_or("No settings folder was found.")?;
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let _lock = super::credential_files::lock(path)?;
@@ -85,6 +85,19 @@ fn change_saved<T>(path: &Path, change: impl FnOnce(&mut Saved) -> T) -> Result<
         super::credential_files::replace(path, &bytes)?;
     }
     Ok((saved, result))
+}
+
+/// This profile's saved answer, read by the long-frame collector before it keeps or sends anything.
+pub(super) fn shared(path: &Path) -> bool {
+    read_saved(path).is_ok_and(|saved| saved.answer == Some(Answer::Shared))
+}
+
+/// The install ID both packages carry: one random value per profile data folder, never a new one.
+pub(super) fn install_id(path: &Path) -> Result<String, String> {
+    let (saved, ()) = change_saved(path, |saved| {
+        saved.install_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    })?;
+    saved.install_id.ok_or_else(|| "No install ID was saved.".to_owned())
 }
 
 impl State {
@@ -146,11 +159,16 @@ fn mark_sent(saved: &mut Saved, id: &str, day: NaiveDate) {
     }
 }
 
+/// The client resource both shared-metrics packages carry; no field identifies the machine.
+pub(super) fn resource() -> Value {
+    let architecture = match std::env::consts::ARCH { "aarch64" => "arm64", "x86_64" => "x86_64", "x86" => "x86", "arm" => "arm", _ => "unknown" };
+    let os_family = match std::env::consts::OS { "macos" => "macos", "linux" => "linux", "windows" => "windows", _ => "unknown" };
+    json!({ "architecture": architecture, "hermes_version": format!("rust-{}", crate::updates::current()), "install_method": "unknown", "os_family": os_family })
+}
+
 /// One day's package in the v3 shape: the window it covers ends now.
 pub(super) fn package(install_id: &str, package_id: &str, now: DateTime<Utc>) -> Value {
     let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let architecture = match std::env::consts::ARCH { "aarch64" => "arm64", "x86_64" => "x86_64", "x86" => "x86", "arm" => "arm", _ => "unknown" };
-    let os_family = match std::env::consts::OS { "macos" => "macos", "linux" => "linux", "windows" => "windows", _ => "unknown" };
     json!({
         "schema_version": "hermes.shared_metrics.v3",
         "package_id": package_id,
@@ -158,19 +176,24 @@ pub(super) fn package(install_id: &str, package_id: &str, now: DateTime<Utc>) ->
         "period_start": stamp(now - Duration::days(1)),
         "period_end": stamp(now),
         "generated_at": stamp(now),
-        "resource": { "architecture": architecture, "hermes_version": format!("rust-{}", crate::updates::current()), "install_method": "unknown", "os_family": os_family },
+        "resource": resource(),
         "metrics": [{ "name": "hermes.client.active", "type": "counter", "dimensions": {}, "value": 1 }],
     })
 }
 
-async fn post(path: &Path, id: &str, body: Value) -> Result<(), String> {
+/// Post one package. Any 2xx is an acceptance; the caller decides what a failure leaves pending.
+pub(super) async fn send(url: &str, body: &Value) -> Result<(), String> {
+    let response = reqwest::Client::new().post(url).header("User-Agent", "hermes-agent-shared-metrics/1").json(body)
+        .timeout(std::time::Duration::from_secs(20)).send().await.map_err(|e| e.to_string())?;
+    if response.status().is_success() { Ok(()) } else { Err(format!("HTTP {}", response.status())) }
+}
+
+async fn post(path: &Path, id: &str, body: Value, url: &str) -> Result<(), String> {
     let saved = read_saved(path)?;
     if saved.answer != Some(Answer::Shared) || saved.package_id.as_deref() != Some(id) {
         return Err("Usage sharing settings changed before sending.".into());
     }
-    let response = reqwest::Client::new().post(ENDPOINT).header("User-Agent", "hermes-agent-shared-metrics/1").json(&body)
-        .timeout(std::time::Duration::from_secs(20)).send().await.map_err(|e| e.to_string())?;
-    if response.status().is_success() { Ok(()) } else { Err(format!("HTTP {}", response.status())) }
+    send(url, &body).await
 }
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
@@ -185,6 +208,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 return Task::none();
             }
             state.dialog = false;
+            // A fresh answer re-scopes the long-frame collector: Share starts it, No thanks drops it.
+            app.usage_frames.reload();
             return update(app, Action::Due);
         }
         Action::Toggle(on) => return update(app, Action::Answer(if on { Answer::Shared } else { Answer::Declined })),
@@ -196,7 +221,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let Ok(Some((id, body))) = state.change(|saved| pending_package(saved, now)) else { return Task::none(); };
             state.sending = true;
             return Task::perform(async move {
-                let result = post(&path, &id, body).await;
+                let result = post(&path, &id, body, ENDPOINT).await;
                 (id, result)
             }, move |(id, result)| Message::UsageStats(Action::Sent(id, today, result)));
         }

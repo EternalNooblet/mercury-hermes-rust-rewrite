@@ -1,0 +1,882 @@
+//! `hermes.desktop.long_frames.sum` (hermes_cli/observability/shared_metrics_desktop_frames.py):
+//! how often the desktop window stutters, per UTC day, reported under the shared-metrics v4 contract.
+//!
+//! Only frames the window actually produced are timed. iced broadcasts `RedrawRequested` to raw event
+//! subscriptions after `UserInterface::draw`, so the span from the instant carried by that event to
+//! the moment this window handles it is the frame's foreground work: update, view, layout and draw.
+//! That is the browser's long animation frame measured through rendering, which is what upstream
+//! counts. Gaps between redraw requests are idle and are never a frame, and presentation is not
+//! observable from an iced application, so neither is measured.
+//!
+//! A completed UTC day is frozen into `usage-frames.json` in the profile's data folder: one entry per
+//! day, written under the same lock as the share answer, with a `package_id` that survives retries so a
+//! lost acknowledgement is not a duplicate day. Delivery is its own package and its own request, so a
+//! backend that refuses the histogram cannot take the day's ordinary activity package down with it.
+//! Nothing is collected, kept or sent unless this profile answered Share.
+//!
+//! Known limit: the open day has one slot in the journal, so two windows of one profile that are
+//! collecting the same day overwrite each other's in-progress counts between ticks (last write wins).
+//! A finished day is still frozen, merged and latched once, so the day is never duplicated.
+use super::{Hermes, Message};
+use chrono::{DateTime, Duration as Chrono, NaiveDate, SecondsFormat, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The journal lives beside the share answer, in this profile's own data folder.
+pub(super) const FILE: &str = "usage-frames.json";
+pub(super) const METRIC: &str = "hermes.desktop.long_frames.sum";
+/// The closed duration buckets, smallest first. The browser reports frames of 50 ms or more, so
+/// `50ms_to_100ms` is the mild band under the 100 ms slow-frame threshold and the rest match it.
+pub(super) const BUCKETS: [&str; 5] = ["50ms_to_100ms", "100ms_to_250ms", "250ms_to_1s", "1s_to_5s", "gte_5s"];
+/// Visible time is credited on this beat; the day's frames ride the same tick into the journal.
+const TICK: Duration = Duration::from_secs(60);
+/// Pending days are retried on this beat, apart from the daily activity package's own hour.
+const DELIVER: Duration = Duration::from_secs(3600);
+/// The tick period plus slack. A longer span means no tick ran in between, so the machine slept with
+/// the window up: none of it was foreground time.
+const MAX_CREDIT_MS: i64 = 2 * 60_000;
+/// A frame that appears to have taken longer than this started before the machine slept; the draw
+/// completed after the wake, so it is not a frame the person sat through.
+const MAX_FRAME_MS: u64 = 5 * 60_000;
+/// A claim older than this belongs to a window that is gone, so the day may be retried.
+const CLAIM_SECS: i64 = 10 * 60;
+/// Finished days are kept for retry, and days already reported are remembered, for this long.
+const KEEP_DAYS: i64 = 8;
+
+/// One day's histogram: closed bucket names, never capped, plus the day's visible time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Day {
+    #[serde(default)]
+    pub(super) day: String,
+    /// Stable across retries of the same frozen day, so a lost acknowledgement is deduplicated.
+    #[serde(default)]
+    pub(super) package_id: String,
+    #[serde(default)]
+    pub(super) visible_ms: u64,
+    #[serde(default)]
+    pub(super) frames: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Claim {
+    attempt: String,
+    at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Journal {
+    /// The day this profile is still collecting, written on every tick so a restart resumes it.
+    #[serde(default)]
+    today: Option<Day>,
+    /// Finished days waiting for a report, one entry per UTC day.
+    #[serde(default)]
+    pending: Vec<Day>,
+    /// Days already accepted, so a retried or second window cannot report them again.
+    #[serde(default)]
+    reported: BTreeMap<String, i64>,
+    /// Days a window is sending right now. A second window skips them instead of sending in parallel.
+    #[serde(default)]
+    claims: BTreeMap<String, Claim>,
+}
+
+impl Journal {
+    /// Move a day into the pending list. A day that was already reported is dropped: the backend's
+    /// own per-day latch would discard it anyway, and a second row would be a duplicate day.
+    fn freeze(&mut self, mut day: Day) {
+        if day.day.is_empty() || self.reported.contains_key(&day.day) {
+            return;
+        }
+        if let Some(existing) = self.pending.iter_mut().find(|entry| entry.day == day.day) {
+            existing.visible_ms = existing.visible_ms.saturating_add(day.visible_ms);
+            for (bucket, count) in std::mem::take(&mut day.frames) {
+                *existing.frames.entry(bucket).or_default() += count;
+            }
+            return;
+        }
+        if day.package_id.is_empty() {
+            day.package_id = uuid::Uuid::new_v4().to_string();
+        }
+        self.pending.push(day);
+        self.pending.sort_by(|left, right| left.day.cmp(&right.day));
+    }
+
+    /// Claim the oldest day no other window is sending, so two windows never report one day twice.
+    fn claim(&mut self, attempt: String, now: i64) -> Option<(Day, String)> {
+        let day = self.pending.iter().find(|entry| !self.claims.contains_key(&entry.day))?.clone();
+        self.claims.insert(day.day.clone(), Claim { attempt: attempt.clone(), at: now });
+        Some((day, attempt))
+    }
+
+    fn accept(&mut self, day: &str, attempt: &str, now: i64) {
+        if self.claims.get(day).map(|claim| claim.attempt.as_str()) != Some(attempt) {
+            return;
+        }
+        self.claims.remove(day);
+        self.pending.retain(|entry| entry.day != day);
+        self.reported.insert(day.to_owned(), now);
+    }
+
+    fn release(&mut self, day: &str, attempt: &str) {
+        if self.claims.get(day).map(|claim| claim.attempt.as_str()) == Some(attempt) {
+            self.claims.remove(day);
+        }
+    }
+
+    /// Forget claims whose window is gone and days too old to be reported, so the journal stays bounded.
+    fn prune(&mut self, now: i64) {
+        let now_at = DateTime::from_timestamp(now, 0).unwrap_or_else(Utc::now);
+        let oldest = (now_at - Chrono::days(KEEP_DAYS)).date_naive().to_string();
+        self.claims.retain(|_, claim| now - claim.at <= CLAIM_SECS);
+        self.reported.retain(|day, _| day >= &oldest);
+        self.pending.retain(|entry| entry.day >= oldest || self.claims.contains_key(&entry.day));
+    }
+}
+
+fn journal_path(scope: &Path) -> PathBuf {
+    scope.with_file_name(FILE)
+}
+
+fn read(path: &Path) -> Journal {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => Journal::default(),
+    }
+}
+
+/// Read, change and durably replace the journal under the settings lock every window shares.
+fn change<T>(path: &Path, edit: impl FnOnce(&mut Journal) -> T) -> Result<(Journal, T), String> {
+    let folder = path.parent().ok_or("No settings folder was found.")?;
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    let _lock = super::credential_files::lock(path)?;
+    let mut journal = read(path);
+    let result = edit(&mut journal);
+    let bytes = serde_json::to_vec(&journal).map_err(|error| error.to_string())?;
+    super::credential_files::replace(path, &bytes)?;
+    Ok((journal, result))
+}
+
+/// The closed duration bucket of one frame, or `None` below the 50 ms the browser reports.
+pub(super) fn bucket(ms: u64) -> Option<&'static str> {
+    match ms {
+        0..=49 => None,
+        50..=99 => Some("50ms_to_100ms"),
+        100..=249 => Some("100ms_to_250ms"),
+        250..=999 => Some("250ms_to_1s"),
+        1_000..=4_999 => Some("1s_to_5s"),
+        _ => Some("gte_5s"),
+    }
+}
+
+/// The closed visible-time bucket a day carries on every row, so a rate is computable.
+pub(super) fn visible_bucket(visible_ms: u64) -> &'static str {
+    match visible_ms {
+        0 => "0",
+        1..=299_999 => "lt_5m",
+        300_000..=1_799_999 => "5m_to_30m",
+        1_800_000..=7_199_999 => "30m_to_2h",
+        7_200_000..=21_599_999 => "2h_to_6h",
+        _ => "gte_6h",
+    }
+}
+
+/// One metric row per bucket the day counted, or one `none` row for a visible day without long frames.
+/// A day the window was never visible has no rows, so it is never reported at all.
+fn rows(day: &Day) -> Vec<Value> {
+    let visible = visible_bucket(day.visible_ms);
+    let mut rows: Vec<Value> = day.frames.iter()
+        .filter(|(bucket, count)| **count > 0 && BUCKETS.contains(&bucket.as_str()))
+        .map(|(bucket, count)| json!({
+            "name": METRIC,
+            "type": "counter",
+            "dimensions": { "frame_bucket": bucket, "visible_minutes_bucket": visible },
+            "value": count,
+        }))
+        .collect();
+    if rows.is_empty() && visible != "0" {
+        rows.push(json!({
+            "name": METRIC,
+            "type": "counter",
+            "dimensions": { "frame_bucket": "none", "visible_minutes_bucket": visible },
+            "value": 1,
+        }));
+    }
+    rows
+}
+
+/// One finished day as a v4 package covering that UTC day, in the same shape as the daily activity
+/// package and with the same install ID and resource block. `None` for a day with nothing to report.
+pub(super) fn package(install_id: &str, day: &Day, now: DateTime<Utc>) -> Option<Value> {
+    let start = NaiveDate::parse_from_str(&day.day, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0)?;
+    let end = start + Chrono::days(1);
+    let metrics = rows(day);
+    if metrics.is_empty() {
+        return None;
+    }
+    let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
+    Some(json!({
+        "schema_version": "hermes.shared_metrics.v4",
+        "package_id": day.package_id,
+        "install_id": install_id,
+        "period_start": stamp(Utc.from_utc_datetime(&start)),
+        "period_end": stamp(Utc.from_utc_datetime(&end)),
+        "generated_at": stamp(now),
+        "resource": super::usage_stats::resource(),
+        "metrics": metrics,
+    }))
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct State {
+    /// The `usage-stats.json` this state answers to: this profile's share answer and install ID.
+    scope: Option<PathBuf>,
+    sharing: bool,
+    /// The day still being collected.
+    live: Day,
+    /// When the clock last credited this window as visible; `None` while it is hidden.
+    since: Option<DateTime<Utc>>,
+    /// The redraw that was last counted, so one frame is never counted twice.
+    last_frame: Option<Instant>,
+    journal: Journal,
+    sending: bool,
+}
+
+impl State {
+    pub fn load() -> Self {
+        Self::open(super::usage_stats::path(), Utc::now())
+    }
+
+    /// Load a profile's scope: its share answer, its open day and its pending days.
+    pub(super) fn open(scope: Option<PathBuf>, now: DateTime<Utc>) -> Self {
+        let sharing = scope.as_deref().is_some_and(super::usage_stats::shared);
+        let mut state = Self { scope, sharing, ..Self::default() };
+        if sharing {
+            state.resume(now);
+        }
+        state
+    }
+
+    #[cfg(test)]
+    pub(super) fn sharing(&self) -> bool {
+        self.sharing
+    }
+
+    /// Re-read the scope. Switching profiles loads the new profile's state (the old scope's journal is
+    /// left untouched); revoking consent drops this one.
+    pub(super) fn reload(&mut self) {
+        self.reload_at(super::usage_stats::path(), Utc::now());
+    }
+
+    pub(super) fn reload_at(&mut self, scope: Option<PathBuf>, now: DateTime<Utc>) {
+        if scope != self.scope {
+            *self = Self::open(scope, now);
+            return;
+        }
+        if !self.sharing && self.scope.as_deref().is_some_and(super::usage_stats::shared) {
+            self.sharing = true;
+            self.resume(now);
+        } else if self.sharing && !self.scope.as_deref().is_some_and(super::usage_stats::shared) {
+            self.revoke();
+        }
+    }
+
+    /// Consent withdrawn: stop collecting and drop everything this scope kept.
+    pub(super) fn revoke(&mut self) {
+        self.sharing = false;
+        if let Some(path) = self.scope.as_deref().map(journal_path) {
+            let _ = std::fs::remove_file(path);
+        }
+        self.live = Day::default();
+        self.journal = Journal::default();
+        self.since = None;
+        self.last_frame = None;
+    }
+
+    fn resume(&mut self, now: DateTime<Utc>) {
+        let Some(path) = self.scope.as_deref().map(journal_path) else { return };
+        let mut journal = read(&path);
+        journal.prune(now.timestamp());
+        if let Some(today) = journal.today.take() {
+            if today.day == now.date_naive().to_string() {
+                self.live = today;
+            } else if !today.day.is_empty() {
+                // A day the app was collecting when it stopped is complete; keep it for delivery.
+                if let Ok((stored, ())) = change(&path, |stored| {
+                    stored.today = None;
+                    stored.freeze(today);
+                }) {
+                    journal = stored;
+                }
+            }
+        }
+        self.journal = journal;
+        self.since = Some(now);
+    }
+
+    fn journal_path(&self) -> Option<PathBuf> {
+        self.scope.as_deref().map(journal_path)
+    }
+
+    /// Make `live` the day containing `now`, returning the day the clock just left.
+    fn open_day(&mut self, now: DateTime<Utc>) -> Option<Day> {
+        let today = now.date_naive().to_string();
+        if self.live.day.is_empty() {
+            self.live.day = today;
+            return None;
+        }
+        if self.live.day == today {
+            return None;
+        }
+        let finished = std::mem::replace(&mut self.live, Day { day: today, ..Day::default() });
+        Some(finished)
+    }
+
+    /// Credit the visible span since the last beat, then move the clock. A span longer than the tick
+    /// period plus slack means no beat ran, so the machine slept and none of it was foreground time.
+    fn advance(&mut self, now: DateTime<Utc>, visible: bool) -> Option<Day> {
+        if let Some(since) = self.since {
+            if self.live.day.is_empty() {
+                self.live.day = since.date_naive().to_string();
+            }
+            let span = (now - since).num_milliseconds();
+            if span > 0 && span <= MAX_CREDIT_MS {
+                self.live.visible_ms = self.live.visible_ms.saturating_add(span as u64);
+            }
+        }
+        self.since = visible.then_some(now);
+        self.open_day(now)
+    }
+
+    /// Count one foreground frame and fold it into the day it was drawn in.
+    pub(super) fn observe(&mut self, now: DateTime<Utc>, visible: bool, started: Instant, seen: Instant) {
+        if !self.sharing {
+            return;
+        }
+        let Some(ms) = seen.checked_duration_since(started).map(|span| span.as_millis() as u64) else { return };
+        if ms > MAX_FRAME_MS || self.last_frame == Some(started) {
+            return;
+        }
+        self.last_frame = Some(started);
+        if let Some(day) = self.advance(now, visible) {
+            self.freeze(day);
+        }
+        if !visible {
+            return;
+        }
+        self.open_day(now);
+        if let Some(bucket) = bucket(ms) {
+            *self.live.frames.entry(bucket.to_owned()).or_default() += 1;
+        }
+    }
+
+    /// The tick: credit visible time, settle a finished day and write the open one down.
+    pub(super) fn tick(&mut self, now: DateTime<Utc>, visible: bool) -> Option<Day> {
+        if !self.sharing {
+            return None;
+        }
+        let finished = self.advance(now, visible);
+        if let Some(day) = finished.clone() {
+            self.freeze(day);
+        }
+        self.save(now);
+        finished
+    }
+
+    /// Freeze a finished day and clear the open slot it came from, in one durable step.
+    fn freeze(&mut self, day: Day) {
+        if day.visible_ms == 0 && day.frames.is_empty() {
+            return;
+        }
+        let Some(path) = self.journal_path() else { return };
+        let stable = day.day.clone();
+        if let Ok((journal, ())) = change(&path, |journal| {
+            if journal.today.as_ref().is_some_and(|open| open.day == stable) {
+                journal.today = None;
+            }
+            journal.freeze(day);
+        }) {
+            self.journal = journal;
+        }
+    }
+
+    /// Write the day still being collected down, keeping the pending days another window added.
+    fn save(&mut self, now: DateTime<Utc>) {
+        let Some(path) = self.journal_path() else { return };
+        let open = (self.live.day == now.date_naive().to_string() && !self.live.day.is_empty()
+            && (self.live.visible_ms > 0 || !self.live.frames.is_empty())).then(|| self.live.clone());
+        if open.is_none() && read(&path) == Journal::default() {
+            return;
+        }
+        if let Ok((journal, ())) = change(&path, |journal| journal.today = open) {
+            self.journal = journal;
+        }
+    }
+
+    /// Claim the oldest finished day, so exactly one window sends it.
+    pub(super) fn claim(&mut self, now: DateTime<Utc>) -> Option<(Day, String)> {
+        if !self.sharing {
+            return None;
+        }
+        let path = self.journal_path()?;
+        let at = now.timestamp();
+        let (journal, claimed) = change(&path, |journal| {
+            journal.prune(at);
+            journal.claim(uuid::Uuid::new_v4().to_string(), at)
+        }).ok()?;
+        self.journal = journal;
+        claimed
+    }
+
+    /// The backend took the day: latch it so it is never sent again.
+    pub(super) fn accept(&mut self, day: &str, attempt: &str, now: DateTime<Utc>) -> Result<(), String> {
+        let path = self.journal_path().ok_or("No settings folder was found.")?;
+        let at = now.timestamp();
+        let (journal, ()) = change(&path, |journal| journal.accept(day, attempt, at))?;
+        self.journal = journal;
+        Ok(())
+    }
+
+    /// The report failed: release the claim so the same frozen day retries later.
+    pub(super) fn release(&mut self, day: &str, attempt: &str) -> Result<(), String> {
+        let path = self.journal_path().ok_or("No settings folder was found.")?;
+        let (journal, ()) = change(&path, |journal| journal.release(day, attempt))?;
+        self.journal = journal;
+        Ok(())
+    }
+}
+
+/// Receives the redraw iced broadcasts after it has drawn the frame; the instant is the frame's start.
+fn frame_event(event: iced::Event, _status: iced::event::Status, window: iced::window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::RedrawRequested(started)) => {
+            Some(Message::UsageFrames(Action::Frame { window, started, seen: Instant::now() }))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Action {
+    /// A frame this window drew: the redraw started at `started` and reached this window at `seen`.
+    Frame { window: iced::window::Id, started: Instant, seen: Instant },
+    /// The minute beat: visible time, the day boundary and the journal.
+    Tick,
+    /// The hourly beat: report finished days, apart from the daily activity package.
+    Deliver,
+    Sent { day: String, attempt: String, result: Result<(), String> },
+}
+
+/// Only while this profile shares, and only for the main window: the HUD, quick entry and pet windows
+/// are not the foreground desktop the histogram describes.
+pub(super) fn subscription(app: &Hermes) -> iced::Subscription<Message> {
+    if !app.usage_stats.sharing() {
+        return iced::Subscription::none();
+    }
+    iced::Subscription::batch([
+        iced::time::every(TICK).map(|_| Message::UsageFrames(Action::Tick)),
+        iced::time::every(DELIVER).map(|_| Message::UsageFrames(Action::Deliver)),
+        iced::event::listen_raw(frame_event),
+    ])
+}
+
+/// One finished day's package. Consent, the claim and the install ID are read again here, so a window
+/// that lost consent, or lost the claim to another window, cannot deliver for the old scope.
+pub(super) async fn post(scope: &Path, day: &Day, attempt: &str, url: &str, now: DateTime<Utc>) -> Result<(), String> {
+    if !super::usage_stats::shared(scope) {
+        return Err("Usage sharing settings changed before sending.".into());
+    }
+    if read(&journal_path(scope)).claims.get(&day.day).map(|claim| claim.attempt.as_str()) != Some(attempt) {
+        return Err("Another window took over this day before sending.".into());
+    }
+    let Some(body) = package(&super::usage_stats::install_id(scope)?, day, now) else { return Ok(()) };
+    super::usage_stats::send(url, &body).await
+}
+
+pub(super) fn update(app: &mut Hermes, action: Action) -> iced::Task<Message> {
+    let now = Utc::now();
+    match action {
+        Action::Frame { window, started, seen } => {
+            let visible = !app.minimized && app.webview.window == Some(window);
+            app.usage_frames.observe(now, visible, started, seen);
+        }
+        Action::Tick => {
+            let visible = !app.minimized;
+            app.usage_frames.tick(now, visible);
+            // The window reports minimization where the platform supports it; re-read it on the beat so
+            // a minimized interval is never credited as foreground time.
+            if let Some(main) = app.webview.window {
+                app.visibility_revision += 1;
+                let revision = app.visibility_revision;
+                return iced::window::is_minimized(main).map(move |minimized| Message::WindowMinimized(revision, minimized));
+            }
+        }
+        Action::Deliver => {
+            if app.usage_frames.sending || cfg!(test) {
+                return iced::Task::none();
+            }
+            let Some((day, attempt)) = app.usage_frames.claim(now) else { return iced::Task::none() };
+            let Some(scope) = app.usage_frames.scope.clone() else { return iced::Task::none() };
+            app.usage_frames.sending = true;
+            return iced::Task::perform(
+                async move {
+                    let result = post(&scope, &day, &attempt, super::usage_stats::ENDPOINT, now).await;
+                    (day.day, attempt, result)
+                },
+                |(day, attempt, result)| Message::UsageFrames(Action::Sent { day, attempt, result }),
+            );
+        }
+        Action::Sent { day, attempt, result } => {
+            app.usage_frames.sending = false;
+            let outcome = if result.is_ok() { app.usage_frames.accept(&day, &attempt, now) } else { app.usage_frames.release(&day, &attempt) };
+            if let Err(error) = outcome {
+                app.error(error);
+            }
+        }
+    }
+    iced::Task::none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn install_id() -> String {
+        "3f6b1c7e-2f2a-4a9d-9d55-8a8f4d5c1a10".to_owned()
+    }
+
+    /// A profile folder whose share answer is `answer` ("shared"/"declined"/absent).
+    fn scope(answer: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage-stats.json");
+        let saved = match answer {
+            Some(answer) => json!({ "answer": answer, "install_id": install_id() }),
+            None => json!({}),
+        };
+        std::fs::write(&path, saved.to_string()).unwrap();
+        (dir, path)
+    }
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse::<DateTime<Utc>>().unwrap()
+    }
+
+    fn mine(day: &str, visible_ms: u64, frames: &[(&str, u64)]) -> Day {
+        Day {
+            day: day.to_owned(),
+            package_id: uuid::Uuid::new_v4().to_string(),
+            visible_ms,
+            frames: frames.iter().map(|(bucket, count)| ((*bucket).to_owned(), *count)).collect(),
+        }
+    }
+
+    fn frame(ms: u64) -> (Instant, Instant) {
+        let seen = Instant::now();
+        (seen - Duration::from_millis(ms), seen)
+    }
+
+    #[test]
+    fn bucket_edges_are_the_contract_edges() {
+        assert_eq!(bucket(0), None);
+        assert_eq!(bucket(49), None);
+        assert_eq!(bucket(50), Some("50ms_to_100ms"), "a frame the browser reports at all is a long frame");
+        assert_eq!(bucket(99), Some("50ms_to_100ms"));
+        assert_eq!(bucket(100), Some("100ms_to_250ms"));
+        assert_eq!(bucket(249), Some("100ms_to_250ms"));
+        assert_eq!(bucket(250), Some("250ms_to_1s"));
+        assert_eq!(bucket(999), Some("250ms_to_1s"));
+        assert_eq!(bucket(1_000), Some("1s_to_5s"));
+        assert_eq!(bucket(4_999), Some("1s_to_5s"));
+        assert_eq!(bucket(5_000), Some("gte_5s"));
+        assert_eq!(bucket(u64::MAX), Some("gte_5s"));
+    }
+
+    #[test]
+    fn visible_minutes_buckets_are_the_upstream_edges() {
+        assert_eq!(visible_bucket(0), "0");
+        assert_eq!(visible_bucket(1), "lt_5m");
+        assert_eq!(visible_bucket(299_999), "lt_5m");
+        assert_eq!(visible_bucket(300_000), "5m_to_30m");
+        assert_eq!(visible_bucket(1_799_999), "5m_to_30m");
+        assert_eq!(visible_bucket(1_800_000), "30m_to_2h");
+        assert_eq!(visible_bucket(7_199_999), "30m_to_2h");
+        assert_eq!(visible_bucket(7_200_000), "2h_to_6h");
+        assert_eq!(visible_bucket(21_599_999), "2h_to_6h");
+        assert_eq!(visible_bucket(21_600_000), "gte_6h");
+    }
+
+    #[test]
+    fn a_completed_utc_day_is_frozen_once_with_its_counts_and_visible_time() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T20:00:00Z"));
+        let (started, seen) = frame(120);
+        state.observe(at("2026-12-05T20:00:01Z"), true, started, seen);
+        let (started, seen) = frame(40);
+        state.observe(at("2026-12-05T20:00:02Z"), true, started, seen);
+        state.tick(at("2026-12-05T20:01:00Z"), true);
+
+        // The first frame of the next UTC day completes 2026-12-05.
+        let (started, seen) = frame(300);
+        state.observe(at("2026-12-06T00:00:01Z"), true, started, seen);
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.pending.len(), 1, "{journal:?}");
+        assert_eq!(journal.pending[0].day, "2026-12-05");
+        assert_eq!(journal.pending[0].frames.get("100ms_to_250ms"), Some(&1), "the 40 ms frame is not long");
+        assert_eq!(journal.pending[0].visible_ms, 60_000, "the minute between the frame and the tick is credited");
+        assert_eq!(journal.today, None, "the finished day does not stay open");
+
+        // The rest of the new day is not folded into the finished one.
+        state.tick(at("2026-12-06T00:01:00Z"), true);
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.pending[0].day, "2026-12-05");
+        assert_eq!(journal.pending[0].frames.get("250ms_to_1s"), None);
+        assert_eq!(journal.today.as_ref().and_then(|day| day.frames.get("250ms_to_1s")), Some(&1));
+        assert_eq!(journal.today.as_ref().map(|day| day.day.as_str()), Some("2026-12-06"));
+    }
+
+    #[test]
+    fn hidden_frames_and_suspended_spans_are_not_foreground_time() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        let (started, seen) = frame(400);
+        state.observe(at("2026-12-05T10:00:01Z"), false, started, seen);
+        assert!(state.live.frames.is_empty(), "a hidden window's frames are not counted");
+
+        // A tick that runs half an hour late means no beat ran, so the machine slept with the window
+        // up: none of the span is credited as foreground time.
+        let mut slept = State::open(Some(path), at("2026-12-05T12:00:00Z"));
+        slept.tick(at("2026-12-05T12:00:00Z"), true);
+        slept.tick(at("2026-12-05T12:30:00Z"), true);
+        assert_eq!(slept.live.visible_ms, 0, "{:?}", slept.live);
+    }
+
+    #[test]
+    fn an_opted_out_profile_collects_nothing_and_keeps_no_journal() {
+        let (_dir, path) = scope(Some("declined"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        let (started, seen) = frame(900);
+        state.observe(at("2026-12-05T10:00:01Z"), true, started, seen);
+        state.tick(at("2026-12-05T10:01:00Z"), true);
+        assert!(!state.sharing());
+        assert_eq!(state.live, Day::default());
+        assert!(!journal_path(&path).exists(), "nothing is written for an opted-out profile");
+        assert!(state.claim(at("2026-12-05T10:01:00Z")).is_none());
+    }
+
+    #[test]
+    fn restart_resumes_the_open_day_and_retries_a_frozen_one() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut first = State::open(Some(path.clone()), at("2026-12-05T09:00:00Z"));
+        let (started, seen) = frame(150);
+        first.observe(at("2026-12-05T09:00:01Z"), true, started, seen);
+        first.tick(at("2026-12-05T09:01:00Z"), true);
+        // Freeze yesterday's remainder by opening a later day, then write it as pending.
+        let finished = first.tick(at("2026-12-06T09:00:00Z"), true).unwrap();
+        assert_eq!(finished.day, "2026-12-05");
+        first.tick(at("2026-12-06T09:01:00Z"), true);
+
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.pending.len(), 1);
+        let frozen = journal.pending[0].clone();
+        assert!(!frozen.package_id.is_empty());
+
+        // Restarting resumes the open day without duplicating the frozen one.
+        let mut restarted = State::open(Some(path.clone()), at("2026-12-06T09:30:00Z"));
+        assert_eq!(restarted.live.day, "2026-12-06");
+        assert_eq!(read(&journal_path(&path)).pending.len(), 1);
+        assert_eq!(read(&journal_path(&path)).pending[0].visible_ms, frozen.visible_ms, "a restart never re-freezes the same day");
+
+        // The retried package keeps the day's original id, so the backend sees the same day.
+        let (day, attempt) = restarted.claim(at("2026-12-06T09:31:00Z")).unwrap();
+        assert_eq!(day.package_id, frozen.package_id);
+        let body = package(&install_id(), &day, at("2026-12-06T09:31:00Z")).unwrap();
+        assert_eq!(body["package_id"], frozen.package_id);
+        assert!(restarted.claim(at("2026-12-06T09:32:00Z")).is_none(), "a claimed day is not claimed again");
+
+        restarted.release(&day.day, &attempt).unwrap();
+        assert!(restarted.claim(at("2026-12-06T09:33:00Z")).is_some(), "a failed attempt retries the same day");
+    }
+
+    #[test]
+    fn a_reported_day_is_never_reported_twice() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        change(&journal_path(&path), |journal| journal.freeze(mine("2026-12-05", 600_000, &[("50ms_to_100ms", 3)]))).unwrap();
+
+        let (day, attempt) = state.claim(at("2026-12-05T11:00:00Z")).unwrap();
+        state.accept(&day.day, &attempt, at("2026-12-05T11:00:00Z")).unwrap();
+        assert!(state.claim(at("2026-12-05T12:00:00Z")).is_none(), "the day is latched after it is accepted");
+
+        // A second window that froze more of the same day cannot reopen it.
+        change(&journal_path(&path), |journal| journal.freeze(mine("2026-12-05", 60_000, &[("gte_5s", 1)]))).unwrap();
+        let journal = read(&journal_path(&path));
+        assert!(journal.pending.is_empty(), "{journal:?}");
+        assert!(journal.reported.contains_key("2026-12-05"));
+    }
+
+    #[test]
+    fn a_day_a_second_window_already_froze_is_merged_not_duplicated() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| journal.freeze(mine("2026-12-05", 600_000, &[("50ms_to_100ms", 2)]))).unwrap();
+
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T23:00:00Z"));
+        let mut finished = mine("2026-12-05", 60_000, &[("50ms_to_100ms", 1), ("1s_to_5s", 4)]);
+        finished.package_id.clear();
+        state.freeze(finished);
+
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.pending.len(), 1, "{journal:?}");
+        assert_eq!(journal.pending[0].visible_ms, 660_000);
+        assert_eq!(journal.pending[0].frames.get("50ms_to_100ms"), Some(&3));
+        assert_eq!(journal.pending[0].frames.get("1s_to_5s"), Some(&4));
+    }
+
+    #[test]
+    fn revoking_consent_stops_collection_and_drops_the_kept_days() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        let (started, seen) = frame(200);
+        state.observe(at("2026-12-05T10:00:01Z"), true, started, seen);
+        state.tick(at("2026-12-05T10:01:00Z"), true);
+        assert!(journal_path(&path).exists());
+
+        std::fs::write(&path, json!({ "answer": "declined" }).to_string()).unwrap();
+        state.reload_at(Some(path.clone()), at("2026-12-05T10:02:00Z"));
+        assert!(!state.sharing());
+        assert!(!journal_path(&path).exists(), "the journal of the withdrawn scope is removed");
+        assert_eq!(state.live, Day::default());
+
+        // Nothing is counted or claimed for the old scope after the withdrawal.
+        let (started, seen) = frame(200);
+        state.observe(at("2026-12-05T10:03:00Z"), true, started, seen);
+        assert_eq!(state.live, Day::default());
+        assert!(state.claim(at("2026-12-05T10:04:00Z")).is_none());
+    }
+
+    #[test]
+    fn switching_profiles_keeps_the_old_scope_and_starts_the_new_one_empty() {
+        let (_old_dir, old) = scope(Some("shared"));
+        let (_new_dir, new) = scope(Some("shared"));
+        let mut state = State::open(Some(old.clone()), at("2026-12-05T10:00:00Z"));
+        let (started, seen) = frame(300);
+        state.observe(at("2026-12-05T10:00:01Z"), true, started, seen);
+        state.tick(at("2026-12-05T10:01:00Z"), true);
+        change(&journal_path(&old), |journal| journal.freeze(mine("2026-12-04", 60_000, &[("100ms_to_250ms", 1)]))).unwrap();
+
+        // `reload` reads the profile this window now answers to; the old journal is not touched.
+        state.reload_at(Some(new.clone()), at("2026-12-05T10:02:00Z"));
+        assert_eq!(state.live, Day::default());
+        assert!(read(&journal_path(&new)).pending.is_empty());
+        assert_eq!(read(&journal_path(&old)).pending.len(), 1);
+    }
+
+    #[test]
+    fn a_visible_day_without_long_frames_reports_none_and_an_invisible_day_reports_nothing() {
+        let clean = package(&install_id(), &mine("2026-12-05", 600_000, &[]), at("2026-12-06T01:00:00Z")).unwrap();
+        assert_eq!(clean["schema_version"], "hermes.shared_metrics.v4");
+        assert_eq!(clean["period_start"], "2026-12-05T00:00:00Z");
+        assert_eq!(clean["period_end"], "2026-12-06T00:00:00Z");
+        assert_eq!(clean["metrics"], json!([{
+            "name": METRIC, "type": "counter",
+            "dimensions": { "frame_bucket": "none", "visible_minutes_bucket": "5m_to_30m" }, "value": 1,
+        }]));
+        if let Ok(path) = std::env::var("HERMES_USAGE_FRAMES_NONE_OUT") { std::fs::write(path, clean.to_string()).unwrap(); }
+
+        assert!(package(&install_id(), &mine("2026-12-05", 0, &[]), at("2026-12-06T01:00:00Z")).is_none());
+    }
+
+    #[test]
+    fn a_days_counts_are_uncapped_and_every_row_carries_the_visible_time() {
+        let day = mine("2026-12-05", 21_600_000, &[("50ms_to_100ms", 1), ("gte_5s", 12_000), ("bogus", 9)]);
+        let body = package(&install_id(), &day, at("2026-12-06T01:00:00Z")).unwrap();
+        let metrics = body["metrics"].as_array().unwrap();
+        assert_eq!(metrics.len(), 2, "unknown buckets are dropped: {metrics:?}");
+        assert_eq!(metrics[0]["dimensions"]["frame_bucket"], "50ms_to_100ms");
+        assert_eq!(metrics[1]["value"], 12_000, "the day's count is never capped");
+        for row in metrics {
+            assert_eq!(row["dimensions"]["visible_minutes_bucket"], "gte_6h");
+        }
+        assert_eq!(body["install_id"], install_id());
+        assert_eq!(body["resource"], super::super::usage_stats::resource());
+        if let Ok(path) = std::env::var("HERMES_USAGE_FRAMES_OUT") { std::fs::write(path, body.to_string()).unwrap(); }
+    }
+
+    #[test]
+    fn only_a_redraw_of_the_main_window_counts_as_one_of_this_desktops_frames() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let file = crate::usage_stats::path().unwrap();
+            crate::usage_stats::change_saved(&file, |saved| saved.answer = Some(crate::usage_stats::Answer::Shared)).unwrap();
+            app.usage_stats.refresh_consent();
+            app.usage_frames = State::load();
+            let main = iced::window::Id::unique();
+            app.webview.window = Some(main);
+            app.minimized = false;
+
+            // iced hands the redraw to raw subscriptions after it has drawn the frame; the event
+            // carries the frame's start and this window captures the moment it arrives.
+            let (started, _seen) = frame(120);
+            let event = iced::Event::Window(iced::window::Event::RedrawRequested(started));
+            let message = frame_event(event, iced::event::Status::Ignored, main).unwrap();
+            let _ = app.update(message);
+            assert_eq!(app.usage_frames.live.frames.get("100ms_to_250ms"), Some(&1), "the main window's frame is counted once");
+            assert_eq!(app.usage_frames.live.frames.values().sum::<u64>(), 1, "the 120 ms frame is in one bucket");
+
+            // The HUD, quick entry and pet windows are other windows, not the desktop being measured.
+            let (started, seen) = frame(120);
+            let _ = app.update(Message::UsageFrames(Action::Frame { window: iced::window::Id::unique(), started, seen }));
+            assert_eq!(app.usage_frames.live.frames.values().sum::<u64>(), 1);
+
+            // A minimized window has no foreground frames, even while it redraws.
+            app.minimized = true;
+            let (started, seen) = frame(120);
+            let _ = app.update(Message::UsageFrames(Action::Frame { window: main, started, seen }));
+            assert_eq!(app.usage_frames.live.frames.values().sum::<u64>(), 1);
+        });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_backend_that_refuses_the_histogram_leaves_the_daily_package_alone() {
+        use axum::{Json, Router, http::StatusCode, routing::post as route};
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let record = seen.clone();
+        let app = Router::new().route("/v1/telemetry", route(move |Json(body): Json<Value>| {
+            let record = record.clone();
+            async move {
+                let refused = body["schema_version"] == "hermes.shared_metrics.v4";
+                record.lock().unwrap().push(body);
+                // A backend that predates the v4 histogram refuses the whole package.
+                if refused { StatusCode::UNPROCESSABLE_ENTITY } else { StatusCode::ACCEPTED }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/telemetry", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = at("2026-12-06T01:00:00Z");
+
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), now);
+        change(&journal_path(&path), |journal| journal.freeze(mine("2026-12-05", 600_000, &[("250ms_to_1s", 7)]))).unwrap();
+
+        let (claimed, attempt) = state.claim(now).unwrap();
+        assert!(post(&path, &claimed, &attempt, &url, now).await.is_err(), "the histogram is refused");
+        state.release(&claimed.day, &attempt).unwrap();
+        assert_eq!(read(&journal_path(&path)).pending.len(), 1, "the day is kept for a later backend");
+
+        // The ordinary daily activity package still goes out to the same backend.
+        let (saved, ()) = super::super::usage_stats::change_saved(&path, |saved| {
+            saved.answer = Some(super::super::usage_stats::Answer::Shared);
+            saved.package_id = Some("daily-package".into());
+        }).unwrap();
+        assert_eq!(saved.answer, Some(super::super::usage_stats::Answer::Shared));
+        let daily = super::super::usage_stats::package(&install_id(), "daily-package", now);
+        super::super::usage_stats::send(&url, &daily).await.expect("the daily package is accepted");
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert_eq!(bodies[0]["schema_version"], "hermes.shared_metrics.v4");
+        assert_eq!(bodies[1]["schema_version"], "hermes.shared_metrics.v3");
+    }
+}
