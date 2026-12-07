@@ -93,15 +93,41 @@ fn pointer(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
     finger(event).map_or(cursor, |(_, at)| mouse::Cursor::Available(at))
 }
 
-/// The frame's buttons, which get each event with its own pointer (`pointer`): a swipe that ends
-/// on Close is no press of it. Iced's buttons do not tell the mouse or one finger from another, so
-/// while one of them holds a press on a button, the buttons get no other's presses, releases or
-/// touches.
+/// Where the mouse is, kept from its own moves. The pointer Iced hands an update is the mouse's
+/// and every finger's at once, so a click queued with a finger's move is shown where the finger
+/// went. The frame is the window's top layer and sees every move; a drag area under a dialog
+/// would miss the ones that layer takes, and goes by the window's pointer.
+#[derive(Default)]
+struct Mouse(Option<Point>);
+
+impl Mouse {
+    /// The pointer for `event`: the mouse's own place for the mouse's, and `pointer` for the rest.
+    fn pointer(&mut self, event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
+        match *event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => self.0 = Some(position),
+            Event::Mouse(mouse::Event::CursorLeft) => self.0 = None,
+            _ => {}
+        }
+        match (event, self.0) {
+            (Event::Mouse(_), Some(at)) => mouse::Cursor::Available(at),
+            _ => pointer(event, cursor),
+        }
+    }
+}
+
+/// The frame's buttons, which get each event with its own pointer (`Mouse::pointer`): a swipe
+/// that ends on Close is no press of it. Iced's buttons do not tell the mouse or one finger from
+/// another, so while one of them holds a press on a button, the buttons get no other's presses,
+/// releases or touches.
 struct Fingers<'a>(Element<'a, Message>);
 
+/// Where the mouse is, and what holds a press on a button.
+#[derive(Default)]
+struct Held { mouse: Mouse, by: Option<Pointer> }
+
 impl Widget<Message, Theme, Renderer> for Fingers<'_> {
-    fn tag(&self) -> tree::Tag { tree::Tag::of::<Option<Pointer>>() }
-    fn state(&self) -> tree::State { tree::State::new(None::<Pointer>) }
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Held>() }
+    fn state(&self) -> tree::State { tree::State::new(Held::default()) }
     fn children(&self) -> Vec<Tree> { vec![Tree::new(&self.0)] }
     fn diff(&self, tree: &mut Tree) { tree.diff_children(std::slice::from_ref(&self.0)); }
     fn size(&self) -> Size<Length> { self.0.as_widget().size() }
@@ -117,12 +143,13 @@ impl Widget<Message, Theme, Renderer> for Fingers<'_> {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left) | mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(None),
             _ => finger(event).map(|(id, _)| Some(id)),
         };
-        let holder = tree.state.downcast_mut::<Option<Pointer>>();
-        if by.is_some() && holder.is_some() && by != *holder { return; }
-        self.0.as_widget_mut().update(&mut tree.children[0], event, layout, pointer(event, cursor), renderer, clipboard, shell, viewport);
+        let held = tree.state.downcast_mut::<Held>();
+        let cursor = held.mouse.pointer(event, cursor);
+        if by.is_some() && held.by.is_some() && by != held.by { return; }
+        self.0.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) | Event::Touch(touch::Event::FingerPressed { .. }) if shell.is_event_captured() => *holder = by,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => *holder = None,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) | Event::Touch(touch::Event::FingerPressed { .. }) if shell.is_event_captured() => held.by = by,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => held.by = None,
             _ => {}
         }
     }
@@ -258,17 +285,20 @@ fn grip<'a>(direction: window::Direction, width: Length, height: Length) -> Elem
 struct Grip { direction: window::Direction, pointer: mouse::Interaction, width: Length, height: Length }
 
 impl Widget<Message, Theme, Renderer> for Grip {
+    fn tag(&self) -> tree::Tag { tree::Tag::of::<Mouse>() }
+    fn state(&self) -> tree::State { tree::State::new(Mouse::default()) }
     fn size(&self) -> Size<Length> { Size::new(self.width, self.height) }
     fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
         layout::atomic(limits, self.width, self.height)
     }
-    fn update(&mut self, _tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _viewport: &Rectangle) {
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _viewport: &Rectangle) {
+        let cursor = tree.state.downcast_mut::<Mouse>().pointer(event, cursor);
         let action = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => Action::Resize(self.direction),
             Event::Touch(touch::Event::FingerPressed { .. }) => Action::DesktopFrame,
             _ => return,
         };
-        if pointer(event, cursor).is_over(layout.bounds()) {
+        if cursor.is_over(layout.bounds()) {
             shell.capture_event();
             shell.publish(Message::WindowFrame(action));
         }
@@ -575,6 +605,23 @@ mod tests {
         assert!(matches!(resized.as_slice(), [Message::WindowFrame(Action::Resize(_)), Message::Close]), "a grip holds nothing of the buttons");
         let touched = sent(&[(pressed(edge), inside), (DOWN, close), (UP, close)]);
         assert!(matches!(touched.as_slice(), [Message::WindowFrame(Action::DesktopFrame), Message::Close]), "nor does a finger still down on one");
+    }
+
+    #[test]
+    fn the_mouse_is_where_it_last_moved_to_whatever_a_finger_does_meanwhile() {
+        let moved = |position| Event::Touch(touch::Event::FingerMoved { id: touch::Finger(0), position });
+        let (close, maximize, inside, edge) = (Point::new(WINDOW.width - 16.0, 28.0), Point::new(WINDOW.width - 36.0, 28.0), Point::new(600.0, 400.0), Point::new(2.0, 400.0));
+        let sent = |updates: &[(&[Event], Point)]| updated(State::default().layer(true, true), updates);
+        let maximizes = |sent: Vec<Message>| matches!(sent.as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]);
+        // One update, which shows the pointer where the finger left it.
+        assert!(maximizes(sent(&[(&[to(maximize).0, DOWN, UP, moved(close)], close)])), "a click on Maximize, with a finger moving over Close");
+        assert!(matches!(sent(&[(&[to(edge).0, DOWN, moved(inside)], inside)]).as_slice(), [Message::WindowFrame(Action::Resize(_))]), "a press on a grip");
+        assert!(sent(&[(&[to(inside).0, DOWN, UP, moved(edge), moved(close)], close)]).is_empty(), "a click on the shell");
+        // The window's pointer stays where a finger was until the mouse moves again.
+        assert!(maximizes(sent(&[(&[to(maximize).0], maximize), (&[moved(close)], close), (&[DOWN, UP], close)])));
+        // A mouse that left the window is where the window's pointer next has it.
+        let back = sent(&[(&[to(maximize).0, Event::Mouse(mouse::Event::CursorLeft)], maximize), (&[DOWN, UP], close)]);
+        assert!(matches!(back.as_slice(), [Message::Close]));
     }
 
     #[test]
