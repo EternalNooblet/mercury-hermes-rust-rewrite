@@ -186,58 +186,152 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
     use candle_transformers::models::whisper::quantized_model::Whisper;
+
+    fn decoder_fixture() -> Result<(Config, VarBuilder)> {
+        let config = Config {
+            num_mel_bins: 4,
+            max_source_positions: 8,
+            d_model: 16,
+            encoder_attention_heads: 4,
+            encoder_layers: 0,
+            vocab_size: 24,
+            max_target_positions: 12,
+            decoder_attention_heads: 4,
+            decoder_layers: 2,
+            suppress_tokens: Vec::new(),
+        };
+        let width = config.d_model;
+        let mut tensors = Vec::new();
+        let mut add = |name: &str, shape: &[usize]| -> Result<()> {
+            let seed = 13 * tensors.len();
+            let center = if name.ends_with("norm.weight") {
+                1.0
+            } else {
+                0.0
+            };
+            let values = (0..shape.iter().product())
+                .map(|index| {
+                    let level = ((37 * index + index / 3 + seed) % 101) as f32;
+                    center + (level - 50.0) / 220.0
+                })
+                .collect::<Vec<_>>();
+            let tensor = Tensor::from_vec(values, shape, &Device::Cpu)?;
+            tensors.push((name.to_owned(), QTensor::quantize(&tensor, GgmlDType::F32)?));
+            Ok(())
+        };
+        // Whisper::load also loads an encoder. The test supplies its output directly.
+        add(
+            "model.encoder.conv1.weight",
+            &[width, config.num_mel_bins, 3],
+        )?;
+        add("model.encoder.conv1.bias", &[width])?;
+        add("model.encoder.conv2.weight", &[width, width, 3])?;
+        add("model.encoder.conv2.bias", &[width])?;
+        add("model.encoder.layer_norm.weight", &[width])?;
+        add("model.encoder.layer_norm.bias", &[width])?;
+        add(
+            "model.decoder.embed_tokens.weight",
+            &[config.vocab_size, width],
+        )?;
+        add(
+            "model.decoder.embed_positions.weight",
+            &[config.max_target_positions, width],
+        )?;
+        add("model.decoder.layer_norm.weight", &[width])?;
+        add("model.decoder.layer_norm.bias", &[width])?;
+        for index in 0..config.decoder_layers {
+            let prefix = format!("model.decoder.layers.{index}");
+            for attention in ["self_attn", "encoder_attn"] {
+                for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    add(
+                        &format!("{prefix}.{attention}.{proj}.weight"),
+                        &[width, width],
+                    )?;
+                    if proj != "k_proj" {
+                        add(&format!("{prefix}.{attention}.{proj}.bias"), &[width])?;
+                    }
+                }
+            }
+            for norm in [
+                "self_attn_layer_norm",
+                "encoder_attn_layer_norm",
+                "final_layer_norm",
+            ] {
+                add(&format!("{prefix}.{norm}.weight"), &[width])?;
+                add(&format!("{prefix}.{norm}.bias"), &[width])?;
+            }
+            add(&format!("{prefix}.fc1.weight"), &[4 * width, width])?;
+            add(&format!("{prefix}.fc1.bias"), &[4 * width])?;
+            add(&format!("{prefix}.fc2.weight"), &[width, 4 * width])?;
+            add(&format!("{prefix}.fc2.bias"), &[width])?;
+        }
+        let tensors = tensors
+            .iter()
+            .map(|(name, tensor)| (name.as_str(), tensor))
+            .collect::<Vec<_>>();
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut buffer, &[], &tensors)?;
+        Ok((
+            config,
+            VarBuilder::from_gguf_buffer(buffer.get_ref(), &Device::Cpu)?,
+        ))
+    }
+
+    fn assert_close(actual: &Tensor, expected: &Tensor) -> Result<()> {
+        assert_eq!(actual.shape(), expected.shape());
+        let error = (actual - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(error < 1e-4, "maximum absolute error {error}");
+        Ok(())
+    }
 
     #[test]
     fn cached_hidden_states_match_full_prefix_and_reset() -> anyhow::Result<()> {
-        let Some(dir) =
-            std::env::var_os("MERCURY_TEST_WHISPER_MODEL").map(std::path::PathBuf::from)
-        else {
-            return Ok(());
-        };
-        let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
-        let vb = VarBuilder::from_gguf(dir.join("model.gguf"), &Device::Cpu)?;
-        let test_tokens = [50258u32, 50259, 50359, 50363, 1911, 24528, 13];
-        let audio = Tensor::arange(0_u32, (12 * config.d_model) as u32, &Device::Cpu)?
+        // F32 weights keep the cache comparison independent of the quantized CPU kernels
+        // selected for batched and single-token inputs. The speech fixtures exercise Q8.
+        let (config, vb) = decoder_fixture()?;
+        let tokens = [2u32, 5, 11, 6, 4, 18, 3];
+        let frames = config.max_source_positions;
+        let audio = Tensor::arange(0_u32, (frames * config.d_model) as u32, &Device::Cpu)?
             .to_dtype(candle_core::DType::F32)?
-            .reshape((1, 12, config.d_model))?;
-        let audio = (audio / (12 * config.d_model) as f64)?;
+            .reshape((1, frames, config.d_model))?;
+        let audio = (audio / 11.0)?.sin()?;
         let mut incremental = Decoder::load(vb.pp("model.decoder"), &config)?;
         let mut original = Whisper::load(&vb, config)?.decoder;
-        let _ = incremental.forward(&test_tokens[..4], &audio)?;
-        for at in 4..test_tokens.len() {
-            let actual = incremental.forward(&test_tokens[at..=at], &audio)?;
-            let ids = Tensor::new(&test_tokens[..=at], &Device::Cpu)?.unsqueeze(0)?;
-            let expected = original.forward(&ids, &audio, true)?.narrow(1, at, 1)?;
-            // Quantized GEMM tiles a token differently in the batched and
-            // incremental paths, so compare hidden states with a tolerance.
-            let error = (&actual - &expected)?
-                .abs()?
-                .mean_all()?
-                .to_scalar::<f32>()?;
-            assert!(error < 0.025, "token {at} average absolute error {error}");
+        let mut start = 0;
+        for end in [3, 5, 6, tokens.len()] {
+            let actual = incremental.forward(&tokens[start..end], &audio)?;
+            let ids = Tensor::new(&tokens[..end], &Device::Cpu)?.unsqueeze(0)?;
+            let expected = original
+                .forward(&ids, &audio, true)?
+                .narrow(1, start, end - start)?;
+            assert_close(&actual, &expected)?;
+            assert_close(
+                &incremental.logits(&actual)?,
+                &original.final_linear(&expected)?,
+            )?;
+            for layer in &incremental.layers {
+                let (keys, values) = layer.causal.cache.as_ref().unwrap();
+                assert_eq!(keys.dim(2)?, end);
+                assert_eq!(values.dim(2)?, end);
+                let (keys, values) = layer.cross.cache.as_ref().unwrap();
+                assert_eq!(keys.dim(2)?, frames);
+                assert_eq!(values.dim(2)?, frames);
+            }
+            start = end;
         }
         incremental.reset();
-        let first = incremental.forward(&test_tokens[..4], &audio)?;
+        let first = incremental.forward(&tokens[..3], &audio)?;
         incremental.reset();
-        let again = incremental.forward(&test_tokens[..4], &audio)?;
-        assert_eq!(
-            (&first - &again)?.abs()?.max_all()?.to_scalar::<f32>()?,
-            0.0
-        );
+        let again = incremental.forward(&tokens[..3], &audio)?;
+        assert_close(&first, &again)?;
         let different_audio = (&audio * -1.0)?;
         incremental.reset();
-        let actual = incremental.forward(&test_tokens[..4], &different_audio)?;
-        let ids = Tensor::new(&test_tokens[..4], &Device::Cpu)?.unsqueeze(0)?;
+        let actual = incremental.forward(&tokens[..3], &different_audio)?;
+        let ids = Tensor::new(&tokens[..3], &Device::Cpu)?.unsqueeze(0)?;
         let expected = original.forward(&ids, &different_audio, true)?;
-        let error = (&actual - &expected)?
-            .abs()?
-            .mean_all()?
-            .to_scalar::<f32>()?;
-        assert!(
-            error < 0.025,
-            "new utterance cross-attention error: {error}"
-        );
+        assert_close(&actual, &expected)?;
         Ok(())
     }
 }
