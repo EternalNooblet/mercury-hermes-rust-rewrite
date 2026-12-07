@@ -1,5 +1,5 @@
 use super::*;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 fn local_composer() -> (Hermes, PathBuf) {
     let (mut app, _boot) = Hermes::new();
@@ -13,6 +13,11 @@ fn local_composer() -> (Hermes, PathBuf) {
     std::fs::create_dir_all(&workspace).unwrap();
     app.current = Some(session);
     (app, workspace)
+}
+
+async fn expand(app: &Hermes, prompt: &str, workspace: &Path) -> String {
+    let profile = app.library.as_ref().unwrap().root();
+    hermes_engine::references::expand(prompt, workspace, profile).await
 }
 
 fn pick(app: &mut Hermes, typed: &str, expected: &str) {
@@ -56,7 +61,7 @@ async fn picked_files_with_spaces_and_quotes_expand_the_selected_contents() {
         std::fs::write(workspace.join(name), &sentinel).unwrap();
         pick(&mut app, "Summarize @file:", &format!("@file:{name}"));
         let prompt = app.composer.text();
-        let expanded = hermes_engine::references::expand(&prompt, &workspace).await;
+        let expanded = expand(&app, &prompt, &workspace).await;
         assert!(expanded.contains(&sentinel), "{prompt}\n{expanded}");
         assert!(!expanded.contains("the wrong sibling"), "{expanded}");
         assert!(!expanded.contains("Context Warnings"), "{expanded}");
@@ -91,7 +96,7 @@ async fn quoted_folder_completions_stay_browsable_and_expand_the_selected_listin
         "List @folder:review",
         &format!("@folder:{directory}/"),
     );
-    let expanded = hermes_engine::references::expand(&app.composer.text(), &workspace).await;
+    let expanded = expand(&app, &app.composer.text(), &workspace).await;
     assert!(expanded.contains("- plan notes.md"), "{expanded}");
     assert!(!expanded.contains("Context Warnings"), "{expanded}");
     let nested = format!("@folder:{directory}/nested notes/");
@@ -100,7 +105,7 @@ async fn quoted_folder_completions_stay_browsable_and_expand_the_selected_listin
         .position(|item| item.name == nested)
         .expect("a quoted folder offers its children");
     let _ = app.update(Message::Slash(Action::Pick(index)));
-    let expanded = hermes_engine::references::expand(&app.composer.text(), &workspace).await;
+    let expanded = expand(&app, &app.composer.text(), &workspace).await;
     assert!(expanded.contains("- agenda.md"), "{expanded}");
     assert!(!expanded.contains("Context Warnings"), "{expanded}");
 
@@ -119,7 +124,7 @@ async fn quoted_folder_completions_stay_browsable_and_expand_the_selected_listin
         .position(|item| item.name == file)
         .expect("typing filters within the quoted folder");
     let _ = app.update(Message::Slash(Action::Pick(index)));
-    let expanded = hermes_engine::references::expand(&app.composer.text(), &workspace).await;
+    let expanded = expand(&app, &app.composer.text(), &workspace).await;
     assert!(expanded.contains("selected nested file"), "{expanded}");
     assert!(!expanded.contains("Context Warnings"), "{expanded}");
 }
@@ -180,7 +185,7 @@ async fn an_earlier_mention_keeps_quoted_file_and_folder_completions_available()
         pick(&mut app, typed, expected);
         let prompt = app.composer.text();
         assert!(prompt.starts_with("ask @alex about "), "{prompt}");
-        let expanded = hermes_engine::references::expand(&prompt, &workspace).await;
+        let expanded = expand(&app, &prompt, &workspace).await;
         assert!(expanded.contains(content), "{prompt}\n{expanded}");
         assert!(!expanded.contains("Context Warnings"), "{expanded}");
     }
@@ -191,7 +196,7 @@ async fn manually_typed_legacy_references_keep_their_paths_and_line_ranges() {
     if !crate::interaction_tests::in_isolated_profile() {
         return;
     }
-    let (_, workspace) = local_composer();
+    let (app, workspace) = local_composer();
     std::fs::write(workspace.join("plain.md"), "first\nsecond\nthird\n").unwrap();
     std::fs::write(workspace.join("my notes.md"), "quoted legacy contents").unwrap();
     std::fs::create_dir(workspace.join("notes folder")).unwrap();
@@ -202,7 +207,7 @@ async fn manually_typed_legacy_references_keep_their_paths_and_line_ranges() {
         "@file:'plain.md':2-2",
         "@file:`plain.md`:2",
     ] {
-        let expanded = hermes_engine::references::expand(prompt, &workspace).await;
+        let expanded = expand(&app, prompt, &workspace).await;
         assert!(expanded.contains("    2 second"), "{expanded}");
         assert!(
             !expanded.contains("first") && !expanded.contains("third"),
@@ -211,7 +216,8 @@ async fn manually_typed_legacy_references_keep_their_paths_and_line_ranges() {
         assert!(!expanded.contains("Context Warnings"), "{expanded}");
     }
     for quote in ['"', '\'', '`'] {
-        let expanded = hermes_engine::references::expand(
+        let expanded = expand(
+            &app,
             &format!("@file:{quote}my notes.md{quote} @folder:{quote}notes folder{quote}"),
             &workspace,
         )
