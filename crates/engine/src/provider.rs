@@ -1483,11 +1483,9 @@ impl Provider {
                 concat!("HermesRust/", env!("CARGO_PKG_VERSION"))
             })
             .redirect(reqwest::redirect::Policy::none());
-        let needs_tls = endpoint.scheme() == "https"
-            || Url::parse(config.base_url.trim())
-                .ok()
-                .is_some_and(|url| url.scheme() == "https");
-        let ca_bundle = needs_tls.then(configured_ssl_cert_file).flatten();
+        let ca_bundle = (endpoint.scheme() == "https")
+            .then(configured_ssl_cert_file)
+            .flatten();
         let builder = apply_ca_bundle(builder, ca_bundle.as_deref())?;
         let builder = if config.kind == ProviderKind::CliProxyApi {
             cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
