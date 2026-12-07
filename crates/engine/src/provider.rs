@@ -1483,14 +1483,27 @@ impl Provider {
                 concat!("HermesRust/", env!("CARGO_PKG_VERSION"))
             })
             .redirect(reqwest::redirect::Policy::none());
-        let builder = apply_ca_bundle(builder, configured_ssl_cert_file().as_deref())?;
+        let needs_tls = endpoint.scheme() == "https"
+            || Url::parse(config.base_url.trim())
+                .ok()
+                .is_some_and(|url| url.scheme() == "https");
+        let ca_bundle = needs_tls.then(configured_ssl_cert_file).flatten();
+        let builder = apply_ca_bundle(builder, ca_bundle.as_deref())?;
         let builder = if config.kind == ProviderKind::CliProxyApi {
             cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
         } else {
             builder
         };
-        let client = builder.build()
-            .map_err(|_| anyhow!("Could not initialize the model provider connection"))?;
+        let client = builder.build().map_err(|error| {
+            if let Some(path) = ca_bundle.as_deref() {
+                anyhow!(
+                    "Could not initialize the model provider connection with SSL_CERT_FILE '{}': {error}",
+                    path.display()
+                )
+            } else {
+                anyhow!("Could not initialize the model provider connection")
+            }
+        })?;
         Ok(Self {
             client,
             config,

@@ -75,6 +75,42 @@ impl FixtureCa {
     }
 }
 
+async fn start_http_provider() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn models() -> Json<Value> {
+        Json(json!({
+            "data": [
+                { "id": "local-http-model", "name": "Local HTTP Model" }
+            ]
+        }))
+    }
+
+    async fn completions(
+        Json(_body): Json<Value>,
+    ) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "content": "private-ca-ok" },
+                "finish_reason": "stop"
+            }]
+        });
+        Sse::new(stream::iter([
+            Ok(SseEvent::default().data(chunk.to_string())),
+            Ok(SseEvent::default().data("[DONE]")),
+        ]))
+    }
+
+    let app = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(completions));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, server)
+}
+
 async fn start_https_provider(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> (SocketAddr, axum_server::Handle<SocketAddr>) {
     async fn models() -> Json<Value> {
         Json(json!({
@@ -246,6 +282,48 @@ async fn ssl_cert_file_controls_native_provider_https_and_keeps_hostname_verific
             err.contains("SSL_CERT_FILE"),
             "expected SSL_CERT_FILE in invalid bundle error, got: {err}"
         );
+    }
+
+    // Well-formed PEM block containing invalid DER certificate bytes: still preserves SSL_CERT_FILE diagnostic.
+    {
+        let bad_der = dir.path().join("bad-der.pem");
+        std::fs::write(
+            &bad_der,
+            "-----BEGIN CERTIFICATE-----\nbm90LWEtZGVyLWNlcnRpZmljYXRl\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let _env = SslCertFileGuard::set(Some(&bad_der));
+        let err = hermes_engine::models::discover(good_config.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("SSL_CERT_FILE"),
+            "expected SSL_CERT_FILE in invalid DER PEM error, got: {err}"
+        );
+    }
+
+    // Plain-HTTP loopback provider stays usable even when SSL_CERT_FILE points to a nonexistent path.
+    {
+        let (http_addr, http_server) = start_http_provider().await;
+        let http_config = Config {
+            base_url: format!("http://127.0.0.1:{}/v1", http_addr.port()),
+            model: "local-http-model".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let missing = dir.path().join("missing-for-http.pem");
+        let _env = SslCertFileGuard::set(Some(&missing));
+        let catalog = hermes_engine::models::discover(http_config.clone())
+            .await
+            .expect("plain-HTTP loopback discovery must ignore unavailable SSL_CERT_FILE");
+        assert!(
+            catalog.iter().any(|model| model.id == "local-http-model"),
+            "expected local-http-model in catalog: {catalog:?}"
+        );
+        let status = run_inference_turn(http_config).await.unwrap();
+        assert_eq!(status, Status::Complete);
+        http_server.abort();
     }
 
     good_handle.shutdown();
