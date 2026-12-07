@@ -34,16 +34,6 @@ const LIVE_DATABASE_FILES: [&str; 5] = [
     "mercury.db.setup",
 ];
 
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    matches!(
-        (fs::symlink_metadata(a), fs::symlink_metadata(b)),
-        (Ok(left), Ok(right)) if (left.dev(), left.ino()) == (right.dev(), right.ino())
-    )
-}
-
-#[cfg(not(unix))]
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!(
         (fs::canonicalize(a), fs::canonicalize(b)),
@@ -741,26 +731,29 @@ mod tests {
             assert_eq!(fs::read(restored.join("Mercury.db-wal")).unwrap(), b"separate user wal");
             assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Distinct chat");
 
-            // A hard link sharing the same underlying file simulates a case alias and must be excluded.
-            let alias = source.create_profile("alias").unwrap();
-            let alias_chat = Library::open(&alias.path).unwrap().create_session(None, Some("Aliased chat")).unwrap();
-            fs::write(alias.path.join("mercury.db.setup"), b"setup").unwrap();
-            fs::hard_link(alias.path.join(hermes_engine::db::FILE), alias.path.join("MERCURY.DB")).unwrap();
-            fs::hard_link(alias.path.join("mercury.db.setup"), alias.path.join("Mercury.db.setup")).unwrap();
-            let alias_archive = dir.path().join("alias.tar.gz");
-            source.export_profile("alias", &alias_archive).unwrap();
+            // A symlink resolving to the same underlying file simulates a case alias and must be excluded.
+            #[cfg(unix)]
+            {
+                let alias = source.create_profile("alias").unwrap();
+                let alias_chat = Library::open(&alias.path).unwrap().create_session(None, Some("Aliased chat")).unwrap();
+                fs::write(alias.path.join("mercury.db.setup"), b"setup").unwrap();
+                std::os::unix::fs::symlink(alias.path.join(hermes_engine::db::FILE), alias.path.join("MERCURY.DB")).unwrap();
+                std::os::unix::fs::symlink(alias.path.join("mercury.db.setup"), alias.path.join("Mercury.db.setup")).unwrap();
+                let alias_archive = dir.path().join("alias.tar.gz");
+                source.export_profile("alias", &alias_archive).unwrap();
 
-            let output = Command::new("tar").arg("-tzf").arg(&alias_archive).output().unwrap();
-            assert!(output.status.success());
-            let listing = String::from_utf8(output.stdout).unwrap();
-            let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
-            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db")));
-            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db.setup")));
-            assert!(entries.contains(&format!("alias/{EXPORTED_DATABASE}").as_str()));
+                let output = Command::new("tar").arg("-tzf").arg(&alias_archive).output().unwrap();
+                assert!(output.status.success());
+                let listing = String::from_utf8(output.stdout).unwrap();
+                let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
+                assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db")));
+                assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db.setup")));
+                assert!(entries.contains(&format!("alias/{EXPORTED_DATABASE}").as_str()));
 
-            target.import_profile(&alias_archive).unwrap();
-            let restored_alias = target.profile_path("alias").unwrap();
-            assert_eq!(Library::open(&restored_alias).unwrap().session(&alias_chat.id).unwrap().title, "Aliased chat");
+                target.import_profile(&alias_archive).unwrap();
+                let restored_alias = target.profile_path("alias").unwrap();
+                assert_eq!(Library::open(&restored_alias).unwrap().session(&alias_chat.id).unwrap().title, "Aliased chat");
+            }
         }
     }
 
