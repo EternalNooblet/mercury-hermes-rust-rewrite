@@ -13,6 +13,7 @@ pub mod db;
 mod file_lock;
 mod migration_files;
 mod mcp;
+mod mcp_batch;
 mod tool_media;
 pub use tool_media::ToolContent;
 mod plugin_inference;
@@ -1109,7 +1110,27 @@ impl Session {
             self.publish(events, controls.defer_history())?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let mut memory_called = false;
-            for call in calls {
+            let mut remaining = calls.as_slice();
+            while let Some((call, next)) = remaining.split_first() {
+                if allow_tools && remaining.len() > 1
+                    && let Some(batch) = mcp_batch::Batch::select(remaining, &snapshot, &live, &mcp, &self.profile_root)
+                {
+                    let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events).await?;
+                    let count = results.len();
+                    for (call, (approved, value)) in remaining.iter().zip(results) {
+                        let (result, media) = if approved && tool_media::has_media(&value) {
+                            (String::new(), Some(value))
+                        } else {
+                            (value.to_string(), None)
+                        };
+                        self.finish_tool(index, call.clone(), (approved, result, media), &mut mcp,
+                            allowed_skills, events, controls.defer_history()).await?;
+                    }
+                    remaining = &remaining[count..];
+                    continue;
+                }
+                remaining = next;
+                let call = call.clone();
                 hosted_effects::check()?;
                 let mut media_result = None;
                 let owner = snapshot.owners.get(&call.name);
@@ -1257,34 +1278,52 @@ impl Session {
                         (approved, output.to_string())
                     }
                 };
-                hosted_effects::check()?;
-                let (result, content) = if let Some(raw) = media_result {
-                    let transformed = plugin_hooks::after_tool_value(&mut mcp, &call, raw).await;
-                    hosted_effects::check()?;
-                    if tool_media::has_media(&transformed) {
-                        match ToolContent::capture(&transformed, &self.directory, &self.settings) {
-                            Ok((summary, content)) => (summary, Some(content)),
-                            Err(error) => (json!({"error":format!("Could not read tool media: {error}")}).to_string(), None),
-                        }
-                    } else {
-                        (transformed.as_str().map(str::to_owned).unwrap_or_else(|| transformed.to_string()), None)
-                    }
-                } else if approved {
-                    (plugin_hooks::after_tool_call(&mut mcp, &call, result).await, None)
-                } else { (result, None) };
-                let result = if call.name == "skills_list" && let Some(scope) = allowed_skills {
-                    let mut value = serde_json::from_str::<Value>(&result).unwrap_or_else(|_| json!({"skills":[]}));
-                    if let Some(skills) = value["skills"].as_array_mut() {
-                        skills.retain(|skill| skill["id"].as_str().is_some_and(|id| scope.contains(id)));
-                    }
-                    value.to_string()
-                } else { result };
-                let result=if call.name=="read_file" {result}else{self.settings.bound_tool_result(result)};
-                self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
-                self.publish(events, controls.defer_history())?;
+                self.finish_tool(index, call, (approved, result, media_result), &mut mcp,
+                    allowed_skills, events, controls.defer_history()).await?;
             }
         }
         bail!("Tool round limit reached")
+    }
+
+    async fn finish_tool(
+        &mut self,
+        index: usize,
+        call: ToolCall,
+        (approved, result, media): (bool, String, Option<Value>),
+        mcp: &mut [mcp::Mcp],
+        allowed_skills: Option<&std::collections::BTreeSet<String>>,
+        events: &Sender<Event>,
+        defer_history: bool,
+    ) -> Result<()> {
+        hosted_effects::check()?;
+        let (result, content) = if let Some(raw) = media {
+            let transformed = plugin_hooks::after_tool_value(mcp, &call, raw).await;
+            hosted_effects::check()?;
+            if tool_media::has_media(&transformed) {
+                match ToolContent::capture(&transformed, &self.directory, &self.settings) {
+                    Ok((summary, content)) => (summary, Some(content)),
+                    Err(error) => (json!({"error":format!("Could not read tool media: {error}")}).to_string(), None),
+                }
+            } else {
+                (transformed.as_str().map(str::to_owned).unwrap_or_else(|| transformed.to_string()), None)
+            }
+        } else if approved {
+            (plugin_hooks::after_tool_call(mcp, &call, result).await, None)
+        } else {
+            (result, None)
+        };
+        let result = if call.name == "skills_list" && let Some(scope) = allowed_skills {
+            let mut value = serde_json::from_str::<Value>(&result).unwrap_or_else(|_| json!({"skills":[]}));
+            if let Some(skills) = value["skills"].as_array_mut() {
+                skills.retain(|skill| skill["id"].as_str().is_some_and(|id| scope.contains(id)));
+            }
+            value.to_string()
+        } else {
+            result
+        };
+        let result = if call.name == "read_file" { result } else { self.settings.bound_tool_result(result) };
+        self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
+        self.publish(events, defer_history)
     }
 
     fn apply_corrections(
