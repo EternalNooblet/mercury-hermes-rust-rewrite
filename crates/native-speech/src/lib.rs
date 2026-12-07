@@ -127,7 +127,7 @@ impl Recognizer {
             if cancelled() {
                 break;
             }
-            if window.iter().all(|s| s.unsigned_abs() < 32) {
+            if too_quiet(window) {
                 continue;
             }
             let pcm: Vec<_> = window.iter().map(|&s| f32::from(s) / 32768.0).collect();
@@ -206,7 +206,7 @@ impl Recognizer {
                 }
             }
             let count = (tokens.len() - 4).max(1);
-            if no_speech > 0.6 && sum_logprob / (count as f32) < -1.0 {
+            if reject_no_speech(no_speech, sum_logprob, count) {
                 continue;
             }
             let text = self
@@ -279,6 +279,14 @@ impl Frontend {
         }
         Tensor::from_vec(mel, (1, bins, frames), &Device::Cpu)
     }
+}
+
+fn too_quiet(samples: &[i16]) -> bool {
+    samples.iter().all(|sample| sample.unsigned_abs() < 32)
+}
+
+fn reject_no_speech(no_speech: f32, total_log_probability: f32, token_count: usize) -> bool {
+    no_speech > 0.6 && total_log_probability / (token_count as f32) < -1.0
 }
 
 fn context_frames(samples: usize) -> usize {
@@ -424,6 +432,18 @@ mod tests {
             return Ok(());
         };
         let mut recognizer = Recognizer::load(Path::new(&dir))?;
+        let config: Config =
+            serde_json::from_slice(&std::fs::read(Path::new(&dir).join("config.json"))?)?;
+        let eot = recognizer.eot as usize;
+        let mut suppressed = vec![false; config.vocab_size];
+        for id in config.suppress_tokens {
+            suppressed[id as usize] = true;
+        }
+        suppressed[eot..].fill(true);
+        suppressed[eot] = false;
+        assert_eq!(recognizer.suppressed, suppressed);
+        assert_eq!(recognizer.sot, 50258);
+        assert_eq!(recognizer.max_target_positions, 448);
         let clips: &[(&[u8], &str, &str, Option<&str>)] = &[
             (
                 include_bytes!("../tests/fixtures/1.pcm"),
@@ -487,9 +507,33 @@ mod tests {
     }
 
     #[test]
+    fn near_silence_and_low_confidence_require_their_exact_thresholds() {
+        assert!(too_quiet(&[0, 31, -31]));
+        assert!(!too_quiet(&[32, 0]));
+        assert!(!too_quiet(&[0, -32]));
+        assert!(!too_quiet(&[i16::MIN]));
+
+        assert!(reject_no_speech(0.61, -3.01, 3));
+        assert!(!reject_no_speech(0.60, -3.01, 3));
+        assert!(!reject_no_speech(0.61, -3.00, 3));
+        assert!(!reject_no_speech(0.61, -2.99, 3));
+        assert!(!reject_no_speech(0.1, -40.0, 4));
+    }
+
+    #[test]
     fn repeated_units_are_bounded() {
         assert_eq!(repetition_start(&[2, 4, 3, 2, 4, 3]), None);
         assert_eq!(repetition_start(&[1, 2, 3, 2, 3, 2, 3, 2, 3]), Some(3));
+        assert_eq!(repetition_start(&[7, 7, 7]), None);
+        assert_eq!(repetition_start(&[7, 7, 7, 7]), Some(1));
+        for width in 1..=8 {
+            let block: Vec<_> = (0..width).collect();
+            let mut tokens = vec![99, 98];
+            tokens.extend(block.repeat(4));
+            assert_eq!(repetition_start(&tokens), Some(2 + width as usize));
+        }
+        let block: Vec<_> = (0..9).collect();
+        assert_eq!(repetition_start(&block.repeat(4)), None);
     }
 
     #[test]

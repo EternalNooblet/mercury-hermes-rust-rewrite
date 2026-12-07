@@ -208,6 +208,18 @@ impl State {
         }
         state
     }
+    fn wake_is_blocked(&self, running: bool, now: std::time::Instant) -> bool {
+        !self.preferences.wake_word
+            || self.recording
+            || self.authorizing
+            || self.finishing
+            || self.conversation
+            || self.wake_listening
+            || self.speaking.is_some()
+            || running
+            || self.wake_retry_after.is_some_and(|retry| now < retry)
+    }
+
     pub fn events(&self) -> async_channel::Receiver<(u64, Signal)> {
         self.receiver.clone()
     }
@@ -358,11 +370,7 @@ impl Hermes {
                 }
             }
             Action::WakeArm => {
-                let idle = !self.voice.recording && !self.voice.authorizing && !self.voice.finishing
-                    && !self.voice.conversation && !self.voice.wake_listening && self.voice.speaking.is_none();
-                if !self.voice.preferences.wake_word || !idle || self.running
-                    || self.voice.wake_retry_after.is_some_and(|retry| std::time::Instant::now() < retry)
-                {
+                if self.voice.wake_is_blocked(self.running, std::time::Instant::now()) {
                     return Task::none();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1096,6 +1104,91 @@ mod conversation_tests {
         voice.stop_all();
         assert!(!voice.wake_listening && !voice.recording, "WakeArm skips the microphone while the flag stays set");
     }
+    #[test]
+    fn wake_is_armed_only_when_enabled_idle_and_outside_cooldown() {
+        let mut voice = State::default();
+        let now = std::time::Instant::now();
+        assert!(voice.wake_is_blocked(false, now));
+        voice.preferences.wake_word = true;
+        assert!(!voice.wake_is_blocked(false, now));
+        assert!(voice.wake_is_blocked(true, now));
+
+        let busy_flags: [fn(&mut State) -> &mut bool; 5] = [
+            |voice| &mut voice.recording,
+            |voice| &mut voice.authorizing,
+            |voice| &mut voice.finishing,
+            |voice| &mut voice.conversation,
+            |voice| &mut voice.wake_listening,
+        ];
+        for flag in busy_flags {
+            *flag(&mut voice) = true;
+            assert!(voice.wake_is_blocked(false, now));
+            *flag(&mut voice) = false;
+            assert!(!voice.wake_is_blocked(false, now));
+        }
+
+        voice.speaking = Some("reply".into());
+        assert!(voice.wake_is_blocked(false, now));
+        voice.speaking = None;
+        let retry = now + Duration::from_secs(30);
+        voice.wake_retry_after = Some(retry);
+        assert!(voice.wake_is_blocked(false, now));
+        assert!(!voice.wake_is_blocked(false, retry));
+        assert!(!voice.wake_is_blocked(false, retry + Duration::from_secs(1)));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn wake_settings_and_slash_command_work_without_opening_a_microphone() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.running = true;
+            app.voice.preferences.wake_phrase = "!".into(); // Two independent gates prevent opening a microphone.
+            assert!(crate::slash::run(&mut app, "/wake on").is_some());
+            assert!(app.voice.preferences.wake_word);
+            assert!(!app.voice.wake_listening);
+            assert!(crate::slash::run(&mut app, "/wake off").is_some());
+            assert!(!app.voice.preferences.wake_word);
+
+            let phrase = "Jerry ".repeat(21) + "go";
+            assert_eq!(phrase.len(), 128);
+            let _ = app.voice_update(Action::WakePhrase(phrase.clone()));
+            let _ = app.voice_update(Action::WakePhrase("a".repeat(129)));
+            assert_eq!(app.voice.wake_phrase_draft, phrase);
+            let locale = "en-x".to_owned() + &"a".repeat(60);
+            let _ = app.voice_update(Action::Language(locale.clone()));
+            let _ = app.voice_update(Action::Language("a".repeat(65)));
+            let _ = app.voice_update(Action::Save);
+            assert!(app.voice.error.is_none());
+            let stored = State::open();
+            assert_eq!(stored.preferences.locale, locale);
+            assert_eq!(stored.preferences.active_wake_phrase(), phrase);
+            assert!(!stored.preferences.wake_word);
+
+            let _ = app.voice_update(Action::WakePhrase(" ! ".into()));
+            let _ = app.voice_update(Action::Save);
+            assert!(app.voice.error.as_deref().unwrap().contains("at least one word"));
+            assert_eq!(State::open().preferences.active_wake_phrase(), phrase);
+        });
+    }
+
+    #[test]
+    fn mic_failure_for_the_current_wake_session_starts_a_retry_delay() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.voice.wake_listening = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Signal(epoch.wrapping_sub(1), Signal::Failure("old".into())));
+            assert!(app.voice.wake_listening);
+            assert!(app.voice.wake_retry_after.is_none());
+            let now = std::time::Instant::now();
+            let _ = app.voice_update(Action::Signal(epoch, Signal::Failure("device went away".into())));
+            assert!(!app.voice.wake_listening);
+            assert_eq!(app.voice.error.as_deref(), Some("device went away"));
+            assert!(app.voice.wake_retry_after.unwrap() >= now + Duration::from_secs(30));
+        });
+    }
+
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn native_wake_command_does_not_send_or_replace_an_existing_draft() {

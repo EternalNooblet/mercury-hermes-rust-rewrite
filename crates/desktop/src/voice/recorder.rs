@@ -162,21 +162,44 @@ fn record(stop: &AtomicBool, mode: Mode) -> Result<Vec<i16>, String> {
         if let Some(failure) = &state.failure {
             return Err(failure.clone());
         }
-        let pause = match mode {
-            Mode::Dictation => None,
-            Mode::Conversation => Some(PAUSE),
-            Mode::Wake => Some(WAKE_PAUSE),
-        };
-        if pause.is_some_and(|pause| state.last_heard.is_some_and(|at| at.elapsed() >= pause)) {
+        if pause_elapsed(mode, state.last_heard, Instant::now()) {
             break;
         }
     }
     drop(stream);
     let state = std::mem::take(&mut *captured.lock().unwrap());
-    if !state.heard || state.overlong || (mode == Mode::Wake && started.elapsed() >= MAX) {
-        return Ok(Vec::new());
+    Ok(captured_pcm(&state, rate, mode, started.elapsed()))
+}
+
+fn pause_elapsed(mode: Mode, last_heard: Option<Instant>, now: Instant) -> bool {
+    let pause = match mode {
+        Mode::Dictation => None,
+        Mode::Conversation => Some(PAUSE),
+        Mode::Wake => Some(WAKE_PAUSE),
+    };
+    pause.is_some_and(|pause| last_heard.is_some_and(|at| now.duration_since(at) >= pause))
+}
+
+fn captured_pcm(state: &Captured, rate: u32, mode: Mode, elapsed: Duration) -> Vec<i16> {
+    if !state.heard || state.overlong || (mode == Mode::Wake && elapsed >= MAX) {
+        return Vec::new();
     }
-    Ok(resample(&state.samples, rate))
+    resample(&state.samples, rate)
+}
+
+fn mono_frames<T: cpal::SizedSample>(data: &[T], channels: usize) -> Vec<f32>
+where
+    f32: cpal::FromSample<T>,
+{
+    data.chunks(channels)
+        .map(|frame| {
+            frame
+                .iter()
+                .map(|sample| <f32 as cpal::FromSample<T>>::from_sample_(*sample))
+                .sum::<f32>()
+                / frame.len() as f32
+        })
+        .collect()
 }
 
 fn stream<T>(
@@ -195,16 +218,7 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
-                let mono: Vec<f32> = data
-                    .chunks(channels)
-                    .map(|frame| {
-                        frame
-                            .iter()
-                            .map(|sample| <f32 as cpal::FromSample<T>>::from_sample_(*sample))
-                            .sum::<f32>()
-                            / frame.len() as f32
-                    })
-                    .collect();
+                let mono = mono_frames(data, channels);
                 add(&mut captured.lock().unwrap(), &mono, wake);
             },
             on_error,
@@ -292,6 +306,66 @@ mod tests {
             resample(&[0.0, 1.0, -1.0, 0.5, 0.25, -0.5], 24_000),
             [0, 0, 16383, -4095]
         );
+    }
+
+    #[test]
+    fn mono_conversion_averages_each_input_frame_without_changing_channels() {
+        assert_eq!(
+            mono_frames(&[1.0_f32, -1.0, 0.25, 0.75, 0.125], 2),
+            [0.0, 0.5, 0.125]
+        );
+        assert_eq!(mono_frames(&[0.25_f32, -0.5], 1), [0.25, -0.5]);
+    }
+
+    #[test]
+    fn wake_and_conversation_stop_on_distinct_pause_boundaries() {
+        let heard = Instant::now();
+        for (mode, pause) in [(Mode::Wake, WAKE_PAUSE), (Mode::Conversation, PAUSE)] {
+            assert!(!pause_elapsed(mode, None, heard + pause));
+            assert!(!pause_elapsed(
+                mode,
+                Some(heard),
+                heard + pause - Duration::from_millis(1)
+            ));
+            assert!(pause_elapsed(mode, Some(heard), heard + pause));
+        }
+        assert!(!pause_elapsed(Mode::Dictation, Some(heard), heard + MAX));
+    }
+
+    #[test]
+    fn valid_speech_is_kept_but_quiet_clipped_and_expired_wakes_are_empty() {
+        let mut state = Captured {
+            samples: vec![0.5, -0.25],
+            ..Captured::default()
+        };
+        assert!(captured_pcm(&state, RATE, Mode::Wake, Duration::ZERO).is_empty());
+        state.heard = true;
+        assert_eq!(
+            captured_pcm(&state, RATE, Mode::Wake, MAX - Duration::from_millis(1)),
+            [16383, -8191]
+        );
+        assert!(captured_pcm(&state, RATE, Mode::Wake, MAX).is_empty());
+        assert_eq!(
+            captured_pcm(&state, RATE, Mode::Dictation, MAX),
+            [16383, -8191]
+        );
+        state.overlong = true;
+        assert!(captured_pcm(&state, RATE, Mode::Wake, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn dropping_a_recording_cancels_transcription_and_stops_capture() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let discard = CancellationToken::new();
+        let recording = Recording {
+            stop: stop.clone(),
+            discard: discard.clone(),
+        };
+        assert!(!stop.load(Ordering::Relaxed));
+        assert!(!discard.is_cancelled());
+        drop(recording);
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(discard.is_cancelled());
     }
 
     #[test]

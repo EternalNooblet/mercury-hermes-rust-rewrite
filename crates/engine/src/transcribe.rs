@@ -147,7 +147,7 @@ async fn prepare_model(data: &Path, cancelled: &CancellationToken) -> Result<Pat
     for asset in ASSETS {
         let path = dir.join(asset.name);
         if !valid(&path, asset, cancelled)? {
-            download(&client, asset, &path, cancelled)
+            download(&client, asset.url, asset, &path, cancelled)
                 .await
                 .with_context(|| {
                     format!(
@@ -194,11 +194,12 @@ fn valid(path: &Path, asset: &Asset, cancelled: &CancellationToken) -> Result<bo
 
 async fn download(
     client: &reqwest::Client,
+    url: &str,
     asset: &Asset,
     path: &Path,
     cancelled: &CancellationToken,
 ) -> Result<()> {
-    let request = client.get(asset.url).send();
+    let request = client.get(url).send();
     let response = tokio::select! {
         _ = cancelled.cancelled() => anyhow::bail!("Speech setup cancelled"),
         response = request => response?.error_for_status()?,
@@ -289,6 +290,26 @@ mod tests {
         assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
     }
 
+    #[test]
+    fn validation_distinguishes_missing_bad_cancelled_and_unreadable_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(FIXTURE.name);
+        let cancel = CancellationToken::new();
+        assert!(!valid(&dest, &FIXTURE, &cancel).unwrap());
+        std::fs::write(&dest, b"ab").unwrap();
+        assert!(!valid(&dest, &FIXTURE, &cancel).unwrap());
+        std::fs::write(&dest, b"abc").unwrap();
+        assert!(valid(&dest, &FIXTURE, &cancel).unwrap());
+        cancel.cancel();
+        assert!(valid(&dest, &FIXTURE, &cancel).is_err());
+
+        let not_a_directory = dest.join("nested");
+        #[cfg(unix)]
+        assert!(valid(&not_a_directory, &FIXTURE, &CancellationToken::new()).is_err());
+        #[cfg(not(unix))]
+        let _ = not_a_directory;
+    }
+
     #[tokio::test]
     async fn only_verified_complete_model_assets_are_published() {
         use axum::{Router, routing::get};
@@ -310,21 +331,33 @@ mod tests {
         let client = reqwest::Client::new();
         let cancel = CancellationToken::new();
         for endpoint in ["wrong", "oversize"] {
-            let response = client
-                .get(format!("{base}/{endpoint}"))
-                .send()
-                .await
-                .unwrap();
             assert!(
-                store_download(response, &FIXTURE, &target, &cancel)
-                    .await
-                    .is_err()
+                download(
+                    &client,
+                    &format!("{base}/{endpoint}"),
+                    &FIXTURE,
+                    &target,
+                    &cancel
+                )
+                .await
+                .is_err()
             );
             assert!(!target.exists());
         }
-        let response = client.get(format!("{base}/good")).send().await.unwrap();
         assert!(
-            store_download(response, &FIXTURE, &target, &cancel)
+            download(
+                &client,
+                &format!("{base}/missing"),
+                &FIXTURE,
+                &target,
+                &cancel
+            )
+            .await
+            .is_err()
+        );
+        assert!(!target.exists());
+        assert!(
+            download(&client, &format!("{base}/good"), &FIXTURE, &target, &cancel)
                 .await
                 .is_ok()
         );
