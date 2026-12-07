@@ -96,6 +96,12 @@ impl Map<'_> {
 }
 
 /// An edge is highlighted when the hovered or selected node is one of its ends.
+/// The core's name, centred under it.
+fn core_label(center: Point, color: Color) -> canvas::Text {
+    canvas::Text { content: "Hermes".into(), position: center + Vector::new(0.0, 12.0), color, size: 11.0.into(),
+        align_x: iced::advanced::text::Alignment::Center, ..Default::default() }
+}
+
 fn edge_lit(focus: Option<&str>, a: &str, b: &str) -> bool {
     focus.is_some_and(|f| f == a || f == b)
 }
@@ -124,8 +130,7 @@ impl canvas::Program<Message> for Map<'_> {
             frame.stroke(&canvas::Path::circle(center, ring * f), canvas::Stroke::default().with_color(p.ink(0.07)).with_width(1.0));
         }
         frame.fill(&canvas::Path::circle(center, 7.0), p.accent);
-        frame.fill_text(canvas::Text { content: "Hermes".into(), position: center + Vector::new(0.0, 12.0), color: p.muted, size: 11.0.into(),
-            align_x: iced::advanced::text::Alignment::Center, ..Default::default() });
+        frame.fill_text(core_label(center, p.muted));
         let hovered = self.hovered(state);
         let focus = hovered.map(|i| self.graph.nodes[i].id.as_str()).or(self.selected);
         for (a, b) in &self.graph.edges {
@@ -206,6 +211,14 @@ fn detail<'a>(node: &'a Node, graph: &'a Graph, dark: bool) -> Element<'a, Messa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_core_label_is_centred_under_the_core() {
+        let label = super::core_label(super::Point::new(100.0, 50.0), super::Color::WHITE);
+        assert!(matches!(label.align_x, iced::advanced::text::Alignment::Center));
+        assert_eq!((label.position.x, label.position.y), (100.0, 62.0));
+        assert_eq!(label.content, "Hermes");
+    }
+
     use super::*;
     use base64::Engine;
     use canvas::Program;
