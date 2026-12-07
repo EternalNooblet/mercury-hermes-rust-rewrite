@@ -26,6 +26,38 @@ fn is_migration_store(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
 }
 
+const LIVE_DATABASE_FILES: [&str; 5] = [
+    hermes_engine::db::FILE,
+    "mercury.db-wal",
+    "mercury.db-shm",
+    "mercury.db-journal",
+    "mercury.db.setup",
+];
+
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (fs::symlink_metadata(a), fs::symlink_metadata(b)),
+        (Ok(left), Ok(right)) if (left.dev(), left.ino()) == (right.dev(), right.ino())
+    )
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!(
+        (fs::canonicalize(a), fs::canonicalize(b)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+fn is_live_database_file(profile: &Path, entry: &std::ffi::OsStr) -> bool {
+    LIVE_DATABASE_FILES
+        .into_iter()
+        .find(|candidate| entry.eq_ignore_ascii_case(candidate))
+        .is_some_and(|canonical| same_file(&profile.join(entry), &profile.join(canonical)))
+}
+
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let skill_count = hermes_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
@@ -169,7 +201,7 @@ impl Library {
             let mut members = Vec::new();
             for entry in fs::read_dir(&profile)? {
                 let entry = entry?.file_name();
-                if !is_migration_store(&entry) && !entry.to_string_lossy().starts_with(hermes_engine::db::FILE) {
+                if !is_migration_store(&entry) && !is_live_database_file(&profile, &entry) {
                     members.push(Path::new(name).join(entry));
                 }
             }
@@ -612,6 +644,124 @@ mod tests {
         assert_eq!(fs::read_to_string(home.join("a link to notes.txt")).unwrap(), "notes", "a regular file whose name says link to");
         let journal = hermes_engine::db::open(&home).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(journal, "wal");
+    }
+
+    #[test]
+    fn an_export_preserves_database_like_filenames_and_excludes_live_database_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        let named = source.create_profile("work").unwrap();
+        let profile = Library::open(&named.path).unwrap();
+        let chat = profile.create_session(None, Some("Saved chat")).unwrap();
+        let (_writer, _) = hermes_engine::ConversationWriter::open(&chat.directory).unwrap();
+
+        fs::write(named.path.join("mercury.db.setup"), b"live setup").unwrap();
+        fs::write(named.path.join("mercury.db.notes"), b"root db notes\x00\xff").unwrap();
+        fs::write(named.path.join("mercury.db-wal.notes"), b"root wal notes").unwrap();
+        let project = named.path.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("mercury.db.notes"), b"project db notes").unwrap();
+        fs::write(project.join("mercury.db-wal.notes"), b"project wal notes").unwrap();
+
+        let archive = dir.path().join("work.tar.gz");
+        source.export_profile("work", &archive).unwrap();
+        drop(_writer);
+
+        // Verify rollback-journal companion exclusion without putting a fake hot journal next to a live WAL db.
+        let journal_dir = tempfile::tempdir().unwrap();
+        fs::write(journal_dir.path().join("mercury.db-journal"), b"rollback journal").unwrap();
+        assert!(is_live_database_file(journal_dir.path(), std::ffi::OsStr::new("mercury.db-journal")));
+
+        let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8(output.stdout).unwrap();
+        let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
+        for excluded in LIVE_DATABASE_FILES {
+            assert!(!entries.contains(&format!("work/{excluded}").as_str()), "live db file leaked: {excluded}");
+        }
+        assert!(entries.contains(&format!("work/{EXPORTED_DATABASE}").as_str()));
+        assert!(entries.contains(&"work/mercury.db.notes"));
+        assert!(entries.contains(&"work/mercury.db-wal.notes"));
+        assert!(entries.contains(&"work/project/mercury.db.notes"));
+        assert!(entries.contains(&"work/project/mercury.db-wal.notes"));
+
+        let target = Library::open(dir.path().join("target")).unwrap();
+        target.import_profile(&archive).unwrap();
+        let restored = target.profile_path("work").unwrap();
+        assert_eq!(fs::read(restored.join("mercury.db.notes")).unwrap(), b"root db notes\x00\xff");
+        assert_eq!(fs::read(restored.join("mercury.db-wal.notes")).unwrap(), b"root wal notes");
+        assert_eq!(fs::read(restored.join("project/mercury.db.notes")).unwrap(), b"project db notes");
+        assert_eq!(fs::read(restored.join("project/mercury.db-wal.notes")).unwrap(), b"project wal notes");
+        assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Saved chat");
+    }
+
+    #[test]
+    fn an_export_distinguishes_case_aliases_from_separate_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe_lower = dir.path().join("case-probe.txt");
+        let probe_upper = dir.path().join("CASE-PROBE.TXT");
+        fs::write(&probe_lower, b"probe").unwrap();
+        let case_insensitive = same_file(&probe_lower, &probe_upper);
+
+        if case_insensitive {
+            let source = Library::open(dir.path().join("source")).unwrap();
+            let named = source.create_profile("alias").unwrap();
+            let chat = Library::open(&named.path).unwrap().create_session(None, Some("Alias chat")).unwrap();
+            fs::rename(named.path.join(hermes_engine::db::FILE), named.path.join("MERCURY.DB")).unwrap();
+            fs::write(named.path.join("Mercury.db.setup"), b"setup alias").unwrap();
+            let archive = dir.path().join("alias.tar.gz");
+            source.export_profile("alias", &archive).unwrap();
+
+            let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8(output.stdout).unwrap();
+            let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
+            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db")));
+            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db.setup")));
+            assert!(entries.contains(&format!("alias/{EXPORTED_DATABASE}").as_str()));
+
+            let target = Library::open(dir.path().join("target")).unwrap();
+            target.import_profile(&archive).unwrap();
+            let restored = target.profile_path("alias").unwrap();
+            assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Alias chat");
+        } else {
+            // Case-sensitive filesystem: distinct differently-cased user files must be preserved.
+            let source = Library::open(dir.path().join("source")).unwrap();
+            let named = source.create_profile("work").unwrap();
+            let chat = Library::open(&named.path).unwrap().create_session(None, Some("Distinct chat")).unwrap();
+            fs::write(named.path.join("MERCURY.DB"), b"separate user db").unwrap();
+            fs::write(named.path.join("Mercury.db-wal"), b"separate user wal").unwrap();
+            let archive = dir.path().join("work.tar.gz");
+            source.export_profile("work", &archive).unwrap();
+
+            let target = Library::open(dir.path().join("target")).unwrap();
+            target.import_profile(&archive).unwrap();
+            let restored = target.profile_path("work").unwrap();
+            assert_eq!(fs::read(restored.join("MERCURY.DB")).unwrap(), b"separate user db");
+            assert_eq!(fs::read(restored.join("Mercury.db-wal")).unwrap(), b"separate user wal");
+            assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Distinct chat");
+
+            // A hard link sharing the same underlying file simulates a case alias and must be excluded.
+            let alias = source.create_profile("alias").unwrap();
+            let alias_chat = Library::open(&alias.path).unwrap().create_session(None, Some("Aliased chat")).unwrap();
+            fs::write(alias.path.join("mercury.db.setup"), b"setup").unwrap();
+            fs::hard_link(alias.path.join(hermes_engine::db::FILE), alias.path.join("MERCURY.DB")).unwrap();
+            fs::hard_link(alias.path.join("mercury.db.setup"), alias.path.join("Mercury.db.setup")).unwrap();
+            let alias_archive = dir.path().join("alias.tar.gz");
+            source.export_profile("alias", &alias_archive).unwrap();
+
+            let output = Command::new("tar").arg("-tzf").arg(&alias_archive).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8(output.stdout).unwrap();
+            let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
+            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db")));
+            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db.setup")));
+            assert!(entries.contains(&format!("alias/{EXPORTED_DATABASE}").as_str()));
+
+            target.import_profile(&alias_archive).unwrap();
+            let restored_alias = target.profile_path("alias").unwrap();
+            assert_eq!(Library::open(&restored_alias).unwrap().session(&alias_chat.id).unwrap().title, "Aliased chat");
+        }
     }
 
     #[test]
