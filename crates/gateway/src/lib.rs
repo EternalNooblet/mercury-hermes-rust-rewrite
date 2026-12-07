@@ -947,6 +947,8 @@ struct View {
     started: Option<f64>,
     cancel: Option<CancellationToken>,
     current_admission: Option<String>,
+    // Current idle queue blocker, scoped to this live view and never persisted.
+    queued_claim_failure: Option<Value>,
     turn_approval_mode: Option<String>,
     corrections: Option<(async_channel::Sender<hermes_engine::TurnCorrection>, async_channel::Receiver<hermes_engine::TurnCorrection>)>,
     correction_receipts: VecDeque<(String, ring::digest::Digest)>,
@@ -966,12 +968,8 @@ struct GroupRoundOutcome<'a> {
 }
 
 impl<'a> GroupRoundOutcome<'a> {
-    fn failed(error: &'a str) -> Self {
-        Self { status: "error", error: Some(error) }
-    }
-
-    fn pending(&self) -> bool {
-        self.status == "pending"
+    fn settled(&self) -> bool {
+        !matches!(self.status, "pending" | "parked" | "unknown")
     }
 
     fn value(&self, round: &str) -> Value {
@@ -979,13 +977,27 @@ impl<'a> GroupRoundOutcome<'a> {
     }
 }
 
-struct PendingGroupRound<'a>(&'a str);
+struct OpenGroupRound<'a>(&'a str);
 
 impl View {
-    fn pending_group_round<'a>(&self, round: Option<&'a str>) -> Option<PendingGroupRound<'a>> {
+    fn open_group_round<'a>(&self, round: Option<&'a str>) -> Option<OpenGroupRound<'a>> {
         round.filter(|round| {
-            self.authority.group_round(round, self.running).is_some_and(|outcome| outcome.pending())
-        }).map(PendingGroupRound)
+            self.authority.group_round(round, self.running)
+                .is_some_and(|outcome| matches!(outcome.status, "pending" | "parked"))
+        }).map(OpenGroupRound)
+    }
+
+    fn queued_claim_failure(&self) -> Option<&Value> {
+        let failure = self.queued_claim_failure.as_ref()?;
+        let head = self.authority.receipts.iter().find(|receipt| receipt.status != "terminal")?;
+        (!self.running && self.authority.route.is_native() && self.authority.route.matches_receipt(head)
+            && head.status == "queued" && failure["admission_id"] == head.id.as_str()).then_some(failure)
+    }
+
+    fn clear_claim_failure_for(&mut self, admission: &str) {
+        if self.queued_claim_failure.as_ref().is_some_and(|failure| failure["admission_id"] == admission) {
+            self.queued_claim_failure = None;
+        }
     }
 
     fn replay_requires_snapshot(&self, cursor: u64, epoch: Option<&str>) -> bool {
@@ -1336,6 +1348,7 @@ impl Shared {
                 started: None,
                 cancel: None,
                 current_admission: None,
+                queued_claim_failure: None,
                 turn_approval_mode: None,
                 corrections: None,
                 correction_receipts: VecDeque::new(),
@@ -1364,24 +1377,15 @@ impl Shared {
         self.emit_scoped_locked(session, id, view, kind, payload, EventScope::ActiveAdmission);
     }
 
-    fn emit_group_round_outcome_locked(
-        &self, session: &LiveSession, id: &str, view: &mut View, round: Option<PendingGroupRound<'_>>,
+    fn emit_group_round_settlement_locked(
+        &self, session: &LiveSession, id: &str, view: &mut View, round: Option<OpenGroupRound<'_>>,
     ) {
-        if let Some(PendingGroupRound(round)) = round
+        if let Some(OpenGroupRound(round)) = round
             && let Some(outcome) = view.authority.group_round(round, view.running)
-            && !outcome.pending()
+            && outcome.settled()
         {
-            let payload = outcome.value(round);
-            let kind = if outcome.status == "parked" { "group.round.parked" } else { "group.round.settled" };
-            self.emit_scoped_locked(session, id, view, kind, payload, EventScope::Session);
+            self.emit_scoped_locked(session, id, view, "group.round.settled", outcome.value(round), EventScope::Session);
         }
-    }
-
-    fn emit_group_round_failed_locked(
-        &self, session: &LiveSession, id: &str, view: &mut View, PendingGroupRound(round): PendingGroupRound<'_>, error: String,
-    ) {
-        let payload = view.authority.fail_group_round(round, error).value(round);
-        self.emit_scoped_locked(session, id, view, "group.round.settled", payload, EventScope::Session);
     }
 
     fn emit_scoped_locked(
@@ -2073,6 +2077,11 @@ impl Shared {
             {
                 snapshot["group_round"] = outcome.value(round);
             }
+            if peer.canonical && peer.check_native_route(&view).is_ok()
+                && let Some(failure) = view.queued_claim_failure()
+            {
+                snapshot["queued_claim_failure"] = failure.clone();
+            }
             if !already_live {
                 let frames = match cursor {
                     Some(cursor) if !snapshot_required => view.replay_after(cursor).map(|event| {
@@ -2585,7 +2594,7 @@ impl Shared {
                 pending.outcome = Some("cancelled".into());
                 let result = pending.value(&self.profile_id, &id, self.authority_epoch, false);
                 let round = pending.group.as_ref().map(|group| group.round.clone());
-                let pending_round = view.pending_group_round(round.as_deref());
+                let open_round = view.open_group_round(round.as_deref());
                 let occurrence = pending.loop_occurrence.clone();
                 if let Some(round) = &round { next.cancel_group(round); }
                 if let Some(occurrence) = occurrence
@@ -2597,8 +2606,9 @@ impl Shared {
                     next.persist(&session.writer, None).map_err(RpcError::internal)
                 })?;
                 view.authority = next;
+                view.clear_claim_failure_for(admission_id);
                 view.revision += 1;
-                self.emit_group_round_outcome_locked(&session, &id, &mut view, pending_round);
+                self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
                 drop(view);
                 self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
@@ -2627,12 +2637,9 @@ impl Shared {
             }
         }
         let interrupted = view.running;
-        let parked_rounds = self.member_session_publication(peer.member, &summary, &[action], || {
+        self.member_session_publication(peer.member, &summary, &[action], || {
             Self::stop_active_turn(&session, &mut view, !admission)
         })?;
-        for payload in parked_rounds {
-            self.emit_scoped_locked(&session, &id, &mut view, "group.round.parked", payload, EventScope::Session);
-        }
         if admission {
             let receipt = view.authority
                 .receipts
@@ -2961,7 +2968,6 @@ impl Shared {
         let Some(claim) = peer_routes::active_claim(view, admission) else {
             return;
         };
-        let pending_round = view.pending_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
         let (reason, message) = match cause {
             HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
             HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
@@ -2989,7 +2995,6 @@ impl Shared {
             session, id, view, "message.complete",
             json!({"text":"","status":"unknown","error":message,"partial":true}),
         );
-        self.emit_group_round_outcome_locked(session, id, view, pending_round);
     }
 
     async fn run_turn(
@@ -3005,7 +3010,6 @@ impl Shared {
         let id = summary.id.clone();
         if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
             let mut view = lock(&session.view);
-            let pending_round = view.pending_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
                 receipt.status = "parked".into();
@@ -3013,9 +3017,16 @@ impl Shared {
                 if let Some(group) = &admission.group {
                     authority.cancel_group(&group.round);
                 }
-                if authority.persist(&session.writer, None).is_ok() {
-                    view.authority = authority;
-                    view.revision += 1;
+                match authority.persist(&session.writer, None) {
+                    Ok(()) => {
+                        view.authority = authority;
+                        view.revision += 1;
+                    }
+                    Err(error) => {
+                        eprintln!("Could not park turn {}: {error:#}", admission.id);
+                        self.emit_locked(&session, &id, &mut view, "error",
+                            json!({"message":"Could not save parked turn"}));
+                    }
                 }
             }
             view.running = false;
@@ -3023,7 +3034,8 @@ impl Shared {
             view.cancel = None;
             view.started = None;
             view.corrections = None;
-            self.emit_group_round_outcome_locked(&session, &id, &mut view, pending_round);
+            drop(view);
+            self.emit(&session, "session.info", self.info(&session));
             return false;
         }
         config.model.clone_from(&admission.model);
@@ -3323,7 +3335,7 @@ impl Shared {
                 self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, cause);
                 return false;
             }
-            let pending_round = view.pending_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
+            let open_round = view.open_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             view.revision += 1;
             let receipt = &mut authority.receipts[claim];
@@ -3403,11 +3415,6 @@ impl Shared {
                 // session until the owner reopens and reconciles it.
                 view.running = false;
                 view.cancel = None;
-                if let Some(round) = pending_round {
-                    self.emit_group_round_failed_locked(
-                        &session, &id, &mut view, round, format!("Could not commit turn: {error:#}"),
-                    );
-                }
                 drop(view);
                 self.emit(&session, "error", json!({"message":format!("Could not commit turn: {error:#}")}));
                 return false;
@@ -3439,7 +3446,7 @@ impl Shared {
             // to completion must see the committed receipt and consistent snapshot.
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
-            self.emit_group_round_outcome_locked(&session, &id, &mut view, pending_round);
+            self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
         }
         drop(committing_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }

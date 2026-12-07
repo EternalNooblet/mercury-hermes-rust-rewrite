@@ -2851,7 +2851,7 @@ async fn group_round_boundary_replays_and_recovers_by_root_receipt() {
 }
 
 #[tokio::test]
-async fn interrupted_group_round_replays_once_after_cancelling_parked_siblings() {
+async fn interrupted_group_and_cancelled_parked_round_replay_committed_outcomes() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let library = hermes_library::Library::open(root.path()).unwrap();
@@ -2870,6 +2870,11 @@ async fn interrupted_group_round_replays_once_after_cancelling_parked_siblings()
     let delta = client.event("message.delta").await;
     assert_eq!(&delta["admission_id"], round);
     assert_eq!(delta["payload"]["text"], "Waiting");
+    let queued = client.ok("prompt.submit", json!({
+        "session_id":chat.id,"submission_id":"waiting","text":"Another review","queued":true,
+    })).await;
+    let queued_round = &queued["group_round_id"];
+    assert_eq!(queued["status"], "queued");
     let interrupt = json!({
         "session_id":chat.id,"execution_generation":delta["execution_generation"],
     });
@@ -2880,12 +2885,29 @@ async fn interrupted_group_round_replays_once_after_cancelling_parked_siblings()
     let settled = client.event("group.round.settled").await;
     assert_eq!(&settled["payload"]["group_round_id"], round);
     assert_eq!(settled["payload"]["status"], "interrupted");
+    let parked = timeout(Duration::from_secs(5), async {
+        loop {
+            let info = client.event("session.info").await;
+            if info["payload"]["pending"].as_array().unwrap().iter().any(|receipt| {
+                &receipt["admission_id"] == queued_round && receipt["status"] == "parked"
+            }) {
+                break info;
+            }
+        }
+    }).await.unwrap();
+    assert!(parked["seq"].as_u64() > settled["seq"].as_u64());
+    let queued_snapshot = client.ok("session.resume", json!({
+        "session_id":chat.id,"group_round_id":queued_round,
+    })).await;
+    assert_eq!(&queued_snapshot["group_round"]["group_round_id"], queued_round);
+    assert_eq!(queued_snapshot["group_round"]["status"], "parked");
 
     let stopped = client.ok("session.resume", json!({
         "session_id":chat.id,"group_round_id":round,
     })).await;
     assert_eq!(stopped["group_round"], settled["payload"]);
-    let siblings = stopped["pending"].as_array().unwrap();
+    let siblings: Vec<_> = stopped["pending"].as_array().unwrap().iter()
+        .filter(|receipt| &receipt["group_round_id"] == round).collect();
     assert_eq!(siblings.len(), 2);
     for sibling in siblings {
         assert_eq!(&sibling["group_round_id"], round);
@@ -2896,6 +2918,17 @@ async fn interrupted_group_round_replays_once_after_cancelling_parked_siblings()
         assert_eq!(cancelled["outcome"], "cancelled");
         assert_eq!(client.ok("prompt.cancel", request).await, cancelled);
     }
+    let cancel_parked = json!({"session_id":chat.id,"admission_id":queued_round});
+    let cancelled = client.ok("prompt.cancel", cancel_parked.clone()).await;
+    assert_eq!(cancelled["outcome"], "cancelled");
+    let cancelled_round = client.event("group.round.settled").await;
+    assert_eq!(&cancelled_round["payload"]["group_round_id"], queued_round);
+    assert_eq!(cancelled_round["payload"]["status"], cancelled["outcome"]);
+    assert_eq!(client.ok("prompt.cancel", cancel_parked).await, cancelled);
+    let after_cancel = client.ok("session.resume", json!({
+        "session_id":chat.id,"group_round_id":queued_round,
+    })).await;
+    assert_eq!(after_cancel["group_round"], cancelled_round["payload"]);
     client.ok("session.interrupt", interrupt).await;
     client.socket.close(None).await.unwrap();
 
@@ -2904,16 +2937,16 @@ async fn interrupted_group_round_replays_once_after_cancelling_parked_siblings()
         "session_id":chat.id,"last_sequence":before["last_sequence"],"replay_epoch":before["replay_epoch"],
     })).await;
     assert_eq!(tail["snapshot_required"], false);
-    let boundaries: Vec<_> = tail["events"].as_array().unwrap().iter().filter(|event| {
-        event["type"] == "group.round.settled" && &event["payload"]["group_round_id"] == round
-    }).collect();
-    assert_eq!(boundaries, [&settled]);
+    let events = tail["events"].as_array().unwrap();
+    assert!(events.contains(&parked), "queue parking was not replayed");
+    let boundaries: Vec<_> = events.iter().filter(|event| event["type"] == "group.round.settled").collect();
+    assert_eq!(boundaries, [&settled, &cancelled_round]);
     replay.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn failed_group_claim_snapshot_matches_replayed_settlement_after_cancellation() {
+async fn transient_group_child_claim_failure_retries_to_one_committed_settlement() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
     let library = hermes_library::Library::open(root.path()).unwrap();
@@ -2933,14 +2966,42 @@ async fn failed_group_claim_snapshot_matches_replayed_settlement_after_cancellat
         "session_id":chat.id,"submission_id":"second","text":"Another review","queued":true,
     })).await;
     assert_eq!(unrelated["status"], "queued");
-    // Reject the next member's claim, not Ada's commit or later cancellations.
-    rusqlite::Connection::open(root.path().join("mercury.db")).unwrap().execute_batch(
+    // Reject the next member's claim without rejecting Ada's committed reply.
+    let db = rusqlite::Connection::open(root.path().join("mercury.db")).unwrap();
+    db.execute_batch(
         "CREATE TRIGGER reject_queued_group_claim BEFORE UPDATE OF body ON receipts
          WHEN json_extract(OLD.body, '$.status') = 'queued'
            AND json_extract(NEW.body, '$.status') = 'started'
            AND json_extract(NEW.body, '$.group.first') = 0
          BEGIN SELECT RAISE(ABORT, 'fixture rejected queued claim'); END;",
     ).unwrap();
+    // A real operator is already attached when the claim fails. Do not wake
+    // the queue until the CLI has exited with an actionable error.
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let chat_resume = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+        command.args(["chat", "--url", &gateway.http_url(), "--session", &chat.id, "--resume"])
+            .env("HERMES_DASHBOARD_SESSION_TOKEN", gateway.token())
+            .env("NO_PROXY", "127.0.0.1").env("no_proxy", "127.0.0.1")
+            .kill_on_drop(true);
+        command
+    };
+    let check_blocked_exit = |exit: &std::process::Output| {
+        assert!(!exit.status.success());
+        let diagnostic: Value = serde_json::from_slice(&exit.stderr).unwrap();
+        let detail = diagnostic["error"]["message"].as_str().unwrap();
+        assert!(detail.contains("Could not claim queued turn") && detail.contains("still queued")
+            && detail.contains("without resubmitting"), "{detail}");
+    };
+    let mut cli = chat_resume()
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+        .spawn().unwrap();
+    let mut lines = BufReader::new(cli.stdout.take().unwrap()).lines();
+    let attached = timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+    let attached: Value = serde_json::from_str(&attached).unwrap();
+    assert_eq!(attached["type"], "session.resume");
+    assert_eq!(&attached["payload"]["group_round"]["group_round_id"], round);
+    assert_eq!(attached["payload"]["group_round"]["status"], "pending");
     client.ok("approval.respond", json!({
         "session_id":chat.id,"prompt_id":approval["payload"]["prompt_id"],
         "execution_generation":approval["execution_generation"],"choice":"deny",
@@ -2948,41 +3009,92 @@ async fn failed_group_claim_snapshot_matches_replayed_settlement_after_cancellat
     let completed = client.event("message.complete").await;
     assert_eq!(&completed["admission_id"], round);
     assert_eq!(completed["payload"]["status"], "complete");
-    let settled = client.event("group.round.settled").await;
-    let expected = &settled["payload"];
-    assert_eq!(&expected["group_round_id"], round);
-    assert_eq!(expected["status"], "error");
-    let message = expected["error"].as_str().unwrap();
+    let failed_claim = client.event("error").await;
+    let message = failed_claim["payload"]["message"].as_str().unwrap();
     assert!(message.starts_with("Could not claim queued turn: ") && message.contains("fixture rejected queued claim"), "{message}");
 
     let mut viewer = Client::native(&gateway).await;
-    let pinned = json!({"session_id":chat.id,"group_round_id":round});
-    let no_tail = viewer.ok("session.resume", pinned.clone()).await;
-    assert_ne!(no_tail["snapshot_required"], true);
-    assert!(no_tail.get("replay_from_sequence").is_none());
-    assert_eq!(&no_tail["group_round"], expected);
+    let watched = json!({"session_id":chat.id,"group_round_id":round});
+    let no_tail = viewer.ok("session.resume", watched.clone()).await;
+    assert_eq!(no_tail["running"], false);
+    assert_eq!(no_tail["group_round"]["status"], "pending");
     let child = no_tail["pending"].as_array().unwrap().iter()
         .find(|receipt| &receipt["group_round_id"] == round).expect("the failed claim is still queued");
     assert_eq!(child["status"], "queued");
+    assert_eq!(failed_claim["payload"]["reason"], "queued_claim_failed");
+    assert_eq!(failed_claim["payload"]["admission_id"], child["admission_id"]);
+    assert_eq!(&failed_claim["payload"]["group_round_id"], round);
+    let (exit, records) = timeout(Duration::from_secs(10), async {
+        tokio::join!(cli.wait_with_output(), async {
+            let mut records = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                records.push(serde_json::from_str::<Value>(&line).unwrap());
+            }
+            records
+        })
+    }).await.expect("packaged chat did not exit while its child was still queued");
+    let exit = exit.unwrap();
+    check_blocked_exit(&exit);
+    assert!(records.iter().any(|event| event["type"] == "error" && event["payload"] == failed_claim["payload"]));
     let stale = viewer.ok("session.resume", json!({
         "session_id":chat.id,"group_round_id":round,
         "last_sequence":before["last_sequence"],"replay_epoch":"stale-epoch",
     })).await;
     assert_eq!(stale["snapshot_required"], true);
-    assert_eq!(&stale["group_round"], expected);
+    assert_eq!(stale["group_round"], no_tail["group_round"]);
+    assert_eq!(stale["queued_claim_failure"], failed_claim["payload"]);
+    let before_failure = completed["seq"].as_u64().unwrap().to_string();
+    let at_failure = failed_claim["seq"].as_u64().unwrap().to_string();
+    let epoch = failed_claim["replay_epoch"].as_str().unwrap();
+    // The same queued admission is blocked whether the stale attempt is in
+    // the reader's replay tail, already behind its cursor, or not requested.
+    for after in [None, Some(before_failure.as_str()), Some(at_failure.as_str())] {
+        let mut command = chat_resume();
+        if let Some(after) = after {
+            command.args(["--after", after, "--epoch", epoch]);
+        }
+        let exit = timeout(Duration::from_secs(10), command.output()).await
+            .expect("reattached chat hung instead of reporting the blocked queue").unwrap();
+        check_blocked_exit(&exit);
+        let stdout = String::from_utf8(exit.stdout).unwrap();
+        let snapshot: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+        assert_eq!(snapshot["type"], "session.resume");
+        assert_eq!(snapshot["payload"]["queued_claim_failure"], failed_claim["payload"]);
+    }
 
+    db.execute_batch("DROP TRIGGER reject_queued_group_claim;").unwrap();
+    drop(db);
+    // Cancelling other queued work normally wakes this idle owner. It must run
+    // the original unclaimed child, not resubmit a member or poison its round.
     let cancelled = client.ok("prompt.cancel", json!({
         "session_id":chat.id,"admission_id":unrelated["admission_id"],
     })).await;
     assert_eq!(cancelled["outcome"], "cancelled");
-    let after_other = viewer.ok("session.resume", pinned.clone()).await;
-    assert_eq!(&after_other["group_round"], expected);
-    let cancelled = client.ok("prompt.cancel", json!({
-        "session_id":chat.id,"admission_id":child["admission_id"],
-    })).await;
-    assert_eq!(cancelled["outcome"], "cancelled");
-    let after_child = viewer.ok("session.resume", pinned.clone()).await;
-    assert_eq!(&after_child["group_round"], expected);
+    let cancelled_round = client.event("group.round.settled").await;
+    assert_eq!(cancelled_round["payload"]["group_round_id"], unrelated["admission_id"]);
+    assert_eq!(cancelled_round["payload"]["status"], "cancelled");
+    let grace = client.event("message.complete").await;
+    assert_eq!(grace["admission_id"], child["admission_id"]);
+    assert_eq!(grace["payload"]["status"], "complete");
+    assert_eq!(grace["payload"]["text"], "Grace saw Ada");
+    let settled = client.event("group.round.settled").await;
+    let expected = &settled["payload"];
+    assert_eq!(&expected["group_round_id"], round);
+    assert_eq!(expected["status"], "complete");
+    assert!(expected["error"].is_null());
+    assert_eq!(settled["seq"].as_u64(), grace["seq"].as_u64().map(|seq| seq + 1));
+    let recovered = viewer.ok("session.resume", watched.clone()).await;
+    assert_eq!(&recovered["group_round"], expected);
+    assert_eq!(recovered["pending"], json!([]));
+    assert!(recovered.get("queued_claim_failure").is_none());
+    let output = timeout(Duration::from_secs(10),
+        chat_resume().args(["--after", &before_failure, "--epoch", epoch]).output(),
+    ).await.unwrap().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let records: Vec<Value> = stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(records.iter().any(|event| event["type"] == "error" && event["payload"] == failed_claim["payload"]));
+    assert!(records.iter().any(|event| event["type"] == "group.round.settled" && &event["payload"] == expected));
 
     let tail = viewer.ok("session.events.since", json!({
         "session_id":chat.id,"last_sequence":before["last_sequence"],"replay_epoch":before["replay_epoch"],
@@ -2998,8 +3110,9 @@ async fn failed_group_claim_snapshot_matches_replayed_settlement_after_cancellat
 
     let gateway = provider.gateway(&root).await;
     let mut viewer = Client::native(&gateway).await;
-    let restarted = viewer.ok("session.resume", pinned).await;
+    let restarted = viewer.ok("session.resume", watched).await;
     assert_eq!(&restarted["group_round"], expected);
+    assert!(restarted.get("queued_claim_failure").is_none());
     viewer.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

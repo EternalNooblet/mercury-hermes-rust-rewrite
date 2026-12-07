@@ -66,6 +66,15 @@ pub mod owner {
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
         hermes_gateway_core::owner::serve(args, super::configure_stock_plugins).await
     }
+
+    /// Write an operator failure to stderr, leaving other errors to the launcher.
+    pub fn report_operator_error(error: &anyhow::Error) -> bool {
+        let Some(report) = hermes_gateway_core::owner::operator_error_json(error) else {
+            return false;
+        };
+        eprintln!("{report}");
+        true
+    }
 }
 
 /// Run a packaged gateway, reporting operator failures as JSON on stderr.
@@ -79,12 +88,7 @@ pub fn run() -> anyhow::Result<ExitCode> {
     }
     match tokio::runtime::Runtime::new()?.block_on(owner::serve(args)) {
         Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(error) => {
-            let Some(report) = hermes_gateway_core::owner::operator_error_json(&error) else {
-                return Err(error);
-            };
-            eprintln!("{report}");
-            Ok(ExitCode::FAILURE)
-        }
+        Err(error) if owner::report_operator_error(&error) => Ok(ExitCode::FAILURE),
+        Err(error) => Err(error),
     }
 }

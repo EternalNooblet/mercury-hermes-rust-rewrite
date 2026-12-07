@@ -4,10 +4,10 @@ use hermes_gateway::{
     client::{ClientOptions, GatewayClient},
     owner,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
@@ -19,22 +19,164 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
+fn gateway_command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    command
+        .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"])
+        .arg(root)
+        .env("HERMES_RUST_DATA_DIR", root)
+        .env("HERMES_RUST_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("HERMES_RUST_MODEL", "owner-test")
+        .env_remove("HERMES_RUST_API_KEY")
+        .env_remove("HERMES_RUST_PROVIDER_KIND")
+        .env_remove("HERMES_DASHBOARD_PUBLIC_URL")
+        .env_remove("HERMES_DASHBOARD_SESSION_TOKEN")
+        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_USERNAME")
+        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD")
+        .env_remove("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
 fn launch(root: &Path) -> Process {
-    Process(
-        Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
-            .args(["gateway", "run", "--ephemeral-token", "--port", "0", "--data-dir"])
-            .arg(root)
-            .env("HERMES_RUST_BASE_URL","http://127.0.0.1:1/v1")
-            .env("HERMES_RUST_MODEL","owner-test")
-            .env_remove("HERMES_RUST_API_KEY")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    )
+    Process(gateway_command(root).spawn().unwrap())
 }
 async fn ready(home: &Path) -> owner::OwnerConnection {
     support::wait_for_owner(home, Duration::from_secs(10)).await
+}
+
+fn profile_cli(home: &Path, one_shot: bool) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    if one_shot {
+        command.args(["client", "--method", "profiles.describe"]);
+    } else {
+        command.args(["admin", "profiles", "describe"]);
+    }
+    command
+        .env("HERMES_RUST_DATA_DIR", home)
+        .env_remove("HERMES_GATEWAY_URL")
+        .env_remove("HERMES_DASHBOARD_SESSION_TOKEN")
+        .env_remove("HERMES_GATEWAY_TOKEN")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn cli_output(command: &mut tokio::process::Command) -> Output {
+    tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await.expect("profile CLI did not exit").unwrap()
+}
+
+async fn assert_cli_profile(command: &mut tokio::process::Command, expected: &str) {
+    let output = cli_output(command).await;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["name"], expected, "{reply}");
+}
+
+async fn cli_refusal(command: &mut tokio::process::Command, stage: &str) -> Value {
+    let output = cli_output(command).await;
+    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    let reply: Value = serde_json::from_slice(&output.stderr)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
+    assert_eq!(reply["error"]["stage"], stage, "{reply}");
+    reply
+}
+
+#[tokio::test]
+async fn operator_profile_selection_uses_the_owning_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let work = root.join("profiles/work");
+    let sibling = root.join("profiles/sibling");
+    let _owners = [launch(root), launch(&work), launch(&sibling)];
+    for home in [root, work.as_path(), sibling.as_path()] {
+        ready(home).await;
+    }
+
+    let cli = || profile_cli(&work, false);
+    assert_cli_profile(&mut cli(), "work").await;
+    for blank in ["", " \t "] {
+        assert_cli_profile(cli().env("HERMES_GATEWAY_URL", blank), "work").await;
+    }
+    assert_cli_profile(cli().args(["--profile", "work"]), "work").await;
+    let configured = || {
+        let mut command = cli();
+        command.env("HERMES_GATEWAY_URL", "not a gateway URL");
+        command
+    };
+    assert_cli_profile(configured().args(["--profile", "default"]), "default").await;
+    assert_cli_profile(configured().args(["--profile", "sibling"]), "sibling").await;
+    assert_cli_profile(configured().arg("--data-dir").arg(&sibling), "sibling").await;
+    cli_refusal(configured().env("HERMES_GATEWAY_TOKEN", "fixture"), "connect").await;
+    cli_refusal(
+        cli().args(["--url", " \t "]).env("HERMES_GATEWAY_TOKEN", "fixture"),
+        "connect",
+    ).await;
+
+    cli_refusal(cli().args(["--profile", "missing"]), "profile").await;
+    assert!(!root.join("profiles/missing").exists());
+    assert!(!work.join("profiles").exists());
+    cli_refusal(
+        cli().args(["--profile", "sibling", "--url", "http://127.0.0.1:1"]),
+        "arguments",
+    ).await;
+    cli_refusal(configured().args(["--profile", "sibling", "--tls-ca", "unused.pem"]), "arguments").await;
+}
+
+#[tokio::test]
+async fn operator_configured_gateway_shares_token_order_and_requires_tls_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let ca = home.join("cert.pem");
+    let key = home.join("key.pem");
+    std::fs::write(&ca, cert.pem()).unwrap();
+    std::fs::write(&key, signing_key.serialize_pem()).unwrap();
+    let _gateway = Process(gateway_command(home)
+        .arg("--tls-cert").arg(&ca)
+        .arg("--tls-key").arg(&key)
+        .spawn().unwrap());
+    let owner = ready(home).await;
+    let url = owner.api_base_url();
+    let token = owner.local_token().await.unwrap();
+    let token_file = home.join("operator.token");
+    std::fs::write(&token_file, format!("  {token}\n")).unwrap();
+
+    // There is no local owner here; these invocations must use a gateway URL.
+    let cli = |one_shot| profile_cli(&home.join("unserved"), one_shot);
+    for one_shot in [false, true] {
+        let configured = || {
+            let mut command = cli(one_shot);
+            command.env("HERMES_GATEWAY_URL", &url).arg("--tls-ca").arg(&ca);
+            command
+        };
+        assert_cli_profile(configured().env("HERMES_GATEWAY_TOKEN", &token), "default").await;
+        assert_cli_profile(configured()
+            .env("HERMES_DASHBOARD_SESSION_TOKEN", &token)
+            .env("HERMES_GATEWAY_TOKEN", "wrong"), "default").await;
+        assert_cli_profile(cli(one_shot)
+            .env("HERMES_GATEWAY_URL", "not a gateway URL")
+            .env("HERMES_DASHBOARD_SESSION_TOKEN", "wrong")
+            .env("HERMES_GATEWAY_TOKEN", "wrong")
+            .args(["--url", &url]).arg("--tls-ca").arg(&ca)
+            .arg("--token-file").arg(&token_file), "default").await;
+    }
+
+    let refused = cli_refusal(cli(false)
+        .env("HERMES_GATEWAY_URL", &url)
+        .env("HERMES_DASHBOARD_SESSION_TOKEN", "wrong")
+        .env("HERMES_GATEWAY_TOKEN", &token)
+        .arg("--tls-ca").arg(&ca), "connect").await;
+    assert_eq!(refused["error"]["reason"], "unauthorized");
+    let untrusted = cli_refusal(cli(false)
+        .env("HERMES_GATEWAY_URL", &url)
+        .env("HERMES_GATEWAY_TOKEN", &token), "connect").await;
+    assert_ne!(untrusted["error"]["reason"], "unauthorized", "{untrusted}");
 }
 
 #[tokio::test]

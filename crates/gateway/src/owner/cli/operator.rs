@@ -1,9 +1,9 @@
-use super::{Session, admin, chat, discover};
+use super::{Session, admin, chat, client::resolve_token, discover};
 use crate::client::{ClientError, ClientOptions, GatewayClient};
 use anyhow::{Context, Result, ensure};
 use hermes_library::profiles;
 use serde_json::{Value, json};
-use std::{borrow::Cow, env, fmt, fs, path::{Path, PathBuf}};
+use std::{env, fmt, path::{Path, PathBuf}};
 
 pub(super) enum Command {
     Chat,
@@ -66,11 +66,17 @@ impl Target {
                 .with_context(|| format!("{arg} requires a value"))?;
             *slot = Some(value);
         }
+        let local_selected = data_dir.is_some() || profile.is_some();
+        ensure!(url.is_none() || !local_selected, "Use --url or a local profile, not both");
+        let url = if local_selected {
+            None
+        } else {
+            url.or_else(|| env::var("HERMES_GATEWAY_URL").ok().filter(|url| !url.trim().is_empty()))
+        };
         let target = if let Some(url) = url {
-            ensure!(data_dir.is_none() && profile.is_none(), "Use --url or a local profile, not both");
             Self::Remote { url, token_file: token_file.map(PathBuf::from), tls_ca: tls_ca.map(PathBuf::from) }
         } else {
-            ensure!(token_file.is_none() && tls_ca.is_none(), "--token-file and --tls-ca require --url");
+            ensure!(token_file.is_none() && tls_ca.is_none(), "--token-file and --tls-ca require a gateway URL");
             Self::Local { data_dir: data_dir.map(PathBuf::from), profile }
         };
         Ok((target, command_args))
@@ -93,7 +99,7 @@ impl Target {
                 Ok(client)
             }
             Self::Remote { url, token_file, tls_ca } => {
-                let token = read_token(token_file.as_deref()).map_err(|error| Failure::at("credentials", error))?;
+                let token = resolve_token(None, token_file.as_deref()).map_err(|error| Failure::at("credentials", error))?;
                 let client = GatewayClient::new(ClientOptions { tls_ca: tls_ca.clone(), ..ClientOptions::default() });
                 client.connect_remote(url.trim(), token.trim()).await
                     .map_err(|error| Failure::at("connect", error))?;
@@ -103,32 +109,23 @@ impl Target {
     }
 }
 
-fn profile_home<'a>(root: Option<&'a Path>, name: Option<&str>) -> Result<Cow<'a, Path>> {
-    let root = match root {
-        Some(path) => Cow::Borrowed(path),
-        None => Cow::Owned(Session::default_dir()?),
-    };
-    let Some(name) = name.filter(|name| *name != "default") else {
-        ensure!(root.metadata().context("Could not open profile directory")?.is_dir(), "Profile path is not a directory");
-        return Ok(root);
-    };
+fn profile_home(data_dir: Option<&Path>, name: Option<&str>) -> Result<PathBuf> {
+    let current = match data_dir {
+        Some(path) => path.canonicalize(),
+        None => Session::default_dir()?.canonicalize(),
+    }.context("Could not open profile directory")?;
+    ensure!(current.is_dir(), "Profile path is not a directory");
+    let Some(name) = name else { return Ok(current) };
+    let root = profiles::registry_root(&current)?;
+    if name == "default" {
+        return Ok(if root == current.as_path() { current } else { root.to_owned() });
+    }
     ensure!(profiles::valid_name(name), "Invalid profile name: use lowercase letters, digits, hyphens and underscores, starting with a letter or digit");
     let registry = root.join("profiles");
     ensure!(registry.symlink_metadata().context("Could not open named profile registry")?.is_dir(), "Named profiles must be stored in a regular directory");
     let home = registry.join(name);
     ensure!(home.symlink_metadata().with_context(|| format!("Could not open profile {name}"))?.is_dir(), "Profile {name} is not a regular directory");
-    Ok(Cow::Owned(home))
-}
-
-fn read_token(path: Option<&Path>) -> Result<String> {
-    let token = match path {
-        Some(path) => fs::read_to_string(path).context("Could not read gateway token file")?,
-        None => env::var("HERMES_DASHBOARD_SESSION_TOKEN")
-            .or_else(|_| env::var("HERMES_GATEWAY_TOKEN"))
-            .context("Supply --token-file or set HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN")?,
-    };
-    ensure!(!token.trim().is_empty(), "The gateway token must not be empty");
-    Ok(token)
+    Ok(home)
 }
 
 #[derive(Debug)]

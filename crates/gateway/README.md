@@ -47,27 +47,23 @@ Drain fences new work for the selected profile while existing turns, approvals a
 
 ### Chat and administration from a terminal
 
-`gateway chat` and `gateway admin` use the running owner; they do not start a second gateway. For a local profile, pass `--data-dir PATH` or use the default home. Add `--profile NAME` to select a named profile under that home. To connect to a configured deployment instead, use `--url URL --token-file PATH` and, for a private CA, `--tls-ca PATH`. The endpoint and its credentials determine which profile and actions are available.
+`gateway chat` and `gateway admin` connect to a running owner; they never start one. Use `--data-dir PATH` to select a local home, or `--profile NAME` to select a profile from its registry. Even from a named profile, `--profile default` selects the registry's default profile and `--profile research` selects its `research` profile. Use `--url URL` instead of a local selector to connect to a deployment. With no selector, `HERMES_GATEWAY_URL` selects the deployment if configured; otherwise the client uses the current local home. A deployment accepts `--token-file PATH` and, for a private CA, `--tls-ca PATH`.
 
 ```sh
 hermes-gateway gateway chat --data-dir "$home" --profile research --title 'Clock check' 'What time is it?'
 hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
 ```
 
-Chat writes one JSON record per line. Save the `session_id` and, when following events, the latest `seq` and `replay_epoch`. Exiting the terminal client disconnects the viewer; it does not cancel the turn. `--resume` attaches without submitting the message again. Pass the saved cursor to recover missed events, or omit it to get the current snapshot. A pending approval is not a second prompt to the model: inspect the request and explicitly send its prompt ID, execution generation and your decision.
+Chat writes one JSON record per line. Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
 
 ```sh
 hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
   --respond "$prompt_id" --generation "$generation" --choice deny
 ```
 
-When you send a message to a group chat, the client displays the replies from that round in order. The first bot's `message.complete` is not the end of the round. Native clients can match the receipt's `group_round_id` to the replayable `group.round.settled` event.
+When you send a message to a group and the round starts, chat follows the replies in order through the last bot, not just the first `message.complete`. To reconnect, resume the session with its cursor. If an interrupted bot is put back in the queue, a session resume follows the active work rather than reopening the old round.
 
-Save `group_round_id` from the accepted prompt alongside the cursor. To finish watching just that round after a disconnect, use `--session "$sid" --resume --round "$group_round_id" --after "$seq" --epoch "$epoch"`. This stops at the saved round even if the next one is waiting for approval. If an interruption parks the watched round before it starts, the client reports `group.round.parked` and exits nonzero. An older parking event in the replay does not end the watch if the owner has since resumed the round.
-
-Omit `--round` to resume the whole session. If a bot from an interrupted round was manually resumed, the terminal follows that bot's turn without reopening the original round.
-
-Administration prints the owner's JSON reply. Use `commands`, `resolve`, and `complete` to discover commands. Pass an existing `session_id` in `--params` to see the commands available in that chat; omit it for profile-level discovery. `command` runs a supported registry command and attaches to the selected session for chat-scoped commands. The `profiles`, `settings`, `sessions`, and `routines` groups expose the corresponding owner actions. For example:
+Administration prints the owner's JSON reply. Use `commands`, `resolve`, or `complete` to discover commands. Pass an existing `session_id` in `--params` to see what's available in that chat, including with `command '/help title'`; omit it for profile-level discovery. The owner decides whether a command can run. The `profiles`, `settings`, `sessions`, and `routines` groups expose supported actions; `sessions list` defaults to stored sessions, including ones not loaded by the running owner. For example:
 
 ```sh
 hermes-gateway gateway admin --data-dir "$home" --profile research settings show
@@ -77,7 +73,9 @@ hermes-gateway gateway admin --data-dir "$home" --profile research command '/tit
 hermes-gateway gateway admin --url https://gateway.example.com --token-file "$token_file" routines list
 ```
 
-Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. In both `hermes-gateway` and `hermes-cliproxyapi-gateway`, a chat or admin failure exits nonzero and prints a JSON error on stderr. Connection failures identify the startup stage; when the owner refuses an RPC, the error preserves its code and data.
+Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. `hermes-gateway`, `hermes-cliproxyapi-gateway`, and `hermes-desktop gateway` return a nonzero exit status and print a JSON error on stderr when chat or administration fails. Connection failures identify the startup stage; an RPC refusal preserves the owner's code and data.
+
+For an interactive Windows terminal, use `hermes-gateway.exe`. The release `hermes-desktop.exe` is a GUI application; when invoking its `gateway` role from a script, capture or redirect stdout and stderr.
 
 ## Connect
 

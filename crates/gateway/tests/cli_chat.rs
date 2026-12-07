@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, bail};
-use axum::{Json, Router, extract::State, http::header, routing::post};
+use axum::{
+    Json, Router,
+    extract::{State, ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade}},
+    http::header,
+    routing::{get, post},
+};
 use hermes_engine::settings::ProfileSettings;
 use hermes_gateway::{
     client::{ClientMessage, ClientOptions, GatewayClient},
@@ -8,11 +13,12 @@ use hermes_gateway::{
 use hermes_library::Library;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -301,6 +307,19 @@ fn only_record<'a>(records: &'a [Value], kind: &str) -> &'a Value {
 }
 
 #[tokio::test]
+async fn chat_rejects_former_round_selector() -> Result<()> {
+    let root = tempdir()?;
+    let output = Process::start(
+        binary(root.path()).args(["chat", "--session", "session", "--resume", "--round", "round"]),
+    )?.finish().await?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+    let error: Value = serde_json::from_str(&output.stderr)?;
+    assert_eq!(error["error"]["message"], "Unknown chat option: --round");
+    Ok(())
+}
+
+#[tokio::test]
 async fn chat_reports_missing_owner_at_discovery() -> Result<()> {
     let root = tempdir()?;
     Library::open(root.path())?.create_profile(PROFILE)?;
@@ -415,8 +434,29 @@ async fn chat_recovers_pending_approval_and_replays_one_durable_turn() -> Result
     assert_eq!(pending["replay_epoch"], epoch);
     assert_eq!(pending["payload"]["running"], true);
     assert_eq!(pending["payload"]["info"]["profile_name"], PROFILE);
+    assert_eq!(pending["payload"]["messages_omitted"], false);
+    assert!(pending["payload"]["native_history"].is_object());
     assert_eq!(pending["payload"]["prompts"], json!([approval["payload"]]));
     resumed.disconnect().await?;
+
+    let mut stale = Process::start(discovered_chat(root.path()).args([
+        "--session", sid, "--resume", "--after", &after, "--epoch", "stale-epoch",
+    ]))?;
+    let recovered = stale.record("type", "session.resume").await?;
+    assert_eq!(recovered["session_id"], sid);
+    assert_eq!(recovered["replay_epoch"], epoch);
+    assert_eq!(recovered["seq"], recovered["payload"]["last_sequence"]);
+    assert_eq!(recovered["payload"]["snapshot_required"], true);
+    assert_eq!(recovered["payload"]["messages_omitted"], false);
+    assert!(recovered["payload"]["native_history"].is_object());
+    assert_eq!(recovered["payload"]["prompts"], json!([approval["payload"]]));
+    stale.disconnect().await?;
+
+    let viewer = GatewayClient::new(ClientOptions::default());
+    let token = tokio::fs::read_to_string(&token_file).await?;
+    viewer.connect_native(&origin, token.trim()).await?;
+    let mut events = viewer.subscribe();
+    viewer.request("session.resume", json!({"session_id":sid})).await?;
 
     // Intentionally omit discovery flags: this new terminal must use the configured URL/token.
     let answered = Process::start(
@@ -431,6 +471,7 @@ async fn chat_recovers_pending_approval_and_replays_one_durable_turn() -> Result
     .finish()
     .await?
     .records();
+    assert_compact(only_record(&answered, "session.resume"));
     let response = only_record(&answered, "approval.respond");
     assert_eq!(response["payload"]["status"], "resolved");
     let complete = only_record(&answered, "message.complete");
@@ -452,9 +493,25 @@ async fn chat_recovers_pending_approval_and_replays_one_durable_turn() -> Result
     assert_eq!(replayed["replay_epoch"], epoch);
     assert_eq!(replayed["payload"], complete["payload"]);
     assert!(replay.iter().all(|event| event["type"] != "approval.request"));
-    let finished = &only_record(&replay, "session.resume")["payload"];
-    assert_eq!(finished["running"], false);
-    assert_eq!(finished["prompts"], json!([]));
+    let finished = only_record(&replay, "session.resume");
+    assert_compact(finished);
+    assert_eq!(finished["payload"]["running"], false);
+    assert_eq!(finished["payload"]["prompts"], json!([]));
+
+    let owner_complete = session_event(&mut events, sid, "message.complete").await?;
+    assert_eq!(owner_complete["seq"], complete["seq"]);
+    let head = session_event(&mut events, sid, "session.info").await?;
+    viewer.close();
+    let head_seq = head["seq"].as_u64().context("owner head sequence")?.to_string();
+    let current = Process::start(discovered_chat(root.path()).args([
+        "--session", sid, "--resume", "--after", &head_seq, "--epoch", epoch,
+    ]))?.finish().await?.records();
+    assert_eq!(current.len(), 1, "an up-to-date cursor has no replay tail");
+    let current = only_record(&current, "session.resume");
+    assert_eq!(current["seq"], head["seq"]);
+    assert_eq!(current["replay_epoch"], epoch);
+    assert_eq!(current["payload"]["latest_receipt"]["admission_id"], admission);
+    assert_compact(current);
 
     stop_owner(&home, gateway).await?;
     let (restarted, _) = start_owner(&home, &base_url, &token_file).await?;
@@ -472,8 +529,26 @@ async fn chat_recovers_pending_approval_and_replays_one_durable_turn() -> Result
     assert_eq!(durable["latest_receipt"]["outcome"], "complete");
     assert_eq!(requests.submissions.load(Ordering::Relaxed), 1);
     assert_eq!(requests.continuations.load(Ordering::Relaxed), 1);
+    let next = Process::start(discovered_chat(root.path()).args(["--session", sid, FAILURE_PROMPT]))?
+        .finish().await?;
+    assert!(!next.status.success());
+    let next = next.stdout_records();
+    let attach = only_record(&next, "session.resume");
+    assert_eq!(attach["session_id"], sid);
+    assert_eq!(attach["payload"]["latest_receipt"]["admission_id"], admission);
+    assert_compact(attach);
+    assert_eq!(only_record(&next, "message.complete")["payload"]["status"], "error");
+    assert_eq!(requests.submissions.load(Ordering::Relaxed), 2);
     stop_owner(&home, restarted).await?;
     Ok(())
+}
+
+fn assert_compact(snapshot: &Value) {
+    let payload = &snapshot["payload"];
+    assert_eq!(payload["messages_omitted"], true);
+    assert_eq!(payload["messages"], json!([]));
+    assert!(payload.get("native_history").is_none());
+    assert!(payload["latest_receipt"]["result"].get("text").is_none());
 }
 
 #[tokio::test]
@@ -545,21 +620,6 @@ async fn chat_prints_one_group_round_in_order_before_queued_work() -> Result<()>
     let current = viewer.request("session.resume", json!({"session_id":chat.id})).await?;
     assert_eq!(current["running"], true, "the next round must still be active");
     assert_eq!(current["pending"][0]["admission_id"], queued["admission_id"]);
-    let pinned = Process::start(discovered_chat(root.path()).args([
-        "--session", &chat.id, "--resume", "--round", round, "--after", &after, "--epoch", epoch,
-    ]))?.finish().await?.records();
-    let (pinned_snapshot, pinned_events) = pinned.split_first().context("pinned resume snapshot")?;
-    assert_eq!(pinned_snapshot["type"], "session.resume");
-    assert_eq!(pinned_snapshot["payload"]["pending"][0]["group_round_id"], queued["admission_id"]);
-    assert_eq!(pinned_snapshot["payload"]["group_round"], boundary["payload"]);
-    assert!(pinned_snapshot["payload"]["last_sequence"].as_u64() > boundary["seq"].as_u64());
-    let expected: Vec<_> = records.iter()
-        .filter(|event| event["type"] != "session.resume" && event["seq"].is_number())
-        .cloned().map(|mut event| {
-            event["replayed"] = json!(true);
-            event
-        }).collect();
-    assert_eq!(pinned_events, expected.as_slice());
     viewer.request("prompt.cancel", json!({
         "session_id":chat.id,"admission_id":queued["admission_id"],
     })).await?;
@@ -569,7 +629,7 @@ async fn chat_prints_one_group_round_in_order_before_queued_work() -> Result<()>
 }
 
 #[tokio::test]
-async fn chat_pinned_resume_keeps_failed_round_result_after_disconnect_and_replay_gap() -> Result<()> {
+async fn chat_returns_live_group_member_failure_before_queued_work() -> Result<()> {
     let root = tempdir()?;
     let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
     ProfileSettings::update(&home, json!({"memory_provider":"off"}).as_object().unwrap())?;
@@ -585,10 +645,8 @@ async fn chat_pinned_resume_keeps_failed_round_result_after_disconnect_and_repla
     let mut submitted = Process::start(discovered_chat(root.path()).args([
         "--session", &chat.id, GROUP_FAILURE_PROMPT,
     ]))?;
-    let initial = submitted.record("type", "session.resume").await?;
     let accepted = submitted.record("type", "prompt.accepted").await?;
-    let round = accepted["payload"]["group_round_id"].as_str().context("saved group round ID")?;
-    submitted.disconnect().await?;
+    let round = accepted["payload"]["group_round_id"].as_str().context("submitted group round ID")?;
 
     let viewer = GatewayClient::new(ClientOptions::default());
     let token = tokio::fs::read_to_string(&token_file).await?;
@@ -603,75 +661,22 @@ async fn chat_pinned_resume_keeps_failed_round_result_after_disconnect_and_repla
     timeout(DEADLINE, requests.grace_started.notified()).await?;
     requests.finish_grace.notify_one();
     timeout(DEADLINE, requests.next_round_started.notified()).await?;
-    let boundary = timeout(DEADLINE, async {
-        loop {
-            if let ClientMessage::Event(event) = events.recv().await?
-                && event["session_id"] == chat.id && event["type"] == "group.round.settled"
-            {
-                return Ok::<_, anyhow::Error>(event);
-            }
-        }
-    }).await.context("waiting for live group round boundary")??;
+    let boundary = session_event(&mut events, &chat.id, "group.round.settled").await?;
     assert_eq!(boundary["payload"]["group_round_id"], round);
     assert_eq!(boundary["payload"]["status"], "error");
     assert!(boundary["payload"]["error"].as_str().context("round error")?.contains(FAILURE_MESSAGE));
-    let mut replayed_boundary = boundary.clone();
-    replayed_boundary["replayed"] = json!(true);
-
-    let before = initial["seq"].as_u64().context("initial cursor")?;
-    let settled = boundary["seq"].as_u64().context("boundary cursor")?;
-    let epoch = initial["replay_epoch"].as_str().context("initial replay epoch")?;
+    let output = submitted.finish().await?;
+    assert!(!output.status.success(), "failed live group returned success");
+    let error: Value = serde_json::from_str(&output.stderr)?;
+    assert_eq!(error["error"]["message"], boundary["payload"]["error"]);
+    let records = output.stdout_records();
+    assert_same_owner_event(records.last().context("CLI's final group event")?, &boundary);
+    let statuses: Vec<_> = records.iter().filter(|event| event["type"] == "message.complete")
+        .map(|event| event["payload"]["status"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["complete", "error"]);
     let current = viewer.request("session.resume", json!({"session_id":chat.id})).await?;
     assert_eq!(current["running"], true);
     assert_eq!(current["pending"][0]["admission_id"], queued["admission_id"]);
-    assert!(current["last_sequence"].as_u64().context("running head")? > settled);
-
-    for (label, cursor, replay_from, expect_boundary, gap) in [
-        ("retained tail", Some((before, epoch)), Some(before), true, false),
-        ("tail starts after settlement", Some((settled, epoch)), Some(settled), false, false),
-        ("no cursor", None, None, false, false),
-        ("stale epoch", Some((before, "stale-epoch")), None, false, true),
-    ] {
-        let mut command = discovered_chat(root.path());
-        command.args(["--session", &chat.id, "--resume", "--round", round]);
-        if let Some((seq, epoch)) = cursor {
-            command.args(["--after", &seq.to_string(), "--epoch", epoch]);
-        }
-        let output = Process::start(&mut command)?.finish().await.with_context(|| label)?;
-        assert!(!output.status.success(), "{label}: failed round returned success");
-        let error: Value = serde_json::from_str(&output.stderr).with_context(|| output.stderr.clone())?;
-        assert_eq!(error["error"]["stage"], "command", "{label}");
-        assert_eq!(error["error"]["message"], boundary["payload"]["error"], "{label}");
-        let records = output.stdout_records();
-        let snapshot = only_record(&records, "session.resume");
-        assert_eq!(snapshot["payload"]["running"], true, "{label}");
-        assert_eq!(snapshot["payload"]["pending"], current["pending"], "{label}");
-        assert_eq!(snapshot["payload"]["group_round"], boundary["payload"], "{label}");
-        assert_eq!(snapshot["payload"]["replay_from_sequence"].as_u64(), replay_from, "{label}");
-        assert_eq!(snapshot["payload"]["snapshot_required"] == true, gap, "{label}");
-        assert!(records.iter().all(|event| event["type"] != "prompt.accepted"), "{label}");
-        if expect_boundary {
-            assert_eq!(only_record(&records, "group.round.settled"), &replayed_boundary, "{label}");
-            assert_eq!(records.last(), Some(&replayed_boundary), "{label}");
-        } else {
-            assert_eq!(records.len(), 1, "{label}: printed unrelated replay: {records:?}");
-        }
-    }
-
-    for (args, message) in [
-        (vec!["--resume", "--round", "unknown-round"], "Unknown group round unknown-round"),
-        (vec!["--round", round, GROUP_PROMPT], "--round requires --resume"),
-        (vec!["--resume", "--round", round, GROUP_PROMPT], "Resume and response do not take a message"),
-    ] {
-        let output = Process::start(discovered_chat(root.path()).args(["--session", &chat.id]).args(args))?
-            .finish().await?;
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty(), "{}", output.stdout);
-        let error: Value = serde_json::from_str(&output.stderr).with_context(|| output.stderr.clone())?;
-        assert!(error["error"]["message"].as_str().context("command error")?.contains(message), "{error}");
-    }
-    let after = viewer.request("session.resume", json!({"session_id":chat.id})).await?;
-    assert_eq!(after["pending"], current["pending"]);
     viewer.request("prompt.cancel", json!({
         "session_id":chat.id,"admission_id":queued["admission_id"],
     })).await?;
@@ -836,134 +841,326 @@ async fn chat_plain_resume_follows_reactivated_member_of_interrupted_round() -> 
     group.stop().await
 }
 
+// Native-wire scripts put both gaps at known cursor cuts; no event floods or sleeps.
+enum Exchange {
+    Request(&'static str, Value, Result<Value, Value>),
+    Resume { params: Value, snapshot: Value, reset: Option<Value> },
+    Event(Value),
+    MembershipWithdrawn,
+}
+
+type Scripts = Arc<Mutex<VecDeque<Vec<Exchange>>>>;
+
+async fn scripted_owner(root: &Path, scripts: Vec<Vec<Exchange>>) -> Result<Command> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let router = Router::new()
+        .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+        .route("/api/ws", get(|State(scripts): State<Scripts>, ws: WebSocketUpgrade| async move {
+            let script = scripts.lock().unwrap().pop_front().expect("unexpected client connection");
+            ws.protocols(["hermes-gateway-v1"]).on_upgrade(|socket| play_script(socket, script))
+        }))
+        .with_state(Arc::new(Mutex::new(scripts.into())));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let token = root.join("fixture.token");
+    tokio::fs::write(&token, "fixture-token").await?;
+    let mut command = binary(root);
+    command.args(["chat", "--url", &origin, "--token-file"]).arg(token)
+        .args(["--session", "watched-session", "--resume"]);
+    Ok(command)
+}
+
+async fn play_script(mut socket: WebSocket, script: Vec<Exchange>) {
+    for step in script {
+        match step {
+            Exchange::Request(method, params, reply) => {
+                let Some(frame) = script_request(&mut socket, method).await else { return };
+                assert_eq!(frame["params"], params, "{frame}");
+                script_reply(&mut socket, &frame["id"], reply).await;
+            }
+            Exchange::Resume { params, mut snapshot, reset } => {
+                let Some(mut frame) = script_request(&mut socket, "session.resume").await else { return };
+                let compact = frame["params"].as_object_mut().unwrap().remove("omit_messages") == Some(json!(true));
+                assert_eq!(frame["params"], params, "{frame}");
+                if let Some(mut full) = reset {
+                    // A full request already gets history in the reset reply;
+                    // only a compact attach needs the additional native request.
+                    if compact {
+                        script_reply(&mut socket, &frame["id"], Ok(snapshot)).await;
+                        let Some(frame) = script_request(&mut socket, "session.resume").await else { return };
+                        assert_eq!(frame["params"]["session_id"], "watched-session");
+                        assert!(frame["params"]["last_sequence"].is_null());
+                        assert_ne!(frame["params"]["omit_messages"], true);
+                        script_reply(&mut socket, &frame["id"], Ok(full)).await;
+                        continue;
+                    }
+                    full["snapshot_required"] = json!(true);
+                    snapshot = full;
+                }
+                snapshot["messages_omitted"] = json!(compact);
+                script_reply(&mut socket, &frame["id"], Ok(snapshot)).await;
+            }
+            Exchange::Event(params) => {
+                script_send(&mut socket, json!({"jsonrpc":"2.0","method":"event","params":params})).await;
+            }
+            Exchange::MembershipWithdrawn => {
+                socket.send(Message::Close(Some(CloseFrame {
+                    code: 4403, reason: "teams_membership_withdrawn".into(),
+                }))).await.unwrap();
+                return;
+            }
+        }
+    }
+    // Keep the connection open so a watch without its expected result cannot
+    // pass by exiting on disconnect.
+    assert!(matches!(socket.recv().await, None | Some(Ok(Message::Close(_))) | Some(Err(_))));
+}
+
+async fn script_request(socket: &mut WebSocket, method: &str) -> Option<Value> {
+    let Message::Text(frame) = socket.recv().await?.ok()? else { return None };
+    let frame: Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(frame["method"], method, "{frame}");
+    Some(frame)
+}
+
+async fn script_reply(socket: &mut WebSocket, id: &Value, reply: Result<Value, Value>) {
+    let frame = match reply {
+        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Err(error) => json!({"jsonrpc":"2.0","id":id,"error":error}),
+    };
+    script_send(socket, frame).await;
+}
+
+async fn script_send(socket: &mut WebSocket, frame: Value) {
+    socket.send(Message::Text(frame.to_string().into())).await.unwrap();
+}
+
+fn script_resume(cursor: Option<u64>, snapshot: Value, reset: Option<Value>) -> Exchange {
+    let mut params = json!({"session_id":"watched-session"});
+    if let Some(seq) = cursor {
+        params["last_sequence"] = json!(seq);
+        params["replay_epoch"] = json!("original");
+    }
+    Exchange::Resume { params, snapshot, reset }
+}
+
+fn script_running() -> Value {
+    json!({
+        "session_id":"watched-session","replay_epoch":"original","last_sequence":10,"running":true,
+        "execution_generation":1,"pending":[{"admission_id":"watched","status":"started","execution_generation":1}]
+    })
+}
+
+fn script_gap() -> Exchange {
+    Exchange::Event(json!({
+        "session_id":"watched-session","type":"session.replay_gap","payload":{"snapshot_required":true}
+    }))
+}
+
 #[tokio::test]
-async fn chat_pinned_resume_reports_queued_rounds_parked_while_connected() -> Result<()> {
+async fn chat_repeated_gaps_require_the_watched_receipt_not_the_newest() -> Result<()> {
     let root = tempdir()?;
-    let group = GroupOwner::start(root.path()).await?;
-    let (viewer, session) = (&group.viewer, &group.session);
-    let mut events = viewer.subscribe();
-    let before = viewer.request("session.resume", json!({"session_id":session})).await?;
-    let first = group.hold_first_round().await?;
-    let second = group.submit("queued-second", GROUP_PROMPT, true).await?;
-    let third = group.submit("queued-third", "Review the follow-up. C.", true).await?;
-    assert_ne!(second["admission_id"], third["admission_id"]);
+    let newer = json!({
+        "admission_id":"newer","status":"terminal","outcome":"complete","result":{"text":"newer reply"}
+    });
+    let replaying = json!({
+        "session_id":"watched-session","replay_epoch":"original","last_sequence":14,
+        "replay_from_sequence":10,"running":false,"messages_omitted":true,"messages":[],
+        "pending":[],"latest_receipt":newer
+    });
+    let required = json!({
+        "session_id":"watched-session","replay_epoch":"replacement","last_sequence":20,
+        "running":false,"messages_omitted":true,"messages":[],"snapshot_required":true
+    });
+    let full = json!({
+        "session_id":"watched-session","replay_epoch":"replacement","last_sequence":21,
+        "running":false,"messages_omitted":false,"messages":[{"role":"assistant","text":"newer reply"}],
+        "native_history":{"turns":[]},"pending":[],"latest_receipt":newer,"prompts":[{"prompt_id":"review"}]
+    });
+    let watched = json!({
+        "admission_id":"watched","ref":{"session_id":"watched-session"},"status":"terminal",
+        "outcome":"error","result":{"error":FAILURE_MESSAGE}
+    });
+    let mut command = scripted_owner(root.path(), vec![
+        vec![script_resume(None, script_running(), None), script_gap()],
+        vec![
+            script_resume(Some(10), replaying, None),
+            Exchange::Event(json!({
+                "session_id":"watched-session","type":"message.delta","seq":11,"replay_epoch":"original","replayed":true,
+                "admission_id":"watched","payload":{"text":"partial"}
+            })),
+            script_gap(),
+        ],
+        vec![
+            script_resume(Some(11), required, Some(full)),
+            Exchange::Request("prompt.receipt", json!({
+                "session_id":"watched-session","admission_id":"watched","include_result":true
+            }), Ok(watched.clone())),
+        ],
+    ]).await?;
+    let output = Process::start(&mut command)?.finish().await?;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_str(&output.stderr)?;
+    assert_eq!(error["error"]["message"], FAILURE_MESSAGE);
+    let records = output.stdout_records();
+    let snapshots: Vec<_> = records.iter().filter(|event| event["type"] == "session.resume").collect();
+    assert_eq!(snapshots.len(), 3);
+    assert_eq!(snapshots[1]["seq"], 10, "intact recovery must not acknowledge its undelivered tail");
+    assert_compact(snapshots[1]);
+    assert_eq!(snapshots[2]["seq"], 21);
+    assert_eq!(snapshots[2]["replay_epoch"], "replacement");
+    assert_eq!(snapshots[2]["payload"]["snapshot_required"], true);
+    assert_eq!(snapshots[2]["payload"]["messages"][0]["text"], "newer reply");
+    assert_eq!(snapshots[2]["payload"]["prompts"], json!([{"prompt_id":"review"}]));
+    assert_eq!(only_record(&records, "message.delta")["seq"], 11);
+    assert_eq!(only_record(&records, "prompt.receipt")["payload"], watched);
+    Ok(())
+}
 
-    let mut watchers = Vec::new();
-    for queued in [&second, &third] {
-        assert_eq!(queued["status"], "queued");
-        let id = queued["group_round_id"].as_str().context("queued group round ID")?;
-        let mut cli = Process::start(discovered_chat(root.path()).args([
-            "--session", session, "--resume", "--round", id,
-        ]))?;
-        let attached = cli.record("type", "session.resume").await?;
-        assert_eq!(attached["payload"]["group_round"]["group_round_id"], id);
-        assert_eq!(attached["payload"]["group_round"]["status"], "pending");
-        assert_eq!(attached["payload"]["running"], true);
-        assert_eq!(attached["payload"]["pending"][0]["admission_id"], first["admission_id"]);
-        watchers.push((id, cli));
-    }
-    group.interrupt(&first).await?;
-
-    let mut parked_live = Vec::new();
-    for (id, cli) in watchers {
-        let output = cli.finish().await
-            .with_context(|| format!("pinned resume did not exit when queued round {id} parked"))?;
-        assert!(!output.status.success(), "parked round {id} returned success");
-        let error: Value = serde_json::from_str(&output.stderr).with_context(|| output.stderr.clone())?;
-        assert_eq!(error["error"]["stage"], "command");
-        assert_eq!(error["error"]["message"], "The owner parked this group round; inspect the session snapshot");
+#[tokio::test]
+async fn chat_reauthorizes_scoped_policy_change_but_not_membership_withdrawal() -> Result<()> {
+    for withdrawn in [false, true] {
+        let root = tempdir()?;
+        let mut script = vec![script_resume(None, script_running(), None)];
+        if withdrawn {
+            script.push(Exchange::MembershipWithdrawn);
+        } else {
+            script.extend([
+                Exchange::Event(json!({"type":"teams.policy.changed","payload":{"revision":2}})),
+                Exchange::Request("session.status", json!({"session_id":"watched-session"}), Err(json!({
+                    "code":4403,"message":"Permission denied","data":{"reason":"permission_denied"}
+                }))),
+            ]);
+        }
+        let mut command = scripted_owner(root.path(), vec![script]).await?;
+        let output = Process::start(&mut command)?.finish().await?;
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_str(&output.stderr)?;
+        if withdrawn {
+            assert_eq!(error["error"]["message"], "Gateway disconnected: Teams membership was withdrawn");
+            assert!(error["error"]["code"].is_null());
+        } else {
+            assert_eq!(error["error"]["stage"], "rpc");
+            assert_eq!(error["error"]["code"], 4403);
+            assert_eq!(error["error"]["reason"], "permission_denied");
+        }
         let records = output.stdout_records();
-        assert!(records.iter().all(|event| {
-            event["session_id"] == *session && event["replayed"] != true
-                && event["type"] != "session.resume" && event["type"] != "session.replay_gap"
-        }), "watcher {id} reattached or printed an unrelated tail: {records:?}");
-        let mut matching = records.iter().filter(|event| {
-            event["type"] == "group.round.parked" && event["payload"]["group_round_id"] == id
-        });
-        let parked = matching.next().with_context(|| format!("missing live parking event for {id}"))?;
-        assert!(matching.next().is_none(), "duplicate parking event for {id}: {records:?}");
-        assert_eq!(records.last(), Some(parked));
-        assert_eq!(parked["payload"]["status"], "parked");
-        assert!(parked.get("admission_id").is_none(), "parking is not scoped to Ada's interrupted admission");
-        parked_live.push((id, parked.clone()));
+        assert_eq!(records.len(), 1, "policy notice must not advance the delivery cursor");
+        assert_eq!(records[0]["seq"], 10);
     }
+    Ok(())
+}
 
-    let interrupted = session_event(&mut events, session, "group.round.settled").await?;
-    assert_eq!(interrupted["payload"]["group_round_id"], first["group_round_id"]);
-    assert_eq!(interrupted["payload"]["status"], "interrupted");
-    group.interrupt(&first).await?;
-    let replay = group.replay_since(&before).await?;
-    let replayed = replay["events"].as_array().context("owner replay events")?;
-    assert_same_owner_event(only_record(replayed, "group.round.settled"), &interrupted);
-    let parking_events: Vec<_> = replayed.iter().filter(|event| event["type"] == "group.round.parked").collect();
-    assert_eq!(parking_events.len(), 2, "expected one parking event per queued round: {parking_events:?}");
-    for (id, parked) in parked_live {
-        let replayed = parking_events.iter().find(|event| event["payload"]["group_round_id"] == id)
-            .with_context(|| format!("missing replay of round {id}"))?;
-        assert_same_owner_event(replayed, &parked);
-        let snapshot = viewer.request("session.resume", json!({"session_id":session,"group_round_id":id})).await?;
-        assert_eq!(snapshot["group_round"], parked["payload"]);
-        assert_eq!(snapshot["running"], false);
-        let members: Vec<_> = snapshot["pending"].as_array().context("parked receipts")?
-            .iter().filter(|receipt| receipt["group_round_id"] == id).collect();
-        assert_eq!(members.len(), 2);
-        assert!(members.iter().all(|receipt| receipt["status"] == "parked"));
-    }
+const CLAIM_FAILURE: &str = "Could not claim queued turn: fixture rejected the claim write";
 
-    let id = second["group_round_id"].as_str().context("saved second round ID")?;
-    let after = before["last_sequence"].as_u64().context("original sequence")?.to_string();
-    let epoch = before["replay_epoch"].as_str().context("owner replay epoch")?;
-    let args = ["--session", session, "--resume", "--round", id, "--after", &after, "--epoch", epoch];
-    let parked = Process::start(discovered_chat(root.path()).args(args))?.finish().await?;
-    assert!(!parked.status.success());
-    let error: Value = serde_json::from_str(&parked.stderr)?;
+fn script_claim_failure(seq: u64, admission: &str, replayed: bool) -> Exchange {
+    Exchange::Event(json!({
+        "session_id":"watched-session","type":"error","seq":seq,"replay_epoch":"original","replayed":replayed,
+        "payload":{"reason":"queued_claim_failed","message":CLAIM_FAILURE,"group_round_id":"root","admission_id":admission}
+    }))
+}
+
+fn reactivated_child_snapshot() -> Value {
+    json!({
+        "session_id":"watched-session","replay_epoch":"original","last_sequence":10,"running":false,
+        "pending":[{"admission_id":"child","group_round_id":"root","status":"queued"}],
+        "group_round":{"group_round_id":"root","status":"interrupted"}
+    })
+}
+
+#[tokio::test]
+async fn chat_plain_resume_follows_reactivated_queued_child_before_it_is_claimed() -> Result<()> {
+    let root = tempdir()?;
+    let mut snapshot = reactivated_child_snapshot();
+    snapshot["replay_from_sequence"] = json!(9);
+    let claimed = json!({
+        "session_id":"watched-session","type":"session.info","seq":12,"replay_epoch":"original",
+        "payload":{"running":true,"execution_generation":2,"pending":[
+            {"admission_id":"child","status":"started","execution_generation":2}
+        ]}
+    });
+    let complete = json!({
+        "session_id":"watched-session","type":"message.complete","seq":13,"replay_epoch":"original",
+        "admission_id":"child","payload":{"status":"complete","text":REACTIVATED_GRACE_ANSWER}
+    });
+    let mut command = scripted_owner(root.path(), vec![vec![
+        script_resume(Some(9), snapshot, None),
+        script_claim_failure(10, "child", true),
+        script_claim_failure(11, "different-child", false),
+        Exchange::Event(claimed),
+        Exchange::Event(complete),
+    ]]).await?;
+    let records = Process::start(command.args(["--after", "9", "--epoch", "original"]))?.finish().await?.records();
+    let claim_diagnostics: Vec<_> = records.iter().filter(|event| event["type"] == "error")
+        .map(|event| event["seq"].as_u64().unwrap()).collect();
+    assert_eq!(claim_diagnostics, [10, 11]);
+    let completed = only_record(&records, "message.complete");
+    assert_eq!(completed["admission_id"], "child");
+    assert_eq!(completed["payload"]["text"], REACTIVATED_GRACE_ANSWER);
+    assert_eq!(completed["seq"], 13);
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_reports_live_claim_failure_of_the_watched_queued_child() -> Result<()> {
+    let root = tempdir()?;
+    let mut command = scripted_owner(root.path(), vec![vec![
+        script_resume(None, reactivated_child_snapshot(), None),
+        script_claim_failure(11, "child", false),
+    ]]).await?;
+    let output = Process::start(&mut command)?.finish().await?;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_str(&output.stderr)?;
+    let message = error["error"]["message"].as_str().context("queued claim failure")?;
+    assert!(message.contains(CLAIM_FAILURE));
+    assert!(message.contains("still queued"));
+    let records = output.stdout_records();
+    assert_eq!(only_record(&records, "session.resume")["payload"]["pending"][0]["status"], "queued");
+    let failure = only_record(&records, "error");
+    assert_eq!(failure["payload"]["admission_id"], "child");
+    assert_eq!(failure["seq"], 11);
+    assert_eq!(records.last(), Some(failure));
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_watches_current_group_parking_without_stopping_at_replayed_pause() -> Result<()> {
+    let root = tempdir()?;
+    let snapshot = json!({
+        "session_id":"watched-session","replay_epoch":"original","last_sequence":10,"replay_from_sequence":9,
+        "messages_omitted":true,"messages":[],"running":true,"execution_generation":1,
+        "pending":[{"admission_id":"root","group_round_id":"root","status":"started","execution_generation":1}],
+        "group_round":{"group_round_id":"root","status":"pending"}
+    });
+    let parked = json!({
+        "running":false,"pending":[{"admission_id":"root","group_round_id":"root","status":"parked"}]
+    });
+    let notice = |seq, replayed| Exchange::Event(json!({
+        "session_id":"watched-session","replay_epoch":"original","type":"session.info",
+        "seq":seq,"replayed":replayed,"payload":parked
+    }));
+    let mut command = scripted_owner(root.path(), vec![
+        vec![script_resume(Some(9), snapshot, None), notice(10, true), notice(11, false)],
+        vec![Exchange::Resume {
+            params: json!({
+                "session_id":"watched-session","last_sequence":11,"replay_epoch":"original","group_round_id":"root"
+            }),
+            snapshot: json!({
+                "session_id":"watched-session","replay_epoch":"original","last_sequence":11,
+                "running":false,"messages_omitted":true,"messages":[],"pending":parked["pending"],
+                "group_round":{"group_round_id":"root","status":"parked"}
+            }),
+            reset: None,
+        }],
+    ]).await?;
+    let output = Process::start(command.args(["--after", "9", "--epoch", "original"]))?.finish().await?;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_str(&output.stderr)?;
     assert_eq!(error["error"]["message"], "The owner parked this group round; inspect the session snapshot");
-    let records = parked.stdout_records();
-    let last = records.last().context("replayed parking boundary")?;
-    assert_eq!(last["payload"]["group_round_id"], id);
-    assert_eq!(last["type"], "group.round.parked");
-    assert_eq!(last["replayed"], true);
-
-    let parked = viewer.request("session.resume", json!({"session_id": session, "group_round_id": id})).await?;
-    let pending = parked["pending"].as_array().context("parked member receipts")?;
-    let blocking_sibling = pending.iter().find(|receipt| receipt["group_round_id"] == first["group_round_id"])
-        .context("parked sibling from the interrupted round")?;
-    let next_member = pending.iter().find(|receipt| receipt["group_round_id"] == id && receipt["admission_id"] != id)
-        .context("saved second round's sibling")?;
-    viewer.request("prompt.cancel", json!({"session_id": session, "admission_id": blocking_sibling["admission_id"]})).await?;
-    viewer.request("prompt.resume_parked", json!({"session_id": session, "admission_id": id})).await?;
-    // Completing the root while its sibling is still parked is another pause, not a settlement.
-    let mut root_watch = Process::start(discovered_chat(root.path()).args(args))?;
-    let attached = root_watch.record("type", "session.resume").await?;
-    assert_eq!(attached["payload"]["group_round"]["status"], "pending");
-    group.requests.finish_ada.notify_one();
-    let pause = session_event(&mut events, session, "group.round.parked").await?;
-    assert_eq!(pause["payload"]["group_round_id"], id);
-    assert_eq!(pause["payload"]["status"], "parked");
-    let paused = root_watch.finish().await?;
-    assert!(!paused.status.success());
-    assert_same_owner_event(paused.stdout_records().last().context("live pause after root completion")?, &pause);
-
-    viewer.request("prompt.resume_parked", json!({"session_id": session, "admission_id": next_member["admission_id"]})).await?;
-    timeout(DEADLINE, group.requests.grace_started.notified()).await?;
-    let mut waiting = Process::start(discovered_chat(root.path()).args(args))?;
-    let attached = waiting.record("type", "session.resume").await?;
-    assert_eq!(attached["payload"]["group_round"]["status"], "pending");
-    group.requests.finish_grace.notify_one();
-    let settled = session_event(&mut events, session, "group.round.settled").await?;
-    assert_eq!(settled["payload"]["group_round_id"], id);
-    assert_eq!(settled["payload"]["status"], "complete");
-    let while_pending = waiting.finish().await?.records();
-    assert_same_owner_event(while_pending.last().context("resumed round's live settlement")?, &settled);
-    let already_complete = Process::start(discovered_chat(root.path()).args(args))?.finish().await?.records();
-    assert_eq!(only_record(&already_complete, "session.resume")["payload"]["group_round"], settled["payload"]);
-    let mut expected_replay = settled.clone();
-    expected_replay["replayed"] = json!(true);
-    assert_same_owner_event(already_complete.last().context("resumed round's replayed settlement")?, &expected_replay);
-    for records in [while_pending, already_complete] {
-        let old_pauses = records.iter().filter(|event| event["type"] == "group.round.parked"
-            && event["payload"]["group_round_id"] == id && event["replayed"] == true).count();
-        assert_eq!(old_pauses, 2, "neither past pause should end the reactivated watch");
-    }
-    group.stop().await
+    let records = output.stdout_records();
+    let delivered: Vec<_> = records.iter().filter(|event| event["type"] == "session.info")
+        .map(|event| event["seq"].as_u64().unwrap()).collect();
+    assert_eq!(delivered, [10, 11]);
+    assert_eq!(records.last().context("parked group snapshot")?["payload"]["group_round"]["status"], "parked");
+    Ok(())
 }

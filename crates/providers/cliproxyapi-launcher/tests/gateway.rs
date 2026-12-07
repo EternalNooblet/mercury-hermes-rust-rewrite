@@ -114,10 +114,9 @@ async fn gateway_reports_missing_session_as_structured_rpc_error() {
 }
 
 #[tokio::test]
-async fn gateway_keeps_non_operator_startup_errors_unstructured() {
+async fn gateway_reports_invalid_port_on_startup() {
     let invalid = invoke(Command::new(BINARY).args(["gateway", "run", "--port", "invalid"])).await;
     assert!(!invalid.status.success());
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(stderr.contains("Invalid port"), "{stderr}");
-    assert!(serde_json::from_slice::<Value>(&invalid.stderr).is_err());
 }

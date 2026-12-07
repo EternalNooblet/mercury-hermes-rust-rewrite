@@ -8,12 +8,12 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 const USAGE: &str = "Usage: hermes-gateway chat [TARGET] [--title TITLE] [--model MODEL] MESSAGE
        hermes-gateway chat [TARGET] --session ID MESSAGE
-       hermes-gateway chat [TARGET] --session ID --resume [--round GROUP_ROUND_ID] [--after N [--epoch E]]
+       hermes-gateway chat [TARGET] --session ID --resume [--after N [--epoch E]]
        hermes-gateway chat [TARGET] --session ID --respond PROMPT_ID --generation N --choice once|deny [--after N [--epoch E]]
 
 Target: --data-dir PATH [--profile NAME] or --url URL [--token-file PATH] [--tls-ca PATH].
+Without a target selector, HERMES_GATEWAY_URL can select a remote owner; --data-dir or --profile selects a local owner.
 Output is JSON Lines. Keep the latest seq and replay_epoch for --resume or --respond.
-Save group_round_id from the prompt receipt and pass it with --resume --round to stop at that round's result.
 Disconnecting does not cancel a turn. Resume never submits a message or decides an approval.";
 
 struct Chat {
@@ -25,7 +25,7 @@ struct Chat {
 
 enum Action {
     Submit { text: String, title: Option<String>, model: Option<String> },
-    Resume { round: Option<String> },
+    Resume,
     Respond { prompt: String, generation: u64, choice: String },
 }
 
@@ -33,7 +33,6 @@ impl Chat {
     fn parse(args: Vec<String>) -> Result<Option<Self>> {
         let (mut session, mut message, mut title, mut model) = (None, None, None, None);
         let (mut after, mut epoch, mut prompt, mut generation, mut choice) = (None, None, None, None, None);
-        let mut round = None;
         let mut resume = false;
         let mut positional = false;
         let mut args = args.into_iter();
@@ -59,7 +58,6 @@ impl Chat {
                 "--model" => &mut model,
                 "--after" => &mut after,
                 "--epoch" => &mut epoch,
-                "--round" => &mut round,
                 "--respond" => &mut prompt,
                 "--generation" => &mut generation,
                 "--choice" => &mut choice,
@@ -70,7 +68,6 @@ impl Chat {
                 .with_context(|| format!("{arg} requires a value"))?);
         }
         ensure!(epoch.is_none() || after.is_some(), "--epoch requires --after");
-        ensure!(round.is_none() || resume, "--round requires --resume");
         let after = after.map(|s| s.parse::<u64>().context("--after must be a sequence number")).transpose()?;
         let action = if resume || prompt.is_some() {
             ensure!(session.is_some(), "--resume and --respond require --session");
@@ -84,7 +81,7 @@ impl Chat {
                 Action::Respond { prompt, generation, choice }
             } else {
                 ensure!(generation.is_none() && choice.is_none(), "--generation and --choice require --respond");
-                Action::Resume { round }
+                Action::Resume
             }
         } else {
             ensure!(generation.is_none() && choice.is_none(), "--generation and --choice require --respond");
@@ -102,13 +99,11 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     };
-    let requested_round = match &chat.action {
-        Action::Resume { round } => round.as_deref(),
-        _ => None,
-    };
     let (client, events) = connect(&target).await?;
-    let snapshot = if let Some(session) = &chat.session {
-        resume(&client, session, chat.after, chat.epoch.as_deref(), requested_round).await?
+    let mut snapshot = if let Some(session) = &chat.session {
+        let cursor = chat.after.map(|seq| (seq, chat.epoch.as_deref()));
+        let compact = cursor.is_some() || !matches!(chat.action, Action::Resume);
+        resume(&client, session, cursor, None, compact).await?
     } else {
         let Action::Submit { title, model, .. } = &chat.action else { unreachable!("validated new chat") };
         client.request("session.create", json!({
@@ -116,10 +111,8 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
         })).await.context("session.create")?
     };
     let session = snapshot["session_id"].as_str().context("Missing owner session ID")?.to_owned();
-    ensure!(chat.session.as_ref().is_none_or(|id| id == &session), "Owner returned a different session");
-    let pinned_outcome = requested_round.map(|round| group_outcome(&snapshot, round)).transpose()?;
     let mut stream = Stream::new(target, client, events, session, &snapshot)?;
-    stream.write_snapshot(&snapshot)?;
+    stream.write_snapshot(&mut snapshot)?;
 
     let follow = match chat.action {
         Action::Submit { text, .. } => {
@@ -132,7 +125,7 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
             }))?;
             (receipt["status"] == "started").then(|| Follow::from_receipt(&receipt, id))
         }
-        Action::Resume { round } => round.map(Follow::Group).or_else(|| snapshot_follow(&snapshot, None)),
+        Action::Resume => snapshot_follow(&snapshot, None),
         Action::Respond { prompt, generation, choice } => {
             let reply = stream.client.request("approval.respond", json!({
                 "session_id":stream.session, "prompt_id":prompt, "execution_generation":generation, "choice":choice,
@@ -144,7 +137,7 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
             snapshot_follow(&snapshot, Some(generation))
         }
     };
-    stream.follow(follow.as_ref(), pinned_outcome).await
+    stream.follow(follow.as_ref(), &snapshot).await
 }
 
 async fn connect(target: &Target) -> Result<(GatewayClient, Receiver<ClientMessage>)> {
@@ -154,19 +147,37 @@ async fn connect(target: &Target) -> Result<(GatewayClient, Receiver<ClientMessa
 }
 
 async fn resume(
-    client: &GatewayClient, session: &str, after: Option<u64>, epoch: Option<&str>, round: Option<&str>,
+    client: &GatewayClient, session: &str, cursor: Option<(u64, Option<&str>)>,
+    round: Option<&str>, compact: bool,
 ) -> Result<Value> {
-    let mut params = json!({"session_id":session});
-    if let Some(after) = after {
-        params["last_sequence"] = json!(after);
+    let mut snapshot = request_snapshot(client, session, cursor, round, compact).await?;
+    if compact && snapshot["snapshot_required"] == true {
+        // The owner could not deliver the tail. Only publish the replacement
+        // cursor once we have the corresponding transcript and approvals.
+        snapshot = request_snapshot(client, session, None, round, false).await?;
+        snapshot["snapshot_required"] = json!(true);
+        snapshot["truncated"] = json!(true);
     }
-    if let Some(epoch) = epoch {
-        params["replay_epoch"] = json!(epoch);
+    Ok(snapshot)
+}
+
+async fn request_snapshot(
+    client: &GatewayClient, session: &str, cursor: Option<(u64, Option<&str>)>,
+    round: Option<&str>, compact: bool,
+) -> Result<Value> {
+    let mut params = json!({"session_id":session, "omit_messages":compact});
+    if let Some((seq, epoch)) = cursor {
+        params["last_sequence"] = json!(seq);
+        if let Some(epoch) = epoch {
+            params["replay_epoch"] = json!(epoch);
+        }
     }
     if let Some(round) = round {
         params["group_round_id"] = json!(round);
     }
-    Ok(client.request("session.resume", params).await.context("session.resume")?)
+    let snapshot = client.request("session.resume", params).await.context("session.resume")?;
+    ensure!(snapshot["session_id"].as_str() == Some(session), "Owner returned a different session");
+    Ok(snapshot)
 }
 
 enum Follow {
@@ -181,6 +192,29 @@ impl Follow {
             None => Self::Turn(admission.to_owned()),
         }
     }
+
+    fn round(&self) -> Option<&str> {
+        match self {
+            Self::Group(id) => Some(id),
+            Self::Turn(_) => None,
+        }
+    }
+
+    fn claim_failure(&self, diagnostic: &Value) -> Option<anyhow::Error> {
+        let watched = match self {
+            Self::Turn(id) => diagnostic["admission_id"] == id.as_str(),
+            Self::Group(id) => diagnostic["group_round_id"] == id.as_str(),
+        };
+        if !watched || diagnostic["reason"] != "queued_claim_failed" {
+            return None;
+        }
+        Some(match diagnostic["message"].as_str() {
+            Some(message) => anyhow::anyhow!(
+                "{message}; the admission is still queued. Fix the owner error, then resume without resubmitting."
+            ),
+            None => anyhow::anyhow!("Missing owner queued-claim error message"),
+        })
+    }
 }
 
 fn active_receipt(snapshot: &Value, generation: Option<u64>) -> Option<&Value> {
@@ -194,13 +228,15 @@ fn active_receipt(snapshot: &Value, generation: Option<u64>) -> Option<&Value> {
 }
 
 fn snapshot_follow(snapshot: &Value, generation: Option<u64>) -> Option<Follow> {
-    let active = active_receipt(snapshot, generation);
-    let receipt = active.or_else(|| {
-        // Between members the head can already be the next queued child,
-        // although the owner has not yet claimed that admission.
+    let receipt = active_receipt(snapshot, generation).or_else(|| {
+        // Follow the next group child before the owner claims it, or an
+        // idle queue head the current snapshot can confirm is blocked.
         let head = snapshot["pending"].as_array()?.first()?;
+        let blocked = &snapshot["queued_claim_failure"];
+        let failed_head = head["admission_id"].is_string() && head["admission_id"] == blocked["admission_id"];
+        let group_child = head["group_round_id"].is_string() && head["group_round_id"] != head["admission_id"];
         (generation.is_none() && snapshot["running"] == false && head["status"] == "queued"
-            && head["group_round_id"].is_string() && head["group_round_id"] != head["admission_id"]).then_some(head)
+            && (failed_head || group_child)).then_some(head)
     })?;
     let admission = receipt["admission_id"].as_str()?;
     let outcome = &snapshot["group_round"];
@@ -208,34 +244,67 @@ fn snapshot_follow(snapshot: &Value, generation: Option<u64>) -> Option<Follow> 
         && outcome["status"].as_str().is_some_and(|status| status != "pending")
     {
         // Reactivating a parked member does not reopen its original round.
-        return active.map(|_| Follow::Turn(admission.to_owned()));
+        return Some(Follow::Turn(admission.to_owned()));
     }
     Some(Follow::from_receipt(receipt, admission))
 }
 
-// A resolved round can have a tail entirely after its boundary. Hold the
-// bounded replay until we know which part, if any, belongs to the watch.
-struct SettledReplay {
-    after: u64,
-    result: Result<()>,
-    events: Vec<Value>,
-    parked: bool,
-    parked_through: usize,
+enum Outcome {
+    Waiting,
+    Blocked(anyhow::Error),
+    ReceiptNeeded,
+    Known(Result<()>),
 }
 
-impl SettledReplay {
-    fn from_outcome(outcome: &Value, after: u64) -> Option<Self> {
-        (outcome["status"] != "pending").then(|| Self {
-            after, result: group_result(outcome), events: Vec::new(),
-            parked: outcome["status"] == "parked", parked_through: 0,
-        })
-    }
+fn waiting_outcome(follow: Option<&Follow>, snapshot: &Value) -> Outcome {
+    follow.and_then(|follow| follow.claim_failure(&snapshot["queued_claim_failure"]))
+        .map_or(Outcome::Waiting, Outcome::Blocked)
+}
 
-    fn finish(self) -> Result<()> {
-        for event in self.events.iter().take(self.parked_through) {
-            write_line(event)?;
+fn pending_receipts(snapshot: &Value) -> impl Iterator<Item = &Value> {
+    snapshot["pending"].as_array().into_iter().flatten()
+}
+
+fn turn_running(snapshot: &Value, receipt: &Value) -> bool {
+    receipt["status"] == "queued" || (receipt["status"] == "started" && snapshot["running"] == true
+        && receipt["execution_generation"] == snapshot["execution_generation"])
+}
+
+fn turn_outcome(snapshot: &Value, id: &str) -> Outcome {
+    if let Some(receipt) = pending_receipts(snapshot).find(|receipt| receipt["admission_id"] == id) {
+        if turn_running(snapshot, receipt) {
+            Outcome::Waiting
+        } else if receipt["status"] == "started" {
+            Outcome::Known(Err(anyhow::anyhow!("The owner stopped this turn without a terminal receipt; inspect the session snapshot")))
+        } else {
+            Outcome::Known(turn_result(&receipt["status"], &receipt["result"]["error"]))
         }
-        self.result
+    } else if snapshot["latest_receipt"]["admission_id"] == id {
+        Outcome::Known(receipt_result(&snapshot["latest_receipt"]))
+    } else {
+        // The watched admission may still appear in the retained replay tail.
+        // Its outcome remains unknown until that event or an exact receipt.
+        Outcome::ReceiptNeeded
+    }
+}
+
+fn group_may_be_parked(info: &Value, id: &str) -> bool {
+    pending_receipts(info).find(|receipt| receipt["group_round_id"] == id)
+        .is_some_and(|receipt| receipt["status"] == "parked")
+}
+
+fn check_after_event(follow: &Follow, event: &Value) -> bool {
+    let kind = &event["type"];
+    let admission = &event["admission_id"];
+    let payload = &event["payload"];
+    match follow {
+        Follow::Turn(id) => {
+            (kind == "error" && (admission == id.as_str() || admission.is_null()))
+                || (kind == "message.complete" && admission.is_null())
+                || (kind == "session.info" && payload["pending"].is_array()
+                    && !pending_receipts(payload).any(|receipt| receipt["admission_id"] == id.as_str() && turn_running(payload, receipt)))
+        }
+        Follow::Group(id) => kind == "error" || (kind == "session.info" && group_may_be_parked(payload, id)),
     }
 }
 
@@ -281,7 +350,14 @@ impl Stream {
         Ok(Self { target, client, events, session, cursor: Cursor::from_snapshot(snapshot)? })
     }
 
-    fn write_snapshot(&self, snapshot: &Value) -> Result<()> {
+    fn write_snapshot(&self, snapshot: &mut Value) -> Result<()> {
+        // Native compact snapshots omit the transcript but still carry the last
+        // receipt's result. Keep its outcome and error, not the old reply.
+        if snapshot["messages_omitted"] == true
+            && let Some(result) = snapshot.pointer_mut("/latest_receipt/result").and_then(Value::as_object_mut)
+        {
+            result.retain(|key, _| key == "error");
+        }
         write_line(&SnapshotLine {
             r#type: "session.resume",
             session_id: &self.session,
@@ -296,29 +372,42 @@ impl Stream {
         // Reattach a fresh socket at the last delivered cursor, without resending a turn or choice.
         self.client.close();
         (self.client, self.events) = connect(&self.target).await?;
-        let snapshot = resume(&self.client, &self.session, Some(self.cursor.seq), Some(&self.cursor.epoch), round).await?;
-        ensure!(snapshot["session_id"].as_str() == Some(&self.session), "Owner returned a different session");
+        let cursor = Some((self.cursor.seq, Some(self.cursor.epoch.as_str())));
+        let mut snapshot = resume(&self.client, &self.session, cursor, round, true).await?;
         self.cursor = Cursor::from_snapshot(&snapshot)?;
-        self.write_snapshot(&snapshot)?;
+        self.write_snapshot(&mut snapshot)?;
         Ok(snapshot)
     }
 
-    async fn follow(&mut self, follow: Option<&Follow>, pinned_outcome: Option<&Value>) -> Result<()> {
-        let mut running = follow.is_some();
-        let (admission, round) = match follow {
-            Some(Follow::Turn(id)) => (Some(id.as_str()), None),
-            Some(Follow::Group(id)) => (None, Some(id.as_str())),
-            None => (None, None),
-        };
-        let initial_group_cut = round.filter(|_| pinned_outcome.is_none())
-            .map(|_| (self.cursor.epoch.clone(), self.cursor.replay_through));
-        let mut settled_replay = pinned_outcome.and_then(|outcome| SettledReplay::from_outcome(outcome, self.cursor.seq));
-        let mut result = Ok(());
-        while running || self.cursor.replaying() {
-            if !self.cursor.replaying() && let Some(replay) = settled_replay.take() {
-                return replay.finish();
+    async fn exact_turn_result(&self, id: &str) -> Result<()> {
+        let receipt = self.client.request("prompt.receipt", json!({
+            "session_id":self.session, "admission_id":id, "include_result":true,
+        })).await.context("prompt.receipt")?;
+        ensure!(receipt["admission_id"] == id && receipt["ref"]["session_id"] == self.session,
+            "Owner returned a different admission");
+        write_line(&json!({
+            "type":"prompt.receipt", "session_id":self.session, "admission_id":id, "payload":receipt,
+        }))?;
+        receipt_result(&receipt)
+    }
+
+    async fn follow(&mut self, follow: Option<&Follow>, snapshot: &Value) -> Result<()> {
+        let mut outcome = waiting_outcome(follow, snapshot);
+        loop {
+            let replaying = self.cursor.replaying();
+            if !replaying {
+                match outcome {
+                    Outcome::Known(result) => return result,
+                    Outcome::Blocked(error) => return Err(error),
+                    Outcome::ReceiptNeeded => {
+                        let Some(Follow::Turn(id)) = follow else { unreachable!("only a turn needs an exact receipt") };
+                        return self.exact_turn_result(id).await;
+                    }
+                    Outcome::Waiting if follow.is_none() => return Ok(()),
+                    Outcome::Waiting => {}
+                }
             }
-            let next = if self.cursor.replaying() {
+            let next = if replaying {
                 tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, self.events.recv()).await
                     .context("Timed out waiting for the owner's replay tail")?
             } else {
@@ -326,10 +415,20 @@ impl Stream {
             };
             match next {
                 Ok(ClientMessage::Event(event)) => {
+                    let kind = &event["type"];
+                    if kind == "teams.membership.withdrawn" && event["session_id"].is_null() {
+                        bail!("Gateway disconnected: Teams membership was withdrawn");
+                    }
+                    if kind == "teams.policy.changed" && event["session_id"].is_null() {
+                        // The socket survives a scoped withdrawal. Check native
+                        // view_session permission without replacing the replay lane.
+                        self.client.request("session.status", json!({"session_id":self.session}))
+                            .await.context("session.status after Teams policy changed")?;
+                        continue;
+                    }
                     if event["session_id"].as_str() != Some(&self.session) {
                         continue;
                     }
-                    let kind = event["type"].as_str().unwrap_or_default();
                     if kind != "session.replay_gap" {
                         let Some(seq) = event["seq"].as_u64() else { continue };
                         let same_epoch = event["replay_epoch"].as_str() == Some(&self.cursor.epoch);
@@ -337,44 +436,33 @@ impl Stream {
                             continue;
                         }
                         if same_epoch && seq == self.cursor.seq + 1 {
-                            let replaying = self.cursor.replaying();
-                            let event_admission = event["admission_id"].as_str();
-                            let current = admission.is_some() && event_admission == admission;
-                            let matching_round = matches!(kind, "group.round.settled" | "group.round.parked")
-                                && round.is_some_and(|round| event["payload"]["group_round_id"].as_str() == Some(round))
-                                && initial_group_cut.as_ref().is_none_or(|(epoch, cutoff)| self.cursor.epoch != *epoch || seq > *cutoff);
-                            // A replayed pause may have been superseded by a resume.
-                            // Live parking ends the watch; historical parking only
-                            // ends it at the last pause when the snapshot is still parked.
-                            let parking = matching_round && event["payload"]["status"] == "parked";
-                            let boundary = matching_round && (!parking || !replaying);
-                            if let Some(replay) = &mut settled_replay {
-                                if !boundary {
-                                    self.cursor.seq = seq;
-                                    replay.events.push(event);
-                                    if parking && replay.parked {
-                                        replay.parked_through = replay.events.len();
-                                    }
-                                    continue;
-                                }
-                                for event in &replay.events {
-                                    write_line(event)?;
-                                }
-                            }
                             write_line(&event)?;
                             self.cursor.seq = seq;
-                            if boundary {
-                                return group_result(&event["payload"]);
+                            let payload = &event["payload"];
+                            if kind == "error" && payload["reason"] == "queued_claim_failed" {
+                                // A replayed attempt may have been retried successfully.
+                                // Only live failures or the current snapshot can stop a watch.
+                                if !replaying && event["replayed"] != true && matches!(outcome, Outcome::Waiting)
+                                    && let Some(error) = follow.and_then(|follow| follow.claim_failure(payload))
+                                {
+                                    return Err(error);
+                                }
+                                continue;
                             }
-                            match kind {
-                                "message.complete" if current => {
-                                    running = false;
-                                    result = turn_result(&event["payload"]["status"], &event["payload"]["error"]);
+                            match follow {
+                                Some(Follow::Group(id)) if kind == "group.round.settled"
+                                    && event["payload"]["group_round_id"] == id.as_str() =>
+                                {
+                                    return group_result(&event["payload"]);
+                                }
+                                Some(Follow::Turn(id)) if kind == "message.complete"
+                                    && event["admission_id"] == id.as_str() =>
+                                {
+                                    outcome = Outcome::Known(turn_result(&event["payload"]["status"], &event["payload"]["error"]));
                                     continue;
                                 }
-                                // Some owner failures stop execution without a scoped completion.
-                                "error" if current && running => {}
-                                "message.complete" if admission.is_some() && running && !replaying && event_admission.is_none() => {}
+                                Some(follow) if !replaying && matches!(outcome, Outcome::Waiting)
+                                    && check_after_event(follow, &event) => {}
                                 _ => continue,
                             }
                         }
@@ -386,58 +474,41 @@ impl Stream {
                 }
                 _ => continue,
             }
-            if let Some(replay) = settled_replay.take() {
-                // Recover from the last cursor actually printed, not from events still held.
-                self.cursor.seq = replay.after;
-            }
-            let snapshot = self.recover(round).await?;
-            if let Some(round) = round {
-                // A valid tail contains the exact boundary; a later snapshot
-                // must not cause us to drain beyond it into another round.
-                let outcome = &snapshot["group_round"];
-                if pinned_outcome.is_some() || outcome["status"] == "parked" {
-                    settled_replay = SettledReplay::from_outcome(group_outcome(&snapshot, round)?, self.cursor.seq);
-                } else if !self.cursor.replaying() && outcome["status"] != "pending" {
-                    return group_result(outcome);
+            let snapshot = self.recover(follow.and_then(Follow::round)).await?;
+            match follow {
+                Some(Follow::Group(id)) => {
+                    let group = group_outcome(&snapshot, id)?;
+                    outcome = if group["status"] == "pending" {
+                        waiting_outcome(follow, &snapshot)
+                    } else {
+                        Outcome::Known(group_result(group))
+                    };
                 }
-            } else if let Some(id) = admission.filter(|_| running) {
-                running = active_receipt(&snapshot, None).and_then(|receipt| receipt["admission_id"].as_str()) == Some(id);
-                if !running {
-                    let pending = snapshot["pending"].as_array().into_iter().flatten()
-                        .find(|receipt| receipt["admission_id"].as_str() == Some(id));
-                    let latest = &snapshot["latest_receipt"];
-                    if let Some(receipt) = pending {
-                        result = if receipt["status"] == "started" {
-                            Err(anyhow::anyhow!("The owner stopped this turn without a terminal receipt; inspect the session snapshot"))
-                        } else {
-                            turn_result(&receipt["status"], &receipt["result"]["error"])
-                        };
-                    } else if latest["admission_id"].as_str() == Some(id) {
-                        result = turn_result(&latest["outcome"], &latest["result"]["error"]);
-                    } else if !self.cursor.replaying() {
-                        // A snapshot only includes the most recent terminal receipt, which can
-                        // belong to another turn by the time we recover a missing stream.
-                        let receipt = self.client.request("prompt.receipt", json!({
-                            "session_id":self.session, "admission_id":id, "include_result":true,
-                        })).await.context("prompt.receipt")?;
-                        write_line(&json!({
-                            "type":"prompt.receipt", "session_id":self.session, "admission_id":id, "payload":receipt,
-                        }))?;
-                        result = turn_result(&receipt["outcome"], &receipt["result"]["error"]);
-                    }
+                Some(Follow::Turn(id)) if !matches!(outcome, Outcome::Known(_)) => {
+                    outcome = match turn_outcome(&snapshot, id) {
+                        Outcome::Waiting => waiting_outcome(follow, &snapshot),
+                        observed => observed,
+                    };
                 }
+                _ => {}
             }
         }
-        result
     }
+}
+
+fn receipt_result(receipt: &Value) -> Result<()> {
+    ensure!(receipt["status"] == "terminal", "The owner could not confirm this turn's outcome");
+    turn_result(&receipt["outcome"], &receipt["result"]["error"])
 }
 
 fn turn_result(status: &Value, error: &Value) -> Result<()> {
     match status.as_str() {
+        Some("complete") => Ok(()),
         Some("error") => bail!("{}", error.as_str().unwrap_or("The owner's turn failed")),
         Some("interrupted") => bail!("The owner interrupted this turn"),
-        Some("unknown") => bail!("The owner could not confirm this turn's outcome"),
-        _ => Ok(()),
+        Some("cancelled") => bail!("The owner cancelled this turn"),
+        Some("parked") => bail!("The owner parked this turn; inspect the session snapshot"),
+        _ => bail!("The owner could not confirm this turn's outcome"),
     }
 }
 

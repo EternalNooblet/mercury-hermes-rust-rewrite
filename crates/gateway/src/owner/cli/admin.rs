@@ -1,8 +1,7 @@
 use super::operator::Target;
 use crate::{
     client::GatewayClient,
-    native_commands::{Parsed, Scope, parse},
-    required_string,
+    native_commands::{Action, Parsed, Scope, parse},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
@@ -15,6 +14,8 @@ Usage: hermes-gateway [gateway] admin [CONNECTION OPTIONS] COMMAND
 Connection options:
   [--data-dir PATH] [--profile NAME]            Discover the running local owner (default)
   --url URL [--token-file PATH] [--tls-ca PATH]  Connect to a configured gateway
+  HERMES_GATEWAY_URL selects a configured gateway unless --url, --profile,
+  or --data-dir is given.
 
 Commands:
   commands [--params JSON]               List commands from the owner's registry
@@ -34,7 +35,6 @@ Commands:
   sessions set --params JSON             Change catalog flags (session_id, pinned and/or archived)
   sessions archive --params JSON         Archive a session (session_id)
   sessions restore --params JSON         Restore an archived session (session_id)
-  sessions delete --params JSON          Delete an archived session (session_id)
   routines list [--params JSON]          List scheduled routines
   routines create --params JSON          Create a routine (prompt, schedule, optional name)
   routines pause|resume|remove|run --params JSON
@@ -50,20 +50,40 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     }
     let (method, params) = request(&args)?;
     let client = target.connect().await?;
-    if matches!(method, "commands.catalog" | "command.resolve" | "command.complete")
-        && let Some(session_id) = params["session_id"].as_str()
-    {
-        attach_session(&client, session_id, &params).await?;
+    let mut attach_on_refusal = None;
+    if let Some(session_id) = params["session_id"].as_str() {
+        match method {
+            "commands.catalog" | "command.resolve" | "command.complete" => {
+                attach_session(&client, session_id, &params).await?;
+            }
+            "slash.exec" => match params["command"].as_str().map(parse) {
+                Some(Parsed::Builtin { definition, .. }) if definition.action == Action::Help => {
+                    if let Err(attach_error) = attach_session(&client, session_id, &params).await {
+                        // Read-only help can check native admission after a failed attachment.
+                        // Detached help success or a filtered-out command cannot resolve it.
+                        if let Err(error) = client.request(method, params).await
+                            && error.reason().is_some_and(|reason| reason != "unknown_command")
+                        {
+                            return Err(error).with_context(|| format!("{method} failed"));
+                        }
+                        return Err(attach_error);
+                    }
+                }
+                Some(Parsed::Builtin { definition, .. })
+                    if matches!(definition.scope, Scope::Chat | Scope::LocalChat) =>
+                {
+                    attach_on_refusal = Some(session_id);
+                }
+                Some(Parsed::Plugin { .. }) => attach_on_refusal = Some(session_id),
+                _ => {}
+            },
+            _ => {}
+        }
     }
-    let result = if method == "slash.exec"
-        && let Some((session_id, plugin)) = command_session(&params)
-    {
+    let result = if let Some(session_id) = attach_on_refusal {
         // Let the server check admission before resuming on the same socket.
         let initial = client.request(method, params.clone()).await;
         if matches!(&initial, Err(error) if error.reason() == Some("not_attached")) {
-            if let Some(name) = plugin {
-                resolve_plugin(&client, &name).await?;
-            }
             attach_session(&client, session_id, &params).await?;
             client.request(method, params).await
         } else {
@@ -98,43 +118,6 @@ async fn attach_session(client: &GatewayClient, session_id: &str, params: &Value
         .request("session.resume", resume)
         .await
         .context("session.resume failed")?;
-    Ok(())
-}
-
-fn command_session(params: &Value) -> Option<(&str, Option<String>)> {
-    let session_id = required_string(params, "session_id").ok()?;
-    let plugin = match parse(required_string(params, "command").ok()?) {
-        Parsed::Builtin { definition, .. }
-            if matches!(definition.scope, Scope::Chat | Scope::LocalChat) =>
-        {
-            None
-        }
-        Parsed::Plugin { name, .. } => Some(name),
-        _ => return None,
-    };
-    Some((session_id, plugin))
-}
-
-async fn resolve_plugin(client: &GatewayClient, name: &str) -> Result<()> {
-    // The parser treats an unreserved name as a plugin candidate, not a registered command.
-    let resolved = client.request("command.resolve", json!({"name": name})).await;
-    if matches!(&resolved, Err(error) if error.reason() == Some("unknown_command")) {
-        let catalog = client
-            .request("commands.catalog", json!({}))
-            .await
-            .context("commands.catalog failed")?;
-        // Conflicting claims aren't resolvable, but slash.exec diagnoses them after attachment.
-        if catalog["plugin_status"].as_array().into_iter().flatten().any(|plugin| {
-            plugin["conflicts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|conflict| conflict.as_str() == Some(name))
-        }) {
-            return Ok(());
-        }
-    }
-    resolved.context("command.resolve failed")?;
     Ok(())
 }
 
@@ -182,7 +165,10 @@ fn request(args: &[String]) -> Result<(&'static str, Value)> {
         (Some("profiles"), Some("describe"), None, None) => ("profiles.describe", Optional),
         (Some("profiles"), Some("create"), None, None) => ("profiles.create", Required),
         (Some("sessions"), Some("list"), None, None) => {
-            params.entry("scope").or_insert_with(|| Value::from("stored"));
+            let scope = params.entry("scope").or_insert(Value::Null);
+            if scope.is_null() {
+                *scope = Value::from("stored");
+            }
             ("session.list", Optional)
         }
         (Some("sessions"), Some("get"), None, None) => ("session.info", Required),
@@ -191,7 +177,6 @@ fn request(args: &[String]) -> Result<(&'static str, Value)> {
             set_operand(&mut params, "archived", action == "archive")?;
             ("catalog.session.set", Required)
         }
-        (Some("sessions"), Some("delete"), None, None) => ("catalog.session.delete", Required),
         (
             Some("routines"),
             Some(action @ ("list" | "create" | "pause" | "resume" | "remove" | "run")),
