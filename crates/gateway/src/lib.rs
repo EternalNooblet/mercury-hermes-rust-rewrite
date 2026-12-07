@@ -379,9 +379,7 @@ impl Gateway {
             Some(tls) => Some(tls::config(tls).await?),
             None => None,
         };
-        let listener = TcpListener::bind(config.bind)
-            .await
-            .context("Could not bind gateway")?;
+        let listener = bind_gateway(config.bind, &config.library_root).await?;
         let bound = listener.local_addr()?;
         let (mut runtime, router) = Self::build_profile(
             config, profile_id, profile_name, owner_lock, bound, String::new(),
@@ -525,6 +523,7 @@ impl Gateway {
             provider,
             token: config.token,
             address,
+            listen: bound,
             mount,
             tls: tls_enabled,
             epoch: new_id(),
@@ -602,7 +601,20 @@ impl Gateway {
 
 async fn bind_listener(bind: SocketAddr) -> Result<TcpListener> {
     ensure!(bind.ip().is_loopback(), "The Rust gateway only binds to a loopback address");
-    TcpListener::bind(bind).await.context("Could not bind gateway")
+    TcpListener::bind(bind).await.map_err(|error| owner::bind_error(bind, error, None))
+}
+
+/// Bind a profile's listener. An address conflict also names the Mercury owner
+/// that holds it, when the profile store's private identity proves one does.
+async fn bind_gateway(bind: SocketAddr, home: &Path) -> Result<TcpListener> {
+    match TcpListener::bind(bind).await {
+        Ok(listener) => Ok(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            let holder = owner::address_holder(home, bind).await;
+            Err(owner::bind_error(bind, error, holder.as_ref()))
+        }
+        Err(error) => Err(owner::bind_error(bind, error, None)),
+    }
 }
 
 async fn serve_listener(listener: TcpListener, router: Router, stop: CancellationToken) -> Result<()> {
@@ -712,6 +724,9 @@ struct Shared {
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
     address: SocketAddr,
+    /// The address the listener really bound; `address` is the loopback
+    /// projection clients dial when that bind is a wildcard.
+    listen: SocketAddr,
     mount: String,
     tls: bool,
     epoch: String,
@@ -3536,6 +3551,8 @@ impl Shared {
                     );
                     self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
                 }
+                // Legacy Desktop refreshes pending approval cards on session.info.
+                self.emit(session, "session.info", self.info(session));
                 let shared = self.clone();
                 let session = session.clone();
                 let cancel = cancel.clone();
@@ -3812,9 +3829,25 @@ async fn upgrade(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let audience = match shared.auth.audience(shared.address, &headers, remote) {
-        Ok(audience) => audience,
-        Err(status) => return status.into_response(),
+    let (audience, desktop_access) = match shared.auth.audience(shared.address, &headers, remote) {
+        Ok(audience) => (audience, None),
+        Err(status) => {
+            // Stock Desktop's file-origin socket uses a single query token and the legacy protocol.
+            let access = if query.ticket.is_none()
+                && query.native_dial.is_none()
+                && !headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+                && auth::credential_count(&headers) == 0
+                && let Some(token) = query.token.as_deref()
+            {
+                shared.auth.authorize_stock_desktop_socket(&headers, remote, token)
+            } else {
+                None
+            };
+            let Some(access) = access else {
+                return status.into_response();
+            };
+            (access.audience, Some(access))
+        }
     };
     if !rest::profile_matches(&shared, query.profile.as_deref(), false) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -3852,7 +3885,9 @@ async fn upgrade(
     if sources != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let ticket = if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
+    let ticket = if let Some(access) = desktop_access {
+        Some(auth::Ticket::from_access(access, &shared.profile_id))
+    } else if let Some(ticket) = query.ticket.as_deref().or_else(|| protocol_tickets.first().copied()) {
         let Some(ticket) = shared.tickets.redeem(ticket, audience, &shared.profile_id, query.native_dial.is_some() && protocols.contains(&PROTOCOL)).filter(|ticket| shared.auth.permits_ticket(ticket)) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
