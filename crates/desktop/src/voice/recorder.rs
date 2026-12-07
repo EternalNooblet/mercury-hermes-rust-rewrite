@@ -2,14 +2,16 @@
 //! transcribed on this computer and then discarded.
 use super::Signal;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use hermes_engine::transcribe::Speech;
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 const RATE: u32 = 16_000;
 const MAX: Duration = Duration::from_secs(300);
@@ -21,7 +23,7 @@ const SPEECH: f32 = 0.015;
 
 pub(super) struct Recording {
     stop: Arc<AtomicBool>,
-    discard: Arc<AtomicBool>,
+    discard: CancellationToken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,48 +33,39 @@ pub(super) enum Mode {
     Wake,
 }
 
-pub(super) enum Backend {
-    Legacy(PathBuf),
-    #[cfg(all(
-        feature = "native-voice",
-        any(target_os = "windows", target_os = "linux")
-    ))]
-    Native(PathBuf, super::native::Worker),
-}
-
 impl Recording {
     pub(super) fn start(
-        backend: Backend,
+        data: PathBuf,
+        speech: Speech,
         locale: String,
         mode: Mode,
         epoch: u64,
         sender: async_channel::Sender<(u64, Signal)>,
     ) -> Self {
-        let (stop, discard) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let (stop, discard) = (Arc::new(AtomicBool::new(false)), CancellationToken::new());
         let recording = Self {
             stop: stop.clone(),
             discard: discard.clone(),
         };
         std::thread::spawn(move || {
             let result = record(&stop, mode).and_then(|samples| {
-                if samples.is_empty() || discard.load(Ordering::Acquire) {
+                if samples.is_empty() || discard.is_cancelled() {
                     return Ok(String::new());
                 }
-                match backend {
-                    Backend::Legacy(data) => transcribe(&data, &locale, &samples),
-                    #[cfg(all(
-                        feature = "native-voice",
-                        any(target_os = "windows", target_os = "linux")
-                    ))]
-                    Backend::Native(data, worker) => {
-                        worker.transcribe(&data, &locale, &samples, &discard)
-                    }
-                }
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let locale = if mode == Mode::Wake && locale.trim().is_empty() {
+                    "en".into()
+                } else {
+                    locale
+                };
+                runtime
+                    .block_on(speech.transcribe(data, samples, locale, discard.clone()))
+                    .map_err(|e| format!("{e:#}"))
             });
-            if !discard.load(Ordering::Acquire) {
+            if !discard.is_cancelled() {
                 let signal = match result {
                     Ok(text) => Signal::Transcript(text, true),
                     Err(error) => Signal::Failure(error),
@@ -89,7 +82,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         // Drop also cancels decoding after Finish (for example, when changing chats).
-        self.discard.store(true, Ordering::Release);
+        self.discard.cancel();
         self.stop.store(true, Ordering::Release);
     }
 }
@@ -268,44 +261,6 @@ fn resample(samples: &[f32], rate: u32) -> Vec<i16> {
         .collect()
 }
 
-fn wav(samples: &[i16]) -> Vec<u8> {
-    let size = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + size as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + size).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&RATE.to_le_bytes());
-    out.extend_from_slice(&(RATE * 2).to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&size.to_le_bytes());
-    samples
-        .iter()
-        .for_each(|sample| out.extend_from_slice(&sample.to_le_bytes()));
-    out
-}
-
-fn transcribe(data: &Path, locale: &str, samples: &[i16]) -> Result<String, String> {
-    let run = || -> anyhow::Result<String> {
-        let file = tempfile::Builder::new().suffix(".wav").tempfile()?;
-        std::fs::write(file.path(), wav(samples))?;
-        let language = Some(locale.trim()).filter(|text| !text.is_empty());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(hermes_engine::transcribe::transcribe(
-            data,
-            file.path(),
-            language,
-        ))
-    };
-    run().map_err(|error| format!("{error:#}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,9 +276,6 @@ mod tests {
         assert!((14_000..=16_500).contains(&peak), "{peak}");
         assert_eq!(resample(&second[..8_000], 8_000).len(), 16_000);
         assert!(resample(&[], 44_100).is_empty());
-        let file = wav(&samples);
-        assert_eq!(&file[..4], b"RIFF");
-        assert_eq!(file.len(), 44 + 32_000);
     }
 
     #[test]

@@ -51,7 +51,7 @@ Open **Settings → Keyboard Shortcuts** to view or customize the available bind
 
 ## Voice
 
-On Windows and Linux, a build with the native voice feature can [try local Rust dictation and a personalized wake phrase](native-voice.md).
+On Windows and Linux, Mercury provides [local Rust dictation and a personalized wake phrase](native-voice.md).
 
 ## KDE Plasma on Wayland
 

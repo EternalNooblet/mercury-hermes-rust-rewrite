@@ -13,8 +13,6 @@ mod system;
 // Built on every platform so its conversion tests run everywhere.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod recorder;
-#[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-mod native;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -37,14 +35,10 @@ pub(super) enum Action {
     Silence(u64, u64),
     /// Turn the wake word on or off (saved).
     Wake(bool),
-    #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-    NativeVoice(bool),
-    #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     WakePhrase(String),
     /// Start (or restart) listening for the wake word when idle.
     WakeArm,
-    /// The dedicated wake-word model's control pipe, then its events.
-    WakeModel(u64, Result<super::wake_model::Listener, super::wake_model::Event>),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,8 +74,6 @@ pub(super) struct Preferences {
     pub auto_read: bool,
     #[serde(default)]
     pub locale: String,
-    #[serde(default)]
-    pub native_voice: bool,
     #[serde(default = "default_wake_phrase")]
     pub wake_phrase: String,
     /// Listen on-device for the wake phrase and start a voice conversation.
@@ -100,25 +92,20 @@ impl Default for Preferences {
             auto_read: false,
             locale: String::new(),
             wake_word: false,
-            native_voice: false,
             wake_phrase: default_wake_phrase(),
         }
     }
 }
 
 impl Preferences {
-    fn use_native(&self) -> bool {
-        cfg!(all(feature = "native-voice", any(target_os = "windows", target_os = "linux"))) && self.native_voice
-    }
-
     pub(super) fn active_wake_phrase(&self) -> &str {
-        if self.use_native() { self.wake_phrase.trim() } else { "hey Hermes" }
+        if cfg!(target_os = "macos") { "hey Hermes" } else { self.wake_phrase.trim() }
     }
 }
 
 pub(super) struct State {
     pub preferences: Preferences,
-    #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     wake_phrase_draft: String,
     pub voices: Vec<Voice>,
     pub selected_voice: Option<Voice>,
@@ -132,14 +119,9 @@ pub(super) struct State {
     pub conversation: bool,
     /// The microphone is open only to spot the wake word.
     pub wake_listening: bool,
-    /// The running "hey hermes" model (Hermes Python agent), when there is one.
-    wake_model: Option<super::wake_model::Listener>,
-    wake_model_starting: bool,
-    wake_model_epoch: u64,
-    #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-    native_worker: native::Worker,
-    /// Why the dedicated model cannot run here; the phrase-in-speech fallback is used instead.
-    wake_model_failed: Option<String>,
+    #[cfg(not(target_os = "macos"))]
+    speech: hermes_engine::transcribe::Speech,
+    wake_retry_after: Option<std::time::Instant>,
     epoch: u64,
     transcript_revision: u64,
     speech_epoch: u64,
@@ -159,7 +141,7 @@ impl Default for State {
         let (sender, receiver) = async_channel::unbounded();
         Self {
             preferences: Preferences::default(),
-            #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(not(target_os = "macos"))]
             wake_phrase_draft: default_wake_phrase(),
             voices: Vec::new(),
             selected_voice: None,
@@ -171,12 +153,9 @@ impl Default for State {
             speaking: None,
             conversation: false,
             wake_listening: false,
-            wake_model: None,
-            wake_model_starting: false,
-            wake_model_epoch: 0,
-            #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-            native_worker: native::Worker::default(),
-            wake_model_failed: None,
+            #[cfg(not(target_os = "macos"))]
+            speech: hermes_engine::transcribe::Speech::default(),
+            wake_retry_after: None,
             epoch: 0,
             transcript_revision: 0,
             speech_epoch: 0,
@@ -209,7 +188,7 @@ impl State {
                 Err(error) => state.error = Some(error.to_string()),
             }
         }
-        #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(target_os = "macos"))]
         state.wake_phrase_draft.clone_from(&state.preferences.wake_phrase);
         #[cfg(target_os = "macos")]
         {
@@ -239,9 +218,7 @@ impl State {
     }
     pub fn stop_all(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        // The fallback listener is the recognizer stopped here; clearing its flag lets WakeArm
-        // rearm it. The dedicated wake model runs on its own and keeps listening.
-        if self.wake_model.is_none() { self.wake_listening = false; }
+        self.wake_listening = false;
         self.recording = false;
         self.authorizing = false;
         self.finishing = false;
@@ -259,8 +236,7 @@ impl State {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            (!self.preferences.use_native() && !hermes_engine::transcribe::available())
-                .then_some("Dictation needs the Python runtime that the packaged app includes.")
+            None
         }
     }
     pub fn speech_unavailable(&self) -> Option<&'static str> {
@@ -290,42 +266,13 @@ impl Hermes {
     pub(super) fn voice_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Record => {
-                // Wake listening yields the mic to dictation the user asked for.
                 if self.voice.wake_listening && !self.voice.conversation {
-                    self.voice.wake_listening = false;
                     let _ = self.voice_update(Action::CancelRecord);
                 }
-                if let Some(model) = self.voice.wake_model.clone() { let pause = Task::future(async move { model.send("PAUSE").await }).discard(); let record = self.voice_update_record(); return Task::batch([pause, record]); }
-                return self.voice_update_record();
+                self.voice_update_record()
             }
-            Action::WakeModel(epoch, Ok(listener)) => {
-                if epoch != self.voice.wake_model_epoch || self.voice.preferences.use_native() || !self.voice.preferences.wake_word {
-                    return Task::future(async move { listener.send("STOP").await }).discard();
-                }
-                self.voice.wake_model = Some(listener);
-            }
-            Action::WakeModel(epoch, Err(_)) if epoch != self.voice.wake_model_epoch || self.voice.preferences.use_native() => {}
-            Action::WakeModel(_, Err(event)) => {
-                use super::wake_model::Event;
-                match event {
-                    Event::Installing => self.note("Installing the “hey Hermes” wake-word model (one time)…"),
-                    Event::Ready => { self.voice.wake_model_starting = false; self.note("Wake word on · say “hey Hermes”."); }
-                    Event::Wake if self.voice.wake_listening && self.voice.preferences.wake_word => {
-                        self.voice.wake_listening = false;
-                        return self.voice_update(Action::Conversation(true));
-                    }
-                    Event::Wake => {}
-                    Event::Unavailable(reason) => {
-                        self.voice.wake_model_failed = Some(reason);
-                        self.voice.wake_model = None; self.voice.wake_model_starting = false; self.voice.wake_listening = false;
-                        return self.voice_update(Action::WakeArm);
-                    }
-                    Event::Exited => { self.voice.wake_model = None; self.voice.wake_model_starting = false; self.voice.wake_listening = false; }
-                }
-            }
-            _ => return self.voice_update_rest(action),
+            action => self.voice_update_rest(action),
         }
-        Task::none()
     }
     fn voice_update_record(&mut self) -> Task<Message> {
         {
@@ -375,26 +322,12 @@ impl Hermes {
             Ok(data) => data,
             Err(error) => { self.voice.error = Some(error.to_string()); return; }
         };
-        let backend = if self.voice.preferences.use_native() {
-            #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-            {
-                if let Err(error) = native::Worker::check(&data) {
-                    self.voice.error = Some(error);
-                    return;
-                }
-                recorder::Backend::Native(data, self.voice.native_worker.clone())
-            }
-            #[cfg(not(all(feature = "native-voice", any(target_os = "windows", target_os = "linux"))))]
-            unreachable!("native voice is unavailable in this build");
-        } else {
-            if !hermes_engine::transcribe::installed(&data) {
-                self.note("The first dictation downloads speech recognition (about 400 MB, one time). After that it runs on this computer.");
-            }
-            recorder::Backend::Legacy(data)
-        };
+        if !hermes_engine::transcribe::installed(&data) {
+            self.note("Local speech recognition downloads its model the first time (about 77 MiB). No audio is uploaded.");
+        }
         self.voice.error = None;
         self.voice.input = Some(recorder::Recording::start(
-            backend, self.voice.preferences.locale.clone(), mode, epoch, self.voice.sender.clone(),
+            data, self.voice.speech.clone(), self.voice.preferences.locale.clone(), mode, epoch, self.voice.sender.clone(),
         ));
         self.voice.recording = mode != recorder::Mode::Wake;
         self.voice.wake_listening = mode == recorder::Mode::Wake;
@@ -403,86 +336,57 @@ impl Hermes {
     fn voice_update_rest(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Wake(on) => {
+                if let Err(error) = State::save(|saved| saved.wake_word = on) {
+                    self.voice.error = Some(error);
+                    return Task::none();
+                }
                 self.voice.preferences.wake_word = on;
-                if let Err(e) = State::save(|saved| saved.wake_word = on) { self.voice.error = Some(e); }
+                self.voice.wake_retry_after = None;
                 if on {
                     self.note(format!("Wake word on · say “{}”. Listening happens on this computer.", self.voice.preferences.active_wake_phrase()));
                     return self.voice_update(Action::WakeArm);
                 }
                 self.note("Wake word off.");
-                self.voice.wake_model_epoch = self.voice.wake_model_epoch.wrapping_add(1);
-                self.voice.wake_model_starting = false;
-                if let Some(model) = self.voice.wake_model.take() { self.voice.wake_listening = false; return Task::future(async move { model.send("STOP").await }).discard(); }
-                if self.voice.wake_listening { self.voice.wake_listening = false; return self.voice_update(Action::CancelRecord); }
-            }
-            #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-            Action::NativeVoice(on) => {
-                if let Err(error) = State::save(|saved| saved.native_voice = on) {
-                    self.voice.error = Some(error);
-                    return Task::none();
-                }
-                self.voice.preferences.native_voice = on;
-                self.voice.error = None;
-                self.voice.native_worker = native::Worker::default();
-                self.voice.wake_model_epoch = self.voice.wake_model_epoch.wrapping_add(1);
-                self.voice.wake_model_starting = false;
-                self.voice.wake_model_failed = None;
-                let model = self.voice.wake_model.take();
                 if self.voice.wake_listening {
-                    self.voice.wake_listening = false;
-                    let _ = self.voice_update(Action::CancelRecord);
-                }
-                // Let a legacy listener close its microphone before the periodic rearm.
-                if let Some(model) = model {
-                    return Task::future(async move { model.send("STOP").await }).discard();
+                    return self.voice_update(Action::CancelRecord);
                 }
             }
-            #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(not(target_os = "macos"))]
             Action::WakePhrase(value) => {
                 if value.len() <= 128 {
                     self.voice.wake_phrase_draft = value;
                 }
             }
             Action::WakeArm => {
-                let idle = !self.voice.recording && !self.voice.authorizing && !self.voice.finishing && !self.voice.conversation && self.voice.speaking.is_none();
-                if !self.voice.preferences.wake_word || !idle || self.voice.wake_model_starting { return Task::none() }
-                #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-                if self.voice.preferences.use_native() {
-                    if self.running || self.voice.wake_listening || !self.voice.preferences.wake_phrase.chars().any(char::is_alphanumeric) {
+                let idle = !self.voice.recording && !self.voice.authorizing && !self.voice.finishing
+                    && !self.voice.conversation && !self.voice.wake_listening && self.voice.speaking.is_none();
+                if !self.voice.preferences.wake_word || !idle || self.running
+                    || self.voice.wake_retry_after.is_some_and(|retry| std::time::Instant::now() < retry)
+                {
+                    return Task::none();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if !self.voice.preferences.wake_phrase.chars().any(char::is_alphanumeric) {
                         return Task::none();
                     }
                     self.voice.epoch = self.voice.epoch.wrapping_add(1);
                     self.start_local_recording(recorder::Mode::Wake, self.voice.epoch);
-                    return Task::none();
                 }
-                // The dedicated model first (Electron's detector); phrase-in-speech when it cannot run.
-                if let Some(model) = self.voice.wake_model.clone() {
-                    self.voice.wake_listening = true;
-                    return Task::future(async move { model.send("RESUME").await }).discard();
-                }
-                if self.voice.wake_model_failed.is_none() && super::wake_model::available() {
-                    self.voice.wake_model_starting = true;
-                    self.voice.wake_listening = true;
-                    let data = self.library.as_ref().map(|l| l.root().to_owned()).unwrap_or_else(std::env::temp_dir);
-                    self.voice.wake_model_epoch = self.voice.wake_model_epoch.wrapping_add(1);
-                    let epoch = self.voice.wake_model_epoch;
-                    return Task::run(super::wake_model::start(data), move |event| Message::Voice(Action::WakeModel(epoch, event)));
-                }
-                // Only a recognizer that streams can listen for a phrase.
-                if cfg!(target_os = "macos") && self.voice.dictation_unavailable().is_none() {
+                #[cfg(target_os = "macos")]
+                if self.voice.dictation_unavailable().is_none() {
                     let record = self.voice_update_record();
-                    // Set after Record: Record itself treats a set flag as "yield the mic".
                     self.voice.wake_listening = self.voice.recording || self.voice.authorizing;
                     return record;
                 }
             }
             Action::Signal(epoch, Signal::Transcript(text, final_result)) if epoch == self.voice.epoch && self.voice.wake_listening => {
-                #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-                if self.voice.preferences.use_native() {
+                #[cfg(not(target_os = "macos"))]
+                {
                     if !final_result { return Task::none(); }
                     self.voice.wake_listening = false;
                     let _ = self.voice_update(Action::CancelRecord);
-                    if let Some(command) = mercury_native_speech::wake_command(self.voice.preferences.active_wake_phrase(), &text)
+                    if let Some(command) = hermes_engine::transcribe::wake_command(self.voice.preferences.active_wake_phrase(), &text)
                         && !self.running
                     {
                         if command.is_empty() {
@@ -502,25 +406,24 @@ impl Hermes {
                     }
                     return self.voice_update(Action::WakeArm);
                 }
-                if wake_phrase(&text) {
-                    self.voice.wake_listening = false;
-                    let _ = self.voice_update(Action::CancelRecord);
-                    return self.voice_update(Action::Conversation(true));
-                }
-                if final_result || text.len() > 400 {
-                    // A recognition session ends after about a minute: start a fresh one.
-                    let _ = self.voice_update(Action::CancelRecord);
-                    self.voice.wake_listening = false;
-                    return Task::perform(async { tokio::time::sleep(Duration::from_millis(300)).await; }, |_| Message::Voice(Action::WakeArm));
+                #[cfg(target_os = "macos")]
+                {
+                    if wake_phrase(&text) {
+                        self.voice.wake_listening = false;
+                        let _ = self.voice_update(Action::CancelRecord);
+                        return self.voice_update(Action::Conversation(true));
+                    }
+                    if final_result || text.len() > 400 {
+                        // A system recognition session ends after about a minute.
+                        let _ = self.voice_update(Action::CancelRecord);
+                        return Task::perform(async { tokio::time::sleep(Duration::from_millis(300)).await; }, |_| Message::Voice(Action::WakeArm));
+                    }
                 }
             }
             Action::Signal(epoch, Signal::Failure(error)) if epoch == self.voice.epoch && self.voice.wake_listening => {
-                if self.voice.preferences.use_native() {
-                    self.voice.error = Some(error);
-                }
                 let _ = self.voice_update(Action::CancelRecord);
-                self.voice.wake_listening = false;
-                return Task::perform(async { tokio::time::sleep(Duration::from_secs(3)).await; }, |_| Message::Voice(Action::WakeArm));
+                self.voice.error = Some(error);
+                self.voice.wake_retry_after = Some(std::time::Instant::now() + Duration::from_secs(30));
             }
             Action::Signal(epoch, signal) if epoch == self.voice.epoch => match signal {
                 Signal::SpeechPermission(true) if self.voice.authorizing => {
@@ -606,9 +509,7 @@ impl Hermes {
                 return Task::batch([stop, Task::perform(async { tokio::time::sleep(Duration::from_millis(800)).await; }, |_| Message::Voice(Action::WakeArm))]);
             }
             Action::CancelRecord => {
-                if self.voice.preferences.use_native() {
-                    self.voice.wake_listening = false;
-                }
+                self.voice.wake_listening = false;
                 self.voice.epoch = self.voice.epoch.wrapping_add(1);
                 self.voice.recording = false;
                 self.voice.finishing = false;
@@ -622,7 +523,7 @@ impl Hermes {
                     return Task::none();
                 }
                 // Wake listening yields the microphone to speech; it is not dictation to finish.
-                if self.voice.wake_listening && self.voice.wake_model.is_none() {
+                if self.voice.wake_listening {
                     self.voice.wake_listening = false;
                     let _ = self.voice_update(Action::CancelRecord);
                 }
@@ -735,11 +636,11 @@ impl Hermes {
                 }
             }
             Action::Save => {
-                #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+                #[cfg(not(target_os = "macos"))]
                 let phrase = self.voice.wake_phrase_draft.trim().to_owned();
-                #[cfg(not(all(feature = "native-voice", any(target_os = "windows", target_os = "linux"))))]
+                #[cfg(target_os = "macos")]
                 let phrase = self.voice.preferences.wake_phrase.clone();
-                if self.voice.preferences.use_native() && !phrase.chars().any(char::is_alphanumeric) {
+                if !cfg!(target_os = "macos") && !phrase.chars().any(char::is_alphanumeric) {
                     self.voice.error = Some("Enter a wake phrase with at least one word.".into());
                     return Task::none();
                 }
@@ -751,7 +652,7 @@ impl Hermes {
                         self.voice.preferences.wake_phrase = phrase;
                         self.voice.error = None;
                         self.note("Voice settings saved");
-                        if self.voice.preferences.use_native() && self.voice.wake_listening {
+                        if self.voice.wake_listening {
                             self.voice.wake_listening = false;
                             let _ = self.voice_update(Action::CancelRecord);
                         }
@@ -815,32 +716,29 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         .on_input(|value| Message::Voice(Action::Language(value)))
         .size(12)
         .padding(8);
-        let help = if app.voice.preferences.use_native() {
-            "Use the microphone button to dictate into your draft. Native speech recognition stays on this computer."
+        let help = if cfg!(target_os = "macos") {
+            "Use the microphone button to dictate into your draft. macOS needs an installed on-device speech model."
         } else {
-            "Use the microphone button to dictate into your message draft. Recognition stays on this computer. macOS needs an installed on-device language model; elsewhere Hermes downloads one (about 400 MB) the first time."
+            "Use the microphone button to dictate into your draft. Mercury downloads its local speech model the first time; audio stays on this computer."
         };
         body=body.push(text(help).size(12).color(p.muted))
-            .push(row![text("Language").size(13).width(110),language].spacing(12).align_y(Alignment::Center))
-            .push(button(text("Save").size(12)).on_press(Message::Voice(Action::Save)).padding([6,12]));
-    }
-    #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
-    {
-        body = body.push(checkbox(app.voice.preferences.native_voice)
-            .label("Use experimental Rust speech recognition")
-            .on_toggle(|value| Message::Voice(Action::NativeVoice(value))).text_size(12));
-        if app.voice.preferences.use_native() {
-            body = body
-                .push(text("Uses local Whisper base on CPU. Set up the model files first. Leave Language blank for English.").size(12).color(p.muted))
-                .push(checkbox(app.voice.preferences.wake_word).label("Listen for a wake phrase")
-                    .on_toggle(|value| Message::Voice(Action::Wake(value))).text_size(12))
-                .push(row![text("Wake phrase").size(13).width(110),
-                    text_input("Hey Hermes", &app.voice.wake_phrase_draft)
-                        .on_input(|value| Message::Voice(Action::WakePhrase(value)))
-                        .on_submit(Message::Voice(Action::Save)).size(12).padding(8)]
-                    .spacing(12).align_y(Alignment::Center))
-                .push(button(text("Save voice settings").size(12)).on_press(Message::Voice(Action::Save)).padding([6,12]));
+            .push(row![text("Language").size(13).width(110),language].spacing(12).align_y(Alignment::Center));
+        #[cfg(target_os = "macos")]
+        {
+            body = body.push(button(text("Save").size(12)).on_press(Message::Voice(Action::Save)).padding([6,12]));
         }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        body = body
+            .push(checkbox(app.voice.preferences.wake_word).label("Listen for a wake phrase")
+                .on_toggle(|value| Message::Voice(Action::Wake(value))).text_size(12))
+            .push(row![text("Wake phrase").size(13).width(110),
+                text_input("Hey Hermes", &app.voice.wake_phrase_draft)
+                    .on_input(|value| Message::Voice(Action::WakePhrase(value)))
+                    .on_submit(Message::Voice(Action::Save)).size(12).padding(8)]
+                .spacing(12).align_y(Alignment::Center))
+            .push(button(text("Save voice settings").size(12)).on_press(Message::Voice(Action::Save)).padding([6,12]));
     }
     body = body
         .push(Space::new().height(18))
@@ -1140,6 +1038,7 @@ mod mac {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Whether a live transcript contains the wake phrase (and its common mis-hearings).
 fn wake_phrase(text: &str) -> bool {
     let t: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' }).collect();
@@ -1150,18 +1049,16 @@ fn wake_phrase(text: &str) -> bool {
 #[cfg(test)]
 mod wake_tests {
     #[test]
-    fn older_settings_keep_native_voice_off() {
+    fn older_settings_keep_the_wake_preference_and_default_phrase() {
         let prefs: super::Preferences = serde_json::from_str(r#"{"wake_word":true}"#).unwrap();
         assert!(prefs.wake_word);
-        assert!(!prefs.use_native());
-        assert_eq!(prefs.active_wake_phrase(), "hey Hermes");
+        assert!(prefs.active_wake_phrase().eq_ignore_ascii_case("hey Hermes"));
     }
 
-    #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn native_dictation_does_not_require_the_python_host() {
         let mut state = super::State::default();
-        state.preferences.native_voice = true;
         state.preferences.wake_phrase = "Hey Jerry".into();
         assert_eq!(state.dictation_unavailable(), None);
         assert_eq!(state.preferences.active_wake_phrase(), "Hey Jerry");
@@ -1199,12 +1096,11 @@ mod conversation_tests {
         voice.stop_all();
         assert!(!voice.wake_listening && !voice.recording, "WakeArm skips the microphone while the flag stays set");
     }
-    #[cfg(all(feature = "native-voice", any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn native_wake_command_does_not_send_or_replace_an_existing_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
-            app.voice.preferences.native_voice = true;
             app.voice.preferences.wake_phrase = "Hey Jerry".into();
             app.voice.wake_listening = true;
             app.composer = iced::widget::text_editor::Content::with_text("Keep my draft.");

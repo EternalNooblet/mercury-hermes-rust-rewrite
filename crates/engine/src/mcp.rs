@@ -97,10 +97,6 @@ impl Mcp {
         Self { transport: Transport::Http { client, url, token, headers, session: None, runtime: tokio::runtime::Handle::current() }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None }.handshake().await
     }
 
-    pub(crate) async fn connect_stdio(spec: Stdio, prefix: &str) -> Result<Self> {
-        Self::open_stdio(spec, prefix, None).await
-    }
-
     pub(crate) async fn connect_installed_stdio(spec: Stdio, prefix: &str, admission: PluginAdmission) -> Result<Self> {
         Self::open_stdio(spec, prefix, Some(admission)).await
     }

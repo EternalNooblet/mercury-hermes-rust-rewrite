@@ -10,6 +10,7 @@ embedded-herdr = ["dep:herdr-core"]
 [dependencies]
 herdr-core = { git = "https://github.com/herdrdev/herdr-core", rev = "6e2984629fcd600b0165f69b2e5b0bda5985ec1c", optional = true }
 anyhow.workspace = true
+mercury-native-speech = { path = "../native-speech" }
 tokio.workspace = true
 tokio-util.workspace = true
 process-wrap = { version = "9.0.3", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group"] }

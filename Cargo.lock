@@ -3720,7 +3720,6 @@ dependencies = [
  "iced_runtime",
  "iced_tiny_skia",
  "image",
- "mercury-native-speech",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-avf-audio",
@@ -3804,6 +3803,7 @@ dependencies = [
  "hermes-cliproxyapi-plugin",
  "image",
  "keyring",
+ "mercury-native-speech",
  "process-wrap",
  "regex",
  "reqwest",
@@ -5528,6 +5528,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "rustfft",
  "serde_json",
  "tokenizers",
 ]

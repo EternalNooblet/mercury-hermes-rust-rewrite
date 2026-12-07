@@ -1,20 +1,36 @@
 //! In-process Whisper on CPU. Model assets are supplied locally, never fetched by this crate.
 use anyhow::{Context, Result, ensure};
-use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{VarBuilder, ops::softmax};
-use candle_transformers::models::whisper::{Config, audio, model::Whisper};
+use candle_core::{Device, IndexOp, Tensor};
+use candle_nn::ops::softmax;
+use candle_transformers::{
+    models::whisper::{
+        Config,
+        quantized_model::{AudioEncoder, Whisper},
+    },
+    quantized_var_builder::VarBuilder,
+};
 use std::path::Path;
 use tokenizers::Tokenizer;
+
+mod decoder;
+use decoder::Decoder;
 
 pub const SAMPLE_RATE: usize = 16_000;
 const WINDOW: usize = 30 * SAMPLE_RATE;
 const HOP: usize = 160;
+/// Whisper still sees leading speech followed by silence. For short clips,
+/// avoid encoding the whole 30-second padding; never truncate actual audio.
+const SHORT_CONTEXT_FRAMES: usize = 1600;
 const FFT: usize = 400;
 
 pub struct Recognizer {
-    model: Whisper,
+    encoder: AudioEncoder,
+    max_target_positions: usize,
+    decoder: Decoder,
     tokenizer: Tokenizer,
-    filters: Vec<f32>,
+    filters: Vec<Vec<(usize, f32)>>,
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    hann: [f32; FFT],
     suppressed: Vec<bool>,
     sot: u32,
     eot: u32,
@@ -41,9 +57,6 @@ impl Recognizer {
                 .token_to_id(t)
                 .with_context(|| format!("Missing Whisper token {t}"))
         };
-        // Use owned weights, so replacing a file on disk cannot invalidate a live mapping.
-        let weights = std::fs::read(dir.join("model.safetensors"))?;
-        let vb = VarBuilder::from_buffered_safetensors(weights, DType::F32, &Device::Cpu)?;
         let mut suppressed = vec![false; config.vocab_size];
         for &id in &config.suppress_tokens {
             if let Some(value) = suppressed.get_mut(id as usize) {
@@ -66,10 +79,29 @@ impl Recognizer {
             token("<|transcribe|>")?,
             token("<|nospeech|>").or_else(|_| token("<|nocaptions|>"))?,
         );
+        let vb = VarBuilder::from_gguf(dir.join("model.gguf"), &Device::Cpu)?;
+        let decoder = Decoder::load(vb.pp("model.decoder"), &config)?;
+        let max_target_positions = config.max_target_positions;
+        let encoder = Whisper::load(&vb, config)?.encoder;
         Ok(Self {
-            model: Whisper::load(&vb, config)?,
+            encoder,
+            max_target_positions,
+            decoder,
             tokenizer,
-            filters: mel_filters(80),
+            filters: mel_filters(80)
+                .chunks_exact(FFT / 2 + 1)
+                .map(|band| {
+                    band.iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, weight)| *weight > 0.0)
+                        .collect()
+                })
+                .collect(),
+            fft: rustfft::FftPlanner::new().plan_fft_forward(FFT),
+            hann: std::array::from_fn(|i| {
+                0.5 * (1.0 - (i as f32 * std::f32::consts::TAU / FFT as f32).cos())
+            }),
             suppressed,
             sot,
             eot,
@@ -77,6 +109,39 @@ impl Recognizer {
             no_timestamps,
             no_speech,
         })
+    }
+
+    fn log_mel(&self, pcm: &[f32], frames: usize) -> candle_core::Result<Tensor> {
+        use rustfft::num_complex::Complex32;
+        const FLOOR: f32 = -10.0;
+        let bins = self.filters.len();
+        let mut mel = vec![FLOOR; bins * frames];
+        let mut buf = [Complex32::new(0.0, 0.0); FFT];
+        let mut scratch = vec![Complex32::new(0.0, 0.0); self.fft.get_inplace_scratch_len()];
+        let mut power = [0.0; FFT / 2 + 1];
+        let active = frames.min((pcm.len() + FFT / 2).div_ceil(HOP));
+        let mut peak = FLOOR;
+        for frame in 0..active {
+            for (i, entry) in buf.iter_mut().enumerate() {
+                let at = (frame * HOP + i) as isize - (FFT / 2) as isize;
+                let signal = pcm.get(at.unsigned_abs()).copied().unwrap_or(0.0);
+                *entry = Complex32::new(signal * self.hann[i], 0.0);
+            }
+            self.fft.process_with_scratch(&mut buf, &mut scratch);
+            for (out, sample) in power.iter_mut().zip(buf.iter()) {
+                *out = sample.norm_sqr();
+            }
+            for (band, weights) in self.filters.iter().enumerate() {
+                let energy: f32 = weights.iter().map(|&(k, weight)| weight * power[k]).sum();
+                let value = energy.max(1e-10).log10();
+                mel[band * frames + frame] = value;
+                peak = peak.max(value);
+            }
+        }
+        for v in &mut mel {
+            *v = (v.max(peak - 8.0) + 4.0) / 4.0;
+        }
+        Tensor::from_vec(mel, (1, bins, frames), &Device::Cpu)
     }
 
     /// Mono 16 kHz PCM. Check cancellation between windows and decoding steps.
@@ -92,15 +157,19 @@ impl Recognizer {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        let code = if code.is_empty() { "en" } else { &code };
-        ensure!(
-            code.len() <= 3 && code.bytes().all(|b| b.is_ascii_lowercase()),
-            "Use a Whisper language code, such as en or fr"
-        );
-        let lang = self
-            .tokenizer
-            .token_to_id(&format!("<|{code}|>"))
-            .with_context(|| format!("Whisper does not support language {code}"))?;
+        let mut lang = if code.is_empty() {
+            None
+        } else {
+            ensure!(
+                code.len() <= 3 && code.bytes().all(|b| b.is_ascii_lowercase()),
+                "Use a Whisper language code, such as en or fr"
+            );
+            Some(
+                self.tokenizer
+                    .token_to_id(&format!("<|{code}|>"))
+                    .with_context(|| format!("Whisper does not support language {code}"))?,
+            )
+        };
         let mut parts = Vec::new();
         for window in samples.chunks(WINDOW) {
             if cancelled() {
@@ -110,41 +179,54 @@ impl Recognizer {
                 continue;
             }
             let pcm: Vec<_> = window.iter().map(|&s| f32::from(s) / 32768.0).collect();
-            let bins = self.model.config.num_mel_bins;
-            let mel = audio::pcm_to_mel(&self.model.config, &pcm, &self.filters);
-            let frames = mel.len() / bins;
-            // Whisper base expects a 30-second window, zero-padded for short utterances.
-            let mel = Tensor::from_vec(mel, (1, bins, frames), &Device::Cpu)?
-                .narrow(2, 0, (WINDOW / HOP).min(frames))?
-                .contiguous()?;
-            let features = self.model.encoder.forward(&mel, true)?;
-            let mut tokens = vec![self.sot, lang, self.transcribe, self.no_timestamps];
+            let cap = context_frames(pcm.len());
+            let mel = self.log_mel(&pcm, cap)?;
+            let features = self.encoder.forward(&mel, true)?;
+            let language = if let Some(language) = lang {
+                language
+            } else {
+                // In the pinned multilingual base tokenizer, language tokens are the
+                // 99 entries after SOT. Resolve once, from the first non-silent window.
+                self.decoder.reset();
+                let hidden = self.decoder.forward(&[self.sot], &features)?;
+                let logits = self.decoder.logits(&hidden)?.i(0)?.i(0)?;
+                let start = self.sot + 1;
+                let values = logits.narrow(0, start as usize, 99)?.to_vec1::<f32>()?;
+                let best = values
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .context("Whisper returned no language scores")?
+                    .0;
+                let language = start + best as u32;
+                lang = Some(language);
+                language
+            };
+            let mut tokens = vec![self.sot, language, self.transcribe, self.no_timestamps];
+            self.decoder.reset();
             let mut no_speech = 0.0;
             let mut sum_logprob = 0.0;
             // Limit the work of a looping decoder on noise or short clips.
-            let max_tokens =
-                (24 + pcm.len() * 7 / SAMPLE_RATE).min(self.model.config.max_target_positions / 2);
+            let max_tokens = (24 + pcm.len() * 7 / SAMPLE_RATE).min(self.max_target_positions / 2);
             for step in 0..max_tokens {
                 if cancelled() {
                     return Ok(String::new());
                 }
-                let ids = Tensor::new(tokens.as_slice(), &Device::Cpu)?.unsqueeze(0)?;
-                let hidden = self.model.decoder.forward(&ids, &features, step == 0)?;
+                let input = if step == 0 {
+                    tokens.as_slice()
+                } else {
+                    &tokens[tokens.len() - 1..]
+                };
+                let hidden = self.decoder.forward(input, &features)?;
                 if step == 0 {
-                    let first = self
-                        .model
-                        .decoder
-                        .final_linear(&hidden.narrow(1, 0, 1)?)?
-                        .i(0)?
-                        .i(0)?;
+                    let first = self.decoder.logits(&hidden.narrow(1, 0, 1)?)?.i(0)?.i(0)?;
                     no_speech = softmax(&first, 0)?
                         .i(self.no_speech as usize)?
                         .to_scalar::<f32>()?;
                 }
                 let last = self
-                    .model
                     .decoder
-                    .final_linear(&hidden.narrow(1, tokens.len() - 1, 1)?)?
+                    .logits(&hidden.narrow(1, input.len() - 1, 1)?)?
                     .i(0)?
                     .i(0)?;
                 let mut logits = last.to_vec1::<f32>()?;
@@ -185,6 +267,12 @@ impl Recognizer {
         }
         Ok(parts.join(" "))
     }
+}
+
+fn context_frames(samples: usize) -> usize {
+    SHORT_CONTEXT_FRAMES
+        .max(samples.div_ceil(HOP) + 25)
+        .min(WINDOW / HOP)
 }
 
 // Stop a stuck decoder rather than repeating the same words until the token limit.
@@ -266,6 +354,13 @@ mod tests {
         assert_eq!(wake_command("hey jerry", "Hey Jerrys"), None);
         assert_eq!(wake_command(" ... ", "Hello"), None);
         assert_eq!(wake_command("Hé Jerry", "HÉ Jerry, ça va?"), Some("ça va?"));
+    }
+
+    #[test]
+    fn encoder_context_keeps_long_audio_and_avoids_excess_silence() {
+        assert_eq!(context_frames(SAMPLE_RATE), SHORT_CONTEXT_FRAMES);
+        assert_eq!(context_frames(18 * SAMPLE_RATE), 1825);
+        assert_eq!(context_frames(WINDOW), WINDOW / HOP);
     }
 
     #[test]
