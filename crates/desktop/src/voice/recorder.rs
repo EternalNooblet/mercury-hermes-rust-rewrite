@@ -337,9 +337,12 @@ mod tests {
 
     #[tokio::test]
     async fn recorder_reports_the_device_failure_to_the_current_session() {
+        let home = tempfile::tempdir().unwrap();
+        let blocked_profile = home.path().join("profile");
+        std::fs::write(&blocked_profile, []).unwrap();
         let (sender, receiver) = async_channel::unbounded();
         let _recording = Recording::start(
-            PathBuf::new(),
+            blocked_profile,
             Speech::default(),
             String::new(),
             Mode::Wake,
