@@ -138,20 +138,31 @@ async fn prepare_model(data: &Path, cancelled: &CancellationToken) -> Result<Pat
         .timeout(Duration::from_secs(600))
         .https_only(true)
         .build()?;
-    for asset in ASSETS {
+    prepare_model_assets(&dir, ASSETS, cancelled, async |asset, path| {
+        download(&client, asset.url, asset, path, cancelled).await
+    })
+    .await?;
+    Ok(dir)
+}
+
+async fn prepare_model_assets(
+    dir: &Path,
+    assets: &[Asset],
+    cancelled: &CancellationToken,
+    mut fetch: impl AsyncFnMut(&Asset, &Path) -> Result<()>,
+) -> Result<()> {
+    for asset in assets {
         let path = dir.join(asset.name);
         if !valid(&path, asset, cancelled)? {
-            download(&client, asset.url, asset, &path, cancelled)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Could not download {} for local speech recognition",
-                        asset.name
-                    )
-                })?;
+            fetch(asset, &path).await.with_context(|| {
+                format!(
+                    "Could not download {} for local speech recognition",
+                    asset.name
+                )
+            })?;
         }
     }
-    Ok(dir)
+    Ok(())
 }
 
 fn model_lock_acquired(result: std::io::Result<()>) -> Result<bool> {
@@ -304,6 +315,7 @@ mod tests {
         let use_profile = std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_none();
         let speech = if use_profile {
             assert_eq!(model_dir(home.path()), profile_model);
+            assert!(!installed(home.path()));
             fs::create_dir_all(&profile_model)?;
             for asset in ASSETS {
                 fs::copy(
@@ -311,6 +323,7 @@ mod tests {
                     profile_model.join(asset.name),
                 )?;
             }
+            assert!(installed(home.path()));
             Speech::default()
         } else {
             let model = Recognizer::load(Path::new(&dir))?;
@@ -347,6 +360,31 @@ mod tests {
         assert!(model_lock_acquired(Ok(())).unwrap());
         assert!(!model_lock_acquired(Err(fs2::lock_contended_error())).unwrap());
         assert!(model_lock_acquired(Err(std::io::Error::other("lock unavailable"))).is_err());
+    }
+
+    #[tokio::test]
+    async fn model_preparation_fetches_only_unverified_assets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(FIXTURE.name);
+        let cancel = CancellationToken::new();
+        for (bytes, expected_fetches) in [(b"abc", 0), (b"xyz", 1)] {
+            fs::write(&path, bytes)?;
+            let fetches = std::cell::Cell::new(0);
+            prepare_model_assets(
+                dir.path(),
+                std::slice::from_ref(&FIXTURE),
+                &cancel,
+                async |_, target| {
+                    fetches.set(fetches.get() + 1);
+                    fs::write(target, b"abc")?;
+                    Ok(())
+                },
+            )
+            .await?;
+            assert_eq!(fetches.get(), expected_fetches);
+            assert_eq!(fs::read(&path)?, b"abc");
+        }
+        Ok(())
     }
 
     #[test]

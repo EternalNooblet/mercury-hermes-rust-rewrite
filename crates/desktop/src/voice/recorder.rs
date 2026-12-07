@@ -68,14 +68,14 @@ impl Recording {
         };
         std::thread::spawn(move || {
             let result = record(&stop, mode, microphone).and_then(|samples| {
-                if samples.is_empty() || discard.is_cancelled() {
+                let Some((samples, locale)) = transcription_input(samples, locale, mode, &discard)
+                else {
                     return Ok(String::new());
-                }
+                };
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(|e| e.to_string())?;
-                let locale = transcription_locale(mode, locale);
                 runtime
                     .block_on(speech.transcribe(data, samples, locale, discard.clone()))
                     .map_err(|e| format!("{e:#}"))
@@ -111,12 +111,21 @@ struct Captured {
     overlong: bool,
 }
 
-fn transcription_locale(mode: Mode, locale: String) -> String {
-    if mode == Mode::Wake && locale.trim().is_empty() {
+fn transcription_input(
+    samples: Vec<i16>,
+    locale: String,
+    mode: Mode,
+    cancelled: &CancellationToken,
+) -> Option<(Vec<i16>, String)> {
+    if samples.is_empty() || cancelled.is_cancelled() {
+        return None;
+    }
+    let locale = if mode == Mode::Wake && locale.trim().is_empty() {
         "en".into()
     } else {
         locale
-    }
+    };
+    Some((samples, locale))
 }
 
 fn wake_sample_rate(mode: Mode, rate: u32) -> Option<usize> {
@@ -360,10 +369,24 @@ mod tests {
 
     #[test]
     fn only_wake_with_an_empty_locale_uses_english() {
-        assert_eq!(transcription_locale(Mode::Wake, " ".into()), "en");
-        assert_eq!(transcription_locale(Mode::Wake, "fr".into()), "fr");
-        assert_eq!(transcription_locale(Mode::Dictation, String::new()), "");
-        assert_eq!(transcription_locale(Mode::Conversation, String::new()), "");
+        let cancelled = CancellationToken::new();
+        let locale = |mode, locale: &str| {
+            transcription_input(vec![1], locale.into(), mode, &cancelled)
+                .unwrap()
+                .1
+        };
+        assert_eq!(locale(Mode::Wake, " "), "en");
+        assert_eq!(locale(Mode::Wake, "fr"), "fr");
+        assert_eq!(locale(Mode::Dictation, ""), "");
+        assert_eq!(locale(Mode::Conversation, ""), "");
+    }
+
+    #[test]
+    fn empty_or_cancelled_capture_skips_transcription() {
+        let cancelled = CancellationToken::new();
+        assert!(transcription_input(Vec::new(), "en".into(), Mode::Wake, &cancelled).is_none());
+        cancelled.cancel();
+        assert!(transcription_input(vec![1], "en".into(), Mode::Wake, &cancelled).is_none());
     }
 
     #[test]

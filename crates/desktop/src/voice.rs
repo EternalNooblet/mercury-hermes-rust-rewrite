@@ -15,10 +15,10 @@ mod system;
 mod recorder;
 
 #[cfg(target_os = "macos")]
-pub(super) use mac::dictation_unavailable;
+use mac::dictation_unavailable as platform_dictation_unavailable;
 
 #[cfg(not(target_os = "macos"))]
-pub(super) const fn dictation_unavailable() -> Option<&'static str> {
+const fn platform_dictation_unavailable() -> Option<&'static str> {
     None
 }
 
@@ -131,6 +131,7 @@ pub(super) struct State {
     speech: hermes_engine::transcribe::Speech,
     #[cfg(not(target_os = "macos"))]
     microphone: recorder::Microphone,
+    dictation_check: fn() -> Option<&'static str>,
     wake_retry_after: Option<std::time::Instant>,
     epoch: u64,
     transcript_revision: u64,
@@ -167,6 +168,7 @@ impl Default for State {
             speech: hermes_engine::transcribe::Speech::default(),
             #[cfg(not(target_os = "macos"))]
             microphone: recorder::SYSTEM_MICROPHONE,
+            dictation_check: platform_dictation_unavailable,
             wake_retry_after: None,
             epoch: 0,
             transcript_revision: 0,
@@ -255,6 +257,10 @@ impl State {
         self.speaking = None;
         self.speech_epoch = self.speech_epoch.wrapping_add(1);
     }
+    pub fn dictation_unavailable(&self) -> Option<&'static str> {
+        (self.dictation_check)()
+    }
+
     pub fn speech_unavailable(&self) -> Option<&'static str> {
         if !self.voices.is_empty() {
             return None;
@@ -299,7 +305,7 @@ impl Hermes {
                 if self.voice.authorizing || self.voice.finishing {
                     return Task::none();
                 }
-                if let Some(reason) = dictation_unavailable() {
+                if let Some(reason) = self.voice.dictation_unavailable() {
                     self.voice.error = Some(reason.into());
                     return Task::none();
                 }
@@ -386,7 +392,7 @@ impl Hermes {
                     self.start_local_recording(recorder::Mode::Wake, self.voice.epoch);
                 }
                 #[cfg(target_os = "macos")]
-                if dictation_unavailable().is_none() {
+                if self.voice.dictation_unavailable().is_none() {
                     let record = self.voice_update_record();
                     self.voice.wake_listening = self.voice.has_active_input();
                     return record;
@@ -718,7 +724,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         super::settings::section_title("Dictation", app.dark)
     ]
     .spacing(12);
-    if let Some(reason) = dictation_unavailable() {
+    if let Some(reason) = app.voice.dictation_unavailable() {
         body = body.push(text(reason).size(12).color(p.muted));
     } else {
         let language = text_input(
@@ -1077,7 +1083,7 @@ mod wake_tests {
     fn native_dictation_does_not_require_the_python_host() {
         let mut state = super::State::default();
         state.preferences.wake_phrase = "Hey Jerry".into();
-        assert_eq!(super::dictation_unavailable(), None);
+        assert_eq!(state.dictation_unavailable(), None);
         assert_eq!(state.preferences.active_wake_phrase(), "Hey Jerry");
     }
 
@@ -1128,6 +1134,11 @@ mod conversation_tests {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
             app.voice.microphone = recorder::SILENT_MICROPHONE;
+            app.voice.dictation_check = || Some("fixture dictation unavailable");
+            let _ = app.voice_update(Action::Record);
+            assert_eq!(app.voice.error.as_deref(), Some("fixture dictation unavailable"));
+            assert!(app.voice.input.is_none());
+            app.voice.dictation_check = || None;
             app.voice.preferences.wake_word = true;
             app.voice.preferences.wake_phrase = "!".into();
             let idle_epoch = app.voice.epoch;
