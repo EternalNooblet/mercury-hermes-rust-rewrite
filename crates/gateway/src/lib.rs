@@ -1364,7 +1364,7 @@ impl Shared {
         self.emit_scoped_locked(session, id, view, kind, payload, EventScope::ActiveAdmission);
     }
 
-    fn emit_group_round_settled_locked(
+    fn emit_group_round_outcome_locked(
         &self, session: &LiveSession, id: &str, view: &mut View, round: Option<PendingGroupRound<'_>>,
     ) {
         if let Some(PendingGroupRound(round)) = round
@@ -1372,7 +1372,8 @@ impl Shared {
             && !outcome.pending()
         {
             let payload = outcome.value(round);
-            self.emit_scoped_locked(session, id, view, "group.round.settled", payload, EventScope::Session);
+            let kind = if outcome.status == "parked" { "group.round.parked" } else { "group.round.settled" };
+            self.emit_scoped_locked(session, id, view, kind, payload, EventScope::Session);
         }
     }
 
@@ -2065,7 +2066,9 @@ impl Shared {
                 || cursor.is_some_and(|cursor| view.replay_requires_snapshot(cursor, epoch));
             let mut snapshot = self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view);
             if peer.canonical
-                && let Some(round) = group_round
+                && let Some(round) = group_round.or_else(|| {
+                    view.authority.implicit_group_round(view.current_admission.as_deref().filter(|_| view.running))
+                })
                 && let Some(outcome) = view.authority.group_round(round, view.running)
             {
                 snapshot["group_round"] = outcome.value(round);
@@ -2595,7 +2598,7 @@ impl Shared {
                 })?;
                 view.authority = next;
                 view.revision += 1;
-                self.emit_group_round_settled_locked(&session, &id, &mut view, pending_round);
+                self.emit_group_round_outcome_locked(&session, &id, &mut view, pending_round);
                 drop(view);
                 self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
@@ -2624,9 +2627,12 @@ impl Shared {
             }
         }
         let interrupted = view.running;
-        self.member_session_publication(peer.member, &summary, &[action], || {
+        let parked_rounds = self.member_session_publication(peer.member, &summary, &[action], || {
             Self::stop_active_turn(&session, &mut view, !admission)
         })?;
+        for payload in parked_rounds {
+            self.emit_scoped_locked(&session, &id, &mut view, "group.round.parked", payload, EventScope::Session);
+        }
         if admission {
             let receipt = view.authority
                 .receipts
@@ -2983,7 +2989,7 @@ impl Shared {
             session, id, view, "message.complete",
             json!({"text":"","status":"unknown","error":message,"partial":true}),
         );
-        self.emit_group_round_settled_locked(session, id, view, pending_round);
+        self.emit_group_round_outcome_locked(session, id, view, pending_round);
     }
 
     async fn run_turn(
@@ -3017,7 +3023,7 @@ impl Shared {
             view.cancel = None;
             view.started = None;
             view.corrections = None;
-            self.emit_group_round_settled_locked(&session, &id, &mut view, pending_round);
+            self.emit_group_round_outcome_locked(&session, &id, &mut view, pending_round);
             return false;
         }
         config.model.clone_from(&admission.model);
@@ -3433,7 +3439,7 @@ impl Shared {
             // to completion must see the committed receipt and consistent snapshot.
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
-            self.emit_group_round_settled_locked(&session, &id, &mut view, pending_round);
+            self.emit_group_round_outcome_locked(&session, &id, &mut view, pending_round);
         }
         drop(committing_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }

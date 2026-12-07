@@ -63,7 +63,9 @@ hermes-gateway gateway chat --data-dir "$home" --profile research --session "$si
 
 When you send a message to a group chat, the client displays the replies from that round in order. The first bot's `message.complete` is not the end of the round. Native clients can match the receipt's `group_round_id` to the replayable `group.round.settled` event.
 
-Save `group_round_id` from the accepted prompt alongside the cursor. To finish watching just that round after a disconnect, use `--session "$sid" --resume --round "$group_round_id" --after "$seq" --epoch "$epoch"`. This stops at the saved round even if the next one is waiting for approval. Omit `--round` to resume the whole session.
+Save `group_round_id` from the accepted prompt alongside the cursor. To finish watching just that round after a disconnect, use `--session "$sid" --resume --round "$group_round_id" --after "$seq" --epoch "$epoch"`. This stops at the saved round even if the next one is waiting for approval. If an interruption parks the watched round before it starts, the client reports `group.round.parked` and exits nonzero. An older parking event in the replay does not end the watch if the owner has since resumed the round.
+
+Omit `--round` to resume the whole session. If a bot from an interrupted round was manually resumed, the terminal follows that bot's turn without reopening the original round.
 
 Administration prints the owner's JSON reply. `commands` lists the shared command registry; `command` runs a supported registry command. For a command that acts on an existing chat, pass its `session_id` in `--params`. The client attaches to that session before running the command. The `profiles`, `settings`, `sessions`, and `routines` groups expose the corresponding owner actions. For example:
 

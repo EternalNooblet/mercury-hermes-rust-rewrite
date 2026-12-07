@@ -9,7 +9,7 @@ use hermes_library::Library;
 use serde_json::{Value, json};
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{
         Arc,
@@ -22,7 +22,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines},
     net::TcpListener,
     process::{Child, ChildStdout, Command},
-    sync::Notify,
+    sync::{Notify, broadcast::Receiver},
     task::JoinHandle,
     time::timeout,
 };
@@ -37,9 +37,11 @@ const FAILURE_PROMPT: &str = "provider-error";
 const FAILURE_MESSAGE: &str = "fixture rejected";
 const GROUP_PROMPT: &str = "Review this plan.";
 const GROUP_FAILURE_PROMPT: &str = "Review this plan. Fail at Grace.";
+const GROUP_INTERRUPT_PROMPT: &str = "Hold the first review.";
 const GROUP_NEXT_PROMPT: &str = "Review the follow-up.";
 const ADA_ANSWER: &str = "Ada found one risk.";
 const GRACE_ANSWER: &str = "Grace addressed Ada's risk.";
+const REACTIVATED_GRACE_ANSWER: &str = "Grace reviewed the plan after the interruption.";
 
 struct Process {
     child: Child,
@@ -191,6 +193,7 @@ struct ClockRequests {
     submissions: AtomicUsize,
     continuations: AtomicUsize,
     finish_ada: Notify,
+    interruptible_ada_started: Notify,
     grace_started: Notify,
     finish_grace: Notify,
     next_round_started: Notify,
@@ -219,6 +222,10 @@ async fn fixture_model(
     let system = messages[0]["content"].as_str().unwrap_or_default();
     let group_reply = if system.contains("You are Ada, a named Hermes agent") {
         let prompt = last["content"].as_str().unwrap();
+        if prompt.starts_with(GROUP_INTERRUPT_PROMPT) {
+            requests.interruptible_ada_started.notify_one();
+            return std::future::pending().await;
+        }
         if prompt.starts_with(GROUP_NEXT_PROMPT) {
             requests.next_round_started.notify_one();
             return std::future::pending().await;
@@ -227,7 +234,13 @@ async fn fixture_model(
         requests.finish_ada.notified().await;
         Some(ADA_ANSWER)
     } else if system.contains("You are Grace, a named Hermes agent") {
-        assert!(messages.iter().any(|message| message["content"].as_str().is_some_and(|text| text.contains(ADA_ANSWER))));
+        let interrupted_plan = messages.iter().any(|message| {
+            message["role"] == "user"
+                && message["content"].as_str().is_some_and(|text| text.starts_with(GROUP_INTERRUPT_PROMPT))
+        });
+        if !interrupted_plan {
+            assert!(messages.iter().any(|message| message["content"].as_str().is_some_and(|text| text.contains(ADA_ANSWER))));
+        }
         requests.grace_started.notify_one();
         requests.finish_grace.notified().await;
         if messages.iter().any(|message| message["role"] == "user"
@@ -238,7 +251,7 @@ async fn fixture_model(
                 format!("data: {}\n\n", json!({"error":{"message":FAILURE_MESSAGE}})),
             );
         }
-        Some(GRACE_ANSWER)
+        Some(if interrupted_plan { REACTIVATED_GRACE_ANSWER } else { GRACE_ANSWER })
     } else {
         None
     };
@@ -665,4 +678,292 @@ async fn chat_pinned_resume_keeps_failed_round_result_after_disconnect_and_repla
     viewer.close();
     stop_owner(&home, gateway).await?;
     Ok(())
+}
+
+struct GroupOwner {
+    home: PathBuf,
+    session: String,
+    gateway: Process,
+    viewer: GatewayClient,
+    requests: Arc<ClockRequests>,
+}
+
+impl GroupOwner {
+    async fn start(root: &Path) -> Result<Self> {
+        let home = Library::open(root)?.create_profile(PROFILE)?.path;
+        ProfileSettings::update(&home, json!({"memory_provider":"off"}).as_object().unwrap())?;
+        let library = Library::open(&home)?;
+        let ada = library.create_bot("Ada", "", "Identify a risk.", "")?;
+        let grace = library.create_bot("Grace", "", "Review the plan.", "")?;
+        let group = library.create_group("Review", &[ada.name, grace.name])?;
+        let session = library.group_chat(&group.id)?.id;
+        let (base_url, requests) = start_model().await?;
+        let token_file = home.join("gateway.token");
+        let (gateway, origin) = start_owner(&home, &base_url, &token_file).await?;
+        let viewer = GatewayClient::new(ClientOptions::default());
+        let token = tokio::fs::read_to_string(token_file).await?;
+        viewer.connect_native(&origin, token.trim()).await?;
+        Ok(Self { home, session, gateway, viewer, requests })
+    }
+
+    async fn submit(&self, id: &str, text: &str, queued: bool) -> Result<Value> {
+        Ok(self.viewer.request("prompt.submit", json!({
+            "session_id":self.session,"submission_id":id,"text":text,"queued":queued,
+        })).await?)
+    }
+
+    async fn hold_first_round(&self) -> Result<Value> {
+        let receipt = self.submit("held-round", GROUP_INTERRUPT_PROMPT, false).await?;
+        assert_eq!(receipt["status"], "started");
+        assert_eq!(receipt["group_round_id"], receipt["admission_id"]);
+        timeout(DEADLINE, self.requests.interruptible_ada_started.notified())
+            .await.context("waiting for Ada's active model request")?;
+        Ok(receipt)
+    }
+
+    async fn interrupt(&self, receipt: &Value) -> Result<()> {
+        self.viewer.request("session.interrupt", json!({
+            "session_id":self.session,"execution_generation":receipt["execution_generation"],
+        })).await?;
+        Ok(())
+    }
+
+    async fn replay_since(&self, snapshot: &Value) -> Result<Value> {
+        let replay = self.viewer.request("session.events.since", json!({
+            "session_id":self.session,"last_sequence":snapshot["last_sequence"],"replay_epoch":snapshot["replay_epoch"],
+        })).await?;
+        assert_eq!(replay["snapshot_required"], false);
+        Ok(replay)
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.viewer.close();
+        stop_owner(&self.home, self.gateway).await
+    }
+}
+
+async fn session_event(events: &mut Receiver<ClientMessage>, session: &str, kind: &str) -> Result<Value> {
+    timeout(DEADLINE, async {
+        loop {
+            if let ClientMessage::Event(event) = events.recv().await?
+                && event["session_id"] == session && event["type"] == kind
+            {
+                return Ok::<_, anyhow::Error>(event);
+            }
+        }
+    }).await.with_context(|| format!("waiting for owner event {kind} in {session}"))?
+}
+
+fn assert_same_owner_event(actual: &Value, expected: &Value) {
+    // Client output adds its connection's replayEpoch; the owner's replay RPC returns the raw event.
+    let actual = actual.as_object().expect("observed owner event");
+    let expected = expected.as_object().expect("expected owner event");
+    let owner_fields = |event: &serde_json::Map<String, Value>| event.len() - usize::from(event.contains_key("replayEpoch"));
+    assert_eq!(owner_fields(actual), owner_fields(expected));
+    for (field, value) in expected {
+        if field != "replayEpoch" {
+            assert_eq!(actual.get(field), Some(value), "owner event field {field}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_plain_resume_follows_reactivated_member_of_interrupted_round() -> Result<()> {
+    let root = tempdir()?;
+    let group = GroupOwner::start(root.path()).await?;
+    let (viewer, session) = (&group.viewer, &group.session);
+    let mut events = viewer.subscribe();
+    let before = viewer.request("session.resume", json!({"session_id":session})).await?;
+    let first = group.hold_first_round().await?;
+    let round = &first["group_round_id"];
+    group.interrupt(&first).await?;
+    let interrupted = session_event(&mut events, session, "group.round.settled").await?;
+    assert_eq!(&interrupted["payload"]["group_round_id"], round);
+    assert_eq!(interrupted["payload"]["status"], "interrupted");
+
+    let pin = json!({"session_id":session,"group_round_id":round});
+    let stopped = viewer.request("session.resume", pin.clone()).await?;
+    assert_eq!(stopped["running"], false);
+    assert_eq!(stopped["group_round"], interrupted["payload"]);
+    assert_eq!(&stopped["latest_receipt"]["admission_id"], round);
+    assert_eq!(stopped["latest_receipt"]["outcome"], "interrupted");
+    let siblings = stopped["pending"].as_array().context("parked sibling receipts")?;
+    assert_eq!(siblings.len(), 1);
+    let sibling = &siblings[0]["admission_id"];
+    assert_ne!(sibling, round);
+    assert_eq!(&siblings[0]["group_round_id"], round);
+    assert_eq!(siblings[0]["status"], "parked");
+
+    let resumed = viewer.request("prompt.resume_parked", json!({
+        "session_id":session,"admission_id":sibling,
+    })).await?;
+    assert_eq!(&resumed["admission_id"], sibling);
+    timeout(DEADLINE, group.requests.grace_started.notified())
+        .await.context("waiting for Grace's reactivated model request")?;
+    let mut cli = Process::start(discovered_chat(root.path()).args(["--session", session, "--resume"]))?;
+    let attached = cli.record("type", "session.resume").await?;
+    assert_eq!(attached["payload"]["running"], true);
+    assert_eq!(&attached["payload"]["pending"][0]["admission_id"], sibling);
+    assert_eq!(attached["payload"]["pending"][0]["status"], "started");
+
+    let next = group.submit("after-grace", GROUP_NEXT_PROMPT, true).await?;
+    assert_eq!(next["status"], "queued");
+    group.requests.finish_grace.notify_one();
+    let completed = session_event(&mut events, session, "message.complete").await?;
+    assert_eq!(&completed["admission_id"], sibling);
+    assert_eq!(completed["payload"]["status"], "complete");
+    assert_eq!(completed["payload"]["text"], REACTIVATED_GRACE_ANSWER);
+    timeout(DEADLINE, group.requests.next_round_started.notified())
+        .await.context("waiting for the unrelated round to start")?;
+    let current = viewer.request("session.resume", pin).await?;
+    assert_eq!(current["group_round"], interrupted["payload"]);
+    assert_eq!(&current["latest_receipt"]["admission_id"], sibling);
+    assert_eq!(current["latest_receipt"]["outcome"], "complete");
+    assert_eq!(current["running"], true);
+    assert_eq!(current["pending"][0]["admission_id"], next["admission_id"]);
+    let replay = group.replay_since(&before).await?;
+    assert_same_owner_event(
+        only_record(replay["events"].as_array().context("owner replay events")?, "group.round.settled"),
+        &interrupted,
+    );
+
+    let records = cli.finish().await
+        .context("plain resume did not exit after the reactivated sibling completed")?.records();
+    assert_same_owner_event(only_record(&records, "message.complete"), &completed);
+    assert_same_owner_event(records.last().context("CLI final event")?, &completed);
+    assert!(records.iter().all(|event| event["admission_id"].is_null() || &event["admission_id"] == sibling));
+    viewer.request("prompt.cancel", json!({"session_id":session,"admission_id":next["admission_id"]})).await?;
+    group.stop().await
+}
+
+#[tokio::test]
+async fn chat_pinned_resume_reports_queued_rounds_parked_while_connected() -> Result<()> {
+    let root = tempdir()?;
+    let group = GroupOwner::start(root.path()).await?;
+    let (viewer, session) = (&group.viewer, &group.session);
+    let mut events = viewer.subscribe();
+    let before = viewer.request("session.resume", json!({"session_id":session})).await?;
+    let first = group.hold_first_round().await?;
+    let second = group.submit("queued-second", GROUP_PROMPT, true).await?;
+    let third = group.submit("queued-third", "Review the follow-up. C.", true).await?;
+    assert_ne!(second["admission_id"], third["admission_id"]);
+
+    let mut watchers = Vec::new();
+    for queued in [&second, &third] {
+        assert_eq!(queued["status"], "queued");
+        let id = queued["group_round_id"].as_str().context("queued group round ID")?;
+        let mut cli = Process::start(discovered_chat(root.path()).args([
+            "--session", session, "--resume", "--round", id,
+        ]))?;
+        let attached = cli.record("type", "session.resume").await?;
+        assert_eq!(attached["payload"]["group_round"]["group_round_id"], id);
+        assert_eq!(attached["payload"]["group_round"]["status"], "pending");
+        assert_eq!(attached["payload"]["running"], true);
+        assert_eq!(attached["payload"]["pending"][0]["admission_id"], first["admission_id"]);
+        watchers.push((id, cli));
+    }
+    group.interrupt(&first).await?;
+
+    let mut parked_live = Vec::new();
+    for (id, cli) in watchers {
+        let output = cli.finish().await
+            .with_context(|| format!("pinned resume did not exit when queued round {id} parked"))?;
+        assert!(!output.status.success(), "parked round {id} returned success");
+        let error: Value = serde_json::from_str(&output.stderr).with_context(|| output.stderr.clone())?;
+        assert_eq!(error["error"]["stage"], "command");
+        assert_eq!(error["error"]["message"], "The owner parked this group round; inspect the session snapshot");
+        let records = output.stdout_records();
+        assert!(records.iter().all(|event| {
+            event["session_id"] == *session && event["replayed"] != true
+                && event["type"] != "session.resume" && event["type"] != "session.replay_gap"
+        }), "watcher {id} reattached or printed an unrelated tail: {records:?}");
+        let mut matching = records.iter().filter(|event| {
+            event["type"] == "group.round.parked" && event["payload"]["group_round_id"] == id
+        });
+        let parked = matching.next().with_context(|| format!("missing live parking event for {id}"))?;
+        assert!(matching.next().is_none(), "duplicate parking event for {id}: {records:?}");
+        assert_eq!(records.last(), Some(parked));
+        assert_eq!(parked["payload"]["status"], "parked");
+        assert!(parked.get("admission_id").is_none(), "parking is not scoped to Ada's interrupted admission");
+        parked_live.push((id, parked.clone()));
+    }
+
+    let interrupted = session_event(&mut events, session, "group.round.settled").await?;
+    assert_eq!(interrupted["payload"]["group_round_id"], first["group_round_id"]);
+    assert_eq!(interrupted["payload"]["status"], "interrupted");
+    group.interrupt(&first).await?;
+    let replay = group.replay_since(&before).await?;
+    let replayed = replay["events"].as_array().context("owner replay events")?;
+    assert_same_owner_event(only_record(replayed, "group.round.settled"), &interrupted);
+    let parking_events: Vec<_> = replayed.iter().filter(|event| event["type"] == "group.round.parked").collect();
+    assert_eq!(parking_events.len(), 2, "expected one parking event per queued round: {parking_events:?}");
+    for (id, parked) in parked_live {
+        let replayed = parking_events.iter().find(|event| event["payload"]["group_round_id"] == id)
+            .with_context(|| format!("missing replay of round {id}"))?;
+        assert_same_owner_event(replayed, &parked);
+        let snapshot = viewer.request("session.resume", json!({"session_id":session,"group_round_id":id})).await?;
+        assert_eq!(snapshot["group_round"], parked["payload"]);
+        assert_eq!(snapshot["running"], false);
+        let members: Vec<_> = snapshot["pending"].as_array().context("parked receipts")?
+            .iter().filter(|receipt| receipt["group_round_id"] == id).collect();
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().all(|receipt| receipt["status"] == "parked"));
+    }
+
+    let id = second["group_round_id"].as_str().context("saved second round ID")?;
+    let after = before["last_sequence"].as_u64().context("original sequence")?.to_string();
+    let epoch = before["replay_epoch"].as_str().context("owner replay epoch")?;
+    let args = ["--session", session, "--resume", "--round", id, "--after", &after, "--epoch", epoch];
+    let parked = Process::start(discovered_chat(root.path()).args(args))?.finish().await?;
+    assert!(!parked.status.success());
+    let error: Value = serde_json::from_str(&parked.stderr)?;
+    assert_eq!(error["error"]["message"], "The owner parked this group round; inspect the session snapshot");
+    let records = parked.stdout_records();
+    let last = records.last().context("replayed parking boundary")?;
+    assert_eq!(last["payload"]["group_round_id"], id);
+    assert_eq!(last["type"], "group.round.parked");
+    assert_eq!(last["replayed"], true);
+
+    let parked = viewer.request("session.resume", json!({"session_id": session, "group_round_id": id})).await?;
+    let pending = parked["pending"].as_array().context("parked member receipts")?;
+    let blocking_sibling = pending.iter().find(|receipt| receipt["group_round_id"] == first["group_round_id"])
+        .context("parked sibling from the interrupted round")?;
+    let next_member = pending.iter().find(|receipt| receipt["group_round_id"] == id && receipt["admission_id"] != id)
+        .context("saved second round's sibling")?;
+    viewer.request("prompt.cancel", json!({"session_id": session, "admission_id": blocking_sibling["admission_id"]})).await?;
+    viewer.request("prompt.resume_parked", json!({"session_id": session, "admission_id": id})).await?;
+    // Completing the root while its sibling is still parked is another pause, not a settlement.
+    let mut root_watch = Process::start(discovered_chat(root.path()).args(args))?;
+    let attached = root_watch.record("type", "session.resume").await?;
+    assert_eq!(attached["payload"]["group_round"]["status"], "pending");
+    group.requests.finish_ada.notify_one();
+    let pause = session_event(&mut events, session, "group.round.parked").await?;
+    assert_eq!(pause["payload"]["group_round_id"], id);
+    assert_eq!(pause["payload"]["status"], "parked");
+    let paused = root_watch.finish().await?;
+    assert!(!paused.status.success());
+    assert_same_owner_event(paused.stdout_records().last().context("live pause after root completion")?, &pause);
+
+    viewer.request("prompt.resume_parked", json!({"session_id": session, "admission_id": next_member["admission_id"]})).await?;
+    timeout(DEADLINE, group.requests.grace_started.notified()).await?;
+    let mut waiting = Process::start(discovered_chat(root.path()).args(args))?;
+    let attached = waiting.record("type", "session.resume").await?;
+    assert_eq!(attached["payload"]["group_round"]["status"], "pending");
+    group.requests.finish_grace.notify_one();
+    let settled = session_event(&mut events, session, "group.round.settled").await?;
+    assert_eq!(settled["payload"]["group_round_id"], id);
+    assert_eq!(settled["payload"]["status"], "complete");
+    let while_pending = waiting.finish().await?.records();
+    assert_same_owner_event(while_pending.last().context("resumed round's live settlement")?, &settled);
+    let already_complete = Process::start(discovered_chat(root.path()).args(args))?.finish().await?.records();
+    assert_eq!(only_record(&already_complete, "session.resume")["payload"]["group_round"], settled["payload"]);
+    let mut expected_replay = settled.clone();
+    expected_replay["replayed"] = json!(true);
+    assert_same_owner_event(already_complete.last().context("resumed round's replayed settlement")?, &expected_replay);
+    for records in [while_pending, already_complete] {
+        let old_pauses = records.iter().filter(|event| event["type"] == "group.round.parked"
+            && event["payload"]["group_round_id"] == id && event["replayed"] == true).count();
+        assert_eq!(old_pauses, 2, "neither past pause should end the reactivated watch");
+    }
+    group.stop().await
 }

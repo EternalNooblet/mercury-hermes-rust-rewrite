@@ -99,6 +99,20 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
+        let status = match self.status.as_str() {
+            "queued" => "pending",
+            "started" if running => "pending",
+            "started" => "unknown",
+            "terminal" => self.outcome.as_deref().unwrap_or("unknown"),
+            status => status,
+        };
+        let error = self.result.as_ref().and_then(|value| {
+            value["error"].as_str().or_else(|| value["reason"].as_str())
+        });
+        GroupRoundOutcome { status, error }
+    }
+
     pub(super) fn bound_route(&self, home: &Path, mut current: Config) -> Result<hermes_engine::inference::ProviderRoute> {
         if let Some(endpoint) = &self.admitted_endpoint {
             current = endpoint.load(home, &current)?;
@@ -371,6 +385,16 @@ impl Authority {
         )
     }
 
+    pub(super) fn implicit_group_round(&self, active: Option<&str>) -> Option<&str> {
+        let receipt = match active {
+            Some(id) => self.receipts.iter().find(|receipt| receipt.id == id),
+            // A parked or unknown head blocks the queue; do not skip it.
+            None => self.receipts.iter().find(|receipt| receipt.status != "terminal")
+                .filter(|receipt| receipt.status == "queued"),
+        }?;
+        receipt.group.as_ref().map(|group| group.round.as_str())
+    }
+
     pub(super) fn group_round(&self, round: &str, running: bool) -> Option<GroupRoundOutcome<'_>> {
         let mut members = self.receipts.iter()
             .skip_while(|receipt| receipt.id != round)
@@ -385,17 +409,7 @@ impl Authority {
         Some(members
             .find(|member| member.outcome.as_deref() != Some("complete"))
             .map_or(GroupRoundOutcome { status: "complete", error: None }, |member| {
-                let status = match member.status.as_str() {
-                    "queued" => "pending",
-                    "started" if running => "pending",
-                    "started" => "unknown",
-                    "terminal" => member.outcome.as_deref().unwrap_or("unknown"),
-                    status => status,
-                };
-                let error = member.result.as_ref().and_then(|value| {
-                    value["error"].as_str().or_else(|| value["reason"].as_str())
-                });
-                GroupRoundOutcome { status, error }
+                member.group_round_outcome(running)
             }))
     }
 
@@ -437,6 +451,31 @@ impl Authority {
             }
         }
         cancelled
+    }
+
+    pub(super) fn park_queued(&mut self) -> Vec<Value> {
+        let mut parked_rounds = Vec::new();
+        let mut awaiting_outcome = false;
+        for receipt in &mut self.receipts {
+            let queued = receipt.status == "queued";
+            if queued {
+                receipt.status = "parked".into();
+            }
+            if let Some(group) = &receipt.group {
+                // Members are contiguous. Only the first unfinished member can
+                // change the round outcome, unless its root already settled it.
+                if group.first {
+                    awaiting_outcome = group.settlement_error.is_none();
+                }
+                if awaiting_outcome && receipt.outcome.as_deref() != Some("complete") {
+                    awaiting_outcome = false;
+                    if queued {
+                        parked_rounds.push(receipt.group_round_outcome(true).value(&group.round));
+                    }
+                }
+            }
+        }
+        parked_rounds
     }
 
     pub(super) fn cancel_group(&mut self, round: &str) {

@@ -194,29 +194,48 @@ fn active_receipt(snapshot: &Value, generation: Option<u64>) -> Option<&Value> {
 }
 
 fn snapshot_follow(snapshot: &Value, generation: Option<u64>) -> Option<Follow> {
-    let receipt = active_receipt(snapshot, generation).or_else(|| {
+    let active = active_receipt(snapshot, generation);
+    let receipt = active.or_else(|| {
         // Between members the head can already be the next queued child,
         // although the owner has not yet claimed that admission.
         let head = snapshot["pending"].as_array()?.first()?;
         (generation.is_none() && snapshot["running"] == false && head["status"] == "queued"
             && head["group_round_id"].is_string() && head["group_round_id"] != head["admission_id"]).then_some(head)
     })?;
-    Some(Follow::from_receipt(receipt, receipt["admission_id"].as_str()?))
+    let admission = receipt["admission_id"].as_str()?;
+    let outcome = &snapshot["group_round"];
+    if outcome["group_round_id"].is_string() && outcome["group_round_id"] == receipt["group_round_id"]
+        && outcome["status"].as_str().is_some_and(|status| status != "pending")
+    {
+        // Reactivating a parked member does not reopen its original round.
+        return active.map(|_| Follow::Turn(admission.to_owned()));
+    }
+    Some(Follow::from_receipt(receipt, admission))
 }
 
-// An already settled round can have a tail entirely after its boundary.
-// Hold that bounded replay until we know whether it contains the target event.
+// A resolved round can have a tail entirely after its boundary. Hold the
+// bounded replay until we know which part, if any, belongs to the watch.
 struct SettledReplay {
     after: u64,
     result: Result<()>,
     events: Vec<Value>,
+    parked: bool,
+    parked_through: usize,
 }
 
 impl SettledReplay {
     fn from_outcome(outcome: &Value, after: u64) -> Option<Self> {
         (outcome["status"] != "pending").then(|| Self {
             after, result: group_result(outcome), events: Vec::new(),
+            parked: outcome["status"] == "parked", parked_through: 0,
         })
+    }
+
+    fn finish(self) -> Result<()> {
+        for event in self.events.iter().take(self.parked_through) {
+            write_line(event)?;
+        }
+        self.result
     }
 }
 
@@ -297,7 +316,7 @@ impl Stream {
         let mut result = Ok(());
         while running || self.cursor.replaying() {
             if !self.cursor.replaying() && let Some(replay) = settled_replay.take() {
-                return replay.result;
+                return replay.finish();
             }
             let next = if self.cursor.replaying() {
                 tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, self.events.recv()).await
@@ -321,13 +340,21 @@ impl Stream {
                             let replaying = self.cursor.replaying();
                             let event_admission = event["admission_id"].as_str();
                             let current = admission.is_some() && event_admission == admission;
-                            let boundary = kind == "group.round.settled" && round.is_some()
-                                && event["payload"]["group_round_id"].as_str() == round
+                            let matching_round = matches!(kind, "group.round.settled" | "group.round.parked")
+                                && round.is_some_and(|round| event["payload"]["group_round_id"].as_str() == Some(round))
                                 && initial_group_cut.as_ref().is_none_or(|(epoch, cutoff)| self.cursor.epoch != *epoch || seq > *cutoff);
+                            // A replayed pause may have been superseded by a resume.
+                            // Live parking ends the watch; historical parking only
+                            // ends it at the last pause when the snapshot is still parked.
+                            let parking = matching_round && event["payload"]["status"] == "parked";
+                            let boundary = matching_round && (!parking || !replaying);
                             if let Some(replay) = &mut settled_replay {
                                 if !boundary {
                                     self.cursor.seq = seq;
                                     replay.events.push(event);
+                                    if parking && replay.parked {
+                                        replay.parked_through = replay.events.len();
+                                    }
                                     continue;
                                 }
                                 for event in &replay.events {
@@ -367,13 +394,11 @@ impl Stream {
             if let Some(round) = round {
                 // A valid tail contains the exact boundary; a later snapshot
                 // must not cause us to drain beyond it into another round.
-                if pinned_outcome.is_some() {
+                let outcome = &snapshot["group_round"];
+                if pinned_outcome.is_some() || outcome["status"] == "parked" {
                     settled_replay = SettledReplay::from_outcome(group_outcome(&snapshot, round)?, self.cursor.seq);
-                } else if !self.cursor.replaying() {
-                    let outcome = &snapshot["group_round"];
-                    if outcome["status"] != "pending" {
-                        return group_result(outcome);
-                    }
+                } else if !self.cursor.replaying() && outcome["status"] != "pending" {
+                    return group_result(outcome);
                 }
             } else if let Some(id) = admission.filter(|_| running) {
                 running = active_receipt(&snapshot, None).and_then(|receipt| receipt["admission_id"].as_str()) == Some(id);

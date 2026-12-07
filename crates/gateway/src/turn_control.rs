@@ -83,8 +83,8 @@ impl Shared {
         session: &LiveSession,
         view: &mut View,
         park: bool,
-    ) -> Result<(), RpcError> {
-        if park
+    ) -> Result<Vec<Value>, RpcError> {
+        let parked_rounds = if park
             && view.running
             && view
                 .authority
@@ -93,20 +93,19 @@ impl Shared {
                 .any(|receipt| receipt.status == "queued")
         {
             let mut next = view.authority.clone();
-            for receipt in &mut next.receipts {
-                if receipt.status == "queued" {
-                    receipt.status = "parked".into();
-                }
-            }
+            let parked_rounds = next.park_queued();
             next.persist(&session.writer, None)
                 .map_err(RpcError::internal)?;
             view.authority = next;
             view.revision += 1;
-        }
+            parked_rounds
+        } else {
+            Vec::new()
+        };
         if let Some(cancel) = &view.cancel {
             cancel.cancel();
         }
-        Ok(())
+        Ok(parked_rounds)
     }
 
     pub(super) fn interrupt_generation(&self, session: &LiveSession, generation: u64) -> RpcResult {
