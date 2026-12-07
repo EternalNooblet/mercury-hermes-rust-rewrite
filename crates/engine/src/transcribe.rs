@@ -95,7 +95,10 @@ fn model_dir(data: &Path) -> PathBuf {
 
 /// Cheap check for the first-use banner. Actual loads verify every checksum.
 pub fn installed(data: &Path) -> bool {
-    let dir = model_dir(data);
+    assets_installed(&model_dir(data))
+}
+
+fn assets_installed(dir: &Path) -> bool {
     ASSETS.iter().all(|asset| {
         fs::metadata(dir.join(asset.name))
             .is_ok_and(|meta| meta.is_file() && meta.len() == asset.bytes)
@@ -246,6 +249,45 @@ mod tests {
         bytes: 3,
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     };
+
+    #[test]
+    fn installed_requires_every_asset_to_be_a_regular_file_of_the_pinned_size() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("assets");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!assets_installed(&dir));
+        for asset in ASSETS {
+            File::create(dir.join(asset.name))
+                .unwrap()
+                .set_len(asset.bytes)
+                .unwrap();
+        }
+        assert!(assets_installed(&dir));
+        let path = dir.join(ASSETS[0].name);
+        fs::write(&path, b"partial").unwrap();
+        assert!(!assets_installed(&dir));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!assets_installed(&dir));
+    }
+
+    #[tokio::test]
+    async fn empty_and_cancelled_speech_never_need_a_model() {
+        let home = tempfile::tempdir().unwrap();
+        let speech = Speech::default();
+        for samples in [vec![], vec![512; 500]] {
+            let cancel = CancellationToken::new();
+            if !samples.is_empty() {
+                cancel.cancel();
+            }
+            let transcript = speech
+                .transcribe(home.path().to_path_buf(), samples, "en".into(), cancel)
+                .await
+                .unwrap();
+            assert_eq!(transcript, "");
+        }
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn only_verified_complete_model_assets_are_published() {

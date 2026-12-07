@@ -189,13 +189,12 @@ mod tests {
     use candle_transformers::models::whisper::quantized_model::Whisper;
 
     #[test]
-    #[ignore = "requires the pinned local Whisper model"]
     fn cached_hidden_states_match_full_prefix_and_reset() -> anyhow::Result<()> {
-        let dir = std::env::var_os("MERCURY_NATIVE_VOICE_MODEL")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| {
-                anyhow::anyhow!("set MERCURY_NATIVE_VOICE_MODEL to the model directory")
-            })?;
+        let Some(dir) =
+            std::env::var_os("MERCURY_TEST_WHISPER_MODEL").map(std::path::PathBuf::from)
+        else {
+            return Ok(());
+        };
         let config: Config = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
         let vb = VarBuilder::from_gguf(dir.join("model.gguf"), &Device::Cpu)?;
         let test_tokens = [50258u32, 50259, 50359, 50363, 1911, 24528, 13];
@@ -225,6 +224,19 @@ mod tests {
         assert_eq!(
             (&first - &again)?.abs()?.max_all()?.to_scalar::<f32>()?,
             0.0
+        );
+        let different_audio = (&audio * -1.0)?;
+        incremental.reset();
+        let actual = incremental.forward(&test_tokens[..4], &different_audio)?;
+        let ids = Tensor::new(&test_tokens[..4], &Device::Cpu)?.unsqueeze(0)?;
+        let expected = original.forward(&ids, &different_audio, true)?;
+        let error = (&actual - &expected)?
+            .abs()?
+            .mean_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            error < 0.025,
+            "new utterance cross-attention error: {error}"
         );
         Ok(())
     }

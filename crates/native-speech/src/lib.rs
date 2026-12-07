@@ -28,9 +28,7 @@ pub struct Recognizer {
     max_target_positions: usize,
     decoder: Decoder,
     tokenizer: Tokenizer,
-    filters: Vec<Vec<(usize, f32)>>,
-    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
-    hann: [f32; FFT],
+    frontend: Frontend,
     suppressed: Vec<bool>,
     sot: u32,
     eot: u32,
@@ -88,20 +86,7 @@ impl Recognizer {
             max_target_positions,
             decoder,
             tokenizer,
-            filters: mel_filters(80)
-                .chunks_exact(FFT / 2 + 1)
-                .map(|band| {
-                    band.iter()
-                        .copied()
-                        .enumerate()
-                        .filter(|(_, weight)| *weight > 0.0)
-                        .collect()
-                })
-                .collect(),
-            fft: rustfft::FftPlanner::new().plan_fft_forward(FFT),
-            hann: std::array::from_fn(|i| {
-                0.5 * (1.0 - (i as f32 * std::f32::consts::TAU / FFT as f32).cos())
-            }),
+            frontend: Frontend::new(),
             suppressed,
             sot,
             eot,
@@ -109,39 +94,6 @@ impl Recognizer {
             no_timestamps,
             no_speech,
         })
-    }
-
-    fn log_mel(&self, pcm: &[f32], frames: usize) -> candle_core::Result<Tensor> {
-        use rustfft::num_complex::Complex32;
-        const FLOOR: f32 = -10.0;
-        let bins = self.filters.len();
-        let mut mel = vec![FLOOR; bins * frames];
-        let mut buf = [Complex32::new(0.0, 0.0); FFT];
-        let mut scratch = vec![Complex32::new(0.0, 0.0); self.fft.get_inplace_scratch_len()];
-        let mut power = [0.0; FFT / 2 + 1];
-        let active = frames.min((pcm.len() + FFT / 2).div_ceil(HOP));
-        let mut peak = FLOOR;
-        for frame in 0..active {
-            for (i, entry) in buf.iter_mut().enumerate() {
-                let at = (frame * HOP + i) as isize - (FFT / 2) as isize;
-                let signal = pcm.get(at.unsigned_abs()).copied().unwrap_or(0.0);
-                *entry = Complex32::new(signal * self.hann[i], 0.0);
-            }
-            self.fft.process_with_scratch(&mut buf, &mut scratch);
-            for (out, sample) in power.iter_mut().zip(buf.iter()) {
-                *out = sample.norm_sqr();
-            }
-            for (band, weights) in self.filters.iter().enumerate() {
-                let energy: f32 = weights.iter().map(|&(k, weight)| weight * power[k]).sum();
-                let value = energy.max(1e-10).log10();
-                mel[band * frames + frame] = value;
-                peak = peak.max(value);
-            }
-        }
-        for v in &mut mel {
-            *v = (v.max(peak - 8.0) + 4.0) / 4.0;
-        }
-        Tensor::from_vec(mel, (1, bins, frames), &Device::Cpu)
     }
 
     /// Mono 16 kHz PCM. Check cancellation between windows and decoding steps.
@@ -180,7 +132,7 @@ impl Recognizer {
             }
             let pcm: Vec<_> = window.iter().map(|&s| f32::from(s) / 32768.0).collect();
             let cap = context_frames(pcm.len());
-            let mel = self.log_mel(&pcm, cap)?;
+            let mel = self.frontend.log_mel(&pcm, cap)?;
             let features = self.encoder.forward(&mel, true)?;
             let language = if let Some(language) = lang {
                 language
@@ -269,6 +221,66 @@ impl Recognizer {
     }
 }
 
+struct Frontend {
+    filters: Vec<Vec<(usize, f32)>>,
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    hann: [f32; FFT],
+}
+
+impl Frontend {
+    fn new() -> Self {
+        Self {
+            filters: mel_filters(80)
+                .chunks_exact(FFT / 2 + 1)
+                .map(|band| {
+                    band.iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, weight)| *weight > 0.0)
+                        .collect()
+                })
+                .collect(),
+            fft: rustfft::FftPlanner::new().plan_fft_forward(FFT),
+            hann: std::array::from_fn(|i| {
+                0.5 * (1.0 - (i as f32 * std::f32::consts::TAU / FFT as f32).cos())
+            }),
+        }
+    }
+
+    fn log_mel(&self, pcm: &[f32], frames: usize) -> candle_core::Result<Tensor> {
+        use rustfft::num_complex::Complex32;
+        const FLOOR: f32 = -10.0;
+        let bins = self.filters.len();
+        let mut mel = vec![FLOOR; bins * frames];
+        let mut buf = [Complex32::new(0.0, 0.0); FFT];
+        let mut scratch = vec![Complex32::new(0.0, 0.0); self.fft.get_inplace_scratch_len()];
+        let mut power = [0.0; FFT / 2 + 1];
+        let active = frames.min((pcm.len() + FFT / 2).div_ceil(HOP));
+        let mut peak = FLOOR;
+        for frame in 0..active {
+            for (i, entry) in buf.iter_mut().enumerate() {
+                let at = (frame * HOP + i) as isize - (FFT / 2) as isize;
+                let signal = pcm.get(at.unsigned_abs()).copied().unwrap_or(0.0);
+                *entry = Complex32::new(signal * self.hann[i], 0.0);
+            }
+            self.fft.process_with_scratch(&mut buf, &mut scratch);
+            for (out, sample) in power.iter_mut().zip(buf.iter()) {
+                *out = sample.norm_sqr();
+            }
+            for (band, weights) in self.filters.iter().enumerate() {
+                let energy: f32 = weights.iter().map(|&(k, weight)| weight * power[k]).sum();
+                let value = energy.max(1e-10).log10();
+                mel[band * frames + frame] = value;
+                peak = peak.max(value);
+            }
+        }
+        for v in &mut mel {
+            *v = (v.max(peak - 8.0) + 4.0) / 4.0;
+        }
+        Tensor::from_vec(mel, (1, bins, frames), &Device::Cpu)
+    }
+}
+
 fn context_frames(samples: usize) -> usize {
     SHORT_CONTEXT_FRAMES
         .max(samples.div_ceil(HOP) + 25)
@@ -354,6 +366,117 @@ mod tests {
         assert_eq!(wake_command("hey jerry", "Hey Jerrys"), None);
         assert_eq!(wake_command(" ... ", "Hello"), None);
         assert_eq!(wake_command("Hé Jerry", "HÉ Jerry, ça va?"), Some("ça va?"));
+    }
+
+    #[test]
+    fn log_mel_matches_direct_transform_with_a_silence_tail() -> anyhow::Result<()> {
+        // Two incommensurate tones and an impulse exercise interpolation across
+        // bands, reflection at the left edge, and right-edge zero padding.
+        let mut pcm: Vec<_> = (0..475)
+            .map(|i| {
+                let time = i as f64 / 16_000.0;
+                (0.3 * (std::f64::consts::TAU * 437.0 * time).sin()
+                    + 0.08 * (std::f64::consts::TAU * 2291.0 * time).cos()) as f32
+            })
+            .collect();
+        pcm[474] = 0.9;
+        let frames = 10;
+        let actual = Frontend::new().log_mel(&pcm, frames)?.to_vec3::<f32>()?;
+        let filters = mel_filters(80);
+        let mut reference = vec![vec![0.0_f64; frames]; 80];
+        let mut peak = -10.0_f64;
+        for t in 0..frames {
+            let mut power = [0.0; 201];
+            for (bin, energy) in power.iter_mut().enumerate() {
+                let mut re = 0.0;
+                let mut im = 0.0;
+                for n in 0..400 {
+                    let at = (160 * t + n).abs_diff(200);
+                    let signal = f64::from(*pcm.get(at).unwrap_or(&0.0));
+                    let window = (std::f64::consts::PI * n as f64 / 400.0).sin().powi(2);
+                    let angle = std::f64::consts::TAU * (bin * n) as f64 / 400.0;
+                    re += signal * window * angle.cos();
+                    im += signal * window * angle.sin();
+                }
+                *energy = re * re + im * im;
+            }
+            for (row, band) in reference.iter_mut().zip(filters.chunks_exact(201)) {
+                let energy: f64 = power.iter().zip(band).map(|(p, w)| p * f64::from(*w)).sum();
+                row[t] = energy.max(1e-10).log10();
+                peak = peak.max(row[t]);
+            }
+        }
+        for (band, (actual, expected)) in actual[0].iter().zip(reference).enumerate() {
+            for (frame, (&actual, expected)) in actual.iter().zip(expected).enumerate() {
+                let expected = 1.0 + 0.25 * expected.max(peak - 8.0);
+                assert!(
+                    (f64::from(actual) - expected).abs() < 0.0002,
+                    "mel band {band}, frame {frame}: {actual}, expected {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn neural_speech_sets_the_wake_command_without_false_matches() -> anyhow::Result<()> {
+        let Some(dir) = std::env::var_os("MERCURY_TEST_WHISPER_MODEL") else {
+            return Ok(());
+        };
+        let mut recognizer = Recognizer::load(Path::new(&dir))?;
+        let clips: &[(&[u8], &str, &str, Option<&str>)] = &[
+            (
+                include_bytes!("../tests/fixtures/1.pcm"),
+                "en-US",
+                "hey jerry turn down the volume",
+                Some("turn down the volume"),
+            ),
+            (
+                include_bytes!("../tests/fixtures/2.pcm"),
+                "en",
+                "terry open my notes",
+                None,
+            ),
+            (
+                include_bytes!("../tests/fixtures/3.pcm"),
+                "",
+                "i keep saying hey jerry but nothing happens",
+                None,
+            ),
+        ];
+        let normalize = |text: &str| {
+            text.split(|ch: char| !ch.is_alphabetic())
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        };
+        for &(bytes, locale, spoken, command) in clips {
+            let pcm: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            let transcript = recognizer.transcribe(&pcm, locale, || false)?;
+            assert!(
+                normalize(&transcript).ends_with(spoken),
+                "expected {spoken:?}, got {transcript:?}"
+            );
+            assert_eq!(
+                wake_command("hey jerry", &transcript)
+                    .map(normalize)
+                    .as_deref(),
+                command
+            );
+            assert_eq!(recognizer.transcribe(&pcm, locale, || true)?, "");
+        }
+        assert_eq!(recognizer.transcribe(&[0; 4096], "en", || false)?, "");
+        assert!(
+            recognizer
+                .transcribe(&[0; 100], "invalid", || false)
+                .is_err()
+        );
+        assert!(recognizer.transcribe(&[0; 100], "zz", || false).is_err());
+        Ok(())
     }
 
     #[test]

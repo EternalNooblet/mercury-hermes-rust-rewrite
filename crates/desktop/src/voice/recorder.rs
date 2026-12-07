@@ -279,6 +279,22 @@ mod tests {
     }
 
     #[test]
+    fn resampling_averages_input_windows_and_saturates() {
+        assert_eq!(
+            resample(&[0.0, 1.0, 0.5, -1.0, -0.25, -0.25], 48_000),
+            [16383, -16383]
+        );
+        assert_eq!(
+            resample(&[0.25, -0.5, 1.5, -1.5], 8_000),
+            [8191, 8191, -16383, -16383, 32767, 32767, -32767, -32767]
+        );
+        assert_eq!(
+            resample(&[0.0, 1.0, -1.0, 0.5, 0.25, -0.5], 24_000),
+            [0, 0, 16383, -4095]
+        );
+    }
+
+    #[test]
     fn wake_capture_keeps_preroll_and_discards_overlong_utterances() {
         let rate = 16_000;
         let mut capture = Captured::default();
