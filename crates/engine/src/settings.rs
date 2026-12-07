@@ -491,8 +491,7 @@ fn head_of(text:&str,bytes:usize)->&str {
 
 /// The last `bytes` of `text`, never inside a character.
 fn tail_of(text:&str,bytes:usize)->&str {
-    let mut start=text.len().saturating_sub(bytes);
-    while !text.is_char_boundary(start) { start+=1; }
+    let start=text.char_indices().map(|(index,_)|index).find(|&index|text.len()-index<=bytes).unwrap_or(text.len());
     &text[start..]
 }
 
@@ -870,6 +869,8 @@ mod tool_result_preview_tests {
         assert_eq!(tail_of("héllo", 4), "llo", "a cut inside a character moves forward to its start");
         assert_eq!(tail_of("héllo", 2), "lo");
         assert_eq!(tail_of("abc", 2), "bc");
+        assert_eq!(tail_of("abc", 0), "", "a zero-byte tail is empty, not the whole text");
+        assert_eq!(tail_of("h\u{e9}llo", 5), "\u{e9}llo", "a tail starting on a character keeps it");
         assert_eq!(largest_text(&json!({"a":"xx","b":["longest!"]})), "longest!", "an array is searched");
         assert_eq!(largest_text(&json!({"a":"xx","b":{"c":"longest!"}})), "longest!", "an object is searched");
         assert_eq!(largest_text(&json!({"a":"longest!"})), "longest!", "a plain string is its own text");
@@ -888,6 +889,26 @@ mod tool_result_preview_tests {
         assert_eq!(log_hint(&json!({"session_id":HANDLE,"status":"unknown"})), None,
             "an unknown outcome has no log to page");
         assert_eq!(log_hint(&json!({"status":"exited"})), None, "a result without a handle names nothing");
+    }
+
+    #[test]
+    fn a_field_at_the_line_limit_is_windowed_by_its_columns_alone() {
+        let settings = ProfileSettings { tool_output_lines: 7, tool_output_line_length: 10, ..Default::default() };
+        let output: String = (1..=7).map(|i| format!("{i}{}\n", "z".repeat(199))).collect();
+        let preview = settings.preview_text(&output, 1000, None).expect("a field over the character limit");
+        assert_eq!(preview.matches("\u{2026}zzz\n").count(), 7,
+            "seven lines against a seven-line limit are all kept, clipped: {preview}");
+        assert!(!preview.contains(" of 7 lines"), "no line is dropped, so the marker names none: {preview}");
+    }
+
+    #[test]
+    fn a_line_at_the_character_limit_leaves_the_byte_window_alone() {
+        let settings = ProfileSettings { tool_output_lines: 7, tool_output_line_length: 10, ..Default::default() };
+        let output: String = (1..=7).map(|i| format!("{i:02}abcdefgh\n")).collect();
+        assert_eq!(settings.preview_text(&output, 140, None), None,
+            "every line is exactly at the character limit and seven lines are the limit, so nothing opens the field");
+        assert_eq!(settings.preview_text(&output, 60, None).map(|text| text.contains("omitted")), Some(true),
+            "a window below the field's bytes still opens one");
     }
 
     #[test]
