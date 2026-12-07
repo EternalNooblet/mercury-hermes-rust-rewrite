@@ -6,6 +6,8 @@ pub use hermes_gateway_core::{
 };
 use std::{net::SocketAddr, path::Path};
 
+pub use hermes_gateway_core::capture_report_environment;
+
 pub struct Gateway;
 
 const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[

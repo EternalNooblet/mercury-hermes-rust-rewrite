@@ -149,6 +149,16 @@ fn group_prompt(prompt: &str) -> (&str, Option<&str>) {
     match (parts.next(), parts.next()) { (Some(name), Some(_)) => (visible, Some(name)), _ => (prompt, None) }
 }
 
+/// Consume deployment-only configuration before workers can inherit it.
+///
+/// # Safety
+/// Call at binary entry, before starting threads or registering plugins.
+pub unsafe fn capture_launch_environment() {
+    let gateway = std::env::args_os().nth(1).is_some_and(|arg| arg == "gateway");
+    // SAFETY: the launcher calls this before starting any other thread.
+    unsafe { hermes_gateway::capture_report_environment(gateway) };
+}
+
 pub fn run() -> iced::Result {
     if let Some(code) = hermes_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
