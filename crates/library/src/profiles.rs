@@ -34,6 +34,10 @@ const EXPORTED_DATABASE: &str = "mercury-export.db";
 /// `_APPLICATION_ID` and `_SCHEMA_VERSION` of the projection in python-host's compat.py.
 const PROJECTION_APPLICATION_ID: i64 = 0x4852_5048;
 const PROJECTION_VERSION: i64 = 1;
+/// A rename records where the profile is going in the registry root before the folder moves and
+/// removes the record once the projection is bound. The record is what identifies a moved
+/// profile after another profile takes its old name.
+const RENAME_RECORD: &str = "profile-rename.json";
 
 impl Library {
     /// The library that holds every profile. A named profile's home is `<root>/profiles/<name>`;
@@ -86,6 +90,9 @@ impl Library {
     }
     pub fn create_profile(&self, name: &str) -> Result<Profile> {
         let _lock = self.lock_profiles()?;
+        // A rename stopped before it bound its projection is finished before its old name is handed
+        // to a new profile, or nothing would identify the profile that moved away.
+        self.finish_pending_rename(|record| record.from == name)?;
         let path = self.profile_path(name)?;
         ensure!(!self.bots()?.iter().any(|bot| bot.name == name), "A bot with that name already exists");
         ensure!(name != "default" && !path.exists(), "A profile with that name already exists");
@@ -95,31 +102,55 @@ impl Library {
     }
     pub fn rename_profile(&self, from: &str, to: &str) -> Result<()> {
         let _lock = self.lock_profiles()?;
+        self.finish_pending_rename(|_| true)?;
         ensure!(from != "default", "The default profile can't be renamed");
         ensure!(!self.bots()?.iter().any(|b| b.name == from), "Rename bots from the Bots page");
         let (a, b) = (self.profile_path(from)?, self.profile_path(to)?);
         ensure!(a.is_dir(), "No such profile");
         ensure!(!b.exists(), "A profile with that name already exists");
-        // The projection is read, never written, before the move: one this app cannot bind
-        // refuses the rename while the profile is still where it is.
-        let projection = projection_owner(&a)?.is_some();
-        fs::rename(&a, &b)?;
-        // The move is the commit point, so binding after it leaves the profile's old folder named
-        // in the projection only when the process stops in between; the next open repairs that.
-        if projection {
-            bind_projection(&b).context("Profile renamed, but its memory session projection could not be bound; reopening the profile repairs it")?;
+        // The record goes down before the move and the binding finishes after it: everything before
+        // the move is undone, everything after it is finished.
+        let projection = self.record_rename(from, to)?;
+        if let Err(error) = fs::rename(&a, &b) {
+            // The move never happened, so the record has nothing to finish.
+            if projection { let _ = clear_rename_record(self.root()); }
+            return Err(error.into());
         }
+        self.bind_rename(to, projection)
+    }
+
+    /// Read the projection and record where the profile is going, before its folder moves. The move
+    /// stays the commit point; the record is what lets a later open identify the moved profile even
+    /// when its old name has been given to a new one in the meantime. Returns whether the projection
+    /// has to be bound after the move.
+    fn record_rename(&self, from: &str, to: &str) -> Result<bool> {
+        // The projection is read, never written, here: one this app cannot bind refuses the rename
+        // while the profile is still where it is.
+        let projection = projection_owner(&self.profile_path(from)?)?.is_some();
+        if projection { write_rename_record(self.root(), from, to)?; }
+        Ok(projection)
+    }
+
+    /// Bind the moved profile's projection to the folder that exists, then drop the record.
+    fn bind_rename(&self, to: &str, projection: bool) -> Result<()> {
+        if !projection { return Ok(()) }
+        bind_projection(&self.profile_path(to)?).context("Profile renamed, but its memory session projection could not be bound; reopening the profile finishes it")?;
+        let _ = clear_rename_record(self.root());
         Ok(())
     }
 
-    /// Bind a projection left naming a folder this store no longer has. A rename binds the
-    /// projection after it moves the folder, so a process that stops in between leaves the old
-    /// name behind and the memory host then refuses the profile. Only this app's projection, only
-    /// a name inside this profile store, and only while nothing sits at the recorded name: a
-    /// profile copied from another installation, or a name another profile still uses, stays as
-    /// it is for the host to refuse. Repeating the recovery does nothing.
+    /// Finish a rename this registry recorded and then stopped, and bind a projection left naming a
+    /// folder this store no longer has. A rename binds the projection after it moves the folder, so
+    /// a process that stops in between leaves the old name behind and the memory host then refuses
+    /// the profile. The record names the destination, so the old name being reused cannot hide it.
+    /// What the record does not explain is repaired only where the repair is narrow: this app's
+    /// projection, a name inside this profile store, and nothing at the recorded name, so a profile
+    /// copied from another installation stays as it is for the host to refuse. Repeating either
+    /// step does nothing.
     pub fn recover_projection_binding(&self) -> Result<()> {
         if name_for_home(self.root()) == "default" { return Ok(()) }
+        // The record sits in the registry root, one level above `profiles/`.
+        if let Some(registry) = self.root().parent().and_then(Path::parent) { finish_recorded_rename(registry, |record| record.to == name_for_home(self.root()))? }
         let Some(owner) = projection_owner(self.root())? else { return Ok(()) };
         let (owner, home) = (ordinary(Path::new(&owner)), ordinary(self.root()));
         if owner == home { return Ok(()) }
@@ -128,6 +159,13 @@ impl Library {
         if recorded.as_deref() != Some(parent) { return Ok(()) }
         if owner.exists() { return Ok(()) }
         bind_projection(self.root())
+    }
+
+    /// Finish a rename recorded in this library's registry, when `allowed` accepts it. A profile's own
+    /// library records nothing, so only the registry acts.
+    fn finish_pending_rename(&self, allowed: impl Fn(&RenameRecord) -> bool) -> Result<()> {
+        if name_for_home(self.root()) != "default" { return Ok(()) }
+        finish_recorded_rename(self.root(), allowed)
     }
     pub fn profile_path_for_deletion(&self, name: &str) -> Result<PathBuf> {
         ensure!(name != "default", "The default profile can't be deleted");
@@ -204,6 +242,18 @@ impl Library {
     /// Import an archive made by `export_profile`; returns the profile's name.
     pub fn import_profile(&self, archive: &Path) -> Result<String> {
         let _lock = self.lock_profiles()?;
+        self.finish_pending_rename(|_| true)?;
+        // Everything that can fail runs in staging; the move publishes a profile already bound to the
+        // folder it will occupy.
+        let (staging, name) = self.stage_import(archive)?;
+        fs::rename(staging.path().join(&name), self.profiles_dir().join(&name)).context("Could not add the imported profile")?;
+        Ok(name)
+    }
+
+    /// Unpack an archive beside the profiles, validate it and bind its projection to the name it will
+    /// be published under. The caller publishes it with one move; dropping the staging directory
+    /// instead leaves no profile behind.
+    fn stage_import(&self, archive: &Path) -> Result<(tempfile::TempDir, String)> {
         let listing = Command::new("tar").arg("-tzf").arg(archive).output().context("tar is not available")?;
         ensure!(listing.status.success(), "That file is not a profile archive");
         let entries = String::from_utf8_lossy(&listing.stdout).into_owned();
@@ -255,13 +305,18 @@ impl Library {
                 fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
             }
         }
-        let profile = self.profiles_dir().join(name);
-        let projection = projection_owner(&unpacked)?.is_some();
-        fs::rename(&unpacked, &profile).context("Could not add the imported profile")?;
-        if projection {
-            bind_projection(&profile).context("Could not bind the imported profile's memory session projection")?;
-        }
-        Ok(name.to_string())
+        // The staged copy is bound to the folder it will occupy before that folder is published, so a
+        // stop after the move can no longer leave the import naming the registry it came from.
+        self.bind_staged_import(&unpacked, name)?;
+        Ok((staging, name.to_string()))
+    }
+
+    /// Bind an imported profile while it is still in staging: the destination does not exist yet, so
+    /// its folder is resolved through this store's profiles directory.
+    fn bind_staged_import(&self, unpacked: &Path, name: &str) -> Result<()> {
+        if projection_owner(unpacked)?.is_none() { return Ok(()) }
+        let home = fs::canonicalize(self.profiles_dir())?.join(name);
+        bind_projection_at(unpacked, &home).context("Could not bind the imported profile's memory session projection")
     }
 }
 
@@ -288,10 +343,60 @@ fn projection_owner(profile: &Path) -> Result<Option<String>> {
 
 /// Point an app-owned projection at the folder it occupies now.
 fn bind_projection(profile: &Path) -> Result<()> {
-    let home = ordinary(&fs::canonicalize(profile)?);
+    bind_projection_at(profile, &fs::canonicalize(profile)?)
+}
+
+/// Point an app-owned projection at `home`. A staged import is bound before it is published, so the
+/// folder it names does not exist yet and the caller resolves it.
+fn bind_projection_at(profile: &Path, home: &Path) -> Result<()> {
+    let home = ordinary(home);
     let db = rusqlite::Connection::open(profile.join("state.db")).context("Could not update the memory session projection")?;
     db.execute("UPDATE projection_owner SET home = ?1", [home.to_string_lossy()]).context("Could not update the memory session projection")?;
     Ok(())
+}
+
+/// A rename's destination, recorded before the folder moves so an interrupted one can still be
+/// finished after its old name is reused.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RenameRecord { from: String, to: String }
+
+fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
+
+fn write_rename_record(registry: &Path, from: &str, to: &str) -> Result<()> {
+    // The record only has to be complete before the move. A torn write reads as no record, and at
+    // that point the folder has not moved, so there is nothing to finish.
+    let body = serde_json::to_vec(&RenameRecord { from: from.into(), to: to.into() })?;
+    fs::write(rename_record_path(registry), body).context("Could not record the profile rename")?;
+    Ok(())
+}
+
+fn clear_rename_record(registry: &Path) -> Result<()> {
+    match fs::remove_file(rename_record_path(registry)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Finish a rename whose record is still in the registry. The record names the destination, so a
+/// destination that exists is the profile that moved there, whatever now sits at the old name; a
+/// destination that does not exist means the move never landed and there is nothing to bind.
+/// `allowed` decides whether this caller may judge the record at all. Opening a profile has no lock,
+/// so it may only finish a record that names it as the destination, and creating a name may only
+/// finish one recorded under it; only the locked mutations may finish any record, because a rename
+/// in flight has recorded its destination without having moved the folder yet.
+fn finish_recorded_rename(registry: &Path, allowed: impl Fn(&RenameRecord) -> bool) -> Result<()> {
+    let Ok(body) = fs::read(rename_record_path(registry)) else { return Ok(()) };
+    let Ok(record) = serde_json::from_slice::<RenameRecord>(&body) else { return Ok(()) };
+    if !valid_name(&record.from) || !valid_name(&record.to) { return clear_rename_record(registry) }
+    if !allowed(&record) { return Ok(()) }
+    let destination = registry.join("profiles").join(&record.to);
+    if destination.is_dir() {
+        if let Some(owner) = projection_owner(&destination)? {
+            let home = ordinary(&fs::canonicalize(&destination)?);
+            if ordinary(Path::new(&owner)) != home { bind_projection_at(&destination, &home)?; }
+        }
+    }
+    clear_rename_record(registry)
 }
 
 /// Windows canonicalizes to the verbatim `\\?\C:\…` form while the memory host stores and
@@ -690,6 +795,7 @@ mod tests {
         owned_projection(&office.path, ordinary(&office.path));
         assert_eq!(library.rename_profile("work", "office").unwrap_err().to_string(), "A profile with that name already exists");
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy(), "the refused rename wrote nothing");
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "the refused rename leaves no record");
         assert_eq!(claimed(&office.path), ordinary(&office.path).to_string_lossy());
         assert_eq!(listed(&library), ["default", "office", "work"]);
         // Neither profile is left asking for a repair.
@@ -752,6 +858,116 @@ mod tests {
         let _held = fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(work.path.join("held.txt")).unwrap();
         assert!(library.rename_profile("work", "office").is_err(), "the move fails while a file inside the folder is held");
         assert!(work.path.is_dir() && !library.profile_path("office").unwrap().exists());
-        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy(), "nothing was written before the move");
+        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy(), "nothing was written to the projection before the move");
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "a move that never ran leaves no record");
+    }
+
+    #[test]
+    fn a_cross_registry_import_binds_the_staged_copy_before_publishing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("one")).unwrap();
+        let work = source.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        let archive = dir.path().join("work.tar.gz");
+        source.export_profile("work", &archive).unwrap();
+        let target = Library::open(dir.path().join("two")).unwrap();
+        // The whole staging phase a real import runs before its commit point: unpacked, validated and
+        // bound, with nothing published. A stop here leaves no profile at all.
+        let (staging, name) = target.stage_import(&archive).unwrap();
+        let published = target.profiles_dir().join(&name);
+        assert_eq!(claimed(&staging.path().join(&name)), ordinary(&fs::canonicalize(target.profiles_dir()).unwrap().join("work")).to_string_lossy(), "the staged copy names the destination, not the registry it was exported from");
+        assert!(!published.exists(), "nothing is published before its projection is bound");
+        // The commit point, exactly as `import_profile` runs it.
+        fs::rename(staging.path().join(&name), &published).unwrap();
+        drop(staging);
+        assert_eq!(claimed(&published), ordinary(&fs::canonicalize(&published).unwrap()).to_string_lossy(), "a stop after the move leaves the import naming its destination");
+        Library::open(&published).unwrap();
+        assert_eq!(claimed(&published), ordinary(&fs::canonicalize(&published).unwrap()).to_string_lossy(), "reopening the imported profile has nothing to repair");
+        // A retry after that stop imports the same archive over the same name.
+        fs::remove_dir_all(&published).unwrap();
+        assert_eq!(target.import_profile(&archive).unwrap(), "work");
+        assert_eq!(claimed(&published), ordinary(&fs::canonicalize(&published).unwrap()).to_string_lossy());
+    }
+
+    #[test]
+    fn a_created_name_finishes_the_rename_recorded_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        let office = library.profile_path("office").unwrap();
+        // A rename records where the profile goes before it moves the folder, then binds the
+        // projection. The process stops between the two.
+        library.record_rename("work", "office").unwrap();
+        fs::rename(&work.path, &office).unwrap();
+        assert_eq!(claimed(&office), ordinary(&work.path).to_string_lossy(), "the moved folder still names the name it left");
+        // The old name is handed to a new profile through the registry before Office is opened.
+        library.create_profile("work").unwrap();
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy(), "reusing the name finishes the committed rename first");
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "the finished rename leaves no record");
+        assert_eq!(listed(&library), ["default", "office", "work"], "the new Work is a profile in its own right");
+        assert!(!library.profile_path("work").unwrap().join("state.db").exists(), "the new Work never received the moved projection");
+    }
+
+    #[test]
+    fn a_rename_stopped_before_binding_is_finished_by_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        let office = library.profile_path("office").unwrap();
+        library.record_rename("work", "office").unwrap();
+        fs::rename(&work.path, &office).unwrap();
+        // Opening the destination finishes what the rename recorded, without waiting for the old
+        // name to be reused or for another locked change.
+        Library::open(&office).unwrap();
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy(), "the record names this folder, so opening it binds the projection");
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "the finished rename leaves no record");
+    }
+
+    #[test]
+    fn a_rename_recorded_but_never_moved_leaves_the_profile_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        // The record is written, then the process stops before `fs::rename`.
+        library.record_rename("work", "office").unwrap();
+        Library::open(&work.path).unwrap();
+        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy(), "the folder never moved, so its projection stays");
+        // The next locked change resolves the record instead of letting it outlive its move.
+        library.rename_profile("work", "office").unwrap();
+        let office = library.profile_path("office").unwrap();
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy());
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "a finished rename leaves no record");
+    }
+
+    #[test]
+    fn an_open_never_clears_a_record_that_names_another_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        // A rename in flight has recorded its destination but has not moved the folder yet. Opening
+        // the source must not decide the move never landed while that rename may still be running.
+        library.record_rename("work", "office").unwrap();
+        Library::open(&work.path).unwrap();
+        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
+        assert!(dir.path().join(RENAME_RECORD).exists(), "the record outlives an open that cannot judge it");
+    }
+
+    #[test]
+    fn a_copy_whose_source_was_deleted_is_not_rebound_when_its_name_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        let copy = library.create_profile("copied").unwrap();
+        owned_projection(&copy.path, ordinary(&work.path));
+        fs::remove_dir_all(&work.path).unwrap();
+        // No rename recorded this move, so the reused name says nothing about the copy.
+        library.create_profile("work").unwrap();
+        Library::open(&copy.path).unwrap();
+        assert_eq!(claimed(&copy.path), ordinary(&work.path).to_string_lossy(), "only a recorded rename, never a reused name on its own, rebinds a projection");
     }
 }
