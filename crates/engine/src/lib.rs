@@ -21,6 +21,7 @@ pub mod connector;
 pub mod skill_catalog;
 pub mod managed_skills;
 mod managed_skill_tool;
+mod skill_page;
 pub mod plugins;
 pub mod mcp_oauth;
 pub mod memory;
@@ -1278,7 +1279,11 @@ impl Session {
                     }
                     value.to_string()
                 } else { result };
-                let result=if call.name=="read_file" {result}else{self.settings.bound_tool_result(result)};
+                let result = match call.name.as_str() {
+                    "read_file" => result,
+                    "skill_view" => skill_page::bound(result, &self.settings),
+                    _ => self.settings.bound_tool_result(result),
+                };
                 self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
                 self.publish(events, controls.defer_history())?;
             }

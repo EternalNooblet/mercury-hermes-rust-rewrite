@@ -82,6 +82,14 @@ Configure at least one remote credential.
 - `HERMES_DASHBOARD_SESSION_TOKEN` provisions the stock deployment credential, either a literal token or `file:PATH`. Authenticate HTTP requests with a bearer or the `X-Hermes-Session-Token` header. The deployment credential is independent of the private local owner token. `dashboard.session_token_auth.enabled: false` disables it.
 - `dashboard.basic_auth.username` plus `password_hash` accepts the stock `scrypt$n$r$p$salt$hash` format. The corresponding `HERMES_DASHBOARD_BASIC_AUTH_*` environment variables and the stock plaintext `password` setting are also supported. Sign in through `/login` for a secure browser session or through the native PKCE flow for bearer credentials. Sessions issued by the password provider expire when the gateway restarts.
 
+Supply the password through redirected standard input when configuring a published listener.
+
+```sh
+hermes-gateway gateway password --data-dir /path/to/profile --username operator --password-stdin < /path/to/private-password-file
+```
+
+Restart the standalone listener for the selected profile. To rotate its password, supply the new value and omit `--username` to keep the current name. The command writes a salted scrypt hash. If the deployment supplies sign-in credentials in the environment, update them at their source. A profile mounted on a shared local listener accepts private tickets and has no published password to rotate.
+
 After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging.
 
 Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and Desktop clients can dial with `?ticket=...`. Android-style clients can offer both WebSocket subprotocols without an Origin. Terminal tickets use `POST /api/webapp/socket-ticket?socket=host-terminal` and are redeemed only on the terminal route. Remote upgrades use a remote ticket, including when the underlying peer is a local proxy.
