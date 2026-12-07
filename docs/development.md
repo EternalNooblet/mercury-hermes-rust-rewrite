@@ -25,7 +25,7 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 
   Desktop tests that need a fresh process-wide profile start with `if !crate::interaction_tests::in_isolated_profile() { return; }` instead of being `#[ignore]`d (sync tests can wrap their body in `isolated_ui_test`). The call reruns that one test in a child process with a new empty profile, so CI runs it with the rest of the suite. Keep `#[ignore]` only for a test that needs a real account or network service, and say which in its reason.
 
-  Before packaging, the `Fetch Herdr Zig dependencies` step makes up to five attempts to fetch the non-lazy Zig dependencies, including `translate-c`. Zig verifies the downloads against the pinned hashes and stores them in the Ghostty checkout selected by `Cargo.lock`, where the package build reuses them.
+  Before packaging, the `Fetch Herdr Zig dependencies` step makes up to five attempts to fetch the non-lazy Zig dependencies, including `translate-c`. Each attempt times out after 75 seconds so a stalled download can be retried. Zig verifies the downloads against the pinned hashes and stores them in the Ghostty checkout selected by `Cargo.lock`, where the package build reuses them.
 
   Packaging requires Bun 1.4 or newer. The workflow installs Bun 1.4.5, and [the WhatsApp bridge staging script](../scripts/stage-whatsapp-bridge.py) runs `bun install --frozen-lockfile` before each package script bundles the bridge. A local package build needs the same Bun version on `PATH`, or `HERMES_BUN` set to its executable.
 
