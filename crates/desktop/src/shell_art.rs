@@ -508,9 +508,9 @@ mod ground_tests {
         let light = Ground::Navy.colors(false).veil();
         assert_eq!((light.r, light.g, light.b, light.a), (1.0, 1.0, 1.0, 0.80));
         // A custom bright ground counts as light; a dark one keeps its own colour.
-        let bright = Ground::Custom(Color::from_rgb8(0xF0, 0xF0, 0xF0)).veil();
+        let bright = Ground::Custom(Color::from_rgb8(0xF0, 0xF0, 0xF0)).colors(true).veil();
         assert_eq!((bright.r, bright.a), (1.0, 0.80));
-        let dim = Ground::Custom(Color::from_rgb8(0x10, 0x10, 0x10)).veil();
+        let dim = Ground::Custom(Color::from_rgb8(0x10, 0x10, 0x10)).colors(true).veil();
         assert!((dim.a - 0.943).abs() < 1e-6 && dim.r < 0.1);
         // The role helper resolves the active ground for the mode.
         set_ground(Ground::Plum);
