@@ -490,6 +490,8 @@ impl Hermes {
                         }
                         self.voice.transcript = command.to_owned();
                         if !self.composer.text().trim().is_empty() {
+                            use iced::widget::text_editor;
+                            self.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                             self.finish_dictation();
                             self.note("Wake command added to the existing draft, not sent.");
                             return Task::none();
