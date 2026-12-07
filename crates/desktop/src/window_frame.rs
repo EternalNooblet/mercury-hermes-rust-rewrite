@@ -70,9 +70,9 @@ impl State {
         ];
         let top = if portal { PORTAL_TOP } else { CLASSIC_TOP };
         let controls = container(controls).width(Fill).align_right(Fill).padding(Padding { top, right: CONTROLS_RIGHT, ..Default::default() });
+        let controls = Element::new(Fingers(controls.into()));
         // A maximized window has no edge to pull, and its edges are where the pointer stops.
-        let frame: Element<'a, Message> = if self.maximized { controls.into() } else { stack![grips(), controls].into() };
-        Element::new(Fingers(frame))
+        if self.maximized { controls } else { stack![grips(), controls].into() }
     }
 }
 
@@ -93,10 +93,10 @@ fn pointer(event: &Event, cursor: mouse::Cursor) -> mouse::Cursor {
     finger(event).map_or(cursor, |(_, at)| mouse::Cursor::Available(at))
 }
 
-/// The frame's buttons and grips, which get each event with its own pointer (`pointer`): a swipe
-/// that ends on Close is no press of it. Iced's buttons do not tell the mouse or one finger from
-/// another, so while one of them holds a press on the frame, the frame gets no other's presses,
-/// releases or touches.
+/// The frame's buttons, which get each event with its own pointer (`pointer`): a swipe that ends
+/// on Close is no press of it. Iced's buttons do not tell the mouse or one finger from another, so
+/// while one of them holds a press on a button, the buttons get no other's presses, releases or
+/// touches.
 struct Fingers<'a>(Element<'a, Message>);
 
 impl Widget<Message, Theme, Renderer> for Fingers<'_> {
@@ -230,7 +230,8 @@ impl Widget<Message, Theme, Renderer> for DragArea<'_> {
 }
 
 /// The eight grips around the window's edge. The middle is empty, so the shell under it is used
-/// as before.
+/// as before. They lie under the buttons and outside `Fingers`: a press on one is over at once,
+/// since the desktop takes the resize from there and no release follows.
 fn grips<'a>() -> Element<'a, Message> {
     use window::Direction::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
     column![
@@ -267,7 +268,7 @@ impl Widget<Message, Theme, Renderer> for Grip {
             Event::Touch(touch::Event::FingerPressed { .. }) => Action::DesktopFrame,
             _ => return,
         };
-        if cursor.is_over(layout.bounds()) {
+        if pointer(event, cursor).is_over(layout.bounds()) {
             shell.capture_event();
             shell.publish(Message::WindowFrame(action));
         }
@@ -568,19 +569,27 @@ mod tests {
         let (other_down, other_up) = (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)));
         let between = [(DOWN, close), (other_down, close), (other_up, close), (pressed(inside), close), (moved(close), close), (lifted(close), close)];
         assert!(sent(&between).is_empty());
+        // The desktop takes a resize over from the press on a grip, and its release never comes.
+        let edge = Point::new(2.0, 400.0);
+        let resized = sent(&[(DOWN, edge), (Event::Mouse(mouse::Event::CursorLeft), edge), (pressed(close), edge), (lifted(close), edge)]);
+        assert!(matches!(resized.as_slice(), [Message::WindowFrame(Action::Resize(_)), Message::Close]), "a grip holds nothing of the buttons");
+        let touched = sent(&[(pressed(edge), inside), (DOWN, close), (UP, close)]);
+        assert!(matches!(touched.as_slice(), [Message::WindowFrame(Action::DesktopFrame), Message::Close]), "nor does a finger still down on one");
     }
 
     #[test]
-    fn the_frame_is_its_buttons_and_grips_to_the_rest_of_the_window() {
+    fn the_frames_buttons_are_themselves_to_the_rest_of_the_window() {
         let close = Point::new(WINDOW.width - 16.0, 28.0);
         let texts = crate::interaction_tests::element_texts(State::default().layer(true, true));
         assert!(texts.contains(&'\u{eab8}'.to_string()), "what the window looks up in its widgets is found in it");
-        // A window that was maximized in its last view, so the grips are new to this one.
+        assert_eq!(press(State::default().layer(true, true), close).1, mouse::Interaction::Pointer, "the pointer over a button is the button's");
+        // A view whose buttons take the place of something else in the last one. Maximized, they are the whole frame.
         let mut maximized = State::default();
         let _ = maximized.update(Some(window::Id::unique()), Action::Maximized(true));
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Font::DEFAULT, 16.into(), Some("tiny-skia"))).unwrap();
-        let before = UserInterface::build(maximized.layer(true, true), WINDOW, user_interface::Cache::new(), &mut renderer).into_cache();
-        let mut ui = UserInterface::build(State::default().layer(true, true), WINDOW, before, &mut renderer);
+        let empty: Element<'_, Message> = Element::new(Fingers(Space::new().width(Fill).height(Fill).into()));
+        let before = UserInterface::build(empty, WINDOW, user_interface::Cache::new(), &mut renderer).into_cache();
+        let mut ui = UserInterface::build(maximized.layer(true, true), WINDOW, before, &mut renderer);
         let mut messages = Vec::new();
         let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
         let _ = ui.update(&[DOWN, UP, redraw], mouse::Cursor::Available(close), &mut renderer, &mut clipboard::Null, &mut messages);
