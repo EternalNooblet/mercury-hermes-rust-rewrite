@@ -585,7 +585,9 @@ mod role_tests {
         // Light mixes toward the 18-level ink, not pure black.
         assert_eq!(roles::ink(false, 0.0), light_ground);
         let ink = roles::ink(false, 1.0);
-        assert_eq!((ink.r, ink.g, ink.b), (18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0));
+        for channel in [ink.r, ink.g, ink.b] {
+            assert!((channel - 18.0 / 255.0).abs() < 1e-6, "full ink is the 18-level grey, not {channel}");
+        }
         assert!(roles::ink(false, 0.5).r < light_ground.r, "the ladder darkens toward ink");
         // A stronger step is visually stronger.
         assert!(roles::ink(true, 0.4).r < roles::ink(true, 1.0).r);

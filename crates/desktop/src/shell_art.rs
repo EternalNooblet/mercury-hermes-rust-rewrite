@@ -734,7 +734,7 @@ mod ground_tests {
         }
         // The chooser's list agrees with the fallback.
         let light = artworks_for(false);
-        assert_eq!(light, [Artwork::Vanilla, Artwork::Ascend]);
+        assert_eq!(light, [Artwork::Ascend, Artwork::Vanilla], "in the chooser's order");
         for artwork in ARTWORKS {
             assert_eq!(light.contains(&artwork), for_mode(artwork, false) == artwork, "{} is offered but not shown", artwork.id());
         }

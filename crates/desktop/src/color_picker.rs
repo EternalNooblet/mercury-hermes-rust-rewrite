@@ -406,10 +406,10 @@ mod tests {
             (Color::from_rgb8(0, 0, 255), 240.0),
             // Red is the largest channel and blue exceeds green, so the hue wraps below zero.
             (Color::from_rgb8(255, 0, 255), 300.0),
-            // Green is the largest channel here; blue above red is a third of the way to cyan.
-            (Color::from_rgb8(0, 255, 128), 150.0),
-            // Blue is the largest channel; red above green is five sixths of the way to magenta.
-            (Color::from_rgb8(64, 0, 255), 255.0),
+            // Green is the largest channel here; blue above red moves 128/255 of a sector toward cyan.
+            (Color::from_rgb8(0, 255, 128), 120.0 + 60.0 * 128.0 / 255.0),
+            // Blue is the largest channel; red above green moves 64/255 of a sector toward magenta.
+            (Color::from_rgb8(64, 0, 255), 240.0 + 60.0 * 64.0 / 255.0),
         ] {
             let hsv = Hsv::from_color(color);
             assert!((hsv.h - hue).abs() < 0.01, "{color:?} read as hue {} not {hue}", hsv.h);
