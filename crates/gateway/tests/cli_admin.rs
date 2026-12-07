@@ -1,9 +1,13 @@
 mod support;
 
 use hermes_engine::settings::{MemoryProvider, ProfileSettings};
-use hermes_gateway::owner::OwnerConnection;
-use serde_json::{Value, json};
+use hermes_gateway::{
+    client::{ClientError, GatewayClient},
+    owner::OwnerConnection,
+};
+use serde_json::{Map, Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     process::{Child, Command as OwnerCommand, Output, Stdio},
     time::Duration,
@@ -103,6 +107,62 @@ fn assert_memory_provider(config: &Value, provider: &str) {
             .is_some_and(|rows| rows.contains(&expected))),
         "expected {expected} in {config}",
     );
+}
+
+async fn admin_outcome(command: Command, args: &[&str]) -> Result<Value, Value> {
+    let output = invoke(command, args).await;
+    if output.status.success() {
+        Ok(parse_json(&output.stdout))
+    } else {
+        Err(parse_json(&output.stderr))
+    }
+}
+
+fn assert_admin_rpc_refusal(
+    outcome: Result<Value, Value>,
+    expected: &ClientError,
+    code: i64,
+    reason: &str,
+) {
+    let refusal = outcome.expect_err("admin unexpectedly succeeded");
+    let ClientError::Rpc { code: native_code, message, data } = expected else {
+        panic!("expected a native RPC refusal, got {expected}");
+    };
+    assert_eq!(*native_code, Some(code), "{expected}");
+    assert_eq!(data["reason"], reason, "{expected}");
+    let error = &refusal["error"];
+    assert_eq!(error["stage"], "rpc", "{refusal}");
+    assert_eq!(error["code"], code, "{refusal}");
+    assert_eq!(error["message"].as_str(), Some(message.as_str()), "{refusal}");
+    assert_eq!(&error["data"], data, "{refusal}");
+}
+
+fn missing_names<'a>(
+    control: impl Iterator<Item = &'a str>,
+    cli: impl Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let cli: BTreeSet<_> = cli.collect();
+    let mut missing: Vec<_> = control.filter(|name| !cli.contains(name)).collect();
+    missing.sort_unstable();
+    missing
+}
+
+fn aliases(catalog: &Value) -> impl Iterator<Item = &str> {
+    catalog["canon"].as_object().unwrap().iter().filter_map(|(name, canonical)| {
+        (canonical.as_str() != Some(name.as_str())).then_some(name.as_str())
+    })
+}
+
+fn completion_names(completion: &Value) -> impl Iterator<Item = &str> {
+    completion["items"].as_array().unwrap().iter().map(|item| item["text"].as_str().unwrap())
+}
+
+fn scope_counts(commands: &Map<String, Value>) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::from([("profile", 0), ("chat", 0), ("local_chat", 0)]);
+    for command in commands.values() {
+        *counts.entry(command["scope"].as_str().unwrap()).or_default() += 1;
+    }
+    counts
 }
 
 #[tokio::test]
@@ -286,4 +346,154 @@ async fn admin_session_command_preserves_gateway_refusals() {
         assert_eq!(error["code"], code);
         assert_eq!(error["data"]["reason"], reason);
     }
+}
+
+#[tokio::test]
+async fn admin_discovers_commands_for_selected_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("agent-settings.json"), r#"{"checkpoints_enabled":true}"#).unwrap();
+    let (_process, owner) = start_owner(root, None).await;
+    let cli = || local(root, None);
+    let created = success(cli(), &["command", "/new Discovery census"]).await;
+    let session_id = created["result"]["session_id"].as_str().unwrap();
+    let params = json!({"session_id": session_id}).to_string();
+
+    let native = GatewayClient::default();
+    owner.connect(&native).await.unwrap();
+    let resumed = native
+        .request("session.resume", json!({"session_id": session_id, "omit_messages": true}))
+        .await
+        .unwrap();
+    assert_eq!(resumed["session_id"], session_id);
+    let control = native
+        .request("commands.catalog", json!({"session_id": session_id}))
+        .await
+        .unwrap();
+    let control_title = native
+        .request("command.resolve", json!({"session_id": session_id, "name": "title"}))
+        .await
+        .unwrap();
+    let control_alias = native
+        .request("command.resolve", json!({"session_id": session_id, "name": "/ctx"}))
+        .await
+        .unwrap();
+    let control_completion = native
+        .request("command.complete", json!({"session_id": session_id, "prefix": ""}))
+        .await
+        .unwrap();
+
+    let catalog = success(cli(), &["commands", "--params", &params]).await;
+    let title = admin_outcome(cli(), &["resolve", "title", "--params", &params]).await;
+    let alias = admin_outcome(cli(), &["resolve", "/ctx", "--params", &params]).await;
+    let completion = success(cli(), &["complete", "", "--params", &params]).await;
+    let control_commands = control["commands"].as_object().unwrap();
+    let cli_commands = catalog["commands"].as_object().unwrap();
+    let control_plugins = control["plugin_commands"].as_object().unwrap();
+    let cli_plugins = catalog["plugin_commands"].as_object().unwrap();
+    let catalog_matches = catalog == control;
+    let title_matches = title.as_ref().ok() == Some(&control_title);
+    let alias_matches = alias.as_ref().ok() == Some(&control_alias);
+    let completion_matches = completion == control_completion;
+    let readback = json!({
+        "missing_catalog": missing_names(
+            control_commands.keys().map(String::as_str), cli_commands.keys().map(String::as_str),
+        ),
+        "missing_aliases": missing_names(aliases(&control), aliases(&catalog)),
+        "missing_completion": missing_names(completion_names(&control_completion), completion_names(&completion)),
+        "control_count": control_commands.len(),
+        "cli_count": cli_commands.len(),
+        "control_scopes": scope_counts(control_commands),
+        "cli_scopes": scope_counts(cli_commands),
+        "title_error": title.as_ref().err().and_then(|refusal| refusal["error"]["data"]["reason"].as_str()),
+        "title_expected": control_title["canonical"],
+        "plugin_missing": missing_names(
+            control_plugins.keys().map(String::as_str), cli_plugins.keys().map(String::as_str),
+        ),
+        "plugin_control_count": control_plugins.len(),
+        "catalog_matches": catalog_matches,
+        "title_matches": title_matches,
+        "alias_matches": alias_matches,
+        "completion_matches": completion_matches,
+    });
+    println!("DISCOVERY_READBACK {readback}");
+    assert!(
+        catalog_matches && title_matches && alias_matches && completion_matches,
+        "session-filtered discovery differs from attached owner: {readback}",
+    );
+    assert_eq!(control_title["canonical"], "/title");
+    assert_eq!(control_alias["canonical"], "/context");
+    assert!(control_commands.contains_key("/rollback"), "checkpoint gate is enabled");
+}
+
+#[tokio::test]
+async fn admin_session_discovery_preserves_native_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("agent-settings.json"), r#"{"checkpoints_enabled":false}"#).unwrap();
+    let (_process, owner) = start_owner(root, None).await;
+    let cli = || local(root, None);
+    let native = GatewayClient::default();
+    owner.connect(&native).await.unwrap();
+
+    let nonexistent = "01234567-89ab-cdef-0123-456789abcdef";
+    let missing_params = json!({"session_id": nonexistent});
+    let missing = native
+        .request("session.resume", missing_params.clone())
+        .await
+        .unwrap_err();
+    let missing_params = missing_params.to_string();
+    for (args, method, mut params) in [
+        (&["commands"][..], "commands.catalog", json!({})),
+        (&["resolve", "title"][..], "command.resolve", json!({"name": "title"})),
+        (&["complete", "/ti"][..], "command.complete", json!({"prefix": "/ti"})),
+    ] {
+        let profile = native.request(method, params.clone()).await.unwrap();
+        assert_eq!(success(cli(), args).await, profile, "{method} without session_id");
+        if method == "commands.catalog" {
+            assert!(profile["commands"].get("/rollback").is_none(), "checkpoint gate is disabled");
+        }
+
+        params["session_id"] = Value::Null;
+        let null = native.request(method, params.clone()).await.unwrap();
+        assert_eq!(null, profile, "{method} native null session_id");
+        let null_args = [args, &["--params", r#"{"session_id":null}"#]].concat();
+        assert_eq!(success(cli(), &null_args).await, null, "{method} with null session_id");
+
+        params["session_id"] = json!(42);
+        let invalid = native.request(method, params).await.unwrap_err();
+        let invalid_args = [args, &["--params", r#"{"session_id":42}"#]].concat();
+        assert_admin_rpc_refusal(admin_outcome(cli(), &invalid_args).await, &invalid, -32602, "invalid_params");
+        let missing_args = [args, &["--params", missing_params.as_str()]].concat();
+        assert_admin_rpc_refusal(admin_outcome(cli(), &missing_args).await, &missing, 4004, "not_found");
+    }
+
+    for (key, selector, code, reason) in [
+        ("profile", json!("other-profile"), 4001, "unsupported_profile"),
+        ("profile_id", json!("other-profile"), 4001, "unsupported_profile"),
+        ("ref", json!({"profile_id": "other-profile"}), 4001, "unsupported_profile"),
+        ("ref", json!({"profile_id": 42}), -32602, "invalid_params"),
+    ] {
+        let mut params = json!({"session_id": nonexistent});
+        params[key] = selector;
+        let expected = native.request("commands.catalog", params.clone()).await.unwrap_err();
+        let raw = params.to_string();
+        let outcome = admin_outcome(cli(), &["commands", "--params", &raw]).await;
+        assert_admin_rpc_refusal(outcome, &expected, code, reason);
+    }
+
+    let created = success(cli(), &["command", "/new Discovery refusals"]).await;
+    let session_id = created["result"]["session_id"].as_str().unwrap();
+    native
+        .request("session.resume", json!({"session_id": session_id, "omit_messages": true}))
+        .await
+        .unwrap();
+    let name = "/no-such-admin-command";
+    let unknown = native
+        .request("command.resolve", json!({"session_id": session_id, "name": name}))
+        .await
+        .unwrap_err();
+    let params = json!({"session_id": session_id}).to_string();
+    let outcome = admin_outcome(cli(), &["resolve", name, "--params", &params]).await;
+    assert_admin_rpc_refusal(outcome, &unknown, 4004, "unknown_command");
 }

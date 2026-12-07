@@ -50,6 +50,11 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     }
     let (method, params) = request(&args)?;
     let client = target.connect().await?;
+    if matches!(method, "commands.catalog" | "command.resolve" | "command.complete")
+        && let Some(session_id) = params["session_id"].as_str()
+    {
+        attach_session(&client, session_id, &params).await?;
+    }
     let result = if method == "slash.exec"
         && let Some((session_id, plugin)) = command_session(&params)
     {
@@ -59,10 +64,7 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
             if let Some(name) = plugin {
                 resolve_plugin(&client, &name).await?;
             }
-            client
-                .request("session.resume", json!({"session_id": session_id, "omit_messages": true}))
-                .await
-                .context("session.resume failed")?;
+            attach_session(&client, session_id, &params).await?;
             client.request(method, params).await
         } else {
             initial
@@ -76,6 +78,27 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &result).context("Writing admin result")?;
     writeln!(stdout).context("Writing admin result")
+}
+
+async fn attach_session(client: &GatewayClient, session_id: &str, params: &Value) -> Result<()> {
+    let mut resume = json!({"session_id": session_id, "omit_messages": true});
+    // Preserve native profile and grant validation without forwarding resume options.
+    for key in ["profile", "profile_id"] {
+        if let Some(value) = params.get(key) {
+            resume[key] = value.clone();
+        }
+    }
+    if let Some(reference) = params.get("ref") {
+        resume["ref"] = json!({
+            "profile_id": reference["profile_id"],
+            "session_id": reference["session_id"],
+        });
+    }
+    client
+        .request("session.resume", resume)
+        .await
+        .context("session.resume failed")?;
+    Ok(())
 }
 
 fn command_session(params: &Value) -> Option<(&str, Option<String>)> {

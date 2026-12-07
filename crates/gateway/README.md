@@ -67,11 +67,12 @@ Save `group_round_id` from the accepted prompt alongside the cursor. To finish w
 
 Omit `--round` to resume the whole session. If a bot from an interrupted round was manually resumed, the terminal follows that bot's turn without reopening the original round.
 
-Administration prints the owner's JSON reply. `commands` lists the shared command registry; `command` runs a supported registry command. For a command that acts on an existing chat, pass its `session_id` in `--params`. The client attaches to that session before running the command. The `profiles`, `settings`, `sessions`, and `routines` groups expose the corresponding owner actions. For example:
+Administration prints the owner's JSON reply. Use `commands`, `resolve`, and `complete` to discover commands. Pass an existing `session_id` in `--params` to see the commands available in that chat; omit it for profile-level discovery. `command` runs a supported registry command and attaches to the selected session for chat-scoped commands. The `profiles`, `settings`, `sessions`, and `routines` groups expose the corresponding owner actions. For example:
 
 ```sh
 hermes-gateway gateway admin --data-dir "$home" --profile research settings show
 hermes-gateway gateway admin --data-dir "$home" --profile research sessions list
+hermes-gateway gateway admin --data-dir "$home" --profile research resolve title --params "{\"session_id\":\"$sid\"}"
 hermes-gateway gateway admin --data-dir "$home" --profile research command '/title Clock notes' --params "{\"session_id\":\"$sid\"}"
 hermes-gateway gateway admin --url https://gateway.example.com --token-file "$token_file" routines list
 ```
