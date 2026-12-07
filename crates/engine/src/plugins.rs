@@ -498,10 +498,9 @@ pub fn secret_states(root: &Path, name: &str) -> BTreeMap<String, SecretState> {
         .map(|field| {
             let state = match saved.get(&field.key).and_then(Value::as_str) {
                 Some(text) if text.trim().is_empty() => SecretState::Unset,
-                Some(text) if crate::secret::is_sealed(text) => {
+                Some(text) => {
                     if crate::secret::unseal(text).is_ok() { SecretState::Saved } else { SecretState::Unreadable }
                 }
-                Some(_) => SecretState::Saved,
                 None => SecretState::Unset,
             };
             (field.key, state)
