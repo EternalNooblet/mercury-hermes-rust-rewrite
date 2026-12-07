@@ -168,8 +168,10 @@ impl Decoder {
         let ids = Tensor::new(tokens, &Device::Cpu)?.unsqueeze(0)?;
         let positions = self.positions.narrow(0, start, tokens.len())?;
         let mut x = self.tokens.forward(&ids)?.broadcast_add(&positions)?;
-        let mask = (tokens.len() > 1)
-            .then(|| self.mask.i((start..end, 0..end)))
+        // A causal mask is needed when this batch includes a second token.
+        let mask = tokens
+            .get(1)
+            .map(|_| self.mask.i((start..end, 0..end)))
             .transpose()?;
         for layer in &mut self.layers {
             x = layer.forward(x, audio, mask.as_ref())?;

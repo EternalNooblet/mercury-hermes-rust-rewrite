@@ -22,6 +22,7 @@ const HOP: usize = 160;
 /// avoid encoding the whole 30-second padding; never truncate actual audio.
 const SHORT_CONTEXT_FRAMES: usize = 1600;
 const FFT: usize = 400;
+const SPECTRUM_BINS: usize = FFT / 2 + 1;
 
 pub struct Recognizer {
     encoder: AudioEncoder,
@@ -231,7 +232,7 @@ impl Frontend {
     fn new() -> Self {
         Self {
             filters: mel_filters(80)
-                .chunks_exact(FFT / 2 + 1)
+                .chunks_exact(SPECTRUM_BINS)
                 .map(|band| {
                     band.iter()
                         .copied()
@@ -254,8 +255,8 @@ impl Frontend {
         let mut mel = vec![FLOOR; bins * frames];
         let mut buf = [Complex32::new(0.0, 0.0); FFT];
         let mut scratch = vec![Complex32::new(0.0, 0.0); self.fft.get_inplace_scratch_len()];
-        let mut power = [0.0; FFT / 2 + 1];
-        let active = frames.min((pcm.len() + FFT / 2).div_ceil(HOP));
+        let mut power = [0.0; SPECTRUM_BINS];
+        let active = active_frames(pcm.len(), frames);
         let mut peak = FLOOR;
         for frame in 0..active {
             for (i, entry) in buf.iter_mut().enumerate() {
@@ -279,6 +280,11 @@ impl Frontend {
         }
         Tensor::from_vec(mel, (1, bins, frames), &Device::Cpu)
     }
+}
+
+fn active_frames(samples: usize, frames: usize) -> usize {
+    // A window stops needing an FFT once its left edge reaches the end of the audio.
+    frames.min((samples + FFT / 2).div_ceil(HOP))
 }
 
 fn too_quiet(samples: &[i16]) -> bool {
@@ -308,11 +314,9 @@ fn repetition_start(tokens: &[u32]) -> Option<usize> {
 // Slaney-scaled, area-normalized triangular filters (Whisper's 80-bin frontend).
 fn mel_filters(bins: usize) -> Vec<f32> {
     fn hz(mel: f64) -> f64 {
-        if mel < 15.0 {
-            mel * (200.0 / 3.0)
-        } else {
-            1000.0 * ((mel - 15.0) * (6.4_f64.ln() / 27.0)).exp()
-        }
+        let linear_hz = mel.min(15.0) * (1000.0 / 15.0);
+        let log_mel = (mel - 15.0).max(0.0);
+        linear_hz * (log_mel * (6.4_f64.ln() / 27.0)).exp()
     }
     let max_mel = 15.0 + (8.0_f64.ln() / 6.4_f64.ln()) * 27.0;
     let edges: Vec<_> = (0..bins + 2)
@@ -322,7 +326,7 @@ fn mel_filters(bins: usize) -> Vec<f32> {
         .windows(3)
         .flat_map(|edge| {
             let (a, b, c) = (edge[0], edge[1], edge[2]);
-            (0..=FFT / 2).map(move |k| {
+            (0..SPECTRUM_BINS).map(move |k| {
                 let f = k as f64 * SAMPLE_RATE as f64 / FFT as f64;
                 (((f - a) / (b - a)).min((c - f) / (c - b)).max(0.0) * 2.0 / (c - a)) as f32
             })
@@ -507,6 +511,14 @@ mod tests {
     }
 
     #[test]
+    fn the_fft_stops_when_windows_only_contain_right_padding() {
+        assert_eq!(active_frames(120, 10), 2);
+        assert_eq!(active_frames(121, 10), 3);
+        assert_eq!(active_frames(475, 10), 5);
+        assert_eq!(active_frames(475, 2), 2);
+    }
+
+    #[test]
     fn near_silence_and_low_confidence_require_their_exact_thresholds() {
         assert!(too_quiet(&[0, 31, -31]));
         assert!(!too_quiet(&[32, 0]));
@@ -537,10 +549,27 @@ mod tests {
     }
 
     #[test]
-    fn slaney_filters_have_whisper_shape_and_expected_first_weight() {
+    fn slaney_filters_match_whisper_weights_across_the_spectrum() {
         let filters = mel_filters(80);
         assert_eq!(filters.len(), 80 * 201);
-        assert!((filters[1] - 0.02486).abs() < 0.0001, "{}", filters[1]);
+        // Sample the Slaney filters in OpenAI Whisper's mel_80 fixture at f572f216.
+        for (band, bin, expected) in [
+            (0, 1, 0.024_862_595),
+            (13, 13, 0.025_880_683),
+            (24, 23, 0.018_935_489),
+            (24, 24, 0.005_927_106),
+            (32, 32, 0.014_853_145),
+            (53, 71, 0.008_880_467),
+            (79, 186, 0.000_366_742),
+            (79, 192, 0.003_164_712),
+            (79, 199, 0.000_448_759),
+        ] {
+            let actual = filters[band * 201 + bin];
+            assert!(
+                (actual - expected).abs() < 1e-7,
+                "band {band}, bin {bin}: {actual}"
+            );
+        }
         assert!(
             filters
                 .chunks(201)
