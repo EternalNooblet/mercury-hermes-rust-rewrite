@@ -1019,6 +1019,21 @@ mod tests {
         state.save(now);
         assert!(!journal_path(&empty).exists(), "an empty day keeps no journal");
 
+        // Today with nothing counted and no visible time is not written either.
+        let (_e, quiet) = scope(Some("shared"));
+        let mut state = State::open(Some(quiet.clone()), now);
+        state.live = mine("2026-12-05", 0, &[]);
+        state.save(now);
+        assert!(!journal_path(&quiet).exists(), "an empty today keeps no journal");
+
+        // Visible time alone is the open day's data, even with no long frames.
+        let (_f, seen) = scope(Some("shared"));
+        let mut state = State::open(Some(seen.clone()), now);
+        state.live = mine("2026-12-05", 1_000, &[]);
+        state.save(now);
+        let kept = read(&journal_path(&seen)).today.map(|day| day.visible_ms);
+        assert_eq!(kept, Some(1_000), "a credited span alone is saved");
+
         // Long frames without a credited span are still the open day's data.
         let (_c, framed) = scope(Some("shared"));
         let mut state = State::open(Some(framed.clone()), now);
@@ -1041,10 +1056,27 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_next_day_closes_the_old_one_and_starts_the_new_one_under_its_own_date() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path), at("2026-12-05T23:59:00Z"));
+        state.live = mine("2026-12-05", 60_000, &[("gte_5s", 2)]);
+        let finished = state.open_day(at("2026-12-06T00:00:30Z")).unwrap();
+        assert_eq!(finished.day, "2026-12-05", "the day that just ended is handed back");
+        assert_eq!(finished.visible_ms, 60_000);
+        assert_eq!(state.live.day, "2026-12-06", "the new day carries its own date");
+        assert!(state.live.frames.is_empty() && state.live.visible_ms == 0, "the new day starts with no counts");
+        assert!(state.open_day(at("2026-12-06T00:01:00Z")).is_none(), "the day it is already on is not closed again");
+    }
+
+    #[test]
     fn a_fresh_answer_starts_the_collector_and_a_withdrawal_drops_the_kept_day() {
         let (_dir, path) = scope(Some("declined"));
         let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
         assert!(!state.sharing());
+
+        // Reading a declined answer again is not an answer: the profile stays uncollected.
+        state.reload_at(Some(path.clone()), at("2026-12-05T10:00:30Z"));
+        assert!(!state.sharing(), "a profile that declined is not started by re-reading the answer");
 
         // The profile answered Share since this window read the file: collecting starts.
         std::fs::write(&path, json!({ "answer": "shared" }).to_string()).unwrap();
