@@ -173,13 +173,9 @@ impl Library {
                     members.push(Path::new(name).join(entry));
                 }
             }
-            let mut tar = Command::new("tar");
-            if members.is_empty() {
-                tar.arg("--no-recursion");
-                members.push(PathBuf::from(name));
-            }
+            // The catalog lock makes the member list nonempty even for a new profile.
             // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
-            let status = tar.arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
+            let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
             let _ = fs::remove_file(&copy);
             ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
             Ok(archive)
@@ -393,13 +389,15 @@ mod tests {
             fs::create_dir_all(profile.join(directory)).unwrap();
             fs::write(profile.join(directory).join("env.bak"), directory).unwrap();
         }
-        fs::write(profile.join("backend_migration.json"), "source state").unwrap();
+        fs::write(profile.join("Backend_Migration.JSON"), "source state").unwrap();
         let exported = source.path().join("export.tar.gz");
         library.export_profile("work", &exported).unwrap();
         let output = Command::new("tar").arg("-tzf").arg(&exported).output().unwrap();
         assert!(output.status.success());
         let listing = String::from_utf8(output.stdout).unwrap();
-        assert!(!listing.lines().any(|line| line.starts_with("work/backend_migration")));
+        assert!(!listing.lines().any(|line| line.to_ascii_lowercase().starts_with("work/backend_migration")));
+        assert!(!listing.lines().any(|line| line.starts_with(&format!("work/{}", hermes_engine::db::FILE))));
+        assert!(listing.lines().any(|line| line == format!("work/{EXPORTED_DATABASE}")));
         assert!(listing.lines().any(|line| line == "work/project/backend_migration/env.bak"));
 
         let old = source.path().join("old.tar.gz");
@@ -409,7 +407,7 @@ mod tests {
         other.import_profile(&old).unwrap();
         let restored = other.profile_path("work").unwrap();
         assert!(!restored.join("backend_migration").exists());
-        assert!(!restored.join("backend_migration.json").exists());
+        assert!(!restored.join("Backend_Migration.JSON").exists());
         assert_eq!(fs::read_to_string(restored.join("project/backend_migration/env.bak")).unwrap(),
             "project/backend_migration");
         assert!(profile.join("backend_migration/env.bak").is_file());

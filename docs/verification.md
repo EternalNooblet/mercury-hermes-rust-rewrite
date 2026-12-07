@@ -38,7 +38,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | SQLite commits changed turn and receipt data under the conversation writer. Earlier data upgrades into native storage. | [Writer tests](../crates/engine/src/history.rs), [library storage tests](../crates/library/src/tests.rs) |
 | A manual title survives later catalog refresh. | `title_comes_from_first_prompt_and_user_rename_is_retained` in [library tests](../crates/library/src/tests.rs) |
 | Allowed crate splits pass. Foundational reach-through and coupling stock adapters are rejected. | [Standards tests](../scripts/test_standards.py) and the [architecture rules](../tools/pitlord/README.md) |
-| Workspace reads, writes and listings keep host migration files private while allowing a project with the same directory name. | `file_tools_protect_only_profile_root_migration_state` in [tools.rs](../crates/engine/src/tools.rs) |
+| Workspace tools, `@file` and `@folder` use the selected profile home to keep host migration files private. A separate project with the same directory name remains usable. | [Tool tests](../crates/engine/src/tools.rs) and [prompt and skill reference tests](../crates/engine/src/references.rs) |
 | Stock adapters stay within the messaging boundary. Imports and resolved calls into profile ownership and assembly fail the source gate. | [Pitlord's source rules](../tools/pitlord/semantic.json) |
 
 ## Related docs

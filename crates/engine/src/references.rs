@@ -302,14 +302,24 @@ fn html_text(html: &str) -> String {
 }
 
 /// The context block appended to the prompt for the model, or "" when it has no references.
-async fn expand_references(prompt: &str, workspace: &Path, allow_file_placeholders: bool) -> (Vec<String>, Vec<String>) {
+async fn expand_references(
+    prompt: &str,
+    workspace: &Path,
+    profile_root: &Path,
+    allow_file_placeholders: bool,
+) -> (Vec<String>, Vec<String>) {
     let refs = parse(prompt);
     let (mut blocks, mut warnings) = (vec![], vec![]);
     let homes = std::cell::OnceCell::new();
+    let profile_homes = || {
+        let mut homes = ProfileHomes::configured();
+        homes.include(profile_root);
+        homes
+    };
     for r in &refs {
         let result = match r.kind.as_str() {
-            "file" => expand_file(r, workspace, allow_file_placeholders, homes.get_or_init(ProfileHomes::configured)),
-            "folder" => expand_folder(r, workspace, homes.get_or_init(ProfileHomes::configured)),
+            "file" => expand_file(r, workspace, allow_file_placeholders, homes.get_or_init(profile_homes)),
+            "folder" => expand_folder(r, workspace, homes.get_or_init(profile_homes)),
             "diff" | "staged" | "git" => expand_git(r, workspace),
             "url" => expand_url(r).await,
             _ => Err("unsupported reference type".into()),
@@ -320,11 +330,15 @@ async fn expand_references(prompt: &str, workspace: &Path, allow_file_placeholde
 }
 
 /// Resolve the source references of an explicit drafting request as one selection.
-pub async fn expand_selected(prompt: &str, workspace: &Path) -> Result<String, String> {
+pub async fn expand_selected(
+    prompt: &str,
+    workspace: &Path,
+    profile_root: &Path,
+) -> Result<String, String> {
     if PATTERN.captures_iter(prompt).take(MAX_REFS + 1).count() > MAX_REFS {
         return Err(format!("Select at most {MAX_REFS} sources for one draft"));
     }
-    let (blocks, warnings) = expand_references(prompt, workspace, false).await;
+    let (blocks, warnings) = expand_references(prompt, workspace, profile_root, false).await;
     if warnings.is_empty() {
         Ok(blocks.join("\n\n"))
     } else {
@@ -332,8 +346,8 @@ pub async fn expand_selected(prompt: &str, workspace: &Path) -> Result<String, S
     }
 }
 
-pub async fn expand(prompt: &str, workspace: &Path) -> String {
-    let (blocks, warnings) = expand_references(prompt, workspace, true).await;
+pub async fn expand(prompt: &str, workspace: &Path, profile_root: &Path) -> String {
+    let (blocks, warnings) = expand_references(prompt, workspace, profile_root, true).await;
     let mut out = String::new();
     if !warnings.is_empty() { let _ = write!(out, "\n\n--- Context Warnings ---\n{}", warnings.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n")); }
     if !blocks.is_empty() { let _ = write!(out, "\n\n--- Attached Context ---\n\n{}", blocks.join("\n\n")); }
@@ -343,6 +357,24 @@ pub async fn expand(prompt: &str, workspace: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prompt_and_skill_references_use_the_selected_profile_home() {
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("custom-profile");
+        std::fs::create_dir_all(selected.join("backend_migration")).unwrap();
+        std::fs::create_dir_all(selected.join("project/first/second/too-deep")).unwrap();
+
+        let prompt = "@folder:custom-profile";
+        let attached = expand(prompt, root.path(), &selected).await;
+        let drafted = expand_selected(prompt, root.path(), &selected).await.unwrap();
+        for listing in [attached, drafted] {
+            assert!(listing.contains("project/"), "{listing}");
+            assert!(listing.contains("second/"), "{listing}");
+            assert!(!listing.contains("too-deep"), "{listing}");
+            assert!(!listing.contains("backend_migration"), "{listing}");
+        }
+    }
 
     #[test]
     fn references_leave_migration_backups_out_of_profile_listings_and_prompts() {
@@ -443,14 +475,14 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/a.rs"), "one\ntwo\nthree\nfour\n").unwrap();
         std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2]).unwrap();
-        let out = expand("@file:src/a.rs:2-3 @folder:src @file:blob.bin @file:missing.rs", dir.path()).await;
+        let out = expand("@file:src/a.rs:2-3 @folder:src @file:blob.bin @file:missing.rs", dir.path(), dir.path()).await;
         assert!(out.contains("--- Attached Context ---"));
         assert!(out.contains("    2 two\n    3 three") && !out.contains("four"), "{out}");
         assert!(out.contains("```rust"));
         assert!(out.contains("- a.rs (19 bytes)"));
         assert!(out.contains("binary file"));
         assert!(out.contains("--- Context Warnings ---\n- @file:missing.rs: not found"));
-        assert_eq!(expand("plain text", dir.path()).await, "");
+        assert_eq!(expand("plain text", dir.path(), dir.path()).await, "");
         assert!(html_text("<html><head><title>x</title></head><body><script>bad()</script><p>Hi&amp;bye</p></body></html>").contains("Hi&bye"));
         assert!(expand_url(&Reference { raw: "@url:http://127.0.0.1/".into(), kind: "url".into(), value: "http://127.0.0.1/".into() }).await.unwrap_err().contains("private"));
     }

@@ -1,5 +1,9 @@
 //! Host-local files left by a stock dashboard migration.
-use std::path::{Path, PathBuf};
+use cap_std::{ambient_authority, fs::Dir};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProfileHomes(Vec<PathBuf>);
@@ -33,20 +37,17 @@ impl ProfileHomes {
 
     pub(crate) fn contains_migration_file(&self, path: &Path) -> bool {
         self.0.iter().any(|home| {
-            let mut parts = path.iter();
-            // A workspace can sit above the registry. On a case-insensitive
-            // volume callers may spell any component of that path differently.
-            if !home.iter().all(|expected| {
-                parts
-                    .next()
-                    .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
-            }) {
+            let Some(relative) = relative_to_home(path, home) else {
                 return false;
-            }
+            };
+            let mut parts = relative.iter();
             let Some(mut store) = parts.next() else {
                 return false;
             };
-            if store.eq_ignore_ascii_case("profiles") {
+            if store == "profiles"
+                || (store.eq_ignore_ascii_case("profiles")
+                    && same_directory(&home.join("profiles"), &home.join(store)))
+            {
                 let Some(name) = parts.nth(1) else {
                     return false;
                 };
@@ -55,5 +56,93 @@ impl ProfileHomes {
             store.eq_ignore_ascii_case("backend_migration")
                 || store.eq_ignore_ascii_case("backend_migration.json")
         })
+    }
+}
+
+// Exact spelling needs no filesystem access. Case variants match the
+// profile's reserved paths when they identify the same directory.
+fn relative_to_home<'a>(path: &'a Path, home: &Path) -> Option<&'a Path> {
+    if let Ok(relative) = path.strip_prefix(home) {
+        return Some(relative);
+    }
+    let mut remaining = path.components();
+    for expected in home.components() {
+        if !remaining.next()?.as_os_str().eq_ignore_ascii_case(expected.as_os_str()) {
+            return None;
+        }
+    }
+    let relative = remaining.as_path();
+    let candidate = path.ancestors().nth(relative.components().count())?;
+    same_directory(home, candidate).then_some(relative)
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    let identity = |path| match Dir::open_ambient_dir(path, ambient_authority()) {
+        Ok(directory) => crate::checkpoint::identity(&directory).map_err(|_| ()),
+        Err(error) => match error.kind() {
+            ErrorKind::NotFound => Ok(None),
+            _ => Err(()),
+        },
+    };
+    match (identity(left), identity(right)) {
+        (Ok(Some(left)), Ok(Some(right))) => left == right,
+        (Ok(None), _) | (_, Ok(None)) => false,
+        // If an existing directory cannot be inspected, keep the name protected.
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_homes_include_stock_and_native_roots() {
+        let homes = ProfileHomes::configured();
+        let native = crate::history::Store::default_dir().unwrap();
+        let stock = std::env::var_os("HERMES_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| directories::BaseDirs::new().unwrap().home_dir().join(".hermes"));
+
+        for home in [native, stock] {
+            let home = home.canonicalize().unwrap_or(home);
+            assert!(homes.contains_migration_file(&home.join("backend_migration.json")));
+        }
+    }
+
+    #[test]
+    fn case_variants_only_match_the_same_profile_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let home = root.join("mercury");
+        let profiles = home.join("profiles");
+        std::fs::create_dir(&home).unwrap();
+        let mut homes = ProfileHomes::default();
+        homes.include(&home);
+        homes.include(&home);
+        assert_eq!(homes.0.len(), 1);
+        assert!(same_directory(&home, &home));
+        assert!(homes.contains_migration_file(&home.join("profiles/work/backend_migration")));
+        std::fs::create_dir(&profiles).unwrap();
+
+        for (_original, path, suffix) in [
+            (&home, root.join("Mercury"), "backend_migration"),
+            (&profiles, home.join("Profiles"), "work/backend_migration"),
+        ] {
+            let aliases_existing = path.exists();
+            assert_eq!(homes.contains_migration_file(&path.join(suffix)), aliases_existing);
+            if !aliases_existing {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(_original, &path).unwrap();
+                    assert!(homes.contains_migration_file(&path.join(suffix)));
+                    std::fs::remove_file(&path).unwrap();
+                }
+                std::fs::create_dir(&path).unwrap();
+                assert!(!homes.contains_migration_file(&path.join(suffix)));
+            }
+        }
+        assert!(homes.contains_migration_file(&home.join("backend_migration")));
+        assert!(homes.contains_migration_file(&home.join("profiles/work/backend_migration")));
     }
 }

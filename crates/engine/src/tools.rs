@@ -1531,13 +1531,13 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
             std::fs::write(dir.path().join(folder).join("note"), "fixture").unwrap();
         }
-        let alternate_root = context.root.with_file_name(context.root.file_name().unwrap().to_ascii_uppercase());
-        assert!(context.profile_homes.contains_migration_file(&alternate_root.join("profiles/other/backend_migration/note")));
         for path in ["backend_migration/note", "profiles/other/backend_migration/note"] {
             assert!(invoke("read_file", &json!({"path":path}), &context).is_err());
         }
         assert!(invoke("write_file", &json!({"path":"profiles/selected/BACKEND_MIGRATION.JSON","content":"marker"}), &context).is_err());
-        assert!(invoke("list_directory", &json!({"path":"profiles/other"}), &context).unwrap()["entries"].as_array().unwrap().is_empty());
+        let listing = invoke("list_directory", &json!({"path":"profiles/other"}), &context).unwrap();
+        assert!(listing["entries"].as_array().unwrap().is_empty());
+        assert_eq!(listing["skipped_entries"], 1);
         assert!(read(&context, "project/backend_migration/note")["content"].as_str().unwrap().contains("fixture"));
     }
 
