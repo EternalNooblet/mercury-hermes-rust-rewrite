@@ -2379,7 +2379,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_main_window_is_identified_as_the_packaged_desktop_entry() {
-        let id = window_settings().platform_specific.application_id;
+        let id = window_settings(1.0).platform_specific.application_id;
         let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux").join(format!("{id}.desktop"));
         let entry = std::fs::read_to_string(entry).expect("the package installs a desktop entry named after the window's id");
         assert!(entry.lines().any(|line| line == format!("StartupWMClass={id}")), "X11 matches the window to the entry by its class");

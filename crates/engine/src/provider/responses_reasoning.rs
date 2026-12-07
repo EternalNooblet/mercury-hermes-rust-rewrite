@@ -305,7 +305,7 @@ mod tests {
                     ]}}]}]
         })).unwrap();
         let messages = crate::provider::conversation_messages(&history, std::path::Path::new("."), Some("route")).unwrap();
-        let body = crate::provider::responses_body("model", messages, &[]);
+        let body = crate::provider::responses_body_aliased("model", messages, &[], false);
         assert_eq!(body["input"][1], json!({"type":"reasoning","encrypted_content":"older-state"}));
         assert_eq!(body["input"][2]["content"][0]["text"], "Earlier answer");
         assert!(body["input"][2].get("phase").is_none());
@@ -326,7 +326,7 @@ mod tests {
         })).unwrap();
         let replay = |history: &crate::History| {
             let messages = crate::provider::conversation_messages(history, std::path::Path::new("."), Some("new-route")).unwrap();
-            crate::provider::responses_body("model", messages, &[])
+            crate::provider::responses_body_aliased("model", messages, &[], false)
         };
         assert_eq!(replay(&history)["input"][1], output_message("final_answer", "Earlier answer"));
         history.rewind(1);

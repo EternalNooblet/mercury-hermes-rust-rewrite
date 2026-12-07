@@ -1213,6 +1213,29 @@ fn transcript_text_is_paced_for_voice_and_hidden_windows() {
     });
 }
 
+/// The widget operations a task yields, drained while the runtime keeps running. A blocking drain
+/// (a nested `futures::executor::block_on`) parks this single-threaded test's only worker, so the
+/// first task that awaits runtime I/O never completes: on Linux, OS notification delivery opens a
+/// D-Bus connection. The bound covers a task that never answers at all: it is not a widget
+/// operation, and the mutation shards rerun this suite once per broken line.
+async fn widget_operations(task: Task<Message>) -> Vec<Box<dyn iced_core::widget::Operation>> {
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else { return vec![] };
+    let mut operations = vec![];
+    while let Ok(Some(action)) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
+        if let iced_runtime::Action::Widget(operation) = action { operations.push(operation) }
+    }
+    operations
+}
+
+/// Pins the drain above: this task only finishes if the runtime advances while the stream is
+/// drained, so a blocking drain hangs here instead of in the focus fixture that a mutation shard
+/// reruns.
+#[tokio::test]
+async fn draining_a_task_that_awaits_runtime_io_does_not_deadlock() {
+    let task = Task::perform(async { tokio::time::sleep(Duration::from_millis(20)).await }, |_| Message::Frame(std::time::Instant::now()));
+    assert!(widget_operations(task).await.is_empty(), "a pending task is not a widget operation");
+}
+
 #[tokio::test]
 async fn the_composer_takes_focus_only_after_the_main_window_opens() {
     if !in_isolated_profile() { return; }
@@ -1235,20 +1258,12 @@ async fn the_composer_takes_focus_only_after_the_main_window_opens() {
     }
     drop(stream);
 
-    let widget_operations = |task: Task<Message>| {
-        let Some(mut stream) = iced_runtime::task::into_stream(task) else { return vec![] };
-        let mut operations = vec![];
-        while let Some(action) = iced::futures::executor::block_on(stream.next()) {
-            if let iced_runtime::Action::Widget(operation) = action { operations.push(operation) }
-        }
-        operations
-    };
     assert!(!app.main_window_ready);
-    assert!(widget_operations(app.update(Message::WindowId(Some(iced::window::Id::unique())))).is_empty(), "another window does not acknowledge the main window");
-    let mut focus = widget_operations(app.update(Message::WindowId(Some(main))));
+    assert!(widget_operations(app.update(Message::WindowId(Some(iced::window::Id::unique())))).await.is_empty(), "another window does not acknowledge the main window");
+    let mut focus = widget_operations(app.update(Message::WindowId(Some(main)))).await;
     assert_eq!(focus.len(), 1, "the open acknowledgement focuses the composer");
     assert!(focuses_composer(&mut focus[0]), "and the operation targets {COMPOSER_ID}");
-    assert!(widget_operations(app.update(Message::WindowId(Some(main)))).is_empty(), "a later window event does not steal focus");
+    assert!(widget_operations(app.update(Message::WindowId(Some(main)))).await.is_empty(), "a later window event does not steal focus");
 
     use iced_core::widget::{Id, Operation, operation::Focusable};
     struct Probe { focused: bool, unfocused: bool }

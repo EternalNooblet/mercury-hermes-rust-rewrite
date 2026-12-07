@@ -11,6 +11,7 @@ mod hosted_effects;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 mod file_lock;
+mod migration_files;
 mod mcp;
 mod tool_media;
 pub use tool_media::ToolContent;
@@ -522,7 +523,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
-                context = references::expand(&prompt, self.tools.workspace_root()) => Some(context),
+                context = references::expand(&prompt, self.tools.workspace_root(), &self.profile_root) => Some(context),
             }
         };
         let stopped = context.is_none();

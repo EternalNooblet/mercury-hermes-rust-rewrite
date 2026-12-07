@@ -20,7 +20,8 @@ pub(super) struct View {
     pub scopes_available: bool,
     pub roster_audience: Option<hermes_library::RosterAudience>,
     audience_available: bool,
-    generation: u64,
+    /// The turn the open chat is on. A terminal frame older than this one is stale.
+    pub generation: u64,
     pub pending_queue: Vec<Queued>,
     pending: Option<PendingSubmission>,
     pub submitting: bool,
@@ -1107,7 +1108,7 @@ impl Hermes {
                 match frame["type"].as_str().unwrap_or_default() {
                     "message.start" => self.chat.pause.started(),
                     "message.complete" => {
-                        let generation = frame["execution_generation"].as_u64().unwrap_or(self.chat.generation);
+                        let generation = remote::frame_generation(&frame, self.chat.generation);
                         if generation >= self.chat.generation
                             && let Some(status) = remote::terminal_status(p)
                         {
