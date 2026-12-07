@@ -11,6 +11,7 @@ mod hosted_effects;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 mod file_lock;
+mod migration_files;
 mod mcp;
 mod tool_media;
 pub use tool_media::ToolContent;

@@ -2,6 +2,7 @@
 //! `@folder:path`, `@diff`, `@staged`, `@git:N` and `@url:https://…`. Each is
 //! expanded once when the message is sent and frozen on the turn
 //! (`Turn::context`), so later rounds resend identical bytes.
+use crate::migration_files::ProfileHomes;
 use std::{fmt::Write as _, path::{Path, PathBuf}, process::Command, sync::LazyLock, time::Duration};
 
 const MAX_REFS: usize = 16;
@@ -53,10 +54,14 @@ fn file_value(value: &str) -> (String, Option<usize>, Option<usize>) {
     (path, range.next(), range.next())
 }
 
-fn resolve(workspace: &Path, target: &str) -> Result<PathBuf, String> {
+fn resolve(workspace: &Path, target: &str, homes: &ProfileHomes) -> Result<PathBuf, String> {
     let expanded = match target.strip_prefix("~/") { Some(rest) => directories::BaseDirs::new().map(|d| d.home_dir().join(rest)).ok_or("no home directory")?, None => PathBuf::from(target) };
     let path = if expanded.is_absolute() { expanded } else { workspace.join(expanded) };
-    let path = path.canonicalize().map_err(|_| "not found".to_owned())?;
+    let resolved = path.canonicalize().map_err(|_| "not found".to_owned())?;
+    if homes.contains_migration_file(&resolved) || homes.contains_migration_file(&path) {
+        return Err("refused: that path holds private backend migration data".into());
+    }
+    let path = resolved;
     // Compare canonical forms: on Windows the resolved path is `\\?\C:\…` and a plain home folder
     // never prefixes it.
     if let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) {
@@ -74,9 +79,9 @@ fn fence(path: &Path) -> &'static str {
     }
 }
 
-fn expand_file(r: &Reference, workspace: &Path, allow_placeholder: bool) -> Result<String, String> {
+fn expand_file(r: &Reference, workspace: &Path, allow_placeholder: bool, homes: &ProfileHomes) -> Result<String, String> {
     let (target, start, end) = file_value(&r.value);
-    let path = resolve(workspace, &target)?;
+    let path = resolve(workspace, &target, homes)?;
     if !path.is_file() { return Err("path is not a file".into()); }
     let size = path.metadata().map_err(|e| e.to_string())?.len();
     // Look before reading: a large log or binary must not be loaded whole just to be refused.
@@ -139,30 +144,31 @@ fn read_line_capped(reader: &mut impl std::io::BufRead, line: &mut Vec<u8>, cap:
     }
 }
 
-fn expand_folder(r: &Reference, workspace: &Path) -> Result<String, String> {
-    let path = resolve(workspace, &file_value(&r.value).0)?;
+fn expand_folder(r: &Reference, workspace: &Path, homes: &ProfileHomes) -> Result<String, String> {
+    let path = resolve(workspace, &file_value(&r.value).0, homes)?;
     if !path.is_dir() { return Err("path is not a folder".into()); }
     let mut lines = vec![format!("{}/", path.strip_prefix(workspace).unwrap_or(&path).display())];
     let mut count = 0;
-    fn walk(dir: &Path, depth: usize, lines: &mut Vec<String>, count: &mut usize) {
+    fn walk(dir: &Path, depth: usize, lines: &mut Vec<String>, count: &mut usize, homes: &ProfileHomes) {
         let Ok(read) = std::fs::read_dir(dir) else { return };
         let mut entries: Vec<_> = read.flatten().filter(|e| { let n = e.file_name(); let n = n.to_string_lossy(); !n.starts_with('.') && !matches!(n.as_ref(), "node_modules" | "target" | "__pycache__" | "dist" | "build") }).collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            if homes.contains_migration_file(&entry.path()) { continue; }
             if *count >= 200 { return; }
             *count += 1;
             let indent = "  ".repeat(depth);
             let kind = entry.file_type();
             if kind.as_ref().is_ok_and(|k| k.is_dir()) {
                 lines.push(format!("{indent}- {}/", entry.file_name().to_string_lossy()));
-                if depth < 2 { walk(&entry.path(), depth + 1, lines, count); }
+                if depth < 2 { walk(&entry.path(), depth + 1, lines, count, homes); }
             } else {
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 lines.push(format!("{indent}- {} ({size} bytes)", entry.file_name().to_string_lossy()));
             }
         }
     }
-    walk(&path, 0, &mut lines, &mut count);
+    walk(&path, 0, &mut lines, &mut count, homes);
     if count >= 200 { lines.push("- ...".into()); }
     let listing = lines.join("\n");
     Ok(format!("📁 {} ({} tokens)\n{listing}", r.raw, tokens(&listing)))
@@ -299,10 +305,11 @@ fn html_text(html: &str) -> String {
 async fn expand_references(prompt: &str, workspace: &Path, allow_file_placeholders: bool) -> (Vec<String>, Vec<String>) {
     let refs = parse(prompt);
     let (mut blocks, mut warnings) = (vec![], vec![]);
+    let homes = std::cell::OnceCell::new();
     for r in &refs {
         let result = match r.kind.as_str() {
-            "file" => expand_file(r, workspace, allow_file_placeholders),
-            "folder" => expand_folder(r, workspace),
+            "file" => expand_file(r, workspace, allow_file_placeholders, homes.get_or_init(ProfileHomes::configured)),
+            "folder" => expand_folder(r, workspace, homes.get_or_init(ProfileHomes::configured)),
             "diff" | "staged" | "git" => expand_git(r, workspace),
             "url" => expand_url(r).await,
             _ => Err("unsupported reference type".into()),
@@ -338,14 +345,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn references_leave_migration_backups_out_of_profile_listings_and_prompts() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let mut homes = ProfileHomes::default();
+        homes.include(&home);
+        for base in ["profiles/work", "project"] {
+            let dir = home.join(base).join("backend_migration");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("notes"), "fixture").unwrap();
+        }
+        let reference = |value: &str| Reference { raw: value.into(), kind: "file".into(), value: value.into() };
+        assert!(expand_file(&reference("profiles/work/backend_migration/notes"), &home, true, &homes).is_err());
+        let folder = expand_folder(&reference("profiles/work"), &home, &homes).unwrap();
+        assert!(!folder.contains("backend_migration"));
+        assert!(expand_file(&reference("project/backend_migration/notes"), &home, true, &homes).unwrap().contains("fixture"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.join("profiles/work/backend_migration/notes"), home.join("alias")).unwrap();
+            assert!(expand_file(&reference("alias"), &home, true, &homes).is_err());
+        }
+    }
+
+    #[test]
     fn a_large_file_is_refused_whole_and_read_by_range() {
         let dir = tempfile::tempdir().unwrap();
         let mut big = String::from("\u{feff}first line\r\nsecond line\n");
         while big.len() < 2 * MAX_FILE_BYTES as usize { big.push_str("filler line\n"); }
         std::fs::write(dir.path().join("app.log"), &big).unwrap();
         let reference = |value: &str| Reference { raw: format!("@file:{value}"), kind: "file".into(), value: value.into() };
-        assert!(expand_file(&reference("app.log"), dir.path(), true).unwrap().contains("too large to inline"));
-        let lines = expand_file(&reference("app.log:1-2"), dir.path(), true).unwrap();
+        assert!(expand_file(&reference("app.log"), dir.path(), true, &ProfileHomes::default()).unwrap().contains("too large to inline"));
+        let lines = expand_file(&reference("app.log:1-2"), dir.path(), true, &ProfileHomes::default()).unwrap();
         assert!(lines.contains("    1 first line\n    2 second line"), "{lines}");
         assert!(!lines.contains("filler"));
         let mut huge = vec![b'x'; 3 * MAX_FILE_BYTES as usize];
