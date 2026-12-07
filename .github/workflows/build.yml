@@ -433,7 +433,11 @@ jobs:
   # A version tag publishes that release; every merge to main publishes `v<version>-main.<run>` as
   # a pre-release, which the app's update button offers (it lists pre-releases too).
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # Build passed already handles the expected skip of the PR-only mutation job.
+    if: >-
+      ${{ !cancelled() && needs.build-passed.result == 'success' &&
+          (startsWith(github.ref, 'refs/tags/v') ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     needs: [build-passed]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
