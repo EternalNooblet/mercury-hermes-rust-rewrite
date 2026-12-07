@@ -220,6 +220,41 @@ jobs:
             composer-shell-*.json
             composer-classifier-*.json
           if-no-files-found: ignore
+      - name: Fetch Herdr Zig dependencies
+        if: runner.os == 'Linux' || github.event_name != 'pull_request'
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          # Use the Ghostty checkout and package hashes selected by Cargo.lock.
+          rust_host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          ghostty_dir=$(
+            cargo metadata --locked --format-version 1 --filter-platform "$rust_host" \
+              --features hermes-cliproxyapi-launcher/embedded-herdr |
+            python -c '
+          import json
+          from pathlib import Path
+          import sys
+
+          (crate,) = (package for package in json.load(sys.stdin)["packages"] if package["name"] == "ghostty-vt")
+          ghostty = Path(crate["manifest_path"]).parents[2] / "vendor" / "ghostty"
+          print(ghostty.as_posix(), end="")
+          '
+          )
+          cd "$ghostty_dir"
+
+          # Zig reuses the verified non-lazy dependencies in this checkout's zig-pkg directory.
+          for attempt in 1 2 3 4 5; do
+            if zig build --fetch=needed --cache-dir "$RUNNER_TEMP/zig-prefetch"; then
+              exit 0
+            fi
+            if (( attempt == 5 )); then
+              echo '::error::Herdr Zig dependency fetch failed after five attempts.'
+              exit 1
+            fi
+            delay=$((10 * 2 ** (attempt - 1)))
+            echo "Retrying Herdr Zig dependency fetch in $delay seconds."
+            sleep "$delay"
+          done
       # Signing is optional: without these secrets (forks, pull requests) packages are unsigned.
       - name: Import signing certificates
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
