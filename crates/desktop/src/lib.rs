@@ -149,10 +149,35 @@ fn group_prompt(prompt: &str) -> (&str, Option<&str>) {
     match (parts.next(), parts.next()) { (Some(name), Some(_)) => (visible, Some(name)), _ => (prompt, None) }
 }
 
+#[cfg(windows)]
+fn attach_gateway_control_console() {
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        },
+    };
+    // The GUI executable can start without a console. Preserve inherited pipes and files.
+    unsafe {
+        let missing = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].into_iter().all(|stream| {
+            let handle = GetStdHandle(stream);
+            handle.is_null() || handle == INVALID_HANDLE_VALUE
+        });
+        if missing {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 pub fn run() -> iced::Result {
     if let Some(code) = hermes_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "gateway") {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "gateway") {
+        #[cfg(windows)]
+        if args.next().is_some_and(|arg| arg == "status" || arg == "drain") {
+            attach_gateway_control_console();
+        }
         let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from)
             .and_then(|runtime| runtime.block_on(hermes_gateway::owner::serve(std::env::args().skip(2))));
         if let Err(error) = result { eprintln!("Gateway startup failed: {error:#}"); std::process::exit(1); }

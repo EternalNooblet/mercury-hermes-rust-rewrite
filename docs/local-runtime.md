@@ -25,6 +25,18 @@ Open **Settings → Gateways** and select the **Local** connection. If **Start**
 
 Run the [gateway command](../crates/gateway/README.md#run) against a disposable profile in a terminal to read startup errors directly. A bind failure names the attempted address and keeps the OS socket error. When another profile's own Mercury owner in the same profile store holds that address, the message names its profile and readiness state; retrying cannot succeed until that owner stops or drains. The store is searched (up to 32 candidate homes in sorted path order) from a named profile's home and from the default profile's home alike. When the listener belongs to a shared `gateway host`, the message names the host, because draining one of its profiles leaves the listener bound: stop the host process instead. A plain occupied-address message means the listener is unrelated or could not be verified.
 
+## Check or stop the local gateway after closing the app
+
+The profile gateway can keep running after you close the last window so it can finish turns, serve other clients, and run configured jobs. The installed Windows app can show its status and drain it from PowerShell. Use the same Windows account and sign-in session you used for Hermes. If you started Hermes as administrator, open PowerShell as administrator too.
+
+```powershell
+$hermes = Join-Path $env:LOCALAPPDATA 'Programs\Hermes Rust\Hermes.exe'
+& $hermes gateway status | Out-Host
+& $hermes gateway drain | Out-Host
+```
+
+Use the actual installation path if you installed elsewhere. Without `--data-dir`, the commands target the default local profile. For a named profile or custom data directory, add `--data-dir $profile` before the pipe in both commands. Use the directory shown under **Settings → Gateways → Local** as the value of `$profile`. The drain command gives running work time to settle and prints confirmation when the gateway has released the profile.
+
 ## Recover a chat without resending
 
 Reconnect to the same profile and open the existing chat. If replay reports a gap, fetch the saved history again. Native clients can look up an accepted request with `prompt.receipt` using the original admission ID. If the outcome is `unknown`, reconcile possible external effects before settling the receipt. Use the current execution generation with `prompt.resolve_unknown` to settle the admission and let queued work proceed. [Gateway recovery contract](../crates/gateway/README.md#persistence-and-limits)
@@ -41,4 +53,4 @@ If the gateway reports `session_busy`, identify the process still holding the co
 
 ## Notes
 
-A normal window close leaves the profile owner available. An explicit Stop or a gateway shutdown changes the work that can still run. Follow the stored receipt when diagnosing a restart.
+An explicit Stop or a gateway shutdown changes the work that can still run. Follow the stored receipt when diagnosing a restart.
