@@ -9,7 +9,14 @@
 //! Everything else stays a plain occupied-address diagnostic: an unrelated
 //! process, an unverifiable or foreign listener, and a bind failure that is not
 //! an address conflict keep their own wording.
+//!
+//! The address a reply proves is the bound listener, not the origin clients
+//! dial: a wildcard bind is published as a loopback origin, so only the bound
+//! address shows that it takes every address of its family. A profile mounted on
+//! a shared gateway host listens through the host's listener, which stopping or
+//! draining that profile does not release.
 use super::{profile_id, query};
+use serde_json::Value;
 use std::{
     fs,
     net::{IpAddr, SocketAddr},
@@ -31,6 +38,9 @@ pub(crate) struct AddressHolder {
     pub origin: String,
     pub state: String,
     pub accepting_work: bool,
+    /// The listener belongs to a shared gateway host, so draining this profile
+    /// does not release it.
+    pub shared: bool,
 }
 
 impl AddressHolder {
@@ -53,10 +63,9 @@ pub(crate) async fn address_holder(home: &Path, bind: SocketAddr) -> Option<Addr
         let Some(owner) = probe(&candidate).await else {
             continue;
         };
-        let Some(listener) = listener_of(&owner.origin) else {
-            continue;
-        };
-        if listener.port() != bind.port() || !addresses_overlap(listener.ip(), bind.ip()) {
+        if owner.listen.port() != bind.port()
+            || !addresses_overlap(owner.listen.ip(), bind.ip())
+        {
             continue;
         }
         return Some(AddressHolder {
@@ -64,6 +73,7 @@ pub(crate) async fn address_holder(home: &Path, bind: SocketAddr) -> Option<Addr
             origin: owner.origin,
             state: owner.state,
             accepting_work: owner.accepting_work,
+            shared: owner.shared,
         });
     }
     None
@@ -76,6 +86,12 @@ pub(crate) fn bind_error(
     holder: Option<&AddressHolder>,
 ) -> anyhow::Error {
     let message = match holder {
+        Some(holder) if holder.shared => format!(
+            "Could not bind gateway to {bind}: the address is held by the shared gateway host that serves this installation's Mercury profile '{}' ({}, listening at {}). Stopping or draining that profile keeps the host's listener: stop the `gateway host` process, or choose another --port",
+            holder.profile,
+            holder.readiness(),
+            holder.origin,
+        ),
         Some(holder) => format!(
             "Could not bind gateway to {bind}: the address is already held by this installation's Mercury gateway for profile '{}' ({}, listening at {}). Stop or drain that owner, or choose another --port",
             holder.profile,
@@ -90,8 +106,14 @@ pub(crate) fn bind_error(
     anyhow::Error::new(error).context(message)
 }
 
-/// The selected home, its registry root and its sibling profiles, in a stable
-/// order so a slow probe cannot change which owner is reported first.
+/// The selected home, the profile store it belongs to and the named profiles in
+/// that store, in a stable order so a slow probe cannot change which owner is
+/// reported first.
+///
+/// A named profile's home is `<root>/profiles/<name>`. The default profile's
+/// home is the store root itself, so its named profiles live below it: a
+/// standalone default owner and a named owner share one store and can take each
+/// other's port.
 fn candidates(home: &Path) -> Vec<PathBuf> {
     let mut candidates = vec![home.to_path_buf()];
     if let Some(store) = home
@@ -101,24 +123,33 @@ fn candidates(home: &Path) -> Vec<PathBuf> {
         if let Some(root) = store.parent() {
             candidates.push(root.to_path_buf());
         }
-        candidates.extend(
-            fs::read_dir(store)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir()),
-        );
+        named_profiles(&mut candidates, store);
     }
+    named_profiles(&mut candidates, &home.join("profiles"));
     candidates.sort();
     candidates.dedup();
     candidates.truncate(MAX_CANDIDATES);
     candidates
 }
 
+/// Every directory in `store`, the shape of a named profile home. A missing or
+/// unreadable store contributes nothing.
+fn named_profiles(candidates: &mut Vec<PathBuf>, store: &Path) {
+    candidates.extend(
+        fs::read_dir(store)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir()),
+    );
+}
+
 /// One private owner's own answer about its profile and listener.
 struct Identity {
     origin: String,
+    listen: SocketAddr,
+    shared: bool,
     state: String,
     accepting_work: bool,
 }
@@ -146,6 +177,10 @@ async fn probe(home: &Path) -> Option<Identity> {
     }
     Some(Identity {
         origin: endpoint["api_origin"].as_str()?.to_owned(),
+        listen: listen_address(endpoint)?,
+        // A mounted profile answers on its own socket but is served by the
+        // shared host's listener.
+        shared: endpoint["multiplex"] == true,
         state: reply["state"]
             .as_str()
             .filter(|state| matches!(*state, "ready" | "degraded" | "draining"))?
@@ -157,6 +192,16 @@ async fn probe(home: &Path) -> Option<Identity> {
 /// The listener address an owner advertises as its `api_origin`.
 fn listener_of(origin: &str) -> Option<SocketAddr> {
     origin.split_once("://")?.1.parse().ok()
+}
+
+/// The listener address an owner reports, or the origin it advertises when the
+/// reply predates the separate field. A reported address that does not parse is
+/// no proof: falling back would compare a listener the owner did not name.
+fn listen_address(endpoint: &Value) -> Option<SocketAddr> {
+    match endpoint.get("listen_addr") {
+        Some(reported) => reported.as_str()?.parse().ok(),
+        None => listener_of(endpoint["api_origin"].as_str()?),
+    }
 }
 
 /// Whether a listener on `held` takes the address a bind of `wanted` asks for,
@@ -226,6 +271,59 @@ mod tests {
         stop.cancel();
         task.await.unwrap();
         gateway.shutdown().await.unwrap();
+    }
+
+    /// A dashboard basic-auth password, the credential a non-loopback bind needs.
+    /// Nothing serves it here; it only admits the configuration `--host 0.0.0.0`
+    /// starts with.
+    fn remote_credential(home: &Path) {
+        fs::write(
+            home.join("config.yaml"),
+            r#"dashboard:
+  basic_auth:
+    username: fixture
+    password: fixture password
+"#,
+        )
+        .unwrap();
+    }
+
+    /// A profile owner whose listener is `bound`, publishing the control socket
+    /// the CLI serves. A wildcard `bound` is what `--host 0.0.0.0` takes, and a
+    /// non-empty `mount` is what the shared host assigns.
+    async fn owner_listening_on(
+        home: &Path,
+        bound: SocketAddr,
+        mount: &str,
+    ) -> (RunningGateway, CancellationToken, JoinHandle<()>) {
+        let lock = super::super::try_profile_lock(home).unwrap().unwrap();
+        let (gateway, _router) = crate::Gateway::build_profile(
+            GatewayConfig::new(home, provider()),
+            profile_id(home).unwrap(),
+            hermes_library::profiles::name_for_home(home).to_owned(),
+            lock,
+            bound,
+            mount.to_owned(),
+        )
+        .await
+        .unwrap();
+        // The router holds a Shared clone, which keeps the profile lock and would
+        // stall shutdown; this fixture only serves the control socket.
+        drop(_router);
+        let listener = super::super::transport::Listener::bind(home).unwrap();
+        let stop = CancellationToken::new();
+        let shared = gateway.shared.clone();
+        let serving = home.to_path_buf();
+        let control_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = control_stop.cancelled() => {}
+                result = super::super::serve_control(listener, &serving, shared, control_stop.clone()) => {
+                    result.unwrap()
+                }
+            }
+        });
+        (gateway, stop, task)
     }
 
     /// Answer one `resolve-profile` request with a crafted control result.
@@ -408,6 +506,11 @@ mod tests {
             vec![root.clone(), first.clone(), second.clone()],
             "the home, its registry root and its siblings, in a stable order"
         );
+        assert_eq!(
+            candidates(&root),
+            vec![root.clone(), first.clone(), second.clone()],
+            "the default profile's own home searches the store's named profiles too"
+        );
         fs::write(root.join("profiles").join("notes.txt"), "not a profile").unwrap();
         assert!(
             !candidates(&second).contains(&root.join("profiles").join("notes.txt")),
@@ -451,6 +554,105 @@ mod tests {
         assert_eq!(listener_of("http://localhost"), None);
     }
 
+    #[tokio::test]
+    async fn a_wildcard_owner_is_named_for_another_loopback_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let (first, second) = profile_store(directory.path());
+        remote_credential(&first);
+        // What `--host 0.0.0.0` binds: one socket taking every address of the
+        // family, while the owner advertises the loopback origin clients dial.
+        let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let bound = wildcard.local_addr().unwrap();
+        let (gateway, stop, task) = owner_listening_on(&first, bound, "").await;
+
+        let elsewhere = SocketAddr::from(([127, 0, 0, 2], bound.port()));
+        let holder = address_holder(&second, elsewhere)
+            .await
+            .expect("the wildcard listener takes every loopback address on its port");
+        assert_eq!(holder.profile, "first");
+        assert_eq!(
+            holder.origin,
+            gateway.http_url(),
+            "the origin clients dial stays the advertised loopback"
+        );
+        assert!(!holder.shared, "a profile's own listener is not a shared host");
+
+        stop_owner(gateway, stop, task).await;
+        drop(wildcard);
+    }
+
+    #[tokio::test]
+    async fn a_mounted_profile_names_the_shared_host_that_keeps_the_listener() {
+        let directory = tempfile::tempdir().unwrap();
+        let (first, second) = profile_store(directory.path());
+        let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bound = host.local_addr().unwrap();
+        let (gateway, stop, task) = owner_listening_on(
+            &first,
+            bound,
+            "/__hermes/profile/0123456789abcdef0123456789abcdef",
+        )
+        .await;
+
+        let holder = address_holder(&second, bound)
+            .await
+            .expect("a shared host's listener is published by every mounted profile");
+        assert_eq!(holder.profile, "first");
+        assert!(holder.shared, "a mounted profile listens through the shared host");
+
+        let text = format!(
+            "{:#}",
+            bind_error(
+                bound,
+                std::io::Error::new(std::io::ErrorKind::AddrInUse, "held"),
+                Some(&holder)
+            )
+        );
+        assert!(text.contains("shared gateway host"), "{text}");
+        assert!(text.contains("profile 'first'"), "{text}");
+        assert!(
+            text.contains("stop the `gateway host` process"),
+            "the operator is told what releases a listener a drain keeps: {text}"
+        );
+        assert!(
+            !text.contains("Stop or drain that owner"),
+            "draining a mounted profile cannot release the host's listener: {text}"
+        );
+
+        stop_owner(gateway, stop, task).await;
+        drop(host);
+    }
+
+    #[tokio::test]
+    async fn an_owner_without_a_bound_address_is_matched_on_its_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, second) = profile_store(directory.path());
+        let origin = "http://127.0.0.1:8769";
+        let responder = answer_once(&second, resolved(&second, origin, "ready"));
+
+        let holder = address_holder(&second, address(origin))
+            .await
+            .expect("a reply that only advertises an origin still proves its listener");
+        assert_eq!(holder.origin, origin);
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_malformed_bound_address_does_not_prove_an_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, second) = profile_store(directory.path());
+        let origin = "http://127.0.0.1:8770";
+        let mut reply = resolved(&second, origin, "ready");
+        reply["endpoint"]["listen_addr"] = json!("not-an-address");
+        let responder = answer_once(&second, reply);
+
+        assert!(
+            address_holder(&second, address(origin)).await.is_none(),
+            "an unreadable listen address must not fall back to the advertised origin"
+        );
+        responder.await.unwrap();
+    }
+
     #[test]
     fn a_bind_failure_names_the_address_the_owner_and_the_os_error() {
         let holder = AddressHolder {
@@ -458,6 +660,7 @@ mod tests {
             origin: "http://127.0.0.1:8765".into(),
             state: "ready".into(),
             accepting_work: true,
+            shared: false,
         };
         let error = bind_error(
             "127.0.0.1:8765".parse().unwrap(),

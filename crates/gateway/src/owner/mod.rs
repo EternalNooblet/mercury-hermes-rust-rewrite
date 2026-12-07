@@ -654,7 +654,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                 Ok(
                     json!({"resolve_protocol":1,"state":state,"accepting_work":accepting_work,"attachable":true,"update_fenced":false,"control":"self","message":message,
                     "endpoint":{"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,"runtime_protocol":1,"api_origin":origin,
-                    "api_mount":profile_mount,"ws_url":format!("{}://{}{profile_mount}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
+                    "api_mount":profile_mount,"multiplex":!profile_mount.is_empty(),"listen_addr":shared.listen.to_string(),"ws_url":format!("{}://{}{profile_mount}/api/ws",if shared.tls { "wss" } else { "ws" },shared.address),"ws_protocol":crate::PROTOCOL,"ticket_protocol_prefix":crate::TICKET_PREFIX,
                     "capabilities":crate::RUNTIME_CAPABILITIES,"implementation":"hermes-rust","supervisor":SUPERVISOR,"control_home":null}}),
                 )
             }

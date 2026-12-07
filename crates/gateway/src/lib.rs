@@ -523,6 +523,7 @@ impl Gateway {
             provider,
             token: config.token,
             address,
+            listen: bound,
             mount,
             tls: tls_enabled,
             epoch: new_id(),
@@ -723,6 +724,9 @@ struct Shared {
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
     address: SocketAddr,
+    /// The address the listener really bound; `address` is the loopback
+    /// projection clients dial when that bind is a wildcard.
+    listen: SocketAddr,
     mount: String,
     tls: bool,
     epoch: String,

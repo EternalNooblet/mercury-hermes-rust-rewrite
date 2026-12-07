@@ -23,7 +23,7 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 
 Open **Settings → Gateways** and select the **Local** connection. If **Start** fails, check whether the profile directory and owner lock are accessible. The launcher waits up to 15 seconds for the control endpoint. Check for an existing owner of the same profile before retrying.
 
-Run the [gateway command](../crates/gateway/README.md#run) against a disposable profile in a terminal to read startup errors directly. A bind failure names the attempted address and keeps the OS socket error. When another profile's own Mercury owner in the same profile store holds that address, the message names its profile and readiness state; retrying cannot succeed until that owner stops or drains. A plain occupied-address message means the listener is unrelated or could not be verified.
+Run the [gateway command](../crates/gateway/README.md#run) against a disposable profile in a terminal to read startup errors directly. A bind failure names the attempted address and keeps the OS socket error. When another profile's own Mercury owner in the same profile store holds that address, the message names its profile and readiness state; retrying cannot succeed until that owner stops or drains. The store is searched from a named profile's home and from the default profile's home alike. When the listener belongs to a shared `gateway host`, the message names the host, because draining one of its profiles leaves the listener bound: stop the host process instead. A plain occupied-address message means the listener is unrelated or could not be verified.
 
 ## Recover a chat without resending
 
