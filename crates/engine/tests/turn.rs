@@ -143,6 +143,91 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
     server.abort();
 }
 
+#[tokio::test]
+async fn plugin_prompt_and_context_contributions_follow_the_session_snapshot_and_live_owner() {
+    use hermes_engine::plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource};
+    use std::path::Path;
+
+    if plugins::python_host().is_none() {
+        return; // This integration also runs against the packaged host in the workspace build.
+    }
+    fn install(root: &Path, revision: u64, tag: &str) {
+        let checkout = root.join("plugins/contributor");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("plugin.yaml"), "name: contributor\nversion: 1.0.0\n").unwrap();
+        std::fs::write(checkout.join("__init__.py"), format!(r#"
+class Reference:
+    prefix = "guide"
+    async def expand(self, target):
+        return "doc-{tag}:" + target
+
+def register(ctx):
+    ctx.register_context_reference(Reference())
+    ctx.register_system_prompt_section("profile-rules", "{tag}-frozen-section")
+"#)).unwrap();
+        let source = PluginSource::from_catalog(&CatalogEntry {
+            repo: "https://example.test/fixtures/contributor".into(),
+            sha: format!("{revision:040x}"),
+            ..Default::default()
+        }).unwrap();
+        let generation = format!("generation-{revision:016x}");
+        let packages = root.join("plugin-data/contributor/python-package-generations").join(&generation);
+        std::fs::create_dir_all(&packages).unwrap();
+        let installed = Installed {
+            name: "contributor".into(), sha: source.commit.clone(), enabled: true, revision,
+            servers: vec!["python".into()],
+            python_package_generation: Some(generation),
+            provenance: Some(PluginProvenance::capture(source, &checkout, &[], Some(&packages)).unwrap()),
+            ..Default::default()
+        };
+        std::fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[installed]).unwrap()).unwrap();
+    }
+
+    async fn record(State(requests): State<Requests>, Json(body): Json<Value>) -> Response {
+        requests.lock().unwrap().push(body);
+        model_reply(json!({"content":"ready"}), "stop")
+    }
+    let profile = tempdir().unwrap();
+    let requests = Requests::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let router = Router::new().route("/v1/chat/completions", post(record)).with_state(requests.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let config = Config { base_url, model:"contribution-fixture".into(), api_key:String::new(),
+        kind: Default::default(), cliproxyapi: None };
+    let (events, _messages) = async_channel::unbounded::<Event>();
+    let assert_model = |index: usize, prompt: &str, context: Option<&str>| {
+        let requests = requests.lock().unwrap();
+        let request = &requests[index];
+        assert!(request["messages"][0]["content"].as_str().unwrap().contains(prompt));
+        if let Some(context) = context {
+            assert!(request["messages"].to_string().contains(context));
+        }
+    };
+
+    install(profile.path(), 1, "first");
+    let path = profile.path().join("first-chat");
+    let mut first = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
+    first.turn(config.clone(), "Read @guide:one".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(0, "first-frozen-section", Some("doc-first:one"));
+
+    install(profile.path(), 2, "second");
+    first.turn(config.clone(), "Read @guide:two".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(1, "first-frozen-section", None);
+    assert!(!first.history().turns[1].context.contains("doc-second:two"));
+
+    let path = profile.path().join("second-chat");
+    let mut second = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
+    second.turn(config.clone(), "Read @guide:three".into(), events.clone(), CancellationToken::new()).await.unwrap();
+    assert_model(2, "second-frozen-section", Some("doc-second:three"));
+
+    plugins::set_enabled(profile.path(), "contributor", false).unwrap();
+    second.turn(config, "Read @guide:four".into(), events, CancellationToken::new()).await.unwrap();
+    assert_model(3, "second-frozen-section", None);
+    assert!(!second.history().turns[1].context.contains("doc-second:four"));
+    server.abort();
+}
+
 #[derive(Clone, Copy)]
 enum McpTurnModel { Complete, Fail, ToolRounds, Hold }
 
