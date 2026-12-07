@@ -140,6 +140,18 @@ fn downloading_a_local_image_through_a_directory_alias_preserves_its_bytes() {
 }
 
 #[test]
+fn downloads_are_staged_beside_the_chosen_destination() {
+    let directory = tempfile::tempdir().unwrap();
+    for (destination, parent) in [
+        (directory.path().join("image.png"), directory.path()),
+        (Path::new("image.png").to_owned(), Path::new(".")),
+    ] {
+        let staged = stage_download(&destination).unwrap();
+        assert!(same_file::is_same_file(staged.path().parent().unwrap(), parent).unwrap());
+    }
+}
+
+#[test]
 fn downloading_a_local_image_replaces_a_distinct_file_with_the_original_bytes() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("image.png");

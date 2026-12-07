@@ -356,16 +356,17 @@ fn copy_local_download(source: &Path, destination: &Path) -> std::io::Result<()>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let parent = destination
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    let staged = stage_download(destination)?;
     // Finish the copy before replacing a distinct destination, so a failed
     // read or write leaves its existing contents intact.
     std::fs::copy(source, staged.path())?;
     staged.persist(destination).map_err(|error| error.error)?;
     Ok(())
+}
+
+// Stage on the destination filesystem so publishing the finished copy is an atomic rename.
+fn stage_download(destination: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))
 }
 
 // ── Labels (library-collections.tsx, lib/external-link.tsx) ──
