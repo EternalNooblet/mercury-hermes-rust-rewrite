@@ -1,53 +1,60 @@
 //! A turn's tool activity as one line (the official Hermes chat's "✓ Read 48 new emails · 36s ⌄"):
 //! consecutive tool calls fold into a summary pill that opens the per-call rows underneath. A run
-//! with a failed or refused call opens on its own, so a problem is never hidden behind the fold.
+//! with a failed or refused call starts open, so a problem is not hidden behind the fold; its
+//! chevron still folds it like any other run.
 use super::{Element, Message, ui};
 use crate::appearance::text;
 use hermes_engine::{Entry, Status, Turn};
 use iced::{Alignment, Border, Color, Fill, widget::{button, row}};
 use ui::icon;
 
-/// Where the run of consecutive tool calls holding `index` starts.
-pub(super) fn run_start(entries: &[Entry], index: usize) -> usize {
-    (0..index).rev().take_while(|&i| matches!(entries[i], Entry::Tool { .. })).last().unwrap_or(index)
+/// Whether a run of tool calls starts at `index`: a tool row whose previous entry is not one.
+pub(super) fn starts_run(entries: &[Entry], index: usize) -> bool {
+    matches!(entries.get(index), Some(Entry::Tool { .. }))
+        && (index == 0 || !matches!(entries[index - 1], Entry::Tool { .. }))
 }
 
-/// The tool calls of the run that starts at `start`.
-fn run(entries: &[Entry], start: usize) -> &[Entry] {
-    let len = entries[start..].iter().take_while(|entry| matches!(entry, Entry::Tool { .. })).count();
-    &entries[start..start + len]
+/// Whether a tool result reports a failure: an `error` field (built-in tools) or `isError: true`
+/// (MCP results, see the engine's `tool_media`). The summary and the per-call rows both use this.
+pub(super) fn failed(result: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(result).ok()
+        .is_some_and(|value| value.get("error").is_some() || value.get("isError").and_then(serde_json::Value::as_bool) == Some(true))
 }
 
-fn failed(result: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some())
-}
-
-/// What a run says about itself: its calls, how many failed or were refused, and whether the turn
-/// is still inside it.
+/// What a run says about itself: its calls, how many failed or were refused, and the call the
+/// turn is still waiting on, if any.
 pub(super) struct Run<'a> {
     names: Vec<&'a str>,
     failed: usize,
     refused: usize,
-    running: bool,
+    pending: Option<&'a str>,
 }
 
 impl<'a> Run<'a> {
     pub(super) fn of(turn: &'a Turn, start: usize) -> Self {
-        let calls = run(&turn.entries, start);
+        let calls: Vec<&Entry> = turn.entries[start..].iter().take_while(|entry| matches!(entry, Entry::Tool { .. })).collect();
         let mut names = Vec::new();
+        let mut ids = Vec::new();
         let (mut failed_calls, mut refused) = (0, 0);
-        for entry in calls {
-            if let Entry::Tool { name, approved, result, .. } = entry {
+        for entry in &calls {
+            if let Entry::Tool { id, name, approved, result, .. } = entry {
                 names.push(name.as_str());
+                ids.push(id.as_str());
                 if !approved { refused += 1 } else if failed(result) { failed_calls += 1 }
             }
         }
-        let running = turn.status == Status::Running && start + calls.len() == turn.entries.len();
-        Self { names, failed: failed_calls, refused, running }
+        // A finished call has its row. The run is live only while the assistant message that asked
+        // for these calls still has one without a row, and the turn is running.
+        let pending = (turn.status == Status::Running && start + calls.len() == turn.entries.len())
+            .then(|| start.checked_sub(1).and_then(|at| turn.entries.get(at)))
+            .flatten()
+            .and_then(|entry| match entry { Entry::Assistant { calls, .. } => calls.iter().find(|call| !ids.contains(&call.id.as_str())), _ => None })
+            .map(|call| call.name.as_str());
+        Self { names, failed: failed_calls, refused, pending }
     }
 
-    /// A run with a failed or refused call shows its rows without being asked.
-    pub(super) fn opens_itself(&self) -> bool { self.failed > 0 || self.refused > 0 }
+    /// A run with a failed or refused call starts open.
+    pub(super) fn starts_open(&self) -> bool { self.failed > 0 || self.refused > 0 }
 
     pub(super) fn label(&self, tool_label: fn(&str) -> &str) -> String {
         let first = self.names.first().map_or("", |name| tool_label(name));
@@ -55,14 +62,14 @@ impl<'a> Run<'a> {
             0 | 1 => first.to_owned(),
             n => format!("{first} and {} more step{}", n - 1, if n == 2 { "" } else { "s" }),
         };
-        if self.running && let Some(last) = self.names.last() { label = format!("Running {}…", tool_label(last)); }
+        if let Some(pending) = self.pending { label = format!("Running {}…", tool_label(pending)); }
         if self.failed > 0 { label.push_str(&format!(" · {} failed", self.failed)); }
         if self.refused > 0 { label.push_str(&format!(" · {} not run", self.refused)); }
         label
     }
 
     fn glyph(&self) -> &'static str {
-        if self.running { "loading" } else if self.failed > 0 { "warning" } else if self.refused > 0 { "close" } else { "check" }
+        if self.pending.is_some() { "loading" } else if self.failed > 0 { "warning" } else if self.refused > 0 { "close" } else { "check" }
     }
 }
 
@@ -83,9 +90,15 @@ pub(super) fn pill<'a>(run: &Run<'_>, label: String, open: bool, toggle: Message
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_engine::ToolCall;
 
     fn tool(name: &str, approved: bool, result: &str) -> Entry {
         Entry::Tool { id: name.into(), name: name.into(), approved, result: result.into(), content: None }
+    }
+
+    fn asks(names: &[&str]) -> Entry {
+        let calls = names.iter().map(|name| ToolCall { id: (*name).into(), name: (*name).into(), arguments: "{}".into() }).collect();
+        Entry::Assistant { text: String::new(), calls, continuation: None }
     }
 
     fn turn(entries: Vec<Entry>, status: Status) -> Turn {
@@ -97,33 +110,39 @@ mod tests {
     #[test]
     fn consecutive_calls_fold_into_one_run_and_an_answer_ends_it() {
         let entries = vec![
-            Entry::Assistant { text: "a".into(), calls: vec![], continuation: None },
+            asks(&["get_current_time", "read_file", "search_files"]),
             tool("get_current_time", true, "{}"), tool("read_file", true, "x"), tool("search_files", true, "y"),
             Entry::Assistant { text: "b".into(), calls: vec![], continuation: None },
             tool("write_file", true, "z"),
         ];
-        assert_eq!([1, 2, 3].map(|i| run_start(&entries, i)), [1, 1, 1]);
-        assert_eq!(run_start(&entries, 5), 5, "a reply between calls starts a new run");
+        assert_eq!((0..entries.len()).filter(|&i| starts_run(&entries, i)).collect::<Vec<_>>(), [1, 5], "a reply between calls starts a new run");
         let done = turn(entries, Status::Complete);
         let first = Run::of(&done, 1);
         assert_eq!(first.label(label), "Read system clock and 2 more steps");
-        assert!(!first.opens_itself());
+        assert!(!first.starts_open());
         assert_eq!(Run::of(&done, 5).label(label), "write_file");
     }
 
     #[test]
-    fn a_failed_or_refused_call_is_named_and_opens_its_run() {
-        let done = turn(vec![tool("read_file", true, r#"{"error":"missing"}"#), tool("write_file", false, "")], Status::Complete);
+    fn a_failed_mcp_result_or_refused_call_is_named_and_starts_open() {
+        let mcp_failure = r#"{"content":[{"type":"text","text":"denied by server"}],"isError":true}"#;
+        assert!(failed(mcp_failure) && failed(r#"{"error":"missing"}"#));
+        assert!(!failed(r#"{"content":[],"isError":false}"#) && !failed("plain text"));
+        let done = turn(vec![tool("read_file", true, mcp_failure), tool("write_file", false, "")], Status::Complete);
         let run = Run::of(&done, 0);
         assert_eq!(run.label(label), "read_file and 1 more step · 1 failed · 1 not run");
-        assert!(run.opens_itself());
+        assert!(run.starts_open());
     }
 
     #[test]
-    fn the_last_run_of_a_running_turn_names_the_call_in_progress() {
-        let live = turn(vec![tool("get_current_time", true, "{}"), tool("read_file", true, "x")], Status::Running);
-        assert_eq!(Run::of(&live, 0).label(label), "Running read_file…");
-        let done = turn(vec![tool("get_current_time", true, "{}")], Status::Complete);
-        assert_eq!(Run::of(&done, 0).label(label), "Read system clock");
+    fn only_a_call_without_its_result_is_running() {
+        // The model asked for two calls; one has finished and the other is still out.
+        let live = turn(vec![asks(&["get_current_time", "read_file"]), tool("get_current_time", true, "{}")], Status::Running);
+        assert_eq!(Run::of(&live, 1).label(label), "Running read_file…");
+        // Every call has finished and the turn waits for the model's next message: completed.
+        let waiting = turn(vec![asks(&["get_current_time"]), tool("get_current_time", true, "{}")], Status::Running);
+        assert_eq!(Run::of(&waiting, 1).label(label), "Read system clock");
+        let done = turn(vec![asks(&["get_current_time"]), tool("get_current_time", true, "{}")], Status::Complete);
+        assert_eq!(Run::of(&done, 1).label(label), "Read system clock");
     }
 }

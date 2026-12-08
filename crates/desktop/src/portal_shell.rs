@@ -71,6 +71,49 @@ use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector
 use ui::{icon, medium, panel, quiet_button};
 
 /// --portal-rail-width plus the gap to the frame: the global rail's column.
+#[cfg(test)]
+#[test]
+fn search_shows_matches_inside_folded_sections_and_a_fold_belongs_to_its_agent() {
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let agent = profiles::current_name();
+        let chats: Vec<SessionSummary> = [("pinned chat", true), ("plain chat", false)].into_iter().map(|(title, pinned)| {
+            let mut summary = remote::remote_summary(&root, "fixture", &serde_json::json!({"id":title, "title":title})).unwrap();
+            summary.pinned = pinned;
+            summary
+        }).collect();
+        app.sessions = chats.clone();
+        let shown = |app: &Hermes, label: &str| element_texts(app.portal_sidebar()).iter().any(|text| text == label);
+        assert!(shown(&app, "Pinned") && shown(&app, "pinned chat") && shown(&app, "plain chat"));
+
+        let _ = app.update(Message::TogglePinnedSection);
+        let _ = app.update(Message::ToggleAgentChats(agent.clone()));
+        assert!(!shown(&app, "pinned chat") && !shown(&app, "plain chat"), "each fold hides its chats");
+
+        // A query shows every match through the folds, and says when nothing matches.
+        app.search = "chat".into();
+        assert!(shown(&app, "pinned chat") && shown(&app, "plain chat"));
+        app.sessions.clear();
+        assert!(shown(&app, "No chats match this search"));
+
+        // Clearing it brings the folds back as they were.
+        app.search.clear();
+        app.sessions = chats;
+        assert!(!shown(&app, "pinned chat") && !shown(&app, "plain chat"));
+
+        // A fold made on one agent does not hide another agent's chats.
+        app.agent_chats_folded = Some(format!("{agent}-elsewhere"));
+        assert!(shown(&app, "plain chat"));
+        let _ = app.update(Message::ToggleAgentChats(agent.clone()));
+        assert!(!shown(&app, "plain chat"));
+        let _ = app.update(Message::ToggleAgentChats(agent));
+        assert!(shown(&app, "plain chat"), "the card unfolds its own chats again");
+    });
+}
+
 pub(super) const RAIL: f32 = 72.0;
 /// The developer rail's column on the trailing side.
 pub(super) const DEV_RAIL: f32 = 46.0;
@@ -373,8 +416,10 @@ impl Hermes {
         let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
         let now = chrono::Utc::now().timestamp_millis();
         // Pinned chats are a section of their own, above the agents (the official sidebar's Pinned).
+        // While a search is active every match shows; the folds come back when it clears.
+        let searching = !self.search.trim().is_empty();
         if visible.iter().any(|s| s.pinned) {
-            let open = !self.pinned_collapsed;
+            let open = searching || !self.pinned_collapsed;
             lists = lists.push(container(button(row![text("Pinned").size(14).color(muted), icon(if open { "chevron-down" } else { "chevron-right" }, 11, muted)]
                 .spacing(6).align_y(Alignment::Center)).padding(0).style(button::text).on_press(Message::TogglePinnedSection)).padding([4, 8]));
             if open {
@@ -403,9 +448,10 @@ impl Hermes {
             _ => true,
         };
         if show_selected {
-            machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, Some(Message::ToggleAgentChats)));
-            // The open agent's chats nest under its card; its card folds them away.
-            if !self.agent_chats_collapsed { machine = machine.push(container(chats).padding([0, 2])); }
+            machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, Some(Message::ToggleAgentChats(agent.clone()))));
+            // The open agent's chats nest under its card; its card folds them away. A fold belongs to
+            // the agent it was made on, so switching agents shows the new agent's chats.
+            if searching || self.agent_chats_folded.as_deref() != Some(agent.as_str()) { machine = machine.push(container(chats).padding([0, 2])); }
         } else {
             machine = machine.push(container(chats).padding([0, 2]));
         }
@@ -445,7 +491,7 @@ impl Hermes {
         let sub = if selected { Color { a: 0.72, ..Color::WHITE } } else { roles::ink(dark, 0.55) };
         let content = row![badge,
             column![text(name.to_owned()).size(14).font(medium()).color(ink), text(ui::short(detail, 30)).size(12).color(sub)].spacing(2).width(Fill),
-            icon(if !selected { "chevron-right" } else if self.agent_chats_collapsed { "chevron-down" } else { "chevron-up" }, 12, sub)].spacing(10).align_y(Alignment::Center);
+            icon(if !selected { "chevron-right" } else if self.agent_chats_folded.as_deref() == Some(name) && self.search.trim().is_empty() { "chevron-down" } else { "chevron-up" }, 12, sub)].spacing(10).align_y(Alignment::Center);
         button(content).padding(Padding { top: 10.0, right: 14.0, bottom: 10.0, left: 8.0 }).width(Fill)
             .on_press_maybe(open)
             .style(move |_, status| {

@@ -889,6 +889,7 @@ impl Hermes {
             if let Some(name) = speaker {
                 turn_block = turn_block.push(row![icon("hubot", 12, p.accent), text(name).size(12).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center));
             }
+            let mut run_open = false;
             for (entry_index, entry) in turn.entries.iter().enumerate() {
                 match entry {
                     Entry::User { text: body } => {
@@ -927,15 +928,16 @@ impl Hermes {
                         turn_block = turn_block.push(assistant_block);
                     }
                     Entry::Tool { id, name, approved, result, .. } => {
-                        let start = super::tool_summary::run_start(&turn.entries, entry_index);
-                        let run = super::tool_summary::Run::of(turn, start);
-                        let open = run.opens_itself() || self.tool_runs_open.contains(&(self.run_id, turn_index, start));
-                        if entry_index == start {
-                            let toggle = Message::ToggleToolRun(self.run_id, turn_index, start);
-                            turn_block = turn_block.push(container(super::tool_summary::pill(&run, run.label(tool_label), open, toggle, p)).padding([0, 12]));
+                        // The run's summary is computed once, at its first call; the rest follow its fold.
+                        if super::tool_summary::starts_run(&turn.entries, entry_index) {
+                            let run = super::tool_summary::Run::of(turn, entry_index);
+                            // A failed run starts open; a toggle flips whichever way the run started.
+                            run_open = run.starts_open() != self.tool_runs_open.contains(&(self.run_id, turn_index, entry_index));
+                            let toggle = Message::ToggleToolRun(self.run_id, turn_index, entry_index);
+                            turn_block = turn_block.push(container(super::tool_summary::pill(&run, run.label(tool_label), run_open, toggle, p)).padding([0, 12]));
                         }
-                        if !open { continue; }
-                        let failed = serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some());
+                        if !run_open { continue; }
+                        let failed = super::tool_summary::failed(result);
                         let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
                             text(tool_label(name)).size(11).color(p.muted), text(state).size(10).color(p.muted), Space::new().width(Fill),
@@ -1408,3 +1410,7 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
         widget::rich_text(spans).size(settings.text_size).on_link_click(Message::Link).into()
     }
 }
+
+#[cfg(test)]
+#[path = "tool_summary_view_tests.rs"]
+mod tool_summary_view_tests;
