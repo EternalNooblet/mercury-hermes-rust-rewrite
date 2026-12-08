@@ -197,7 +197,12 @@ pub fn run() -> iced::Result {
         }
         let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from)
             .and_then(|runtime| runtime.block_on(hermes_gateway::owner::serve(std::env::args().skip(2))));
-        if let Err(error) = result { eprintln!("Gateway startup failed: {error:#}"); std::process::exit(1); }
+        if let Err(error) = result {
+            if !hermes_gateway::owner::report_operator_error(&error) {
+                eprintln!("Gateway startup failed: {error:#}");
+            }
+            std::process::exit(1);
+        }
         return Ok(());
     }
     let root = Session::default_dir().ok();
