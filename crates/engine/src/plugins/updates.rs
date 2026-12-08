@@ -25,7 +25,22 @@ pub const INTERVAL_SECS: i64 = 24 * 60 * 60;
 
 /// One catalog row: what the plugin page shows plus the pin `install` reads.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Row { pub name: String, pub description: String, pub category: String, pub url: String, pub entry: CatalogEntry }
+pub struct Row {
+    pub name: String, pub description: String, pub category: String, pub url: String, pub entry: CatalogEntry,
+    /// The systems the plugin supports, as the catalog's `platforms` lists them; empty runs anywhere.
+    pub platforms: Vec<String>,
+}
+
+impl Row {
+    /// Whether the plugin supports this system. Only such rows are offered or installed.
+    pub fn runs_here(&self) -> bool { runs_here(&self.platforms) }
+}
+
+fn runs_here(platforms: &[String]) -> bool { platforms.is_empty() || platforms.iter().any(|p| p == host_platform()) }
+
+fn platforms(value: Option<&Value>) -> Vec<String> {
+    value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -67,7 +82,9 @@ fn status_path(root: &Path) -> PathBuf { dir(root).join("auto-update.json") }
 
 fn text(row: &[Value], i: usize) -> String { row.get(i).and_then(Value::as_str).unwrap_or_default().to_owned() }
 
-/// Parse a gzipped catalog, keeping only rows `install` would accept.
+/// Parse a gzipped catalog, keeping only rows `install` would accept. Rows for every system stay in;
+/// [`catalog`] leaves out the ones that do not run here. A row from a cache written before the
+/// ninth column existed has no platforms, which reads as unrestricted.
 pub fn parse(gz: &[u8]) -> Result<Vec<Row>> {
     let mut json = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(GzDecoder::new(gz), MAX_CATALOG_BYTES as u64 + 1), &mut json).context("The plugin catalog is not gzip")?;
@@ -76,6 +93,7 @@ pub fn parse(gz: &[u8]) -> Result<Vec<Row>> {
     let rows: Vec<Row> = rows.iter().map(|r| Row {
         name: text(r, 0), description: text(r, 1), category: text(r, 2), url: text(r, 3),
         entry: CatalogEntry { name: text(r, 0), title: text(r, 4), repo: text(r, 5), sha: text(r, 6), subdir: text(r, 7) },
+        platforms: platforms(r.get(8)),
     }).filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok()).collect();
     ensure!(!rows.is_empty(), "The plugin catalog has no plugins");
     Ok(rows)
@@ -94,10 +112,8 @@ pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
     let withdrawn: Vec<Withdrawn> = live["removed"].as_array().into_iter().flatten()
         .filter_map(|row| serde_json::from_value(row.clone()).ok()).collect();
     let field = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().to_owned();
-    let runs_here = |entry: &Value| entry["platforms"].as_array()
-        .is_none_or(|list| list.is_empty() || list.iter().any(|p| p.as_str() == Some(host_platform())));
     let rows: Vec<Row> = live["entries"].as_array().context("The plugin catalog has no entries")?.iter()
-        .filter(|entry| entry["hidden"].as_bool() != Some(true) && runs_here(entry))
+        .filter(|entry| entry["hidden"].as_bool() != Some(true) && runs_here(&platforms(entry.get("platforms"))))
         .map(|entry| {
             let name = field(entry, "name");
             let repo = field(entry, "repo");
@@ -106,6 +122,7 @@ pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
             Row {
                 description: field(entry, "description"), category: field(entry, "category"), url,
                 entry: CatalogEntry { name: name.clone(), title, repo, sha: field(entry, "sha"), subdir: field(entry, "subdir") },
+                platforms: platforms(entry.get("platforms")),
                 name,
             }
         })
@@ -116,12 +133,12 @@ pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
     Ok((rows, withdrawn))
 }
 
-/// The cached form of a catalog: gzipped `[name, description, category, url, title, repo, sha, subdir]` rows.
+/// The cached form of a catalog: gzipped `[name, description, category, url, title, repo, sha, subdir, platforms]` rows.
 fn encode(rows: &[Row]) -> Result<Vec<u8>> {
-    let table: Vec<[&str; 8]> = rows.iter().map(|row| [
-        row.name.as_str(), row.description.as_str(), row.category.as_str(), row.url.as_str(),
-        row.entry.title.as_str(), row.entry.repo.as_str(), row.entry.sha.as_str(), row.entry.subdir.as_str(),
-    ]).collect();
+    let table: Vec<Value> = rows.iter().map(|row| serde_json::json!([
+        row.name, row.description, row.category, row.url,
+        row.entry.title, row.entry.repo, row.entry.sha, row.entry.subdir, row.platforms,
+    ])).collect();
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut encoder, &serde_json::to_vec(&table)?)?;
     Ok(encoder.finish()?)
@@ -130,11 +147,11 @@ fn encode(rows: &[Row]) -> Result<Vec<u8>> {
 fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.json.gz")).unwrap_or_default() }
 
 /// The newest catalog this profile has: the last fetched copy, else the bundled one, without
-/// the plugins the catalog has since withdrawn.
+/// the plugins the catalog has since withdrawn or that do not run on this system.
 pub fn catalog(root: &Path) -> Vec<Row> {
     let withdrawn = status(root).withdrawn;
     let rows = fs::read(cache(root)).ok().and_then(|bytes| parse(&bytes).ok()).unwrap_or_else(bundled);
-    rows.into_iter().filter(|row| !withdrawn.iter().any(|gone| gone.name == row.name)).collect()
+    rows.into_iter().filter(|row| row.runs_here() && !withdrawn.iter().any(|gone| gone.name == row.name)).collect()
 }
 
 /// Keep a fetched catalog for `catalog`. Only a catalog that parses replaces the cached copy.
@@ -355,6 +372,9 @@ mod tests {
         fs::write(super::super::index(root), serde_json::to_vec(list).unwrap()).unwrap();
     }
 
+    /// The bundled rows a profile on this system is offered.
+    fn offered_here() -> Vec<Row> { bundled().into_iter().filter(Row::runs_here).collect() }
+
     #[test]
     fn the_bundled_catalog_parses() {
         assert!(!bundled().is_empty());
@@ -377,7 +397,7 @@ mod tests {
     fn a_fetched_catalog_replaces_the_bundled_one_only_when_it_parses() {
         let home = tempfile::tempdir().unwrap();
         assert!(store_catalog(home.path(), b"broken").is_err());
-        assert_eq!(catalog(home.path()), bundled());
+        assert_eq!(catalog(home.path()), offered_here());
         let fetched = gz(serde_json::json!([["notes", "", "", "", "Notes", "https://github.com/a/b", sha('d'), ""]]));
         store_catalog(home.path(), &fetched).unwrap();
         assert_eq!(catalog(home.path())[0].entry.sha, sha('d'));
@@ -559,7 +579,8 @@ mod tests {
                 let url = entry["docs_url"].as_str().filter(|url| url.starts_with("https://")).map_or_else(|| repo.clone(), str::to_owned);
                 let title = entry["title"].as_str().filter(|title| !title.is_empty()).map_or_else(|| name.clone(), str::to_owned);
                 Row { description: field(entry, "description"), category: field(entry, "category"), url, name: name.clone(),
-                    entry: CatalogEntry { name, title, repo, sha: field(entry, "sha"), subdir: field(entry, "subdir") } }
+                    entry: CatalogEntry { name, title, repo, sha: field(entry, "sha"), subdir: field(entry, "subdir") },
+                    platforms: platforms(entry.get("platforms")) }
             })
             .filter(|row| !withdrawn.iter().any(|gone| gone.name == row.name))
             .filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok())
@@ -594,6 +615,48 @@ mod tests {
         }
     }
 
+    /// The bundled snapshot records each plugin's systems, so a fresh profile is offered only the
+    /// plugins that run here (#248): DS4 and CtrlAll are macOS-only, Frame runs on Linux and macOS.
+    #[test]
+    fn a_fresh_profile_is_offered_only_the_bundled_plugins_that_run_here() {
+        let home = tempfile::tempdir().unwrap();
+        let offered: Vec<String> = catalog(home.path()).into_iter().map(|row| row.name).collect();
+        let has = |name: &str| offered.iter().any(|n| n == name);
+        let snapshot = bundled();
+        let systems = |name: &str| snapshot.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("{name} is bundled")).platforms.clone();
+        assert_eq!(systems("ds4"), ["macos"]);
+        assert_eq!(systems("ctrlall"), ["macos"]);
+        assert_eq!(systems("frame"), ["linux", "macos"]);
+        let (ds4, ctrlall, frame) = match host_platform() { "macos" => (true, true, true), "linux" => (false, false, true), _ => (false, false, false) };
+        assert_eq!((has("ds4"), has("ctrlall"), has("frame")), (ds4, ctrlall, frame), "on {}", host_platform());
+        assert!(has("hermes-memory-wiki"), "an unrestricted plugin is offered everywhere");
+        assert!(snapshot.iter().filter(|row| !row.runs_here()).all(|row| !has(&row.name)));
+    }
+
+    /// A cached catalog keeps its platforms, a cache written before they were recorded still reads
+    /// (as unrestricted), and the cache keeps precedence over the snapshot.
+    #[test]
+    fn a_cached_catalog_keeps_its_platforms_and_an_older_cache_still_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = if host_platform() == "windows" { "linux" } else { "windows" };
+        let row = |name: &str, systems: &[&str]| Row {
+            name: name.into(), url: "https://github.com/a/b".into(), platforms: systems.iter().map(|s| (*s).to_owned()).collect(),
+            entry: CatalogEntry { name: name.into(), title: name.into(), repo: "https://github.com/a/b".into(), sha: sha('a'), subdir: String::new() },
+            ..Default::default()
+        };
+        let rows = vec![row("here", &[host_platform()]), row("away", &[elsewhere]), row("anywhere", &[])];
+        let packed = encode(&rows).unwrap();
+        assert_eq!(parse(&packed).unwrap(), rows, "the cache round-trips each row's systems");
+        store_catalog(home.path(), &packed).unwrap();
+        let offered: Vec<String> = catalog(home.path()).into_iter().map(|row| row.name).collect();
+        assert_eq!(offered, ["here", "anywhere"]);
+
+        let older = gz(serde_json::json!([["old", "", "", "", "Old", "https://github.com/a/b", sha('b'), ""]]));
+        store_catalog(home.path(), &older).unwrap();
+        let rows = catalog(home.path());
+        assert_eq!((rows.len(), rows[0].name.as_str(), rows[0].platforms.is_empty()), (1, "old", true));
+    }
+
     /// A profile that has never fetched still sees the snapshot's pins, and a fetch that works
     /// afterwards replaces them.
     #[test]
@@ -604,7 +667,7 @@ mod tests {
         let status = apply_catalog(home.path(), Err(anyhow::anyhow!("no network"))).unwrap();
         assert!(status.catalog_error.is_some(), "a failed refresh is reported, not hidden");
         let rows = catalog(home.path());
-        assert_eq!(rows.len(), bundled().len(), "the bundled catalog is the fallback");
+        assert_eq!(rows.len(), offered_here().len(), "the bundled catalog is the fallback");
         let memory = rows.iter().find(|row| row.name == "hermes-memory-wiki").expect("the refreshed pin is readable");
         assert_eq!(memory.entry.sha, "f814c83d070944b376f16b20379867d64cef3d4b");
         let apify = rows.iter().find(|row| row.name == "apify").expect("a pin that moved with the refresh is readable");
