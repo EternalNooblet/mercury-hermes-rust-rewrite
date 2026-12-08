@@ -121,8 +121,8 @@ impl Hermes {
         if !self.gateway_pool.contains_key(&route) { return Task::none(); }
         let selected = self.chat.connection.as_ref().is_some_and(|connection| connection.route == route);
         if withdrawn {
-            if let (Some(library), remote::Route::Remote { origin, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
-                if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), origin, binding) { self.error(error); }
+            if let (Some(library), remote::Route::Remote { origin, stock_base, binding, token, .. }) = (&self.library, &route) && token.is_empty() {
+                if let Err(error) = gateway_oauth::forget_withdrawn(library.root(), stock_base.as_deref().unwrap_or(origin), binding) { self.error(error); }
             }
             if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
         }
@@ -300,8 +300,13 @@ impl Hermes {
         self.send()
     }
     pub(super) fn pooled_gateway(&mut self, root: PathBuf, route: remote::Route) -> Arc<remote::Connection> {
-        if let remote::Route::Remote { origin, .. } = &route {
-            let stale: Vec<_> = self.gateway_pool.keys().filter(|key| matches!(key, remote::Route::Remote { origin: other, .. } if other == origin) && **key != route).cloned().collect();
+        if let remote::Route::Remote { origin, binding, tls_ca, tls_pin, .. } = &route {
+            let stale: Vec<_> = self.gateway_pool.keys().filter(|key| {
+                key.auth_origin() == route.auth_origin() && **key != route && matches!(
+                    key, remote::Route::Remote { origin: old, binding: old_binding, tls_ca: old_ca, tls_pin: old_pin, .. }
+                        if old == origin || old_binding != binding || old_ca != tls_ca || old_pin != tls_pin
+                )
+            }).cloned().collect();
             for key in stale { if let Some(connection) = self.gateway_pool.remove(&key) { connection.close(); } }
         }
         if let Some(connection) = self.gateway_pool.get(&route) { return connection.clone(); }
@@ -564,7 +569,8 @@ impl Hermes {
         self.chat.tasks.push(Task::perform(
             async move {
                 let created = conn.request("session.create", params).await?;
-                created["session_id"]
+                let key = if conn.route.is_stock() { "stored_session_id" } else { "session_id" };
+                created[key]
                     .as_str()
                     .map(str::to_owned)
                     .ok_or_else(|| "The gateway returned no session ID".into())
@@ -583,7 +589,15 @@ impl Hermes {
         };
         let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
         let epoch = self.run_id;
-        if matches!(&conn.route, remote::Route::Remote { .. }) {
+        if conn.route.is_stock() {
+            if self.connections.stock_profiles.is_empty() {
+                let profiles = conn.clone();
+                self.chat.tasks.push(Task::perform(
+                    async move { profiles.stock_profiles().await },
+                    move |result| Message::Gateway(epoch, remote::Update::StockProfiles(result)),
+                ));
+            }
+        } else if matches!(&conn.route, remote::Route::Remote { .. }) {
             let projects = conn.clone();
             self.chat.tasks.push(Task::perform(async move { projects.request("projects.list", json!({})).await }, move |result| Message::Gateway(epoch, remote::Update::Projects(result))));
         }
@@ -754,9 +768,17 @@ impl Hermes {
                         let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;
                         let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
                             "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
-                        refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
+                        if conn.route.is_stock() {
+                            append_stock_attachment(&mut params, &upload)?;
+                        } else {
+                            refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
+                        }
                     }
-                    params["attachments"] = Value::Array(refs);
+                    if conn.route.is_stock() {
+                        params.as_object_mut().unwrap().remove("attachments");
+                    } else {
+                        params["attachments"] = Value::Array(refs);
+                    }
                 }
                 if local { conn.submit_selected(&sid, params, &provider, &options, selection, explicit).await }
                 else { conn.request("prompt.submit", params).await }
@@ -873,13 +895,15 @@ impl Hermes {
                 }
             }
             Update::Listed(result) => {
-                if self.chat.is_remote() && !self.chat.connected() { return Task::none(); }
                 let Ok(rows) = result else {
                     if let Err(e) = result {
-                        self.error(e);
+                        if e.contains("TLS_CERT_REQUIRED:") || !self.chat.is_remote() || self.chat.connected() {
+                            self.error(e);
+                        }
                     }
                     return Task::none();
                 };
+                if self.chat.is_remote() && !self.chat.connected() { return Task::none(); }
                 let Some(library) = &self.library else {
                     return Task::none();
                 };
@@ -888,12 +912,19 @@ impl Hermes {
                 {
                     self.chat.audience_available = rows["audience_available"] == true;
                     self.chat.scopes_available = rows["project_scope_available"] == true && self.chat.audience_available;
+                    let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.route.is_stock());
+                    let search = self.search.trim().to_lowercase();
                     let sessions: Vec<_> = rows["sessions"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter(|row| !self.chat.audience_available || remote::in_project_scope(row,None)
                             || row["project_id"].as_str().is_some_and(|id| remote::in_project_scope(row,Some(id))))
+                        .filter(|row| match (stock, search.as_str()) {
+                            (true, query) if !query.is_empty() => [row["title"].as_str(), row["preview"].as_str()]
+                                .into_iter().flatten().any(|text| text.to_lowercase().contains(query)),
+                            _ => true,
+                        })
                         .filter_map(|row| remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), row))
                         .collect();
                     if self.chat.scopes_available {
@@ -902,6 +933,13 @@ impl Hermes {
                         }
                         self.sessions = remote::scoped_sessions(sessions, self.chat.scope.as_deref());
                     } else { self.chat.scope = None; self.sessions = sessions; }
+                    if stock {
+                        self.sessions.retain(|session| match self.archive_filter {
+                            ArchiveFilter::Active => !session.archived,
+                            ArchiveFilter::Archived => session.archived,
+                            ArchiveFilter::All => true,
+                        });
+                    }
                     // Launch lists before creating, so a window with no chat to reopen gets a new
                     // one in the scope the gateway reports. Without it the composer can never send.
                     if self.current.is_none() && self.chat.roster_audience.is_none() {
@@ -913,6 +951,11 @@ impl Hermes {
                     }
                 }
             }
+            Update::StockProfiles(result) => match result {
+                Ok(profiles) => self.connections.stock_profiles = profiles,
+                Err(error) if self.chat.connected() => self.error(error),
+                Err(_) => {}
+            },
             Update::Projects(result) => {
                 if let Ok(rows) = result {
                     for row in rows["projects"].as_array().into_iter().flatten() {
@@ -930,6 +973,11 @@ impl Hermes {
                     if !remote::snapshot_in_scope(&snapshot,self.chat.scope.as_deref(),self.chat.roster_audience.as_ref(),self.chat.audience_available) {
                         return self.gateway_update(Update::PolicyChanged);
                     }
+                }
+                if let Some(tasks) = snapshot["delegations"].as_array() {
+                    self.subagents = tasks.iter().filter_map(|task| {
+                        serde_json::from_value::<hermes_engine::subagents::Progress>(task.clone()).ok()
+                    }).collect();
                 }
                 if self.chat.is_remote() {
                     self.chat.remote_model = snapshot["info"]["model"].as_str()
@@ -1208,6 +1256,14 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
         move |result|Message::Slash(super::slash::Action::PluginFinished(target,target_session,epoch,result)))
 }
 
+fn append_stock_attachment(params: &mut Value, upload: &Value) -> Result<(), String> {
+    let reference = upload["ref_text"].as_str().filter(|reference| !reference.is_empty())
+        .ok_or("Gateway returned no staged attachment reference")?;
+    let text = params["text"].as_str().unwrap_or_default();
+    params["text"] = json!(format!("{text}\n{reference}"));
+    Ok(())
+}
+
 #[cfg(test)]
 mod transcript_resend_tests {
     use super::*;
@@ -1264,6 +1320,156 @@ mod transcript_resend_tests {
             let entries = &app.history.turns.last().unwrap().entries;
             assert!(matches!(&entries[..], [Entry::Assistant { text: first, .. }, Entry::User { text: correction }, Entry::Assistant { text: next, .. }]
                 if first == "🌒 reply" && correction == "update" && next == "new"));
+        });
+    }
+
+    #[test]
+    fn the_first_remote_session_list_can_request_certificate_trust() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let origin = "https://stock-gateway.example";
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = origin.into();
+            crate::gateway_oauth::save_stock_fixture_login(&root, origin);
+            app.refresh_gateway_route();
+            assert!(app.chat.is_remote() && !app.chat.connected());
+
+            crate::tls_trust::save_pending(&root, origin, "fixture-fingerprint", b"fixture-cert").unwrap();
+            let _ = app.gateway_update(remote::Update::Listed(Err(format!("TLS_CERT_REQUIRED:{origin}"))));
+            assert!(app.tls_prompt.is_some());
+            let _ = app.update(Message::Tls(crate::tls_prompt::Action::Accept));
+            assert_eq!(crate::tls_trust::pin(&root, origin).as_deref(), Some(b"fixture-cert".as_slice()));
+        });
+    }
+
+    #[test]
+    fn stock_attachments_require_a_reference_and_keep_the_prompt_text() {
+        let mut params = json!({"text":"Summarize"});
+        assert!(append_stock_attachment(&mut params, &json!({"ref_text":""})).is_err());
+        assert!(append_stock_attachment(&mut params, &json!({"attachment":{}})).is_err());
+        assert_eq!(params["text"], "Summarize");
+        append_stock_attachment(&mut params, &json!({"ref_text":"@file:one.txt"})).unwrap();
+        append_stock_attachment(&mut params, &json!({"ref_text":"@file:two.txt"})).unwrap();
+        assert_eq!(params["text"], "Summarize\n@file:one.txt\n@file:two.txt");
+    }
+
+    #[test]
+    fn stock_profile_selection_keeps_sibling_connections_until_the_sign_in_changes() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let base = "https://cloud.example";
+            let other = "https://unrelated.example";
+            let stock = |origin: &str, dashboard: &str, binding: &str| remote::Route::Remote {
+                origin: origin.into(), stock_base: Some(dashboard.into()), token: String::new(),
+                binding: binding.into(), tls_ca: None, tls_pin: None,
+            };
+            let default = stock(base, base, "first");
+            let worker = stock(&format!("{base}/p/worker"), base, "first");
+            let unrelated = stock(other, other, "first");
+            let first = app.pooled_gateway(root.clone(), default.clone());
+            app.pooled_gateway(root.clone(), worker.clone());
+            let separate = app.pooled_gateway(root.clone(), unrelated.clone());
+            assert!(Arc::ptr_eq(&app.pooled_gateway(root.clone(), default.clone()), &first));
+            assert!(app.gateway_pool.contains_key(&worker));
+
+            let renewed = stock(base, base, "second");
+            app.pooled_gateway(root.clone(), renewed.clone());
+            assert!(!app.gateway_pool.contains_key(&default));
+            assert!(!app.gateway_pool.contains_key(&worker));
+            let new_worker = stock(&format!("{base}/p/worker"), base, "second");
+            app.pooled_gateway(root.clone(), new_worker.clone());
+            let sibling = "https://another.example";
+            app.pooled_gateway(root, stock(sibling, sibling, "different"));
+            assert!(app.gateway_pool.contains_key(&new_worker));
+            assert!(app.gateway_pool.contains_key(&renewed));
+
+            let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
+                format!("{base}/"), Ok(()),
+            )));
+            assert!(!app.gateway_pool.contains_key(&new_worker));
+            assert!(!app.gateway_pool.contains_key(&renewed));
+            assert!(Arc::ptr_eq(&app.gateway_pool[&unrelated], &separate));
+        });
+    }
+
+    #[test]
+    fn stock_chat_lists_use_local_search_and_report_errors_after_connecting() {
+        use axum::{Json, Router, extract::WebSocketUpgrade, routing::{get, post}};
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    let router = Router::new()
+                        .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+                        .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
+                            ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                                while socket.recv().await.is_some() {}
+                            })
+                        }));
+                    axum::serve(listener, router).await.unwrap();
+                });
+                let (mut app, _) = Hermes::new();
+                app.banner = None;
+                let _ = app.gateway_update(remote::Update::Listed(Err("Local listing failed".into())));
+                assert_eq!(app.banner.take().unwrap().text, "Local listing failed");
+
+                let root = app.library.as_ref().unwrap().root().to_owned();
+                gateway_oauth::save_stock_fixture_login(&root, &origin);
+                app.connections.config.mode = connections::Mode::Remote;
+                app.connections.config.url.clone_from(&origin);
+                app.refresh_gateway_route();
+                app.banner = None;
+                let _ = app.gateway_update(remote::Update::Listed(Err("Remote not ready".into())));
+                let _ = app.gateway_update(remote::Update::StockProfiles(Err("Profiles not ready".into())));
+                assert!(app.banner.is_none());
+
+                let connection = app.chat.connection().unwrap();
+                connection.connect().await.unwrap();
+                let _ = app.gateway_update(remote::Update::Listed(Err("Remote listing failed".into())));
+                assert_eq!(app.banner.take().unwrap().text, "Remote listing failed");
+                let _ = app.gateway_update(remote::Update::StockProfiles(Err("Profile listing failed".into())));
+                assert_eq!(app.banner.take().unwrap().text, "Profile listing failed");
+                let rows = json!({"sessions":[
+                    {"id":"title","title":"Matching KEY"},
+                    {"id":"preview","title":"Other","preview":"the key is here","archived":true},
+                    {"id":"ordinary","title":"Other"},
+                    {"id":"missing"}
+                ]});
+                app.chat.creating = true;
+                app.search = " KEY ".into();
+                for (filter, expected) in [
+                    (ArchiveFilter::Active, vec!["title"]),
+                    (ArchiveFilter::Archived, vec!["preview"]),
+                    (ArchiveFilter::All, vec!["title", "preview"]),
+                ] {
+                    app.archive_filter = filter;
+                    let _ = app.gateway_update(remote::Update::Listed(Ok(rows.clone())));
+                    assert_eq!(app.sessions.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), expected);
+                }
+                app.search.clear();
+                let _ = app.gateway_update(remote::Update::Listed(Ok(rows.clone())));
+                assert_eq!(app.sessions.len(), 4);
+                assert!(app.sessions.iter().any(|row| row.id == "missing"));
+
+                let native = remote::Connection::new(root, remote::Route::Remote {
+                    origin, stock_base: None, token: "native-fixture".into(),
+                    binding: "native".into(), tls_ca: None, tls_pin: None,
+                }, Config::default());
+                native.connect().await.unwrap();
+                app.chat.connection = Some(native.clone());
+                app.search = "unmatched".into();
+                app.archive_filter = ArchiveFilter::Active;
+                let _ = app.gateway_update(remote::Update::Listed(Ok(rows)));
+                assert_eq!(app.sessions.len(), 4, "the native server controls its own filtering");
+                native.close();
+                connection.close();
+                server.abort();
+            });
         });
     }
 
