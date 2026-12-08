@@ -372,10 +372,6 @@ impl State {
         self.since = Some(now);
     }
 
-    fn journal_path(&self) -> Option<PathBuf> {
-        self.scope.as_deref().map(journal_path)
-    }
-
     /// Make `live` the day containing `now`, returning the day the clock just left.
     fn open_day(&mut self, now: DateTime<Utc>) -> Option<Day> {
         let today = now.date_naive().to_string();
