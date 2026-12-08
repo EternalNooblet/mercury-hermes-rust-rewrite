@@ -282,7 +282,11 @@ async fn parallel_mcp(
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             fixture.active.fetch_sub(1, SeqCst);
-            Json(reply(json!({"content":[{"type":"text","text":request["params"]["arguments"]["label"]}]}))).into_response()
+            let label = &request["params"]["arguments"]["label"];
+            let result = if label == "second" { label.clone() } else {
+                json!({"content":[{"type":"text","text":label}]})
+            };
+            Json(reply(result)).into_response()
         }
         method => panic!("unexpected MCP method {method}"),
     }
@@ -364,7 +368,7 @@ async fn run_mcp_pair(
     assert_eq!(results[0].1, !deny_first);
     if !deny_first { assert_eq!(results[0].2["content"][0]["text"], "first"); }
     assert_eq!((results[1].0, results[1].1), ("second", true));
-    assert_eq!(results[1].2["content"][0]["text"], "second");
+    assert_eq!(results[1].2, "second");
     server.abort();
 }
 

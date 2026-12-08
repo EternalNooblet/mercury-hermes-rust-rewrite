@@ -1112,11 +1112,12 @@ impl Session {
             let mut memory_called = false;
             let mut remaining = calls.as_slice();
             while let Some((call, next)) = remaining.split_first() {
-                if allow_tools && remaining.len() > 1
+                if allow_tools
                     && let Some(batch) = mcp_batch::Batch::select(remaining, &snapshot, &live, &mcp, &self.profile_root)
                 {
                     let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events).await?;
-                    let count = results.len();
+                    let count = std::num::NonZeroUsize::new(results.len())
+                        .context("MCP batch returned no results")?;
                     for (call, (approved, value)) in remaining.iter().zip(results) {
                         let (result, media) = if approved && tool_media::has_media(&value) {
                             (String::new(), Some(value))
@@ -1126,7 +1127,7 @@ impl Session {
                         self.finish_tool(index, call.clone(), (approved, result, media), &mut mcp,
                             allowed_skills, events, controls.defer_history()).await?;
                     }
-                    remaining = &remaining[count..];
+                    remaining = &remaining[count.get()..];
                     continue;
                 }
                 remaining = next;

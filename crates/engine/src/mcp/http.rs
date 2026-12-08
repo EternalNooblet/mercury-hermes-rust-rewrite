@@ -232,3 +232,38 @@ impl Drop for PendingCall {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+
+    #[tokio::test]
+    async fn streaming_response_counts_all_events_toward_the_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let route = get(|| async {
+                let progress = json!({
+                    "jsonrpc":"2.0","method":"notifications/progress",
+                    "params":{"text":"x".repeat(MAX_BYTES / 2)}
+                });
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":{}});
+                let events = format!("data: {progress}\n\ndata: {progress}\n\ndata: {reply}\n\n");
+                ([("content-type", "text/event-stream")], events)
+            });
+            axum::serve(listener, Router::new().route("/", route))
+                .await
+                .unwrap();
+        });
+        let client = Client::new();
+        let response = client.get(url.clone()).send().await.unwrap();
+        let http = Http::new(client, url, None, vec![]);
+        let error = http
+            .read(response, 1, "2025-06-18", None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "MCP response too large");
+        server.abort();
+    }
+}
