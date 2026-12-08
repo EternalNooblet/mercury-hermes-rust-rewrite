@@ -114,6 +114,7 @@ pub struct TurnControls {
     /// Text-only execution whose durable publication belongs to a host authorization fence.
     pub restricted: bool,
     pub model_route_pinned: bool,
+    pub delegate_wire: Option<crate::cliproxyapi::Wire>,
 }
 
 impl TurnControls {
@@ -262,6 +263,8 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     python_memory: Option<plugins::PythonMemory>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
+    delegation: subagents::DelegationControls,
+    delegation_grant: Option<subagents::ChildGrant>,
 }
 
 /// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
@@ -299,7 +302,11 @@ impl Session {
         }
     }
     pub fn process_controls(&self) -> Option<ProcessControls> { self.processes.as_ref().map(|registry| registry.controls()) }
-    fn delegates(&self) -> bool { !self.child && self.input == SessionInput::Native }
+    fn delegates(&self) -> bool {
+        self.input == SessionInput::Native
+            && (!self.child || self.delegation_grant.as_ref().is_some_and(subagents::ChildGrant::may_delegate))
+    }
+    pub fn delegation_controls(&self) -> subagents::DelegationControls { self.delegation.clone() }
     /// A delegated child of a parent that runs commands gets its own registry: builds and tests are
     /// most of what delegated coding work needs. Its jobs end with the child.
     pub(crate) fn enable_child_processes(&mut self, terminals: processes::Terminals) {
@@ -379,10 +386,11 @@ impl Session {
         let workspace = workspace.canonicalize().context("Could not open the project folder")?;
         ensure!(workspace.is_dir(), "Project path must be a folder");
         let (store, history) = Store::open(dir)?;
+        let delegation = subagents::DelegationControls::open(dir)?;
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None })
+        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -395,7 +403,8 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None };
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None,
+            delegation: self.delegation.clone(), delegation_grant: None };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -503,6 +512,10 @@ impl Session {
             ensure!(matches!(mode.as_str(), "manual" | "smart" | "off"), "Invalid channel approval policy");
             latest.approval_mode.clone_from(mode);
         }
+        if let Some(grant) = &self.delegation_grant {
+            grant.apply(&mut latest, &mut options);
+            options.validate()?;
+        }
         let notes = latest.memory_config(self.scheduled || input != SessionInput::Native, self.native_enrolled);
         if self.notes_config != notes {
             self.memory = Self::open_notes(&self.profile_root, notes.clone())?;
@@ -538,17 +551,17 @@ impl Session {
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
-            let routes = if controls.model_route_pinned {
-                Vec::new()
-            } else {
-                fallback::routes(&self.profile_root, &self.settings, self.child)
+            let routes = match (controls.model_route_pinned, self.delegation_grant.as_ref().map(subagents::ChildGrant::may_fallback)) {
+                (false, None | Some(true)) => fallback::routes(&self.profile_root, &self.settings, self.child),
+                _ => Vec::new(),
             };
             let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes);
             let mut tried = std::collections::HashSet::new();
             let provider = match Provider::resolve_config(config).await {
                 Ok(config) => {
                     hosted_effects::check()?;
-                    let primary = Provider::new_with_options(config, options)?.with_model_route().await?.renewing(&original);
+                    let primary = Provider::new_with_options(config, options)?.with_model_route().await?
+                        .override_wire(controls.delegate_wire)?.renewing(&original);
                     hosted_effects::check()?;
                     let identity = primary.cooldown_identity();
                     tried.insert(primary.route_identity());
@@ -1198,8 +1211,9 @@ impl Session {
                 } else {
                     false
                 };
-                let available = owner.is_some() && spec.is_some() && live.owners.get(&call.name) == owner
-                    && (live_spec == spec || owner.is_some_and(|owner| owner == "notes"))
+                let available = pinned_tool_is_current(
+                    owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
+                )
                     && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|current| {
                         if let Some(memory) = python_tool {
                             return memory_eligible && current_python && current.memory_tool
@@ -1310,7 +1324,22 @@ impl Session {
                 } else if call.name == "delegate_task" && self.delegates() {
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                     let _effect = hosted_effects::enter()?;
-                    let value = subagents::delegate(&args, provider.turn_config(), provider.options().clone(), &self.profile_root, self.tools.workspace_root(), self.native_enrolled, self.processes.as_ref().map(processes::Registry::terminals), runtime.as_ref().expect("tool execution has a plugin runtime").clone(), events, cancel.clone()).await;
+                    let parent = subagents::Parent {
+                        config: provider.turn_config(),
+                        options: provider.options().clone(),
+                        wire: active_provider_route(&provider).wire,
+                        profile: self.profile_root.clone(),
+                        workspace: self.tools.workspace_root().to_owned(),
+                        native_enrolled: self.native_enrolled,
+                        processes: self.processes.as_ref().map(processes::Registry::terminals),
+                        runtime: runtime.as_ref().expect("tool execution has a plugin runtime").clone(),
+                        controls: self.delegation.clone(),
+                        writer: self.writer(),
+                        settings: self.settings.clone(),
+                        grant: self.delegation_grant.clone(),
+                        unattended: controls.unattended || self.scheduled,
+                    };
+                    let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
                 } else {
                     let conversation = db::place(&self.directory).1;
@@ -1411,6 +1440,33 @@ fn unavailable_tool() -> Value {
 
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {
     settings::ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(name))
+}
+
+fn pinned_tool_is_current(
+    owner: Option<&str>, spec: Option<&Value>, live_owner: Option<&str>, live_spec: Option<&Value>,
+) -> bool {
+    let Some((owner, spec)) = owner.zip(spec) else { return false; };
+    if live_owner != Some(owner) {
+        return false;
+    }
+    match owner {
+        "notes" => true,
+        "delegate" => live_spec.is_some(),
+        _ => live_spec == Some(spec),
+    }
+}
+
+#[test]
+fn a_tool_with_a_pinned_schema_requires_its_live_owner_and_supported_definition() {
+    let pinned = json!({"definition":"pinned"});
+    let updated = json!({"definition":"refreshed"});
+    assert!(pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&pinned)));
+    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&updated)));
+    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("other"), Some(&pinned)));
+    assert!(!pinned_tool_is_current(Some("stock"), None, Some("stock"), Some(&pinned)));
+    assert!(pinned_tool_is_current(Some("notes"), Some(&pinned), Some("notes"), Some(&updated)));
+    assert!(pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), Some(&updated)));
+    assert!(!pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), None));
 }
 
 fn redact_system(system: &mut String, redact: bool, provider: &Config) {
