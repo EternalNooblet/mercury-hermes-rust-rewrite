@@ -162,6 +162,8 @@ pub const METHODS: &[&str] = &[
     "process.list",
     "process.kill",
     "process.stop",
+    "delegation.list",
+    "delegation.cancel",
     "prompt.resolve_unknown",
     "prompt.resume_parked",
     "file.attach",
@@ -379,9 +381,7 @@ impl Gateway {
             Some(tls) => Some(tls::config(tls).await?),
             None => None,
         };
-        let listener = TcpListener::bind(config.bind)
-            .await
-            .context("Could not bind gateway")?;
+        let listener = bind_gateway(config.bind, &config.library_root).await?;
         let bound = listener.local_addr()?;
         let (mut runtime, router) = Self::build_profile(
             config, profile_id, profile_name, owner_lock, bound, String::new(),
@@ -525,6 +525,7 @@ impl Gateway {
             provider,
             token: config.token,
             address,
+            listen: bound,
             mount,
             tls: tls_enabled,
             epoch: new_id(),
@@ -602,7 +603,20 @@ impl Gateway {
 
 async fn bind_listener(bind: SocketAddr) -> Result<TcpListener> {
     ensure!(bind.ip().is_loopback(), "The Rust gateway only binds to a loopback address");
-    TcpListener::bind(bind).await.context("Could not bind gateway")
+    TcpListener::bind(bind).await.map_err(|error| owner::bind_error(bind, error, None))
+}
+
+/// Bind a profile's listener. An address conflict also names the Mercury owner
+/// that holds it, when the profile store's private identity proves one does.
+async fn bind_gateway(bind: SocketAddr, home: &Path) -> Result<TcpListener> {
+    match TcpListener::bind(bind).await {
+        Ok(listener) => Ok(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            let holder = owner::address_holder(home, bind).await;
+            Err(owner::bind_error(bind, error, holder.as_ref()))
+        }
+        Err(error) => Err(owner::bind_error(bind, error, None)),
+    }
 }
 
 async fn serve_listener(listener: TcpListener, router: Router, stop: CancellationToken) -> Result<()> {
@@ -712,6 +726,9 @@ struct Shared {
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
     address: SocketAddr,
+    /// The address the listener really bound; `address` is the loopback
+    /// projection clients dial when that bind is a wildcard.
+    listen: SocketAddr,
     mount: String,
     tls: bool,
     epoch: String,
@@ -897,6 +914,7 @@ struct LiveSession {
     config: StdMutex<Config>,
     engine: Arc<Mutex<Session>>,
     processes: hermes_engine::ProcessControls,
+    delegations: hermes_engine::subagents::DelegationControls,
     member_engines: Mutex<HashMap<String, Session>>,
     member_controls: StdMutex<HashMap<String, hermes_engine::ProcessControls>>,
     writer: Arc<ConversationWriter>,
@@ -917,6 +935,21 @@ fn require_recovery_owner(peer: &Peer) -> Result<(), RpcError> {
         Ok(())
     } else {
         Err(RpcError::new(4403, "permission_denied", "Session recovery needs the private native profile client"))
+    }
+}
+
+fn can_read_delegations(peer: &Peer) -> bool {
+    peer.canonical && !peer.scoped() && peer.member.is_none()
+}
+
+fn delegation_snapshot(session: &LiveSession, peer: &Peer, snapshot: &mut Value) {
+    if can_read_delegations(peer) {
+        let rows = session.delegations.list(None);
+        snapshot["delegations"] = if peer.local_native {
+            json!(rows)
+        } else {
+            json!(rows.iter().map(hermes_engine::subagents::outcome).collect::<Vec<_>>())
+        };
     }
 }
 
@@ -1136,6 +1169,7 @@ impl Shared {
     }
 
     async fn stop_turns(&self) {
+        let mut delegations = Vec::new();
         for session in self.sessions.lock().await.values() {
             if let Some(cancel) = &lock(&session.view).cancel {
                 cancel.cancel();
@@ -1143,10 +1177,15 @@ impl Shared {
             for peer in lock(&session.peers).values() {
                 peer.stop.cancel();
             }
+            session.delegations.interrupt_all();
+            delegations.push(session.delegations.clone());
         }
         let tasks = std::mem::take(&mut *lock(&self.turns));
         for task in tasks {
             let _ = task.await;
+        }
+        for controls in delegations {
+            controls.wait_idle().await;
         }
         if let Some(task) = self.memory_task.lock().await.take() {
             let _ = task.await;
@@ -1196,11 +1235,14 @@ impl Shared {
 
     fn detached_idle(session: &LiveSession) -> bool {
         !lock(&session.view).running && lock(&session.peers).is_empty() && !session.processes.has_running_jobs()
+            && !session.delegations.has_running_jobs()
             && !lock(&session.member_controls).values().any(|controls| controls.has_running_jobs())
     }
 
     fn staged_switch_slot(session: &Arc<LiveSession>, peer: &Peer) -> bool {
-        if Arc::strong_count(session) != 1 || lock(&session.view).running || session.processes.has_running_jobs() {
+        if Arc::strong_count(session) != 1 || lock(&session.view).running || session.processes.has_running_jobs()
+            || session.delegations.has_running_jobs()
+        {
             return false;
         }
         let peers = lock(&session.peers);
@@ -1331,6 +1373,7 @@ impl Shared {
                 )
             })?;
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
+        let delegations = engine.delegation_controls();
         if operator_conversation(&summary, &settings) {
             engine.allow_terminal_checkpoints(id);
         }
@@ -1359,6 +1402,7 @@ impl Shared {
             writer,
             engine: Arc::new(Mutex::new(engine)),
             processes,
+            delegations,
             member_engines: Mutex::new(HashMap::new()),
             member_controls: StdMutex::new(HashMap::new()),
             peers: StdMutex::new(HashMap::new()),
@@ -1527,7 +1571,9 @@ impl Shared {
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view)
+        let mut snapshot = self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view);
+        delegation_snapshot(session, peer, &mut snapshot);
+        snapshot
     }
 
     /// The resume path already owns the locks through `view`; do not reacquire
@@ -1605,6 +1651,9 @@ impl Shared {
         }
         if matches!(method, "peer.submit" | "peer.result") {
             return false;
+        }
+        if matches!(method, "delegation.list" | "delegation.cancel") {
+            return can_read_delegations(peer);
         }
         if matches!(method, "session.route" | "session.handoff" | "room.handoff") {
             return peer.canonical && peer.local_native && !peer.scoped()
@@ -1832,7 +1881,10 @@ impl Shared {
                                 }
                             }
                         }
-                        Ok(json!({"killed":killed,"delegations":0}))
+                        let delegations = if can_read_delegations(peer) {
+                            session.delegations.cancel(None).map_err(RpcError::internal)?
+                        } else { 0 };
+                        Ok(json!({"killed":killed,"delegations":delegations}))
                     }
                     _ => {
                         let id = required_string(params, "process_id")?;
@@ -1842,6 +1894,18 @@ impl Shared {
                         Err(RpcError::new(4044, "not_found", "No such process in this conversation"))
                     }
                 }
+            }
+            "delegation.list" | "delegation.cancel" => {
+                let session = self.attached(params, peer).await?;
+                let id = optional_string(params, "id")?;
+                let cancelled = if method == "delegation.cancel" {
+                    let id = required_string(params, "id")?;
+                    session.delegations.cancel(Some(id)).map_err(RpcError::internal)?
+                } else {
+                    0
+                };
+                let results = session.delegations.list(id).iter().map(hermes_engine::subagents::outcome).collect::<Vec<_>>();
+                Ok(json!({"results":results,"cancelled":cancelled}))
             }
             "approval.pending" => {
                 let session = self.attached(params, peer).await?;
@@ -2128,6 +2192,7 @@ impl Shared {
                 snapshot["snapshot_required"] = json!(true);
                 snapshot["truncated"] = json!(true);
             }
+            delegation_snapshot(&session, peer, &mut snapshot);
             snapshot
         };
 
@@ -3114,6 +3179,7 @@ impl Shared {
                 admission.input_id.as_deref().is_some_and(|id| id.starts_with("cron:"))
                     && lock(&session.settings).source == "scheduled"
             }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
+            delegate_wire: None,
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
             on_approval_mode: Some(Box::new({
                 let shared = self.clone();
