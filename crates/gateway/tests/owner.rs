@@ -1097,3 +1097,61 @@ async fn a_shared_host_listener_is_named_with_what_releases_it() {
 
     drop(host);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_wildcard_bind_failure_names_the_owner_through_gateway_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("profiles");
+    let first = store.join("first");
+    let second = store.join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into(), "localhost".into()]).unwrap();
+    let cert_path = directory.path().join("tls-cert.pem");
+    let key_path = directory.path().join("tls-key.pem");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+
+    let mut owner = command(&first, 0)
+        .args(["--host", "0.0.0.0", "--allow-remote", "--tls-cert"])
+        .arg(&cert_path)
+        .arg("--tls-key")
+        .arg(&key_path)
+        .env(
+            "HERMES_DASHBOARD_SESSION_TOKEN",
+            "wildcard-bind-fixture-token-0123456789",
+        )
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (origin, port) = read_announcement(&mut owner);
+    let mut owner = Process(owner);
+    let connection = ready(&first).await;
+    assert_eq!(connection.api_base_url(), origin);
+
+    let output = command(&second, port)
+        .args(["--host", "127.0.0.2"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a wildcard listener on Linux must reject a second loopback bind on its port"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("Could not bind gateway to 127.0.0.2:{port}")),
+        "the attempted address is named: {stderr}"
+    );
+    assert!(stderr.contains("Mercury gateway for profile 'first'"), "{stderr}");
+    assert!(stderr.contains("state: ready"), "{stderr}");
+    assert!(stderr.contains(&origin), "the owner's listener is shown: {stderr}");
+    assert!(stderr.contains("os error"), "the OS socket error is preserved: {stderr}");
+
+    connection.stop().await.unwrap();
+    let _ = owner.0.kill();
+    let _ = owner.0.wait();
+}
