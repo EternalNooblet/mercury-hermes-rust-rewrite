@@ -863,16 +863,18 @@ mod tests {
         assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Saved chat");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_export_excludes_hard_links_to_the_live_database() {
         let dir = tempfile::tempdir().unwrap();
         let source = Library::open(dir.path().join("source")).unwrap();
         let profile = source.create_profile("hardlink").unwrap().path;
         let chat = Library::open(&profile).unwrap().create_session(None, Some("Hard-linked database")).unwrap();
+        // Use a distinct name so this exercises a true hard-link alias on both
+        // case-sensitive and case-insensitive filesystems.
+        let alias = "db-hardlink-alias.bin";
         fs::hard_link(
             profile.join(hermes_engine::db::FILE),
-            profile.join("MERCURY.DB"),
+            profile.join(alias),
         ).unwrap();
 
         let archive = dir.path().join("hardlink.tar.gz");
@@ -880,7 +882,7 @@ mod tests {
         let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
         assert!(output.status.success());
         let listing = String::from_utf8(output.stdout).unwrap();
-        assert!(!listing.lines().any(|entry| entry.eq_ignore_ascii_case("hardlink/MERCURY.DB")),
+        assert!(!listing.lines().any(|entry| entry == format!("hardlink/{alias}")),
             "a hard link to the live database must not be copied into the archive");
 
         let target = Library::open(dir.path().join("target")).unwrap();
