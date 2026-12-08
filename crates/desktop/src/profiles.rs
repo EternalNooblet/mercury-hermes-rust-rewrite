@@ -267,7 +267,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         let selected = state.selected.as_deref() == Some(profile.name.as_str());
         let mut label = row![ui::icon(if profile.is_bot { "hubot" } else { "account" }, 14, p.muted), text(profile.name.clone()).size(13)].spacing(8).align_y(Alignment::Center);
         if profile.name == current { label = label.push(text("this window").size(10).color(p.accent)); }
-        if profile.delete_incomplete { label = label.push(text("Delete incomplete").size(10).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
+        if profile.delete_incomplete { label = label.push(text("Delete incomplete").size(10).color(damaged_red())); }
         list = list.push(button(label).width(Fill).padding([6, 8]).on_press(act(Action::Select(profile.name.clone())))
             .style(move |t, s| { let mut st = ui::quiet_button(t, s); if selected { st.background = Some(Color { a: 0.08, ..p.accent }.into()); } st }));
     }
@@ -283,7 +283,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             let mut head = row![text(profile.name.clone()).size(20).font(ui::medium())].spacing(8).align_y(Alignment::Center);
             if profile.is_default { head = head.push(container(text("Default").size(10).color(p.accent)).padding([2, 6]).style(move |_| ui::panel(Color { a: 0.1, ..p.accent }, 4.0, None))); }
             if profile.is_bot { head = head.push(text("Bot").size(11).color(p.muted)); }
-            if profile.delete_incomplete { head = head.push(container(text("Delete incomplete").size(10).color(Color::from_rgb8(0xd1, 0x43, 0x43))).padding([2, 6]).style(move |_| ui::panel(Color { a: 0.12, ..Color::from_rgb8(0xd1, 0x43, 0x43) }, 4.0, None))); }
+            if profile.delete_incomplete { head = head.push(text("Delete incomplete").size(11).color(damaged_red())); }
             head = head.push(Space::new().width(Fill));
             if profile.name != current && !profile.delete_incomplete { head = head.push(button(text(format!("Switch to {}", profile.name)).size(12)).padding([6, 12]).on_press(act(Action::Open(profile.name.clone())))); }
             let facts = column![
@@ -300,22 +300,23 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 text_editor(&state.soul).on_action(move |a| act(Action::Soul(a))).height(220).size(13).padding(10),
             ].spacing(8);
             let (delete_prompt, delete_label, finish_label) = delete_copy(profile);
+            let offered = lifecycle(profile);
             let mut actions = row![].spacing(8).align_y(Alignment::Center);
-            if !profile.is_default {
-                if !profile.delete_incomplete { actions = actions.push(button(text("Export…").size(12)).style(ui::quiet_button).on_press(act(Action::Export))); }
-                if !profile.is_bot && !profile.delete_incomplete {
-                    actions = match &state.renaming {
-                        Some(v) => actions.push(text_input("new-name", v).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(12).padding([4, 8]).width(180))
-                            .push(button(text("Rename").size(12)).padding([4, 10]).on_press(act(Action::RenameSave))).push(button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))),
-                        None => actions.push(button(text("Rename…").size(12)).style(ui::quiet_button).on_press(act(Action::Rename))),
-                    };
-                    actions = actions.push(Space::new().width(Fill));
-                    actions = if state.deleting { actions.push(text(delete_prompt).size(12).color(p.muted)).push(button(text(delete_label).size(12)).padding([4, 10]).on_press(act(Action::ConfirmDelete))).push(button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))) }
-                        else { actions.push(button(text(finish_label).size(12)).style(ui::quiet_button).on_press(act(Action::Delete))) };
-                }
+            if offered.export { actions = actions.push(button(text("Export…").size(12)).style(ui::quiet_button).on_press(act(Action::Export))); }
+            if offered.rename {
+                actions = match &state.renaming {
+                    Some(v) => actions.push(text_input("new-name", v).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(12).padding([4, 8]).width(180))
+                        .push(button(text("Rename").size(12)).padding([4, 10]).on_press(act(Action::RenameSave))).push(button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))),
+                    None => actions.push(button(text("Rename…").size(12)).style(ui::quiet_button).on_press(act(Action::Rename))),
+                };
+            }
+            if offered.delete {
+                actions = actions.push(Space::new().width(Fill));
+                actions = if state.deleting { actions.push(text(delete_prompt).size(12).color(p.muted)).push(button(text(delete_label).size(12)).padding([4, 10]).on_press(act(Action::ConfirmDelete))).push(button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))) }
+                    else { actions.push(button(text(finish_label).size(12)).style(ui::quiet_button).on_press(act(Action::Delete))) };
             }
             let mut body = column![head, facts, soul, actions].spacing(18);
-            if let Some(e) = &state.error { body = body.push(text(e.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
+            if let Some(e) = &state.error { body = body.push(text(e.clone()).size(12).color(damaged_red())); }
             else if let Some(n) = &state.notice { body = body.push(text(n.clone()).size(12).color(p.muted)); }
             scrollable(container(body).padding([8, 24])).height(Fill).into()
         }
@@ -475,6 +476,22 @@ pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
     page(scrollable(body).height(Fill).into())
 }
 
+/// The lifecycle actions a profile offers, shared by the classic shell and the agents page so an
+/// unfinished deletion keeps its one recovery action wherever the profile is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Lifecycle { pub export: bool, pub rename: bool, pub delete: bool }
+
+/// A default profile offers none of them; a bot is renamed and deleted from the Bots page; and an
+/// unfinished deletion offers only the finish, never export or rename of the preserved files.
+pub(super) fn lifecycle(profile: &Profile) -> Lifecycle {
+    if profile.is_default { return Lifecycle { export: false, rename: false, delete: false }; }
+    if profile.delete_incomplete { return Lifecycle { export: false, rename: false, delete: true }; }
+    Lifecycle { export: true, rename: !profile.is_bot, delete: !profile.is_bot }
+}
+
+/// The danger red the classic shell draws a failed or unfinished profile operation in.
+pub(super) fn damaged_red() -> Color { Color::from_rgb8(0xd1, 0x43, 0x43) }
+
 /// The delete wording for a profile: finishing a deletion that did not finish says so, instead of
 /// offering the ordinary delete over files that are still there.
 pub(super) fn delete_copy(profile: &Profile) -> (String, &'static str, &'static str) {
@@ -523,12 +540,13 @@ fn settings_body<'a>(app: &'a Hermes, profile: &'a Profile, section: Section, th
                 line("Model", if profile.model.is_empty() { "Not set".into() } else { profile.model.clone() }),
             ];
             if !profile.is_default {
+                let offered = lifecycle(profile);
                 let mut actions = row![].spacing(8);
-                if profile.delete_incomplete {
-                    actions = actions.push(secondary("Finish delete", act(Action::Delete)));
-                } else {
-                    actions = actions.push(secondary("Export", act(Action::Export)));
-                    if !profile.is_bot { actions = actions.push(secondary("Rename", act(Action::Rename))).push(secondary("Delete", act(Action::Delete))); }
+                if offered.export { actions = actions.push(secondary("Export", act(Action::Export))); }
+                if offered.rename { actions = actions.push(secondary("Rename", act(Action::Rename))); }
+                if offered.delete {
+                    let label = if profile.delete_incomplete { "Finish delete" } else { "Delete" };
+                    actions = actions.push(secondary(label, act(Action::Delete)));
                 }
                 rows.push(super::settings::card_row("Manage", "Export a copy, rename it or delete it.", actions.into(), dark));
             }
