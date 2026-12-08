@@ -237,7 +237,7 @@ impl Library {
         // A rename binds the projection after it moves the folder. One interrupted in between
         // leaves the profile named by its old folder, which the memory host refuses; the repair
         // must not stop a profile from opening when the projection is damaged.
-        let _ = library.recover_projection_binding_holding(held);
+        let _ = library.recover_projection_binding(held);
         Ok(library)
     }
 

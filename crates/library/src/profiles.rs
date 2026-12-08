@@ -151,14 +151,13 @@ impl Library {
     /// projection, a name inside this profile store, and nothing at the recorded name, so a profile
     /// copied from another installation stays as it is for the host to refuse. Repeating either
     /// step does nothing.
-    pub fn recover_projection_binding(&self) -> Result<()> { self.recover_projection_binding_holding(None) }
-
+    ///
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it
     /// is archiving, and must not wait for a lock it owns. Otherwise the recovery takes the lock and
     /// keeps it across the read, the binding and the cleanup, because a record read without it can be
     /// out of date by the time it is cleared: a locked mutation finishes that repair and records a
     /// newer rename, and removing the record "the one that was read" would delete the newer one.
-    pub(crate) fn recover_projection_binding_holding(&self, held: Option<&fs::File>) -> Result<()> {
+    pub(crate) fn recover_projection_binding(&self, held: Option<&fs::File>) -> Result<()> {
         if name_for_home(self.root()) == "default" { return Ok(()) }
         let Some(registry) = self.root().parent().and_then(Path::parent) else { return Ok(()) };
         // An open usually has nothing to repair, and taking the registry lock on every profile open
