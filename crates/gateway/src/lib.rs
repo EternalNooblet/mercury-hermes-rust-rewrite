@@ -4449,6 +4449,7 @@ mod scoped_projection_tests {
             model: "test".into(),
             entries: Vec::new(),
             status: hermes_engine::Status::Complete,
+            message_times: Vec::new(),
         });
         assert_eq!(message_count(&single_prompt), 1);
         assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
@@ -4470,6 +4471,7 @@ mod scoped_projection_tests {
                 },
             ],
             status: hermes_engine::Status::Complete,
+            message_times: Vec::new(),
         });
         assert_eq!(message_count(&multi), 4);
         assert_eq!(message_count(&multi), transcript("sid", &multi, None).len());
