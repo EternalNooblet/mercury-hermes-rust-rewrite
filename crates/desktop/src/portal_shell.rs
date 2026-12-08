@@ -3,6 +3,63 @@
 //! card on the artwork holding the agent sidebar and the stage, a developer rail on the other side,
 //! and the status bar on the canvas under the card. Geometry is the Electron app's at 1rem = 16px.
 use super::*;
+#[cfg(test)]
+#[test]
+fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let dashboard = "https://stock.example";
+        let local = profiles::current_name();
+        app.chat.ready = false;
+        app.sessions = [("one", false), ("two", false), ("archived", true)].into_iter()
+            .map(|(id, archived)| remote::remote_summary(&root, "fixture", &serde_json::json!({
+                "id":id, "title":id, "archived":archived,
+            })).unwrap()).collect();
+        let labels = element_texts(app.portal_sidebar());
+        assert_eq!(labels.iter().filter(|label| label.as_str() == local).count(), 1);
+        assert!(labels.iter().any(|label| label == "OFFLINE"));
+        assert!(labels.iter().any(|label| label == "2 chats"));
+
+        app.connections.config.mode = connections::Mode::Cloud;
+        app.connections.config.url = dashboard.into();
+        let labels = element_texts(app.portal_sidebar());
+        assert!(!labels.contains(&"default".to_owned()));
+        app.connections.stock_profiles = vec![
+            remote::StockProfile { name: "default".into(), model: Some("default-model".into()) },
+            remote::StockProfile { name: "worker".into(), model: Some("worker-model".into()) },
+        ];
+        let labels = element_texts(app.portal_sidebar());
+        assert_eq!(labels.iter().filter(|label| label.as_str() == "default").count(), 1);
+        assert!(labels.contains(&"worker-model".to_owned()));
+        assert!(!labels.contains(&"default-model".to_owned()));
+
+        gateway_oauth::save_stock_fixture_login(&root, dashboard);
+        app.connections.config.mode = connections::Mode::Remote;
+        app.refresh_gateway_route();
+        assert!(app.chat.is_remote());
+        let _ = app.update(Message::Connection(connections::Action::StockProfile("worker".into())));
+        assert_eq!(app.connections.stock_profile(), "worker");
+        let _ = app.update(Message::Connection(connections::Action::StockProfile("missing".into())));
+        assert_eq!(app.connections.stock_profile(), "worker");
+        let labels = element_texts(app.portal_sidebar());
+        assert_eq!(labels.iter().filter(|label| label.as_str() == "worker").count(), 1);
+        assert!(labels.contains(&"default-model".to_owned()));
+        assert!(!labels.contains(&"worker-model".to_owned()));
+
+        for (url, result) in [(dashboard, Err("fixture failure".into())), ("https://elsewhere.example", Ok(()))] {
+            let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(url.into(), result)));
+            assert_eq!(app.connections.stock_profile(), "worker");
+        }
+        let _ = app.update(Message::Connection(connections::Action::GatewaySignedOut(
+            format!("{dashboard}/"), Ok(()),
+        )));
+        assert!(app.connections.stock_profiles.is_empty());
+        assert_eq!(app.connections.stock_profile(), "default");
+    });
+}
 use crate::appearance::text;
 use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector,
     widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
@@ -270,7 +327,10 @@ impl Hermes {
         let stock = self.connections.config.mode == connections::Mode::Cloud
             || self.chat.connection().is_some_and(|conn| conn.route.is_stock());
         let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
-        let manage_agents = (!stock).then_some(Message::Navigate(Screen::Profiles));
+        let manage_agents = match stock {
+            true => None,
+            false => Some(Message::Navigate(Screen::Profiles)),
+        };
         let pill = agent.chars().take(3).collect::<String>().to_uppercase();
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
@@ -308,7 +368,11 @@ impl Hermes {
         ].spacing(10).align_y(Alignment::Center).padding([0, 10]).height(44);
         let mut machine = column![machine_head].spacing(6);
         let current_chats = self.sessions.iter().filter(|s| !s.archived).count();
-        if !stock || connected || self.connections.stock_profiles.iter().any(|profile| profile.name == agent) {
+        let show_selected = match (stock, connected) {
+            (true, false) => self.connections.stock_profiles.iter().any(|profile| profile.name == agent),
+            _ => true,
+        };
+        if show_selected {
             machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, None));
         }
         if stock {

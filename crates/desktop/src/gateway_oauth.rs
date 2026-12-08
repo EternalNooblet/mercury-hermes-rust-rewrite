@@ -228,6 +228,7 @@ pub(super) fn save_stock_fixture_login(root: &Path, base: &str) {
     secret::prepare(root);
     write(root, &SignIns::from([(key(base), json!({
         "access_token": "stock-fixture",
+            "refresh_token": "stock-refresh-fixture",
         "expires_at": now() + 3600,
         "view_binding": "before-profile-routing"
     }))])).unwrap();

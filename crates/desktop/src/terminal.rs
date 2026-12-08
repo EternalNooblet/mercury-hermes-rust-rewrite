@@ -776,6 +776,30 @@ mod tests {
     }
 
     #[test]
+    fn a_mounted_profile_gets_its_own_terminal_scope_and_dashboard_sign_in() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let dashboard = "https://stock.example";
+            crate::gateway_oauth::save_stock_fixture_login(&root, dashboard);
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = dashboard.into();
+            app.connections.stock_profiles.push(crate::remote::StockProfile { name: "worker".into(), model: None });
+            app.refresh_gateway_route();
+            app.chat.ready = true;
+            app.sync_terminal_context();
+            let default_scope = app.terminal.target.as_ref().unwrap().scope.route.clone();
+            let _ = app.update(crate::Message::Connection(crate::connections::Action::StockProfile("worker".into())));
+            app.chat.ready = true;
+            app.sync_terminal_context();
+            let mounted = app.terminal.target.as_ref().unwrap();
+            assert_ne!(mounted.scope.route, default_scope);
+            assert!(matches!(&mounted.access, Access::Remote { url, auth_origin, .. }
+                if url == "https://stock.example/p/worker" && auth_origin == dashboard));
+        });
+    }
+
+    #[test]
     fn agent_pty_action_attaches_existing_identity_without_launching_shell() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().to_path_buf();

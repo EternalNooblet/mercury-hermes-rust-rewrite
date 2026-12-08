@@ -196,6 +196,7 @@ impl State {
             save_token(root, &self.draft_url, self.token.trim())?;
             self.token.clear();
             self.has_token = true;
+            self.clear_stock_profiles();
         }
         let config = Config {
             mode: self.selected_mode,
@@ -216,12 +217,15 @@ impl State {
         {
             std::thread::spawn(move || tunnel.close());
         }
-        if config.mode != self.config.mode || config.url != self.config.url {
-            self.stock_profiles.clear();
-            self.stock_profile = None;
+        if (&config.mode, &config.url) != (&self.config.mode, &self.config.url) {
+            self.clear_stock_profiles();
         }
         self.config = config;
         Ok(())
+    }
+    fn clear_stock_profiles(&mut self) {
+        self.stock_profiles.clear();
+        self.stock_profile = None;
     }
     fn start_attempt(&mut self) -> uuid::Uuid {
         self.cancel_attempt();
@@ -454,8 +458,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 Ok(()) => delete_token(&root, &url).and_then(|()| {
                     state.token.clear();
                     state.has_token = false;
-                    state.stock_profiles.clear();
-                    state.stock_profile = None;
+                    state.clear_stock_profiles();
                     state.save_selected(&root).map(|_| format!("Signed in to {url}."))
                 }),
                 Err(e) if e.starts_with("TEAM_REQUEST:") => {
@@ -474,8 +477,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::GatewaySignedOut(url, result) => {
             changed = false;
             if result.is_ok() && url.trim().trim_end_matches('/') == state.config.url.trim().trim_end_matches('/') {
-                state.stock_profiles.clear();
-                state.stock_profile = None;
+                state.clear_stock_profiles();
             }
             state.result = Some(result.map(|_| "Signed out of this gateway.".into()));
         }
@@ -896,6 +898,39 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_the_mode_address_or_credential_resets_stock_profile_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut state = State::load(root);
+        let configured = Config { mode: Mode::Remote, url: "https://first.example".into(), ..state.config.clone() };
+        let profile = super::super::remote::StockProfile { name: "worker".into(), model: None };
+        state.install_config(root, configured.clone()).unwrap();
+        for config in [
+            Config { mode: Mode::Cloud, ..configured.clone() },
+            Config { url: "https://second.example".into(), ..configured.clone() },
+        ] {
+            state.install_config(root, configured.clone()).unwrap();
+            state.stock_profiles.push(profile.clone());
+            state.stock_profile = Some(profile.name.clone());
+            state.install_config(root, configured.clone()).unwrap();
+            assert_eq!(state.stock_profile(), "worker");
+            state.install_config(root, config).unwrap();
+            assert!(state.stock_profiles.is_empty());
+            assert_eq!(state.stock_profile(), "default");
+        }
+        state.install_config(root, configured.clone()).unwrap();
+        state.stock_profiles.push(profile);
+        state.stock_profile = Some("worker".into());
+        state.selected_mode = configured.mode;
+        state.draft_url = configured.url;
+        state.token = "fixture-token".into();
+        state.save_selected(root).unwrap();
+        assert!(state.stock_profiles.is_empty());
+        assert_eq!(state.stock_profile(), "default");
+        assert!(!super::super::remote::Route::selected(root, &state).unwrap().is_stock());
+    }
     #[test]
     fn pasted_credentials_are_bound_to_their_gateway() {
         let dir = tempfile::tempdir().unwrap();

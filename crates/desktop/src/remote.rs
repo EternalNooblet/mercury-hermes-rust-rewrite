@@ -76,9 +76,11 @@ pub(super) struct StockProfile {
 
 fn valid_stock_profile(name: &str) -> bool {
     let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    name.len() <= 64
-        && name.bytes().next().is_some_and(alphanumeric)
-        && name.bytes().all(|byte| alphanumeric(byte) || matches!(byte, b'-' | b'_'))
+    match name.as_bytes() {
+        [first, rest @ ..] if alphanumeric(*first) && rest.len() < 64 =>
+            rest.iter().copied().all(|byte| alphanumeric(byte) || matches!(byte, b'-' | b'_')),
+        _ => false,
+    }
 }
 
 impl Route {
@@ -110,9 +112,10 @@ impl Route {
             if !valid_stock_profile(profile) {
                 return Err("Invalid gateway profile name.".into());
             }
-            if profile != "default" {
-                *origin = format!("{base}/p/{profile}");
-            }
+            *origin = match profile {
+                "default" => base.clone(),
+                _ => format!("{base}/p/{profile}"),
+            };
         }
         Ok(self)
     }
@@ -290,11 +293,12 @@ impl Connection {
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none());
-        if tls_ca.is_some() || tls_pin.is_some() {
-            let tls = hermes_gateway::client::tls_client_config(tls_ca.as_deref(), tls_pin.as_deref())
-                .map_err(|error| error.to_string())?;
-            builder = builder.use_preconfigured_tls(tls);
-        }
+        builder = match (tls_ca.as_deref(), tls_pin.as_deref()) {
+            (None, None) => builder,
+            (ca, pin) => builder.use_preconfigured_tls(
+                hermes_gateway::client::tls_client_config(ca, pin).map_err(|error| error.to_string())?,
+            ),
+        };
         #[derive(serde::Deserialize)]
         struct Profiles { profiles: Vec<StockProfile> }
         let mut profiles = builder.build().map_err(|error| error.to_string())?
@@ -333,7 +337,11 @@ impl Connection {
     }
     fn stock_runtime(&self, stored: &str, attached: bool) -> Option<String> {
         self.stock_sessions.lock().unwrap().get(stored)
-            .filter(|session| !attached || session.attached).map(|session| session.runtime.clone())
+            .filter(|session| match attached {
+                true => session.attached,
+                false => true,
+            })
+            .map(|session| session.runtime.clone())
     }
     fn remember_stock_session(&self, stored: &str, snapshot: &Value) -> Result<(), String> {
         let runtime = snapshot["session_id"].as_str()
@@ -366,11 +374,10 @@ impl Connection {
                 };
                 params["session_id"] = json!(runtime);
                 let input = params.as_object_mut().expect("session parameters form an object");
-                if method == "prompt.submit" {
-                    input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface"));
-                }
-                if method == "approval.respond" {
-                    input.remove("prompt_id");
+                match method {
+                    "prompt.submit" => input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface")),
+                    "approval.respond" => { input.remove("prompt_id"); }
+                    _ => {}
                 }
                 input.remove("execution_generation");
             }
@@ -493,10 +500,11 @@ impl Connection {
     async fn resume(&self, sid: &str, detach_others: bool) -> Result<Value, String> {
         if self.route.is_stock() {
             if let Some(runtime) = self.stock_runtime(sid, false) {
-                if let Some(barrier) = self.client.session_replay_barrier(&runtime)
-                    && !barrier.wait().await
-                {
-                    return Err("Gateway disconnected during replay".into());
+                if let Some(barrier) = self.client.session_replay_barrier(&runtime) {
+                    match barrier.wait().await {
+                        true => {}
+                        false => return Err("Gateway disconnected during replay".into()),
+                    }
                 }
                 match self.client.request("session.activate", json!({"session_id":runtime})).await {
                     Ok(snapshot) => {
@@ -833,6 +841,16 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 mod tests {
     use super::*;
     #[test]
+    fn stock_profile_names_fit_a_single_mount_segment() {
+        for name in ["a", "0", "staff-2_dev", &"a".repeat(64)] {
+            assert!(valid_stock_profile(name), "{name}");
+        }
+        for name in ["", "-staff", "_staff", "Staff", "a/b", "a%2fb", &"a".repeat(65)] {
+            assert!(!valid_stock_profile(name), "{name}");
+        }
+    }
+
+    #[test]
     fn stock_continuations_keep_one_visible_reply_and_preserve_a_real_stop() {
         let stop = json!({"role":"assistant","display_kind":"hidden","display_metadata":r#"{"interrupted":true}"#});
         let mut rows = vec![json!({"role":"user","content":"question"}), json!({"role":"assistant","content":"Checking"}), stop];
@@ -906,6 +924,7 @@ mod tests {
             }))
             .route("/p/worker/api/ws", get(|ws: WebSocketUpgrade| async move {
                 ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                    let mut unkeyed_attempts = 0;
                     while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
                         let request: Value = serde_json::from_str(&text).unwrap();
                         let params = &request["params"];
@@ -915,12 +934,39 @@ mod tests {
                                 json!({"sessions":[{"id":"saved-old","title":"Saved chat"}]})
                             }
                             "session.create" => {
-                                assert_eq!(params, &json!({"title":"New chat","source":"gui","idempotency_key":"creation"}));
-                                json!({"stored_session_id":"saved-new","session_id":"live-new"})
+                                match params["title"].as_str().unwrap() {
+                                    "New chat" => {
+                                        assert_eq!(params, &json!({"title":"New chat","source":"gui","idempotency_key":"creation"}));
+                                        json!({"stored_session_id":"saved-new","session_id":"live-new"})
+                                    }
+                                    "Legacy" if params.get("idempotency_key").is_some() => {
+                                        let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                                            "code":-32602,"message":"Unknown parameter idempotency_key"
+                                        }});
+                                        socket.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                                        continue;
+                                    }
+                                    "Legacy" => json!({"stored_session_id":"saved-legacy","session_id":"live-legacy"}),
+                                    "Rejected" | "Unkeyed" => {
+                                        let message = if params["title"] == "Rejected" {
+                                            if params.get("idempotency_key").is_some() { "bad title" } else { "unexpected retry" }
+                                        } else {
+                                            unkeyed_attempts += 1;
+                                            if unkeyed_attempts == 1 { "idempotency_key requires a newer gateway" } else { "unexpected retry" }
+                                        };
+                                        let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message}});
+                                        socket.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                                        continue;
+                                    }
+                                    title => panic!("unexpected creation title {title}"),
+                                }
                             }
                             "session.activate" => {
-                                assert_eq!(params, &json!({"session_id":"live-new"}));
-                                json!({"stored_session_id":"saved-new","session_id":"live-new","messages":[]})
+                                match params["session_id"].as_str() {
+                                    Some("live-new") => json!({"stored_session_id":"saved-new","session_id":"live-new","messages":[]}),
+                                    Some("live-old") => json!({"stored_session_id":"saved-old","session_id":"live-old","messages":[]}),
+                                    session => panic!("unexpected activation: {session:?}"),
+                                }
                             }
                             "session.resume" => {
                                 assert_eq!(params, &json!({"session_id":"saved-old"}));
@@ -929,6 +975,10 @@ mod tests {
                             "prompt.submit" => {
                                 assert_eq!(params, &json!({"session_id":"live-old","text":"Hello"}));
                                 json!({"status":"streaming"})
+                            }
+                            "approval.respond" => {
+                                assert_eq!(params, &json!({"session_id":"live-old","choice":"once"}));
+                                json!({"ok":true})
                             }
                             method => panic!("unexpected method {method}"),
                         };
@@ -952,19 +1002,91 @@ mod tests {
         let worker = route.clone().for_stock_profile("worker").unwrap();
         assert_eq!(worker.auth_origin(), Some(base.as_str()));
         assert_ne!(route.view_key(), worker.view_key());
+        assert!(worker.clone().for_stock_profile("default").unwrap() == route);
         let worker = Connection::new(root.path().to_owned(), worker, Config::default());
         let list = worker.request("session.list", json!({"scope":"stored","archive":"active","query":"","limit":10})).await.unwrap();
         assert_eq!(list["sessions"][0]["id"], "saved-old");
         let created = worker.request("session.create", json!({"title":"New chat","source":"gui","request_id":"creation"})).await.unwrap();
         assert_eq!(created["stored_session_id"], "saved-new");
+        let legacy = worker.request("session.create", json!({"title":"Legacy","request_id":"legacy-key"})).await.unwrap();
+        assert_eq!(legacy["stored_session_id"], "saved-legacy");
+        let bad = worker.request("session.create", json!({"title":"Rejected","request_id":"invalid"})).await.unwrap_err();
+        assert!(bad.contains("bad title"), "{bad}");
+        let unkeyed = worker.request("session.create", json!({"title":"Unkeyed"})).await.unwrap_err();
+        assert!(unkeyed.contains("idempotency_key"), "{unkeyed}");
         assert_eq!(worker.resume("saved-new", true).await.unwrap()["session_id"], "live-new");
         assert_eq!(worker.resume("saved-old", true).await.unwrap()["session_id"], "live-old");
+        assert_eq!(worker.stock_runtime("saved-old", true).as_deref(), Some("live-old"));
         let submitted = worker.request("prompt.submit", json!({
             "session_id":"saved-old","text":"Hello","submission_id":"send","client_model":"fixture"
         })).await.unwrap();
         assert_eq!(submitted["status"], "streaming");
+        let approval = worker.request("approval.respond", json!({
+            "session_id":"saved-old","choice":"once","prompt_id":"ui","execution_generation":3
+        })).await.unwrap();
+        assert_eq!(approval["ok"], true);
+        worker.stock_sessions.lock().unwrap().get_mut("saved-old").unwrap().attached = false;
+        assert!(worker.stock_runtime("saved-old", true).is_none());
+        assert_eq!(worker.stock_runtime("saved-old", false).as_deref(), Some("live-old"));
+        let attached = worker.request("prompt.submit", json!({"session_id":"saved-old","text":"Hello"})).await.unwrap();
+        assert_eq!(attached["status"], "streaming");
+        assert_eq!(worker.stock_runtime("saved-old", true).as_deref(), Some("live-old"));
         worker.close();
         dashboard.close();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_mounted_stock_socket_refreshes_only_a_rejected_dashboard_sign_in() {
+        use axum::{Json, Router, extract::WebSocketUpgrade, http::{HeaderMap, StatusCode},
+            response::IntoResponse, routing::{get, post}};
+        use std::sync::atomic::AtomicUsize;
+
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let count = refreshes.clone();
+        let router = Router::new()
+            .route("/auth/native/refresh", post(move |Json(body): Json<Value>| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(body["refresh_token"], "stock-refresh-fixture");
+                    Json(json!({"access_token":"renewed","expires_at":chrono::Utc::now().timestamp()+3600}))
+                }
+            }))
+            .route("/p/worker/api/auth/ws-ticket", post(|headers: HeaderMap| async move {
+                match headers["authorization"].to_str().unwrap() {
+                    "Bearer renewed" => Json(json!({"ticket":"renewed-ticket"})).into_response(),
+                    _ => StatusCode::UNAUTHORIZED.into_response(),
+                }
+            }))
+            .route("/p/unavailable/api/auth/ws-ticket", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/p/worker/api/ws", get(|ws: WebSocketUpgrade| async move {
+                ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                    while socket.recv().await.is_some() {}
+                })
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        super::super::gateway_oauth::save_stock_fixture_login(root.path(), &base);
+        let dashboard = Route::remote(root.path(), &base, "").unwrap();
+        let worker = dashboard.clone().for_stock_profile("worker").unwrap();
+        let unavailable = dashboard.for_stock_profile("unavailable").unwrap();
+        let connection = |route| Connection::new(root.path().into(), route, Config::default());
+        let unavailable = connection(unavailable);
+        assert!(unavailable.connect().await.unwrap_err().contains("ticket was refused"));
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+
+        let static_token = Route::Remote {
+            origin: format!("{base}/p/worker"), stock_base: None, token: "static".into(),
+            binding: "static-fixture".into(), tls_ca: None, tls_pin: None,
+        };
+        assert_eq!(connection(static_token).connect().await.unwrap_err(), ClientError::Unauthorized.to_string());
+        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+        let worker = connection(worker);
+        worker.connect().await.unwrap();
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        worker.close();
         server.abort();
     }
 
@@ -981,7 +1103,17 @@ mod tests {
                 ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
                     while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
                         let request: Value = serde_json::from_str(&text).unwrap();
-                        let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"gateway":label}});
+                        let mut reply = json!({"jsonrpc":"2.0","id":request["id"]});
+                        if request["method"] == "session.create" {
+                            let message = if request["params"]["idempotency_key"] == "native-key" {
+                                "idempotency_key is a stock-only compatibility parameter"
+                            } else {
+                                "unexpected retry"
+                            };
+                            reply["error"] = json!({"code":-32602,"message":message});
+                        } else {
+                            reply["result"] = json!({"gateway":label});
+                        }
                         if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
                     }
                 })
@@ -999,6 +1131,8 @@ mod tests {
         assert_eq!(b_result.unwrap()["gateway"], "second");
         assert!(a.is_open() && b.is_open());
         assert_eq!(a.request("session.list", json!({})).await.unwrap()["gateway"], "first");
+        let error = a.request("session.create", json!({"idempotency_key":"native-key"})).await.unwrap_err();
+        assert!(error.contains("stock-only compatibility parameter"), "{error}");
         a.close(); b.close();
     }
 
