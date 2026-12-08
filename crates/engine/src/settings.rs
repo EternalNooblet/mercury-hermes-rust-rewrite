@@ -398,9 +398,11 @@ impl ProfileSettings {
             if tail.len()+line.len()>tail_budget { break; }
             tail.insert_str(0,&line);kept_tail+=1;
         }
-        if tail.is_empty() && !head.is_empty() && text.len().saturating_sub(head.len())>tail_budget {
-            // The last line alone outgrew the window: its end carries the diagnostic.
-            tail=tail_of(text,tail_budget).to_owned();
+        // The end of the field carries the diagnostic, so it keeps whatever the head
+        // did not use — the whole window when no whole line fits in the head's share.
+        let room=if head.is_empty() {budget} else {tail_budget};
+        if tail.is_empty() && text.len().saturating_sub(head.len())>room {
+            tail=tail_of(text,room).to_owned();
         }
         let omitted=text.len().saturating_sub(head.len()+tail.len());
         let skipped=lines.len()-kept-kept_tail;
@@ -424,15 +426,33 @@ impl ProfileSettings {
     fn compact(&self,data:&serde_json::Value,hint:Option<&str>)->String {
         let mut object=serde_json::Map::new();
         for (key,value) in data.as_object().into_iter().flatten() {
-            if !value.is_string() || matches!(key.as_str(),"session_id"|"terminal_id") {
-                object.insert(key.clone(),value.clone());
+            match value {
+                // The handles and cursors a follow-up call needs keep their bytes.
+                serde_json::Value::String(_) if matches!(key.as_str(),"session_id"|"terminal_id") => {
+                    object.insert(key.clone(),value.clone());
+                }
+                // Text lives in `output` and containers are searched for it, so
+                // cloning either would spend the budget twice.
+                serde_json::Value::String(_)|serde_json::Value::Array(_)|serde_json::Value::Object(_)=>{},
+                _=>{object.insert(key.clone(),value.clone());}
             }
         }
         object.insert("truncated".into(),serde_json::Value::Bool(true));
         let text=largest_text(data);
-        let room=self.tool_output_bytes.saturating_sub(serde_json::Value::Object(object.clone()).to_string().len());
-        let preview=self.preview_text(&text,room,hint).unwrap_or_else(||head_of(&text,room).to_owned());
-        object.insert("output".into(),serde_json::Value::String(preview));
+        let mut room=self.tool_output_bytes.saturating_sub(serde_json::Value::Object(object.clone()).to_string().len());
+        for _ in 0..8 {
+            let mut candidate=object.clone();
+            let preview=self.preview_text(&text,room,hint).unwrap_or_else(||head_of(&text,room).to_owned());
+            candidate.insert("output".into(),serde_json::Value::String(preview));
+            let encoded=serde_json::Value::Object(candidate).to_string();
+            if encoded.len()<=self.tool_output_bytes { return encoded; }
+            // A quote or a backslash costs two bytes, so the window is scaled by
+            // how far the serialized envelope overshot rather than stepped below it.
+            room=room.saturating_mul(self.tool_output_bytes).checked_div(encoded.len())
+                .unwrap_or_default().saturating_sub(1);
+        }
+        // No window fits beside the scalars: keep the handles and say the rest went.
+        object.insert("output".into(),serde_json::Value::String(String::new()));
         serde_json::Value::Object(object).to_string()
     }
 }
@@ -889,6 +909,60 @@ mod tool_result_preview_tests {
         assert_eq!(log_hint(&json!({"session_id":HANDLE,"status":"unknown"})), None,
             "an unknown outcome has no log to page");
         assert_eq!(log_hint(&json!({"status":"exited"})), None, "a result without a handle names nothing");
+    }
+
+    #[test]
+    fn a_single_long_line_at_the_floor_keeps_its_last_diagnostic() {
+        let settings = ProfileSettings { tool_output_bytes: 512, ..Default::default() };
+        let result = json!({
+            "exit_code": 17,
+            "session_id": "proc_0123456789abcdef01234567",
+            "output": format!("{}error: disk full", "x".repeat(1700)),
+        });
+        let bounded = settings.bound_tool_result(result.to_string());
+        assert_eq!(bounded.len(), 458, "the tail takes the window the head left: {bounded}");
+        let shown: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(shown["exit_code"], 17, "the exit status survives the floor: {bounded}");
+        let text = shown["output"].as_str().expect("the output stays a string");
+        assert!(text.ends_with("error: disk full"), "the last line is the diagnostic: {text}");
+        assert!(text.contains("omitted"), "the elision is still marked: {text}");
+    }
+
+    #[test]
+    fn the_floor_pays_for_escaped_text_out_of_its_window() {
+        let settings = ProfileSettings { tool_output_bytes: 512, ..Default::default() };
+        let result = json!({
+            "exit_code": 17,
+            "session_id": "proc_0123456789abcdef01234567",
+            "output": "\"".repeat(400),
+        });
+        let bounded = settings.bound_tool_result(result.to_string());
+        assert_eq!(bounded.len(), 274, "every kept quote costs two bytes: {bounded}");
+        let shown: Value = serde_json::from_str(&bounded).unwrap();
+        let text = shown["output"].as_str().expect("the output stays a string");
+        assert!(text.contains("omitted"), "the elision is marked: {text}");
+        assert!(text.ends_with("\"\""), "the end of the field is the part that is kept: {text}");
+    }
+
+    #[test]
+    fn the_floor_bounds_nested_text_and_keeps_the_continuation_fields() {
+        let settings = ProfileSettings { tool_output_bytes: 512, ..Default::default() };
+        let results: Vec<Value> = (0..16).map(|i| json!(format!("{i:02}{}", "y".repeat(108)))).collect();
+        let result = json!({
+            "exit_code": 17,
+            "session_id": "proc_0123456789abcdef01234567",
+            "next_byte_offset": 4096,
+            "more_output": true,
+            "results": results,
+        });
+        let bounded = settings.bound_tool_result(result.to_string());
+        assert_eq!(bounded.len(), 243, "the floor fits a 512-byte budget: {bounded}");
+        let shown: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(shown["exit_code"], 17, "the exit status survives: {bounded}");
+        assert_eq!(shown["session_id"], "proc_0123456789abcdef01234567", "the handle survives: {bounded}");
+        assert_eq!(shown["next_byte_offset"], 4096, "the cursor survives: {bounded}");
+        assert_eq!(shown["more_output"], true, "the continuation flag survives: {bounded}");
+        assert_eq!(shown["truncated"], true, "the elision is declared: {bounded}");
     }
 
     #[test]
