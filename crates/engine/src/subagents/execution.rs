@@ -342,6 +342,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let tokens = controls.enqueue(&rows, &cancel).unwrap();
         let (events, _rx) = async_channel::unbounded();
+        let status = delegate(
+            json!({"action":"status","id":"second"}), parent.clone(), events.clone(), cancel.clone(),
+        ).await;
+        assert_eq!(status["results"], json!([outcome(&rows[1])]));
         let completion = Completion {
             controls: controls.clone(),
             cancel: tokens[1].clone(),

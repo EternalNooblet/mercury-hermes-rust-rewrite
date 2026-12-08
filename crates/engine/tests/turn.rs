@@ -680,7 +680,7 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
     let config = Config { base_url, model:"parent-model".into(), api_key:String::new(),
         kind:Default::default(), cliproxyapi:None };
     tokio::time::timeout(Duration::from_secs(5),
-        session.turn(config, "Start two background children.".into(), events, CancellationToken::new()))
+        session.turn(config.clone(), "Start two background children.".into(), events, CancellationToken::new()))
         .await.expect("the parent must not wait for background work").unwrap();
     let queued = session.history().turns[0].entries.iter().find_map(|entry| match entry {
         Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
@@ -689,11 +689,19 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
     let queued: Value = serde_json::from_str(queued).unwrap();
     let delegation = queued["delegation_id"].as_str().unwrap();
     assert!(!delegation.is_empty());
-    for (index, child) in queued["results"].as_array().unwrap().iter().enumerate() {
+    let children = queued["results"].as_array().unwrap();
+    assert_eq!(children.len(), 2);
+    for (index, (child, goal)) in children.iter().zip(["Wait for an operator", "Return the second answer"]).enumerate() {
         assert_eq!(child["delegation_id"], delegation);
         assert_eq!(child["task_index"], index);
         assert_eq!(child["task_count"], 2);
+        assert_eq!(child["goal"], goal);
+        assert_eq!(child["status"], "queued");
         assert_eq!(child["model"], "child-model");
+        assert_eq!(child["role"], "research");
+        assert_eq!(child["route"], "notes");
+        assert_eq!(child["background"], true);
+        assert!(child["started_at"].as_i64().unwrap() > 0);
         assert!(child["updated_at"].as_i64().unwrap() > 0);
     }
     tokio::time::timeout(Duration::from_secs(5), fixture.first_started.notified()).await.unwrap();
@@ -704,6 +712,10 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
     tokio::time::timeout(Duration::from_secs(5), controls.wait_idle()).await.unwrap();
     let result = controls.list(Some(&progress[0].delegation_id));
     assert_eq!((result[0].status.as_str(), result[1].status.as_str()), ("interrupted", "completed"));
+    for (settled, admitted) in result.iter().zip(children) {
+        assert_eq!(admitted["id"], settled.id);
+        assert_eq!(settled.session_dir, profile.path().join("subagents").join(&settled.id));
+    }
     assert_eq!(result[1].summary.as_deref(), Some("The second answer."));
     assert_eq!(fixture.child_requests.lock().unwrap().len(), 2);
 
@@ -720,6 +732,29 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
     let other = Session::open_for_profile(&profile.path().join("other"), Some(profile.path()), profile.path()).unwrap();
     assert!(other.delegation_controls().list(Some(&result[1].id)).is_empty());
     assert_eq!(other.delegation_controls().cancel(Some(&result[1].id)).unwrap(), 0);
+
+    for (scheduled, unattended) in [(true, false), (false, true)] {
+        let directory = profile.path().join(if scheduled { "scheduled" } else { "unattended" });
+        let mut rejected = if scheduled {
+            Session::open_scheduled(&directory, profile.path(), profile.path()).unwrap()
+        } else {
+            Session::open_for_profile(&directory, Some(profile.path()), profile.path()).unwrap()
+        };
+        let (events, _receiver) = async_channel::unbounded();
+        let policy = hermes_engine::TurnControls { unattended, ..Default::default() };
+        tokio::time::timeout(Duration::from_secs(5), rejected.run_controlled_turn(
+            config.clone(), Default::default(), "Start background work.".into(), vec![],
+            events, CancellationToken::new(), policy,
+        )).await.unwrap().unwrap();
+        let refusal = rejected.history().turns[0].entries.iter().find_map(|entry| match entry {
+            Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+            _ => None,
+        }).expect("the delegate tool returned an explanation");
+        let refusal: Value = serde_json::from_str(refusal).unwrap();
+        assert_eq!(refusal["error"], "Background delegation requires an attended native conversation");
+        assert!(rejected.delegation_controls().list(None).is_empty());
+        assert_eq!(fixture.child_requests.lock().unwrap().len(), 2);
+    }
     server.abort();
 }
 

@@ -363,3 +363,14 @@ fn when_the_ledger_cannot_save_a_result_its_live_status_reports_failure() {
     assert_eq!(failed[0].status, "failed");
     assert_eq!(failed[0].summary, Some(format!("{error:#}")));
 }
+
+#[test]
+fn an_unreadable_delegation_ledger_cannot_be_treated_as_empty() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("delegations.json");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("delegations.json", &path).unwrap();
+    #[cfg(not(unix))]
+    fs::create_dir(&path).unwrap();
+    assert!(DelegationControls::open(directory.path()).is_err());
+}

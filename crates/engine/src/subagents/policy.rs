@@ -194,7 +194,7 @@ impl ChildGrant {
             limits.terminal_tools &= parent.limits.terminal_tools;
             limits.mcp_tools &= parent.limits.mcp_tools;
             limits.memory_tool &= parent.limits.memory_tool;
-            limits.allow_background &= parent.limits.allow_background;
+            limits.allow_background = false;
             limits.allow_profile_fallbacks &= parent.limits.allow_profile_fallbacks;
         }
         ensure!(
@@ -250,6 +250,7 @@ fn a_nested_child_keeps_its_role_and_parent_limits() {
     assert!(ChildGrant::child("other", later.clone(), &settings, Some(&parent), false).is_err());
     let child = ChildGrant::child("research", later, &settings, Some(&parent), false).unwrap();
     assert!(!child.may_delegate());
+    assert!(!child.limits.allow_background);
     assert_eq!(child.limits.routes, BTreeSet::from(["parent".into()]));
     assert_eq!(child.limits.max_concurrent, 1);
     assert_eq!(child.limits.timeout_seconds, Some(30));
