@@ -362,7 +362,15 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
             match arg.to_lowercase().as_str() {
                 "on" => app.voice_update(super::voice::Action::Wake(true)),
                 "off" => app.voice_update(super::voice::Action::Wake(false)),
-                _ => { app.note(if app.voice.preferences.wake_word { if app.voice.wake_listening { "Wake word on · listening for “hey Hermes”" } else { "Wake word on · paused while you talk" } } else { "Wake word off · /wake on to listen for “hey Hermes”" }); Task::none() }
+                _ => {
+                    let phrase = app.voice.preferences.active_wake_phrase();
+                    let status = if app.voice.preferences.wake_word {
+                        if app.voice.wake_listening { format!("Wake word on · listening for “{phrase}”") }
+                        else { "Wake word on · not listening right now".into() }
+                    } else { format!("Wake word off · /wake on to listen for “{phrase}”") };
+                    app.note(status);
+                    Task::none()
+                }
             }
         }
         Some("/reasoning") => {
