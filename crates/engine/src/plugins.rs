@@ -684,6 +684,47 @@ pub fn save_config_form(
     write_sealed_config(root, name, &schema, &validated, Some(cleared_secrets))
 }
 
+fn same_effective_config(
+    before: &serde_json::Map<String, Value>,
+    after: &serde_json::Map<String, Value>,
+    schema: &[Field],
+) -> bool {
+    let secret_keys: std::collections::BTreeSet<&str> = schema
+        .iter()
+        .filter(|field| field.secret)
+        .map(|field| field.key.as_str())
+        .collect();
+    let keys: std::collections::BTreeSet<&str> =
+        before.keys().chain(after.keys()).map(String::as_str).collect();
+
+    for key in keys {
+        if secret_keys.contains(key) {
+            let effective = |value: Option<&Value>| -> Option<(u8, String)> {
+                match value {
+                    None => None,
+                    Some(Value::String(text)) if text.trim().is_empty() => None,
+                    Some(Value::String(text)) if crate::secret::is_sealed(text) => {
+                        Some(match crate::secret::unseal(text) {
+                            Ok(plaintext) => (0, plaintext),
+                            // Preserve unreadable ciphertext, and treat a different
+                            // unreadable value as a real change rather than guessing.
+                            Err(_) => (1, text.clone()),
+                        })
+                    }
+                    Some(Value::String(text)) => Some((0, text.clone())),
+                    Some(value) => Some((2, value.to_string())),
+                }
+            };
+            if effective(before.get(key)) != effective(after.get(key)) {
+                return false;
+            }
+        } else if before.get(key) != after.get(key) {
+            return false;
+        }
+    }
+    true
+}
+
 fn write_sealed_config(
     root: &Path,
     name: &str,
@@ -693,7 +734,7 @@ fn write_sealed_config(
 ) -> Result<()> {
     let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
     let before = saved_config(root, name);
-    if before != next_sealed {
+    if !same_effective_config(&before, &next_sealed, schema) {
         crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
     }
     let path = config_path(root, name);
@@ -1725,10 +1766,34 @@ def register(ctx):
         set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap()).unwrap();
         assert_ne!(saved_config(root.path(), "kit")["api_key"], sealed_before);
         assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, rev_after_first + 1);
-        // Legacy plaintext secret is upgraded to sealed even when re-submitted with the same value.
+        // Legacy plaintext migration changes storage representation, not the effective
+        // credential. It must not invalidate an active memory-provider turn.
+        let before_migration_revision =
+            crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision;
         fs::write(config_path(root.path(), "kit"), r#"{"api_key":"rotated-secret","label":"b"}"#).unwrap();
         set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap()).unwrap();
+        let upgraded = saved_config(root.path(), "kit");
+        assert!(crate::secret::is_sealed(upgraded["api_key"].as_str().unwrap()));
+        assert_eq!(
+            crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision,
+            before_migration_revision,
+            "re-entering the same legacy credential only migrates its representation",
+        );
+
+        // Leaving the same legacy credential blank in the form also upgrades it without
+        // invalidating the selected memory provider.
+        fs::write(config_path(root.path(), "kit"), r#"{"api_key":"rotated-secret","label":"b"}"#).unwrap();
+        let migration_form = BTreeMap::from([
+            ("api_key".to_owned(), String::new()),
+            ("label".to_owned(), "b".to_owned()),
+        ]);
+        save_config_form(root.path(), "kit", &migration_form, &empty_clears).unwrap();
         assert!(crate::secret::is_sealed(saved_config(root.path(), "kit")["api_key"].as_str().unwrap()));
+        assert_eq!(
+            crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision,
+            before_migration_revision,
+            "blank form save only migrates the stored representation",
+        );
     }
 
     fn shout_plugin(root: &Path, code: &str) {
