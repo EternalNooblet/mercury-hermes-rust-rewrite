@@ -60,18 +60,21 @@ fn append_members(
                     let first_member = candidate.hardlink_key(&metadata)?
                         .map(|key| hardlinks.entry(key));
                     let mut header = member_header(&metadata);
-                    if let Some(Entry::Occupied(first)) = first_member {
-                        header.set_entry_type(tar::EntryType::Link);
-                        header.set_size(0);
-                        tar.append_link(&mut header, member.as_path(), first.get())?;
-                    } else {
-                        // Match the header even if a user file grows while it is being read.
-                        let mut contents = candidate.as_file_mut().take(metadata.len());
-                        tar.append_data(&mut header, member.as_path(), &mut contents)?;
-                        ensure!(contents.limit() == 0, "{} shrank while writing the profile archive", path.display());
-                        if let Some(Entry::Vacant(first)) = first_member {
+                    match first_member {
+                        Some(Entry::Occupied(first)) => {
+                            header.set_entry_type(tar::EntryType::Link);
+                            header.set_size(0);
+                            tar.append_link(&mut header, member.as_path(), first.get())?;
+                        }
+                        Some(Entry::Vacant(first)) => {
+                            append_file_payload(
+                                tar, &mut header, member, candidate.as_file_mut(), metadata.len(), &path,
+                            )?;
                             first.insert(member.clone());
                         }
+                        None => append_file_payload(
+                            tar, &mut header, member, candidate.as_file_mut(), metadata.len(), &path,
+                        )?,
                     }
                 }
             } else if kind.is_symlink() && !protected.matches_symlink_target(&path) {
@@ -83,6 +86,21 @@ fn append_members(
         }
         member.pop();
     }
+    Ok(())
+}
+
+fn append_file_payload(
+    tar: &mut tar::Builder<impl Write>,
+    header: &mut tar::Header,
+    member: &Path,
+    file: &mut File,
+    size: u64,
+    source: &Path,
+) -> Result<()> {
+    // Match the header even if a user file grows while it is being read.
+    let mut contents = file.take(size);
+    tar.append_data(header, member, &mut contents)?;
+    ensure!(contents.limit() == 0, "{} shrank while writing the profile archive", source.display());
     Ok(())
 }
 
