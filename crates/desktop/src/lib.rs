@@ -7,7 +7,6 @@ mod wayland;
 mod chat_scroll;
 mod sync;
 mod hud_native;
-mod wake_model;
 mod files;
 mod imports;
 #[cfg(target_os = "macos")]
