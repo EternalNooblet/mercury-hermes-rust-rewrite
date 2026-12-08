@@ -149,10 +149,52 @@ fn group_prompt(prompt: &str) -> (&str, Option<&str>) {
     match (parts.next(), parts.next()) { (Some(name), Some(_)) => (visible, Some(name)), _ => (prompt, None) }
 }
 
+#[cfg(any(windows, test))]
+fn gateway_cli_needs_console(command: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
+    matches!(command.and_then(std::ffi::OsStr::to_str), Some("status" | "drain"))
+        && missing_output && missing_error
+}
+
+#[test]
+fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
+    for command in ["status", "drain", "run", "host"] {
+        for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
+            let expected = match command {
+                "status" | "drain" => missing_output && missing_error,
+                _ => false,
+            };
+            assert_eq!(
+                gateway_cli_needs_console(Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
+                expected,
+                "gateway {command} with missing output {missing_output} and missing error {missing_error}",
+            );
+        }
+    }
+    assert!(!gateway_cli_needs_console(None, true, true));
+}
+
 pub fn run() -> iced::Result {
     if let Some(code) = hermes_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "gateway") {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "gateway") {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::{
+                Foundation::INVALID_HANDLE_VALUE,
+                System::Console::{
+                    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+                },
+            };
+            // The GUI executable can start without a console. Preserve inherited pipes and files.
+            let [missing_output, missing_error] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
+                let handle = unsafe { GetStdHandle(stream) };
+                [std::ptr::null_mut(), INVALID_HANDLE_VALUE].contains(&handle)
+            });
+            if gateway_cli_needs_console(args.next().as_deref(), missing_output, missing_error) {
+                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+            }
+        }
         let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from)
             .and_then(|runtime| runtime.block_on(hermes_gateway::owner::serve(std::env::args().skip(2))));
         if let Err(error) = result { eprintln!("Gateway startup failed: {error:#}"); std::process::exit(1); }
@@ -2046,7 +2088,7 @@ impl Hermes {
                     }
                 }
                 if let connections::Action::GatewaySignedIn(_, url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) = &action {
-                    let stale: Vec<_> = self.gateway_pool.keys().filter(|route| matches!(route, remote::Route::Remote { origin, .. } if origin == url.trim().trim_end_matches('/'))).cloned().collect();
+                    let stale: Vec<_> = self.gateway_pool.keys().filter(|route| route.auth_origin() == Some(url.trim().trim_end_matches('/'))).cloned().collect();
                     for route in stale {
                         if matches!(action, connections::Action::GatewaySignedOut(..)) {
                             self.discard_signed_out(&route);
@@ -2057,7 +2099,7 @@ impl Hermes {
                         if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
                     }
                 }
-                let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_)
+                let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_) | connections::Action::StockProfile(_)
                     | connections::Action::Mode(connections::Mode::Local)
                     | connections::Action::GatewaySignedIn(_, _, Ok(()))
                     | connections::Action::ResetUnreadableGatewaySignIns
