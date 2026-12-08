@@ -38,8 +38,18 @@ impl Row {
 
 fn runs_here(platforms: &[String]) -> bool { platforms.is_empty() || platforms.iter().any(|p| p == host_platform()) }
 
+/// A declaration no system matches. A nonempty `platforms` with no usable name is a restriction
+/// the catalog meant to make, so it must not read as "runs anywhere".
+const UNRECOGNIZED: &str = "unrecognized";
+
+/// The catalog's `platforms`: missing, null or `[]` runs anywhere; a non-text entry, or a value
+/// that is not a list, is kept as [`UNRECOGNIZED`] so a malformed restriction stays a restriction.
 fn platforms(value: Option<&Value>) -> Vec<String> {
-    value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+    match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(systems)) => systems.iter().map(|system| system.as_str().unwrap_or(UNRECOGNIZED).to_owned()).collect(),
+        Some(_) => vec![UNRECOGNIZED.to_owned()],
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,20 +93,24 @@ fn status_path(root: &Path) -> PathBuf { dir(root).join("auto-update.json") }
 fn text(row: &[Value], i: usize) -> String { row.get(i).and_then(Value::as_str).unwrap_or_default().to_owned() }
 
 /// Parse a gzipped catalog, keeping only rows `install` would accept. Rows for every system stay in;
-/// [`catalog`] leaves out the ones that do not run here. A row from a cache written before the
-/// ninth column existed has no platforms, which reads as unrestricted.
-pub fn parse(gz: &[u8]) -> Result<Vec<Row>> {
+/// [`catalog`] leaves out the ones that do not run here.
+pub fn parse(gz: &[u8]) -> Result<Vec<Row>> { parse_table(gz).map(|(rows, _)| rows) }
+
+/// The rows, and whether every row records its platforms (the ninth column). A cache written
+/// before that column existed cannot say which systems its rows run on.
+fn parse_table(gz: &[u8]) -> Result<(Vec<Row>, bool)> {
     let mut json = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(GzDecoder::new(gz), MAX_CATALOG_BYTES as u64 + 1), &mut json).context("The plugin catalog is not gzip")?;
     ensure!(json.len() <= MAX_CATALOG_BYTES, "The plugin catalog is too large");
     let rows: Vec<Vec<Value>> = serde_json::from_slice(&json).context("The plugin catalog is not a list of rows")?;
+    let complete = rows.iter().all(|row| row.len() > 8);
     let rows: Vec<Row> = rows.iter().map(|r| Row {
         name: text(r, 0), description: text(r, 1), category: text(r, 2), url: text(r, 3),
         entry: CatalogEntry { name: text(r, 0), title: text(r, 4), repo: text(r, 5), sha: text(r, 6), subdir: text(r, 7) },
         platforms: platforms(r.get(8)),
     }).filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok()).collect();
     ensure!(!rows.is_empty(), "The plugin catalog has no plugins");
-    Ok(rows)
+    Ok((rows, complete))
 }
 
 /// The operating system names the catalog's `platforms` lists use.
@@ -104,8 +118,9 @@ fn host_platform() -> &'static str {
     match std::env::consts::OS { "macos" => "macos", "windows" => "windows", _ => "linux" }
 }
 
-/// Rows from the catalog Hermes Agent publishes, leaving out hidden and withdrawn plugins and
-/// plugins that do not run on this system. One malformed entry drops that entry only.
+/// Rows from the catalog Hermes Agent publishes, leaving out hidden and withdrawn plugins. Rows for
+/// every system stay in, so a cache carried to another system in a profile export still offers
+/// that system's plugins. One malformed entry drops that entry only.
 pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
     ensure!(json.len() <= MAX_LIVE_BYTES, "The plugin catalog is too large");
     let live: Value = serde_json::from_slice(json).context("The plugin catalog is not JSON")?;
@@ -113,7 +128,7 @@ pub fn parse_live(json: &[u8]) -> Result<(Vec<Row>, Vec<Withdrawn>)> {
         .filter_map(|row| serde_json::from_value(row.clone()).ok()).collect();
     let field = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().to_owned();
     let rows: Vec<Row> = live["entries"].as_array().context("The plugin catalog has no entries")?.iter()
-        .filter(|entry| entry["hidden"].as_bool() != Some(true) && runs_here(&platforms(entry.get("platforms"))))
+        .filter(|entry| entry["hidden"].as_bool() != Some(true))
         .map(|entry| {
             let name = field(entry, "name");
             let repo = field(entry, "repo");
@@ -144,13 +159,20 @@ fn encode(rows: &[Row]) -> Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 
+/// The fetched copy, if it records every row's platforms. One written before that (by an older
+/// release, or on another system and carried here in a profile export) is not used: the bundled
+/// catalog stands in and the next refresh downloads the whole catalog again.
+fn cached(root: &Path) -> Option<Vec<Row>> {
+    fs::read(cache(root)).ok().and_then(|bytes| parse_table(&bytes).ok()).and_then(|(rows, complete)| complete.then_some(rows))
+}
+
 fn bundled() -> Vec<Row> { parse(include_bytes!("../../assets/catalog/plugins.json.gz")).unwrap_or_default() }
 
 /// The newest catalog this profile has: the last fetched copy, else the bundled one, without
 /// the plugins the catalog has since withdrawn or that do not run on this system.
 pub fn catalog(root: &Path) -> Vec<Row> {
     let withdrawn = status(root).withdrawn;
-    let rows = fs::read(cache(root)).ok().and_then(|bytes| parse(&bytes).ok()).unwrap_or_else(bundled);
+    let rows = cached(root).unwrap_or_else(bundled);
     rows.into_iter().filter(|row| row.runs_here() && !withdrawn.iter().any(|gone| gone.name == row.name)).collect()
 }
 
@@ -252,7 +274,7 @@ fn refreshed(root: &Path, fetched: Result<Fetched>, status: &mut Status) -> Resu
             let (rows, withdrawn) = parse_live(&body)?;
             store_catalog(root, &encode(&rows)?)?;
             (status.etag, status.withdrawn) = (etag, withdrawn);
-            Ok(rows)
+            Ok(rows.into_iter().filter(Row::runs_here).collect())
         }
     }
 }
@@ -313,7 +335,8 @@ async fn run_with_fetch(
         }
     }
 
-    let etag = if cache(root).exists() { status(root).etag } else { None };
+    // Without a usable cache an unchanged answer would leave nothing to read, so fetch it whole.
+    let etag = if cached(root).is_some() { status(root).etag } else { None };
     let fetched = fetch_catalog(etag).await;
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -398,7 +421,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         assert!(store_catalog(home.path(), b"broken").is_err());
         assert_eq!(catalog(home.path()), offered_here());
-        let fetched = gz(serde_json::json!([["notes", "", "", "", "Notes", "https://github.com/a/b", sha('d'), ""]]));
+        let fetched = gz(serde_json::json!([["notes", "", "", "", "Notes", "https://github.com/a/b", sha('d'), "", []]]));
         store_catalog(home.path(), &fetched).unwrap();
         assert_eq!(catalog(home.path())[0].entry.sha, sha('d'));
     }
@@ -439,7 +462,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let installed = record("notes", &sha('2'), true);
         write_installed(home.path(), std::slice::from_ref(&installed));
-        let stale = gz(serde_json::json!([["notes", "", "", "", "Notes", "https://github.com/a/b", sha('1'), ""]]));
+        let stale = gz(serde_json::json!([["notes", "", "", "", "Notes", "https://github.com/a/b", sha('1'), "", []]]));
         store_catalog(home.path(), &stale).unwrap();
 
         let status = apply_catalog(home.path(), Ok(Fetched::Changed { body: b"invalid latest catalog".to_vec(), etag: None })).unwrap();
@@ -455,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn the_published_catalog_offers_only_plugins_that_run_here_and_were_not_withdrawn() {
+    fn the_published_catalog_keeps_every_system_and_drops_hidden_and_withdrawn_plugins() {
         let elsewhere = if host_platform() == "windows" { "linux" } else { "windows" };
         let (rows, withdrawn) = parse_live(&live(serde_json::json!([
             {"name": "notes", "repo": "https://github.com/a/b", "sha": sha('a'), "description": "Notes", "category": "tools",
@@ -466,8 +489,13 @@ mod tests {
             {"name": "renamed", "repo": "https://github.com/a/f", "sha": sha('e')},
             {"name": "unpinned", "repo": "https://github.com/a/g", "sha": "main"},
             {"repo": "https://github.com/a/h"},
+            {"name": "malformed", "repo": "https://github.com/a/i", "sha": sha('f'), "platforms": [7]},
+            {"name": "unlisted", "repo": "https://github.com/a/j", "sha": sha('0'), "platforms": []},
         ]), serde_json::json!([{"name": "renamed", "reason": "Install notes instead.", "date": "2026-11-19"}]))).unwrap();
-        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["notes", "untitled"]);
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["notes", "untitled", "elsewhere", "malformed", "unlisted"],
+            "rows for other systems are kept, so a cache moved to another system still has its plugins");
+        let here: Vec<&str> = rows.iter().filter(|row| row.runs_here()).map(|row| row.name.as_str()).collect();
+        assert_eq!(here, ["notes", "untitled", "unlisted"], "a malformed restriction is still a restriction; an empty list is none");
         assert_eq!((rows[0].url.as_str(), rows[0].entry.subdir.as_str()), ("https://github.com/a/b/tree/main/notes", "notes"));
         assert_eq!((rows[1].entry.title.as_str(), rows[1].url.as_str()), ("untitled", "https://github.com/a/c"));
         assert_eq!(withdrawn, [Withdrawn { name: "renamed".into(), reason: "Install notes instead.".into() }]);
@@ -567,27 +595,10 @@ mod tests {
     fn refresh_the_bundled_catalog_from_a_download() {
         let body = fs::read(std::env::var("HERMES_CATALOG_JSON").unwrap()).unwrap();
         let out = std::env::var("HERMES_CATALOG_ASSET").unwrap();
-        let live: Value = serde_json::from_slice(&body).unwrap();
-        let withdrawn: Vec<Withdrawn> = live["removed"].as_array().into_iter().flatten()
-            .filter_map(|row| serde_json::from_value(row.clone()).ok()).collect();
-        let field = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().to_owned();
-        let rows: Vec<Row> = live["entries"].as_array().unwrap().iter()
-            .filter(|entry| entry["hidden"].as_bool() != Some(true))
-            .map(|entry| {
-                let name = field(entry, "name");
-                let repo = field(entry, "repo");
-                let url = entry["docs_url"].as_str().filter(|url| url.starts_with("https://")).map_or_else(|| repo.clone(), str::to_owned);
-                let title = entry["title"].as_str().filter(|title| !title.is_empty()).map_or_else(|| name.clone(), str::to_owned);
-                Row { description: field(entry, "description"), category: field(entry, "category"), url, name: name.clone(),
-                    entry: CatalogEntry { name, title, repo, sha: field(entry, "sha"), subdir: field(entry, "subdir") },
-                    platforms: platforms(entry.get("platforms")) }
-            })
-            .filter(|row| !withdrawn.iter().any(|gone| gone.name == row.name))
-            .filter(|row| valid_name(&row.name) && PluginSource::from_catalog(&row.entry).is_ok())
-            .collect();
+        let (rows, _) = parse_live(&body).unwrap();
         let gz = encode(&rows).unwrap();
         fs::write(&out, &gz).unwrap();
-        println!("rows={} bytes={} generated_at={}", rows.len(), gz.len(), live["generated_at"]);
+        println!("rows={} bytes={} generated_at={}", rows.len(), gz.len(), serde_json::from_slice::<Value>(&body).unwrap()["generated_at"]);
     }
 
     /// The reviewed slate the bundled snapshot was taken from (published 2026-12-06T01:35:58Z):
@@ -633,10 +644,10 @@ mod tests {
         assert!(snapshot.iter().filter(|row| !row.runs_here()).all(|row| !has(&row.name)));
     }
 
-    /// A cached catalog keeps its platforms, a cache written before they were recorded still reads
-    /// (as unrestricted), and the cache keeps precedence over the snapshot.
+    /// A cached catalog keeps its platforms and takes precedence over the snapshot; a malformed
+    /// declaration in it is still a restriction.
     #[test]
-    fn a_cached_catalog_keeps_its_platforms_and_an_older_cache_still_reads() {
+    fn a_cached_catalog_keeps_its_platforms() {
         let home = tempfile::tempdir().unwrap();
         let elsewhere = if host_platform() == "windows" { "linux" } else { "windows" };
         let row = |name: &str, systems: &[&str]| Row {
@@ -651,10 +662,33 @@ mod tests {
         let offered: Vec<String> = catalog(home.path()).into_iter().map(|row| row.name).collect();
         assert_eq!(offered, ["here", "anywhere"]);
 
-        let older = gz(serde_json::json!([["old", "", "", "", "Old", "https://github.com/a/b", sha('b'), ""]]));
+        let malformed = gz(serde_json::json!([
+            ["number", "", "", "", "N", "https://github.com/a/b", sha('b'), "", [7]],
+            ["text", "", "", "", "T", "https://github.com/a/b", sha('c'), "", host_platform()],
+            ["unlisted", "", "", "", "U", "https://github.com/a/b", sha('d'), "", []],
+        ]));
+        store_catalog(home.path(), &malformed).unwrap();
+        assert_eq!(catalog(home.path()).into_iter().map(|row| row.name).collect::<Vec<_>>(), ["unlisted"]);
+    }
+
+    /// A cache written before platforms were recorded (by an older release, or on another system
+    /// and carried in a profile export) is not used, and its validator is not sent, so the next
+    /// refresh downloads the whole catalog instead of keeping the old selection.
+    #[tokio::test]
+    async fn a_cache_without_platforms_is_replaced_by_a_full_download() {
+        let home = tempfile::tempdir().unwrap();
+        let older = gz(serde_json::json!([["macos-only", "", "", "", "Old", "https://github.com/a/b", sha('b'), ""]]));
         store_catalog(home.path(), &older).unwrap();
-        let rows = catalog(home.path());
-        assert_eq!((rows.len(), rows[0].name.as_str(), rows[0].platforms.is_empty()), (1, "old", true));
+        save_status(home.path(), &Status { etag: Some("\"old\"".into()), ..Status::default() }).unwrap();
+        assert_eq!(catalog(home.path()), offered_here(), "the bundled catalog stands in");
+
+        let body = live(serde_json::json!([{"name": "notes", "repo": "https://github.com/a/b", "sha": sha('a')}]), serde_json::json!([]));
+        let status = run_with_fetch(home.path(), async move |etag| {
+            assert_eq!(etag, None, "an unusable cache never asks for an unchanged answer");
+            Ok(Fetched::Changed { body, etag: Some("\"new\"".into()) })
+        }).await.unwrap();
+        assert_eq!(status.etag.as_deref(), Some("\"new\""));
+        assert_eq!(catalog(home.path()).into_iter().map(|row| row.name).collect::<Vec<_>>(), ["notes"]);
     }
 
     /// A profile that has never fetched still sees the snapshot's pins, and a fetch that works
