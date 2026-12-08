@@ -689,7 +689,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
     #[tokio::test]
     async fn parallel_http_calls_cancel_by_id_and_never_replay_an_expired_request() {
         use axum::extract::State;
-        use std::sync::{Mutex, atomic::{AtomicUsize, Ordering::SeqCst}};
+        use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}};
 
         #[derive(Default)]
         struct Fixture {
@@ -734,6 +734,14 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
                                 reply(json!({"text":text})).into_response()
                             }
                             "expired" => StatusCode::NOT_FOUND.into_response(),
+                            "sse" => {
+                                let preceding = json!({
+                                    "jsonrpc":"2.0", "id":id + 100, "result":{"text":"another request"}
+                                });
+                                let saved = json!({"jsonrpc":"2.0","id":id,"result":{"text":text}});
+                                ([("content-type", "text/event-stream")],
+                                    format!("data: {preceding}\n\ndata: {saved}\n\n")).into_response()
+                            }
                             _ => reply(json!({"text":text})).into_response(),
                         }
                     }
@@ -751,8 +759,10 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
             "elicitation":{"enabled":false}
         }}});
         crate::settings::ProfileSettings::update(profile.path(), profile_settings.as_object().unwrap()).unwrap();
+        let current = Arc::new(AtomicBool::new(true));
+        let authority = current.clone();
         let mut client = Mcp::connect(&url, None).await.unwrap()
-            .bound(profile.path(), "fixture".into(), |_, _| true);
+            .bound(profile.path(), "fixture".into(), move |_, _| authority.load(SeqCst));
         let call = |client: &mut Mcp, text: &str| client.prepare_parallel("mcp__echo", json!({"text":text})).unwrap();
         let mut held = Box::pin(call(&mut client, "hold").run());
         let mut sibling = Box::pin(call(&mut client, "sibling").run());
@@ -773,6 +783,19 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         fixture.release_sibling.notify_one();
         assert_eq!(sibling.await.unwrap().unwrap()["text"], "sibling");
 
+        assert_eq!(call(&mut client, "sse").run().await.unwrap().unwrap()["text"], "sse");
+        let prepared = call(&mut client, "callbacks-enabled");
+        let mut changed = profile_settings.clone();
+        changed["mcp_server_settings"][&url]["sampling"]["enabled"] = json!(true);
+        crate::settings::ProfileSettings::update(profile.path(), changed.as_object().unwrap()).unwrap();
+        assert!(prepared.run().await.unwrap().is_none());
+        crate::settings::ProfileSettings::update(profile.path(), profile_settings.as_object().unwrap()).unwrap();
+
+        let prepared = call(&mut client, "revoked");
+        current.store(false, SeqCst);
+        assert!(prepared.run().await.unwrap().is_none());
+        current.store(true, SeqCst);
+
         let expired = call(&mut client, "expired").run();
         let independent = call(&mut client, "independent").run();
         let (failure, ok) = tokio::join!(expired, independent);
@@ -784,6 +807,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
             .bound(profile.path(), "fixture".into(), |_, _| true);
         assert_eq!(call(&mut reconnected, "fresh").run().await.unwrap().unwrap()["text"], "fresh");
         let calls = fixture.calls.lock().unwrap();
+        assert!(calls.iter().all(|(_, text, _)| !matches!(text.as_str(), "callbacks-enabled" | "revoked")));
         assert_eq!(calls.iter().filter(|(_, text, _)| text == "expired").count(), 1);
         assert!(calls.iter().any(|(_, text, session)| text == "fresh" && session == "fixture-2"));
         server.abort();

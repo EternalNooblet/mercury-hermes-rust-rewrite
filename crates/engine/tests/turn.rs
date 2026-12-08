@@ -244,6 +244,7 @@ struct ParallelMcpFixture {
     calls: Requests,
     active: Arc<std::sync::atomic::AtomicUsize>,
     peak: Arc<std::sync::atomic::AtomicUsize>,
+    discoveries: Arc<std::sync::atomic::AtomicUsize>,
     overlap: Option<Arc<tokio::sync::Barrier>>,
 }
 
@@ -265,6 +266,7 @@ async fn parallel_mcp(
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
         "tools/list" => {
             assert_eq!(fixture.active.load(SeqCst), 0, "discovery overlapped tool execution");
+            fixture.discoveries.fetch_add(1, SeqCst);
             Json(reply(json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}))).into_response()
         }
         "tools/call" => {
@@ -303,7 +305,8 @@ async fn run_mcp_pair(
     use std::sync::atomic::Ordering::SeqCst;
     let fixture = ParallelMcpFixture {
         version, session: has_session, calls: Requests::default(), active: Arc::default(),
-        peak: Arc::default(), overlap: (peak == 2).then(|| Arc::new(tokio::sync::Barrier::new(2))),
+        peak: Arc::default(), discoveries: Arc::default(),
+        overlap: (peak == 2).then(|| Arc::new(tokio::sync::Barrier::new(2))),
     };
     let router = Router::new()
         .route("/mcp", post(parallel_mcp).delete(|| async { StatusCode::NO_CONTENT }))
@@ -329,18 +332,24 @@ async fn run_mcp_pair(
     let outcome = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(session.turn(config, "Run two utilities".into(), events, CancellationToken::new()), async {
             let mut approvals = Vec::new();
+            let mut discoveries_at_approval = None;
             while let Ok(event) = messages.recv().await {
                 if let Event::Approval { call, answer } = event {
                     assert!(fixture.calls.lock().unwrap().is_empty(), "tool dispatched before approval");
+                    discoveries_at_approval = Some(fixture.discoveries.load(SeqCst));
                     answer.send(call.id != "first").await.unwrap();
                     approvals.push(call.id);
                 }
             }
-            approvals
+            (approvals, discoveries_at_approval)
         })
     }).await.unwrap();
     outcome.0.unwrap();
-    assert_eq!(outcome.1, if deny_first { vec!["first", "second"] } else { Vec::new() });
+    let (approvals, discoveries_at_approval) = outcome.1;
+    assert_eq!(approvals, if deny_first { vec!["first", "second"] } else { Vec::new() });
+    if let Some(previous) = discoveries_at_approval {
+        assert!(fixture.discoveries.load(SeqCst) > previous, "the server should refresh its tools after approval");
+    }
     assert_eq!(fixture.peak.load(SeqCst), peak);
     let calls = fixture.calls.lock().unwrap();
     assert_eq!(calls.len(), if deny_first { 1 } else { 2 });
