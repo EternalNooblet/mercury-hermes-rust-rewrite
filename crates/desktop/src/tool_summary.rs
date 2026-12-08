@@ -1,7 +1,8 @@
 //! A turn's tool activity as one line (the official Hermes chat's "✓ Read 48 new emails · 36s ⌄"):
 //! consecutive tool calls fold into a summary pill that opens the per-call rows underneath. A run
 //! with a failed or refused call starts open, so a problem is not hidden behind the fold; its
-//! chevron still folds it like any other run.
+//! chevron still folds it like any other run. A call the model asked for that has no result yet is
+//! "waiting": it may be queued or awaiting approval, and the history does not say it has started.
 use super::{Element, Message, ui};
 use crate::appearance::text;
 use hermes_engine::{Entry, Status, Turn};
@@ -62,7 +63,7 @@ impl<'a> Run<'a> {
             0 | 1 => first.to_owned(),
             n => format!("{first} and {} more step{}", n - 1, if n == 2 { "" } else { "s" }),
         };
-        if let Some(pending) = self.pending { label = format!("Running {}…", tool_label(pending)); }
+        if let Some(pending) = self.pending { label = format!("Waiting on {}…", tool_label(pending)); }
         if self.failed > 0 { label.push_str(&format!(" · {} failed", self.failed)); }
         if self.refused > 0 { label.push_str(&format!(" · {} not run", self.refused)); }
         label
@@ -135,10 +136,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_call_without_its_result_is_running() {
+    fn only_a_call_without_its_result_is_waiting() {
         // The model asked for two calls; one has finished and the other is still out.
         let live = turn(vec![asks(&["get_current_time", "read_file"]), tool("get_current_time", true, "{}")], Status::Running);
-        assert_eq!(Run::of(&live, 1).label(label), "Running read_file…");
+        assert_eq!(Run::of(&live, 1).label(label), "Waiting on read_file…", "queued or awaiting approval, not known to run");
         // Every call has finished and the turn waits for the model's next message: completed.
         let waiting = turn(vec![asks(&["get_current_time"]), tool("get_current_time", true, "{}")], Status::Running);
         assert_eq!(Run::of(&waiting, 1).label(label), "Read system clock");
