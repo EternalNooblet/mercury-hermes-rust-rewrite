@@ -2574,7 +2574,7 @@ impl Shared {
                     }
                 }
             };
-            let messages = transcript(&summary.id, &history, None);
+            let message_count = message_count(&history);
             let model = settings
                 .model
                 .unwrap_or_else(|| self.provider().model.clone());
@@ -2591,10 +2591,10 @@ impl Shared {
             });
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
-                    "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
+                    "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
@@ -3806,6 +3806,11 @@ fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -
     receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
 }
 
+// The transcript emits one prompt row per turn and one row per entry.
+fn message_count(history: &History) -> usize {
+    history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
+}
+
 fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Vec<Value> {
     let mut messages = Vec::new();
     let receipts: HashMap<usize, &Receipt> = authority.into_iter().flat_map(|a| a.receipts.iter())
@@ -4426,6 +4431,46 @@ mod scoped_projection_tests {
         assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
         let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
         assert_eq!(project_event(&ordinary, true), ordinary);
+    }
+
+    #[test]
+    fn message_count_matches_transcript_row_count() {
+        let empty = History::default();
+        assert_eq!(message_count(&empty), 0);
+        assert_eq!(message_count(&empty), transcript("sid", &empty, None).len());
+
+        let mut single_prompt = History::default();
+        single_prompt.turns.push(hermes_engine::Turn {
+            prompt: "hello".into(),
+            attachments: Vec::new(),
+            context: String::new(),
+            model: "test".into(),
+            entries: Vec::new(),
+            status: hermes_engine::Status::Complete,
+        });
+        assert_eq!(message_count(&single_prompt), 1);
+        assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
+
+        let mut multi = single_prompt.clone();
+        multi.turns.push(hermes_engine::Turn {
+            prompt: "next".into(),
+            attachments: Vec::new(),
+            context: String::new(),
+            model: "test".into(),
+            entries: vec![
+                Entry::Assistant { text: "reply".into(), calls: Vec::new(), continuation: None },
+                Entry::Tool {
+                    id: "call-1".into(),
+                    name: "echo".into(),
+                    result: "ok".into(),
+                    approved: true,
+                    content: None,
+                },
+            ],
+            status: hermes_engine::Status::Complete,
+        });
+        assert_eq!(message_count(&multi), 4);
+        assert_eq!(message_count(&multi), transcript("sid", &multi, None).len());
     }
 }
 
