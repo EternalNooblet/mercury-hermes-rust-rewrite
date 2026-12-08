@@ -684,10 +684,17 @@ impl Session {
             plugins::PluginRuntime::new_route(self.profile_root.clone(), Some(active_provider_route(&provider)))
         }).clone());
         let turn = &self.history.turns[index];
+        let native_contributions = matches!((scope, self.settings.mcp_tools), ("native", true));
+        let plugin_references = if native_contributions {
+            references::parse_plugins(&turn.prompt)
+        } else {
+            Vec::new()
+        };
         let selected = self.settings.memory_provider.clone().resolve(self.native_enrolled);
         let memory_eligible = (input == SessionInput::Native || scoped_memory) && !self.scheduled && !self.child && turn.attachments.is_empty()
             && turn.context.is_empty() && !memory_capture::contains_inline_data(&turn.prompt)
             && references::parse(&turn.prompt).is_empty()
+            && plugin_references.is_empty()
             && !provider.config().contains_credential(&turn.prompt);
         let scoped_tools = if scoped_memory && selected == settings::MemoryProvider::Reliquary && self.settings.memory_tool {
             let mut tools = self.native_query.as_ref().map(|query| query.tools()).unwrap_or_default();
@@ -740,7 +747,10 @@ impl Session {
             && !controls.unattended
             && self.settings.skill_tools;
         let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
-        let mut live = PromptSnapshot { system: String::new(), host_system: None, tools: Vec::new(), owners: Default::default() };
+        let mut live = PromptSnapshot {
+            system: String::new(), host_system: None, plugin_prompt: String::new(),
+            plugin_references: Vec::new(), tools: Vec::new(), owners: Default::default(),
+        };
         if allow_tools {
             prompt_snapshot::add_tools(&mut live, "stock", tools::tool_specs().into_iter().filter(|spec| {
                 spec["function"]["name"].as_str().is_some_and(|name| {
@@ -806,7 +816,20 @@ impl Session {
         if let Some(memory) = &python {
             prompt_snapshot::add_tools(&mut live, &memory.tool_owner(), memory.tools.iter().cloned());
         }
-        let snapshot = match self.store.prompt_snapshot(&snapshot_key) {
+        let saved = self.store.prompt_snapshot(&snapshot_key);
+        let plugin_context = json!({
+            "session_id": active_route.session_id,
+            "cwd": self.tools.workspace_root(),
+            "source":"native",
+        });
+        let inventory = if native_contributions && (saved.is_none() || !plugin_references.is_empty())
+            && let Some(runtime) = &runtime
+        {
+            runtime.inventory().await
+        } else {
+            Vec::new()
+        };
+        let snapshot = match saved {
             Some(saved) => saved,
             None => {
                 let mut candidate = live.clone();
@@ -826,6 +849,11 @@ impl Session {
                 } else {
                     candidate.system = host;
                 }
+                if native_contributions && let Some(runtime) = &runtime {
+                    (candidate.plugin_prompt, candidate.plugin_references) =
+                        plugins::contributions::pin(runtime, &inventory, &active_route, &plugin_context, &self.profile_root).await;
+                    redact_system(&mut candidate.plugin_prompt, self.settings.redact_secrets, provider.config());
+                }
                 let credentials = provider.failed_credentials();
                 candidate.tools.retain(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials));
                 memory::add_tool_guidance(&mut candidate.tools, memory_spec.as_ref());
@@ -834,19 +862,42 @@ impl Session {
                 self.store.pin_prompt_snapshot(&snapshot_key, candidate)?
             }
         };
+        if !plugin_references.is_empty() && !snapshot.plugin_references.is_empty()
+            && let Some(runtime) = &runtime
+        {
+            let mut expanded = plugins::contributions::expand(
+                runtime, &snapshot.plugin_references, &inventory, &plugin_references,
+                &active_route, &plugin_context, &self.profile_root,
+            ).await;
+            if !expanded.is_empty() {
+                redact_system(&mut expanded, self.settings.redact_secrets, provider.config());
+                self.history.turns[index].context.push_str("\n\n[Plugin reference context]\n");
+                self.history.turns[index].context.push_str(&expanded);
+                self.publish(events, controls.defer_history())?;
+            }
+        }
+        let with_plugin_prompt = |base: &str| {
+            let mut system = base.to_owned();
+            if !snapshot.plugin_prompt.is_empty() {
+                system.push_str("\n\n");
+                system.push_str(&snapshot.plugin_prompt);
+            }
+            system
+        };
+        let system = with_plugin_prompt(&snapshot.system);
         let advertised = &snapshot.tools;
         let mut pending = Vec::new();
         let mut attachment_reads = Vec::new();
         'round: for round in 0..=self.settings.max_turns {
             self.apply_corrections(index, controls, &mut pending, events)?;
-            let size = context::conversation_size(&self.history, advertised) + snapshot.system.len().div_ceil(4);
+            let size = context::conversation_size(&self.history, advertised).saturating_add(system.len().div_ceil(4));
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
             if size > budget && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
                 self.publish(events, controls.defer_history())?;
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
-            messages[0]["content"] = Value::String(snapshot.system.clone());
+            messages[0]["content"] = Value::String(system.clone());
             let current_entries = self.history.turns[index].entries.len();
             if !memory_results.is_empty() {
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
@@ -884,7 +935,7 @@ impl Session {
                             system.ends_with(&format!("\n\n[Approved profile Identity]\n{identity}"))
                         })
                     }) {
-                        request[0]["content"] = Value::String(host.clone());
+                        request[0]["content"] = Value::String(with_plugin_prompt(host));
                     }
                 }
                 if let Value::String(system) = &mut request[0]["content"] {
