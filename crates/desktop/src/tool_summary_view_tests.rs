@@ -38,8 +38,13 @@ fn the_transcript_shows_a_tool_starting_finishing_and_failing() {
         assert!(shown.iter().any(|text| text == "Read system clock"));
         assert!(!shown.iter().any(|text| text.starts_with("Running")), "a call with its result is not running: {shown:?}");
         assert!(!shown.iter().any(|text| text == CLOCK), "a successful run starts folded");
-        let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 1));
+        let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 1, true));
         assert!(texts(&app).iter().any(|text| text == CLOCK), "opening the run shows the result");
+
+        // A failure joins the opened live run: it stays open, with the error showing.
+        app.history.turns[0].entries.push(Entry::Tool { id: "call-2".into(), name: "read_file".into(), approved: true, result: MCP_FAILURE.into(), content: None });
+        let shown = texts(&app);
+        assert!(shown.iter().any(|text| text == MCP_FAILURE), "the user's open choice holds when a failure arrives: {shown:?}");
 
         // Failed through MCP: named in the summary, open, and its chevron still folds it.
         app.tool_runs_open.clear();
@@ -48,9 +53,9 @@ fn the_transcript_shows_a_tool_starting_finishing_and_failing() {
         assert!(shown.iter().any(|text| text == "Read file · 1 failed"), "{shown:?}");
         assert!(shown.iter().any(|text| text == MCP_FAILURE), "a failed run starts open with the raw result");
         assert!(shown.iter().any(|text| text == "Failed"), "the row is marked failed too");
-        let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 1));
+        let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 1, false));
         assert!(!texts(&app).iter().any(|text| text == MCP_FAILURE), "the chevron folds a failed run");
-        let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 1));
+        let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 1, true));
         assert!(texts(&app).iter().any(|text| text == MCP_FAILURE));
     });
 }

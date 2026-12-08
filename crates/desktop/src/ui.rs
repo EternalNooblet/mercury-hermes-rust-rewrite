@@ -932,8 +932,8 @@ impl Hermes {
                         if super::tool_summary::starts_run(&turn.entries, entry_index) {
                             let run = super::tool_summary::Run::of(turn, entry_index);
                             // A failed run starts open; a toggle flips whichever way the run started.
-                            run_open = run.starts_open() != self.tool_runs_open.contains(&(self.run_id, turn_index, entry_index));
-                            let toggle = Message::ToggleToolRun(self.run_id, turn_index, entry_index);
+                            run_open = self.tool_runs_open.get(&(self.run_id, turn_index, entry_index)).copied().unwrap_or_else(|| run.starts_open());
+                            let toggle = Message::ToggleToolRun(self.run_id, turn_index, entry_index, !run_open);
                             turn_block = turn_block.push(container(super::tool_summary::pill(&run, run.label(tool_label), run_open, toggle, p)).padding([0, 12]));
                         }
                         if !run_open { continue; }

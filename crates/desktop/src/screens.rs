@@ -230,9 +230,9 @@ async fn capture_screens() {
         status: hermes_engine::Status::Complete }];
     app.rebuild_markdown();
     shoot(&app, &mut renderer, "26c-dark-tool-run").await;
-    let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0));
+    let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0, true));
     shoot(&app, &mut renderer, "26d-dark-tool-run-open").await;
-    let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0));
+    let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0, false));
     if let Some(chat) = app.sessions.iter_mut().find(|s| s.title == "second chat") { chat.pinned = false; }
     let before = app.free_tier.status.clone();
     app.free_tier.status = before.clone().map(|status| hermes_engine::free_tier::Status { has_guest: true, available: true, ..status });

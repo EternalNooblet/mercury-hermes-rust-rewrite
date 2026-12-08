@@ -105,12 +105,21 @@ fn search_shows_matches_inside_folded_sections_and_a_fold_belongs_to_its_agent()
         assert!(!shown(&app, "pinned chat") && !shown(&app, "plain chat"));
 
         // A fold made on one agent does not hide another agent's chats.
-        app.agent_chats_folded = Some(format!("{agent}-elsewhere"));
+        app.agent_chats_folded = Some(app.agent_fold_key(&format!("{agent}-elsewhere")));
         assert!(shown(&app, "plain chat"));
         let _ = app.update(Message::ToggleAgentChats(agent.clone()));
         assert!(!shown(&app, "plain chat"));
-        let _ = app.update(Message::ToggleAgentChats(agent));
+        let _ = app.update(Message::ToggleAgentChats(agent.clone()));
         assert!(shown(&app, "plain chat"), "the card unfolds its own chats again");
+
+        // Two gateways can each have an agent with this name: a fold made on one hides nothing on
+        // the other, and switching back finds it as it was.
+        let _ = app.update(Message::ToggleAgentChats(agent.clone()));
+        let first = app.connections.config.url.clone();
+        app.connections.config.url = "https://other-gateway.example".into();
+        assert!(shown(&app, "plain chat"), "the same agent name on another gateway is not folded");
+        app.connections.config.url = first;
+        assert!(!shown(&app, "plain chat"));
     });
 }
 
@@ -451,7 +460,7 @@ impl Hermes {
             machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, Some(Message::ToggleAgentChats(agent.clone()))));
             // The open agent's chats nest under its card; its card folds them away. A fold belongs to
             // the agent it was made on, so switching agents shows the new agent's chats.
-            if searching || self.agent_chats_folded.as_deref() != Some(agent.as_str()) { machine = machine.push(container(chats).padding([0, 2])); }
+            if searching || !self.agent_folded(&agent) { machine = machine.push(container(chats).padding([0, 2])); }
         } else {
             machine = machine.push(container(chats).padding([0, 2]));
         }
@@ -483,6 +492,15 @@ impl Hermes {
         }).into()
     }
 
+    /// A fold belongs to the agent on the connection it was made on: two gateways can each have an
+    /// agent called `default`, and folding one must not hide the other's chats.
+    pub(super) fn agent_fold_key(&self, agent: &str) -> String {
+        let config = &self.connections.config;
+        format!("{:?}\u{1f}{}\u{1f}{}@{}:{}\u{1f}{agent}", config.mode, config.url, config.ssh.user, config.ssh.host, config.ssh.port)
+    }
+
+    fn agent_folded(&self, agent: &str) -> bool { self.agent_chats_folded.as_deref() == Some(self.agent_fold_key(agent).as_str()) }
+
     /// An agent card (sidebar.css --portal-sidebar-agent-*): the selected one wears the brand ramp.
     fn agent_card<'a>(&self, name: &str, detail: &str, selected: bool, open: Option<Message>) -> Element<'a, Message> {
         let dark = self.dark; let accent = shell_art::accent();
@@ -491,7 +509,7 @@ impl Hermes {
         let sub = if selected { Color { a: 0.72, ..Color::WHITE } } else { roles::ink(dark, 0.55) };
         let content = row![badge,
             column![text(name.to_owned()).size(14).font(medium()).color(ink), text(ui::short(detail, 30)).size(12).color(sub)].spacing(2).width(Fill),
-            icon(if !selected { "chevron-right" } else if self.agent_chats_folded.as_deref() == Some(name) && self.search.trim().is_empty() { "chevron-down" } else { "chevron-up" }, 12, sub)].spacing(10).align_y(Alignment::Center);
+            icon(if !selected { "chevron-right" } else if self.agent_folded(name) && self.search.trim().is_empty() { "chevron-down" } else { "chevron-up" }, 12, sub)].spacing(10).align_y(Alignment::Center);
         button(content).padding(Padding { top: 10.0, right: 14.0, bottom: 10.0, left: 8.0 }).width(Fill)
             .on_press_maybe(open)
             .style(move |_, status| {
