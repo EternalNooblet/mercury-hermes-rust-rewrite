@@ -7,6 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
+mod backup_archive;
+mod backup_identity;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
 
@@ -34,28 +37,14 @@ const LIVE_DATABASE_FILES: [&str; 5] = [
     "mercury.db.setup",
 ];
 
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    matches!(
-        (fs::metadata(a), fs::metadata(b)),
-        (Ok(left), Ok(right)) if left.dev() == right.dev() && left.ino() == right.ino()
-    )
-}
-
-#[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
-    matches!(
-        (fs::canonicalize(a), fs::canonicalize(b)),
-        (Ok(left), Ok(right)) if left == right
-    )
-}
-
-fn is_live_database_file(profile: &Path, entry: &std::ffi::OsStr) -> bool {
-    LIVE_DATABASE_FILES
-        .into_iter()
-        .find(|candidate| entry.eq_ignore_ascii_case(candidate))
-        .is_some_and(|canonical| same_file(&profile.join(entry), &profile.join(canonical)))
+fn omit_profile_archive_member(member: &Path) -> bool {
+    // Managed enrollment is installation-local, as is the top-level migration store.
+    member == Path::new("plugin-data/reliquary-storage.json")
+        || (member.parent() == Some(Path::new("")) && member.file_name().is_some_and(|leaf| {
+            // Leave out exact installed names even if an optional companion appeared
+            // after capturing the protected identities. Do not fold user filenames.
+            is_migration_store(leaf) || LIVE_DATABASE_FILES.iter().any(|name| leaf == *name)
+        }))
 }
 
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
@@ -277,27 +266,11 @@ impl Library {
         // restored profile refuses to open.
         let archive = Library::open_holding(&profile, Some(&_lock))?.holding_catalog(|| {
             let _ = fs::remove_file(&copy);
-            hermes_engine::db::snapshot(&profile, &copy)?;
-            // The archive holds the profile's chats and settings: tar fills a private file, which
-            // then takes the chosen name.
-            let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            let archive = tempfile::NamedTempFile::new_in(parent).context("Could not write the profile archive")?.into_temp_path();
-            // The live database and its companions sit at the profile's top level only: they are
-            // left out by naming everything else, so a user's file with a similar name anywhere in
-            // the profile is still exported. tar's exclusion patterns match at every depth.
-            let mut members = Vec::new();
-            for entry in fs::read_dir(&profile)? {
-                let entry = entry?.file_name();
-                if !is_migration_store(&entry) && !is_live_database_file(&profile, &entry) {
-                    members.push(Path::new(name).join(entry));
-                }
-            }
-            // The catalog lock makes the member list nonempty even for a new profile.
-            // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
-            let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
+            let archive = hermes_engine::db::snapshot(&profile, &copy).and_then(|_| {
+                backup_archive::write(&profile, name, dest, &LIVE_DATABASE_FILES, omit_profile_archive_member)
+            });
             let _ = fs::remove_file(&copy);
-            ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
-            Ok(archive)
+            archive
         })?;
         archive.persist(dest).context("Could not write the profile archive")?;
         Ok(())
@@ -867,11 +840,6 @@ mod tests {
         source.export_profile("work", &archive).unwrap();
         drop(_writer);
 
-        // Verify rollback-journal companion exclusion without putting a fake hot journal next to a live WAL db.
-        let journal_dir = tempfile::tempdir().unwrap();
-        fs::write(journal_dir.path().join("mercury.db-journal"), b"rollback journal").unwrap();
-        assert!(is_live_database_file(journal_dir.path(), std::ffi::OsStr::new("mercury.db-journal")));
-
         let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
         assert!(output.status.success());
         let listing = String::from_utf8(output.stdout).unwrap();
@@ -927,7 +895,7 @@ mod tests {
         let probe_lower = dir.path().join("case-probe.txt");
         let probe_upper = dir.path().join("CASE-PROBE.TXT");
         fs::write(&probe_lower, b"probe").unwrap();
-        let case_insensitive = same_file(&probe_lower, &probe_upper);
+        let case_insensitive = probe_upper.try_exists().unwrap();
 
         if case_insensitive {
             let source = Library::open(dir.path().join("source")).unwrap();
