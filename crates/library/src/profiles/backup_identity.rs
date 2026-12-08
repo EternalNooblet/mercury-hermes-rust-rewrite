@@ -10,6 +10,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use std::{
     fs::{self, File},
     io::{self, ErrorKind},
+    mem::size_of,
     path::Path,
 };
 
