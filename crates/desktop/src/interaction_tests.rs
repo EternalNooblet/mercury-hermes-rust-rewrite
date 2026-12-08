@@ -811,6 +811,13 @@ fn the_lifecycle_actions_leave_an_unfinished_deletion_its_one_recovery() {
     assert_eq!(profiles::lifecycle(&stated("work", false, false, true)), finish, "an unfinished deletion offers only the finish, never export or rename of what remains");
     assert_eq!(profiles::lifecycle(&stated("helper", false, true, true)), finish, "a bot profile's leftovers still offer the finish");
     assert_eq!(profiles::damaged_red(), iced::Color::from_rgb8(0xd1, 0x43, 0x43), "the warning is drawn in the danger red");
+    // The agents page header draws these icons; their labels are tooltips, so the plan is asserted.
+    let labels = |profile: &hermes_library::profiles::Profile| profiles::stage_actions(profile).into_iter().map(|(_, label, _)| label).collect::<Vec<_>>();
+    assert_eq!(labels(&stated("work", false, false, false)), ["Export", "Rename", "Delete"], "a named profile draws all three icons");
+    assert_eq!(labels(&stated("work", false, false, true)), ["Finish delete"], "an unfinished deletion draws only the finish icon");
+    assert_eq!(labels(&stated("helper", false, true, false)), ["Export"], "a bot's rename and delete belong to the Bots page");
+    assert_eq!(labels(&stated("helper", false, true, true)), ["Finish delete"], "a bot profile's leftovers still draw the finish icon");
+    assert!(labels(&stated("default", true, false, false)).is_empty(), "the default profile draws no lifecycle icon");
 }
 
 #[test]
@@ -826,6 +833,7 @@ fn the_classic_shell_offers_the_finish_action_for_an_unfinished_deletion() {
         let normal = texts(&app);
         assert!(normal.iter().any(|t| t == "Export…") && normal.iter().any(|t| t == "Rename…") && normal.iter().any(|t| t == "Delete…"), "{normal:?}");
         assert!(!normal.iter().any(|t| t == "Finish delete…"), "a normal profile offers no finish: {normal:?}");
+        assert!(normal.iter().any(|t| t == "Switch to work"), "another complete profile offers switching to it: {normal:?}");
         let registry = app.library.as_ref().unwrap().registry().unwrap().root().to_owned();
         std::fs::write(registry.join("profile-delete-work"), b"incomplete\n").unwrap();
         let _ = app.update(Message::Profile(profiles::Action::Refresh));

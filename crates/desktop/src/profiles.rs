@@ -425,13 +425,7 @@ pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
         .style(move |_, status| button::Style { background: Some((if matches!(status, button::Status::Hovered) { roles::over(dark, brand, 0.85) } else { brand }).into()),
             text_color: Color::WHITE, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
     let mut actions = row![open_chat].spacing(8).align_y(Alignment::Center);
-    if !profile.is_default {
-        if !profile.delete_incomplete { actions = actions.push(icon_button("\u{eac3}", "Export", Some(act(Action::Export)), dark)); }
-        if !profile.is_bot {
-            if !profile.delete_incomplete { actions = actions.push(icon_button("\u{ea73}", "Rename", Some(act(Action::Rename)), dark)); }
-            actions = actions.push(icon_button("\u{ea81}", if profile.delete_incomplete { "Finish delete" } else { "Delete" }, Some(act(Action::Delete)), dark));
-        }
-    }
+    for (glyph, label, action) in stage_actions(profile) { actions = actions.push(icon_button(glyph, label, Some(act(action)), dark)); }
     let titles = column![text(profile.name.clone()).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), meta].spacing(8).width(Fill);
     let header = row![agent_tile(&profile.name, 56.0, dark), titles, actions].spacing(18).align_y(Alignment::Center);
     let tabs = page_tabs(vec![
@@ -487,6 +481,18 @@ pub(super) fn lifecycle(profile: &Profile) -> Lifecycle {
     if profile.is_default { return Lifecycle { export: false, rename: false, delete: false }; }
     if profile.delete_incomplete { return Lifecycle { export: false, rename: false, delete: true }; }
     Lifecycle { export: true, rename: !profile.is_bot, delete: !profile.is_bot }
+}
+
+/// The stage header's lifecycle icons, in drawing order, as (glyph, label, action). Keep the guard
+/// here and not in the view: each icon's label lives in a tooltip, which a rendered-text walk cannot
+/// see, so only a planned row can be asserted for the profile it is offered to.
+pub(super) fn stage_actions(profile: &Profile) -> Vec<(&'static str, &'static str, Action)> {
+    let offered = lifecycle(profile);
+    let mut actions = Vec::new();
+    if offered.export { actions.push(("\u{eac3}", "Export", Action::Export)); }
+    if offered.rename { actions.push(("\u{ea73}", "Rename", Action::Rename)); }
+    if offered.delete { actions.push(("\u{ea81}", if profile.delete_incomplete { "Finish delete" } else { "Delete" }, Action::Delete)); }
+    actions
 }
 
 /// The danger red the classic shell draws a failed or unfinished profile operation in.
