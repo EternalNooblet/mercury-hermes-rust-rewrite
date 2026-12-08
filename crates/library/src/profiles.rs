@@ -34,6 +34,16 @@ const LIVE_DATABASE_FILES: [&str; 5] = [
     "mercury.db.setup",
 ];
 
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (fs::metadata(a), fs::metadata(b)),
+        (Ok(left), Ok(right)) if left.dev() == right.dev() && left.ino() == right.ino()
+    )
+}
+
+#[cfg(not(unix))]
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!(
         (fs::canonicalize(a), fs::canonicalize(b)),
@@ -883,6 +893,32 @@ mod tests {
         assert_eq!(fs::read(restored.join("project/mercury.db.notes")).unwrap(), b"project db notes");
         assert_eq!(fs::read(restored.join("project/mercury.db-wal.notes")).unwrap(), b"project wal notes");
         assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Saved chat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_excludes_hard_links_to_the_live_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        let profile = source.create_profile("hardlink").unwrap().path;
+        let chat = Library::open(&profile).unwrap().create_session(None, Some("Hard-linked database")).unwrap();
+        fs::hard_link(
+            profile.join(hermes_engine::db::FILE),
+            profile.join("MERCURY.DB"),
+        ).unwrap();
+
+        let archive = dir.path().join("hardlink.tar.gz");
+        source.export_profile("hardlink", &archive).unwrap();
+        let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8(output.stdout).unwrap();
+        assert!(!listing.lines().any(|entry| entry.eq_ignore_ascii_case("hardlink/MERCURY.DB")),
+            "a hard link to the live database must not be copied into the archive");
+
+        let target = Library::open(dir.path().join("target")).unwrap();
+        target.import_profile(&archive).unwrap();
+        let restored = target.profile_path("hardlink").unwrap();
+        assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Hard-linked database");
     }
 
     #[test]
