@@ -273,27 +273,36 @@ jobs:
           cd "$ghostty_dir"
 
           # Zig reuses the verified non-lazy dependencies in this checkout's zig-pkg directory.
-          python - "$RUNNER_TEMP/zig-prefetch" <<'PY'
+          python - "$RUNNER_TEMP/zig-prefetch" "$GITHUB_WORKSPACE/vendor/herdr-translate-c" <<'PY'
           from pathlib import Path
           import re
           import subprocess
           import sys
           import time
 
-          # Codeberg's archives can stall while the same Git commit is reachable.
-          # Zig still uses the package hash from the unchanged Ghostty manifest.
           translate_c = Path("pkg/translate-c/build.zig.zon")
           manifest = translate_c.read_text(encoding="utf-8") if translate_c.is_file() else ""
           pin = re.search(
-              r'\.url\s*=\s*"https://codeberg\.org/vancluever/translate-c/archive/([0-9a-f]{40})\.tar\.gz"',
+              r'\.url\s*=\s*"https://codeberg\.org/vancluever/translate-c/archive/([0-9a-f]{40})\.tar\.gz",'
+              r'\s*\.hash\s*=\s*"([^"]+)"',
               manifest,
           )
           if pin:
-              git_url = f"git+https://codeberg.org/vancluever/translate-c.git#{pin[1]}"
-              try:
-                  subprocess.run(["zig", "fetch", git_url], check=False, timeout=30)
-              except subprocess.TimeoutExpired:
-                  print("Herdr translate-c Git fetch timed out. Continuing with the archive fetch.", flush=True)
+              snapshot = Path(sys.argv[2]) / f"{pin[1]}.tar.gz"
+              if snapshot.is_file():
+                  result = subprocess.run(
+                      ["zig", "fetch", str(snapshot)], check=True, timeout=30, text=True, stdout=subprocess.PIPE,
+                  )
+                  if result.stdout.strip() != pin[2]:
+                      sys.exit("Bundled translate-c source does not match the pinned Zig package hash.")
+                  print(f"Verified bundled translate-c source at {pin[1]}.", flush=True)
+              else:
+                  # A new upstream pin can still use the original Git and archive sources.
+                  git_url = f"git+https://codeberg.org/vancluever/translate-c.git#{pin[1]}"
+                  try:
+                      subprocess.run(["zig", "fetch", git_url], check=False, timeout=30)
+                  except subprocess.TimeoutExpired:
+                      print("Herdr translate-c Git fetch timed out. Continuing with the archive fetch.", flush=True)
 
           fetch = ["zig", "build", "--fetch=needed", "--cache-dir", sys.argv[1]]
           # Five attempts and 150 seconds of backoff must fit inside the step timeout.
