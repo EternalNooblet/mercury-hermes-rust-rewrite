@@ -19,6 +19,24 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
+## Run independent MCP calls on one HTTP session
+
+In the calling profile's `agent-settings.json`, add the server's exact configured URL under `mcp_server_settings`. Enable overlap for an HTTP server whose tools can run independently and whose session runs without sampling or elicitation.
+
+```json
+{
+  "mcp_server_settings": {
+    "https://tools.example.com/mcp": {
+      "supports_parallel_tool_calls": true,
+      "sampling": { "enabled": false },
+      "elicitation": { "enabled": false }
+    }
+  }
+}
+```
+
+Mercury connects and discovers tools before sending the batch. It checks permission and approval for each call, then runs consecutive approved calls to the same negotiated Streamable HTTP session together. Each result belongs to its original call and appears in the model's call order. The default, legacy SSE, stdio, and sessions using sampling or elicitation execute serially.
+
 ## Diagnose a gateway startup failure
 
 Open **Settings → Gateways** and select the **Local** connection. If **Start** fails, check whether the profile directory and owner lock are accessible. The launcher waits up to 15 seconds for the control endpoint. Check for an existing owner of the same profile before retrying.
