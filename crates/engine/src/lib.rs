@@ -13,6 +13,7 @@ pub mod db;
 mod file_lock;
 mod migration_files;
 mod mcp;
+mod mcp_batch;
 mod tool_media;
 pub use tool_media::ToolContent;
 mod plugin_inference;
@@ -113,6 +114,7 @@ pub struct TurnControls {
     /// Text-only execution whose durable publication belongs to a host authorization fence.
     pub restricted: bool,
     pub model_route_pinned: bool,
+    pub delegate_wire: Option<crate::cliproxyapi::Wire>,
 }
 
 impl TurnControls {
@@ -261,6 +263,8 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     python_memory: Option<plugins::PythonMemory>,
     reasoning_summaries: Vec<memory_capture::CapturedReasoningSummary>,
     effective_route: Option<inference::ModelIdentity>,
+    delegation: subagents::DelegationControls,
+    delegation_grant: Option<subagents::ChildGrant>,
 }
 
 /// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
@@ -298,7 +302,11 @@ impl Session {
         }
     }
     pub fn process_controls(&self) -> Option<ProcessControls> { self.processes.as_ref().map(|registry| registry.controls()) }
-    fn delegates(&self) -> bool { !self.child && self.input == SessionInput::Native }
+    fn delegates(&self) -> bool {
+        self.input == SessionInput::Native
+            && (!self.child || self.delegation_grant.as_ref().is_some_and(subagents::ChildGrant::may_delegate))
+    }
+    pub fn delegation_controls(&self) -> subagents::DelegationControls { self.delegation.clone() }
     /// A delegated child of a parent that runs commands gets its own registry: builds and tests are
     /// most of what delegated coding work needs. Its jobs end with the child.
     pub(crate) fn enable_child_processes(&mut self, terminals: processes::Terminals) {
@@ -378,10 +386,11 @@ impl Session {
         let workspace = workspace.canonicalize().context("Could not open the project folder")?;
         ensure!(workspace.is_dir(), "Project path must be a folder");
         let (store, history) = Store::open(dir)?;
+        let delegation = subagents::DelegationControls::open(dir)?;
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None })
+        Ok(Self { processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -394,7 +403,8 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None };
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None,
+            delegation: self.delegation.clone(), delegation_grant: None };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -502,6 +512,10 @@ impl Session {
             ensure!(matches!(mode.as_str(), "manual" | "smart" | "off"), "Invalid channel approval policy");
             latest.approval_mode.clone_from(mode);
         }
+        if let Some(grant) = &self.delegation_grant {
+            grant.apply(&mut latest, &mut options);
+            options.validate()?;
+        }
         let notes = latest.memory_config(self.scheduled || input != SessionInput::Native, self.native_enrolled);
         if self.notes_config != notes {
             self.memory = Self::open_notes(&self.profile_root, notes.clone())?;
@@ -537,17 +551,17 @@ impl Session {
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
-            let routes = if controls.model_route_pinned {
-                Vec::new()
-            } else {
-                fallback::routes(&self.profile_root, &self.settings, self.child)
+            let routes = match (controls.model_route_pinned, self.delegation_grant.as_ref().map(subagents::ChildGrant::may_fallback)) {
+                (false, None | Some(true)) => fallback::routes(&self.profile_root, &self.settings, self.child),
+                _ => Vec::new(),
             };
             let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes);
             let mut tried = std::collections::HashSet::new();
             let provider = match Provider::resolve_config(config).await {
                 Ok(config) => {
                     hosted_effects::check()?;
-                    let primary = Provider::new_with_options(config, options)?.with_model_route().await?.renewing(&original);
+                    let primary = Provider::new_with_options(config, options)?.with_model_route().await?
+                        .override_wire(controls.delegate_wire)?.renewing(&original);
                     hosted_effects::check()?;
                     let identity = primary.cooldown_identity();
                     tried.insert(primary.route_identity());
@@ -683,10 +697,17 @@ impl Session {
             plugins::PluginRuntime::new_route(self.profile_root.clone(), Some(active_provider_route(&provider)))
         }).clone());
         let turn = &self.history.turns[index];
+        let native_contributions = matches!((scope, self.settings.mcp_tools), ("native", true));
+        let plugin_references = if native_contributions {
+            references::parse_plugins(&turn.prompt)
+        } else {
+            Vec::new()
+        };
         let selected = self.settings.memory_provider.clone().resolve(self.native_enrolled);
         let memory_eligible = (input == SessionInput::Native || scoped_memory) && !self.scheduled && !self.child && turn.attachments.is_empty()
             && turn.context.is_empty() && !memory_capture::contains_inline_data(&turn.prompt)
             && references::parse(&turn.prompt).is_empty()
+            && plugin_references.is_empty()
             && !provider.config().contains_credential(&turn.prompt);
         let scoped_tools = if scoped_memory && selected == settings::MemoryProvider::Reliquary && self.settings.memory_tool {
             let mut tools = self.native_query.as_ref().map(|query| query.tools()).unwrap_or_default();
@@ -739,7 +760,10 @@ impl Session {
             && !controls.unattended
             && self.settings.skill_tools;
         let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
-        let mut live = PromptSnapshot { system: String::new(), host_system: None, tools: Vec::new(), owners: Default::default() };
+        let mut live = PromptSnapshot {
+            system: String::new(), host_system: None, plugin_prompt: String::new(),
+            plugin_references: Vec::new(), tools: Vec::new(), owners: Default::default(),
+        };
         if allow_tools {
             prompt_snapshot::add_tools(&mut live, "stock", tools::tool_specs().into_iter().filter(|spec| {
                 spec["function"]["name"].as_str().is_some_and(|name| {
@@ -805,7 +829,20 @@ impl Session {
         if let Some(memory) = &python {
             prompt_snapshot::add_tools(&mut live, &memory.tool_owner(), memory.tools.iter().cloned());
         }
-        let snapshot = match self.store.prompt_snapshot(&snapshot_key) {
+        let saved = self.store.prompt_snapshot(&snapshot_key);
+        let plugin_context = json!({
+            "session_id": active_route.session_id,
+            "cwd": self.tools.workspace_root(),
+            "source":"native",
+        });
+        let inventory = if native_contributions && (saved.is_none() || !plugin_references.is_empty())
+            && let Some(runtime) = &runtime
+        {
+            runtime.inventory().await
+        } else {
+            Vec::new()
+        };
+        let snapshot = match saved {
             Some(saved) => saved,
             None => {
                 let mut candidate = live.clone();
@@ -825,6 +862,11 @@ impl Session {
                 } else {
                     candidate.system = host;
                 }
+                if native_contributions && let Some(runtime) = &runtime {
+                    (candidate.plugin_prompt, candidate.plugin_references) =
+                        plugins::contributions::pin(runtime, &inventory, &active_route, &plugin_context, &self.profile_root).await;
+                    redact_system(&mut candidate.plugin_prompt, self.settings.redact_secrets, provider.config());
+                }
                 let credentials = provider.failed_credentials();
                 candidate.tools.retain(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials));
                 memory::add_tool_guidance(&mut candidate.tools, memory_spec.as_ref());
@@ -833,19 +875,42 @@ impl Session {
                 self.store.pin_prompt_snapshot(&snapshot_key, candidate)?
             }
         };
+        if !plugin_references.is_empty() && !snapshot.plugin_references.is_empty()
+            && let Some(runtime) = &runtime
+        {
+            let mut expanded = plugins::contributions::expand(
+                runtime, &snapshot.plugin_references, &inventory, &plugin_references,
+                &active_route, &plugin_context, &self.profile_root,
+            ).await;
+            if !expanded.is_empty() {
+                redact_system(&mut expanded, self.settings.redact_secrets, provider.config());
+                self.history.turns[index].context.push_str("\n\n[Plugin reference context]\n");
+                self.history.turns[index].context.push_str(&expanded);
+                self.publish(events, controls.defer_history())?;
+            }
+        }
+        let with_plugin_prompt = |base: &str| {
+            let mut system = base.to_owned();
+            if !snapshot.plugin_prompt.is_empty() {
+                system.push_str("\n\n");
+                system.push_str(&snapshot.plugin_prompt);
+            }
+            system
+        };
+        let system = with_plugin_prompt(&snapshot.system);
         let advertised = &snapshot.tools;
         let mut pending = Vec::new();
         let mut attachment_reads = Vec::new();
         'round: for round in 0..=self.settings.max_turns {
             self.apply_corrections(index, controls, &mut pending, events)?;
-            let size = context::conversation_size(&self.history, advertised) + snapshot.system.len().div_ceil(4);
+            let size = context::conversation_size(&self.history, advertised).saturating_add(system.len().div_ceil(4));
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
             if size > budget && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {
                 self.publish(events, controls.defer_history())?;
             }
             let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
-            messages[0]["content"] = Value::String(snapshot.system.clone());
+            messages[0]["content"] = Value::String(system.clone());
             let current_entries = self.history.turns[index].entries.len();
             if !memory_results.is_empty() {
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
@@ -883,7 +948,7 @@ impl Session {
                             system.ends_with(&format!("\n\n[Approved profile Identity]\n{identity}"))
                         })
                     }) {
-                        request[0]["content"] = Value::String(host.clone());
+                        request[0]["content"] = Value::String(with_plugin_prompt(host));
                     }
                 }
                 if let Value::String(system) = &mut request[0]["content"] {
@@ -1109,7 +1174,28 @@ impl Session {
             self.publish(events, controls.defer_history())?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let mut memory_called = false;
-            for call in calls {
+            let mut remaining = calls.as_slice();
+            while let Some((call, next)) = remaining.split_first() {
+                if allow_tools
+                    && let Some(batch) = mcp_batch::Batch::select(remaining, &snapshot, &live, &mcp, &self.profile_root)
+                {
+                    let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events).await?;
+                    let count = std::num::NonZeroUsize::new(results.len())
+                        .context("MCP batch returned no results")?;
+                    for (call, (approved, value)) in remaining.iter().zip(results) {
+                        let (result, media) = if approved && tool_media::has_media(&value) {
+                            (String::new(), Some(value))
+                        } else {
+                            (value.to_string(), None)
+                        };
+                        self.finish_tool(index, call.clone(), (approved, result, media), &mut mcp,
+                            allowed_skills, events, controls.defer_history()).await?;
+                    }
+                    remaining = &remaining[count.get()..];
+                    continue;
+                }
+                remaining = next;
+                let call = call.clone();
                 hosted_effects::check()?;
                 let mut media_result = None;
                 let owner = snapshot.owners.get(&call.name);
@@ -1125,8 +1211,9 @@ impl Session {
                 } else {
                     false
                 };
-                let available = owner.is_some() && spec.is_some() && live.owners.get(&call.name) == owner
-                    && (live_spec == spec || owner.is_some_and(|owner| owner == "notes"))
+                let available = pinned_tool_is_current(
+                    owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
+                )
                     && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|current| {
                         if let Some(memory) = python_tool {
                             return memory_eligible && current_python && current.memory_tool
@@ -1237,7 +1324,22 @@ impl Session {
                 } else if call.name == "delegate_task" && self.delegates() {
                     let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
                     let _effect = hosted_effects::enter()?;
-                    let value = subagents::delegate(&args, provider.turn_config(), provider.options().clone(), &self.profile_root, self.tools.workspace_root(), self.native_enrolled, self.processes.as_ref().map(processes::Registry::terminals), runtime.as_ref().expect("tool execution has a plugin runtime").clone(), events, cancel.clone()).await;
+                    let parent = subagents::Parent {
+                        config: provider.turn_config(),
+                        options: provider.options().clone(),
+                        wire: active_provider_route(&provider).wire,
+                        profile: self.profile_root.clone(),
+                        workspace: self.tools.workspace_root().to_owned(),
+                        native_enrolled: self.native_enrolled,
+                        processes: self.processes.as_ref().map(processes::Registry::terminals),
+                        runtime: runtime.as_ref().expect("tool execution has a plugin runtime").clone(),
+                        controls: self.delegation.clone(),
+                        writer: self.writer(),
+                        settings: self.settings.clone(),
+                        grant: self.delegation_grant.clone(),
+                        unattended: controls.unattended || self.scheduled,
+                    };
+                    let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
                 } else {
                     let conversation = db::place(&self.directory).1;
@@ -1257,34 +1359,52 @@ impl Session {
                         (approved, output.to_string())
                     }
                 };
-                hosted_effects::check()?;
-                let (result, content) = if let Some(raw) = media_result {
-                    let transformed = plugin_hooks::after_tool_value(&mut mcp, &call, raw).await;
-                    hosted_effects::check()?;
-                    if tool_media::has_media(&transformed) {
-                        match ToolContent::capture(&transformed, &self.directory, &self.settings) {
-                            Ok((summary, content)) => (summary, Some(content)),
-                            Err(error) => (json!({"error":format!("Could not read tool media: {error}")}).to_string(), None),
-                        }
-                    } else {
-                        (transformed.as_str().map(str::to_owned).unwrap_or_else(|| transformed.to_string()), None)
-                    }
-                } else if approved {
-                    (plugin_hooks::after_tool_call(&mut mcp, &call, result).await, None)
-                } else { (result, None) };
-                let result = if call.name == "skills_list" && let Some(scope) = allowed_skills {
-                    let mut value = serde_json::from_str::<Value>(&result).unwrap_or_else(|_| json!({"skills":[]}));
-                    if let Some(skills) = value["skills"].as_array_mut() {
-                        skills.retain(|skill| skill["id"].as_str().is_some_and(|id| scope.contains(id)));
-                    }
-                    value.to_string()
-                } else { result };
-                let result=if call.name=="read_file" {result}else{self.settings.bound_tool_result(result)};
-                self.history.turns[index].entries.push(Entry::Tool { id:call.id, name:call.name, approved, result, content });
-                self.publish(events, controls.defer_history())?;
+                self.finish_tool(index, call, (approved, result, media_result), &mut mcp,
+                    allowed_skills, events, controls.defer_history()).await?;
             }
         }
         bail!("Tool round limit reached")
+    }
+
+    async fn finish_tool(
+        &mut self,
+        index: usize,
+        call: ToolCall,
+        (approved, result, media): (bool, String, Option<Value>),
+        mcp: &mut [mcp::Mcp],
+        allowed_skills: Option<&std::collections::BTreeSet<String>>,
+        events: &Sender<Event>,
+        defer_history: bool,
+    ) -> Result<()> {
+        hosted_effects::check()?;
+        let (result, content) = if let Some(raw) = media {
+            let transformed = plugin_hooks::after_tool_value(mcp, &call, raw).await;
+            hosted_effects::check()?;
+            if tool_media::has_media(&transformed) {
+                match ToolContent::capture(&transformed, &self.directory, &self.settings) {
+                    Ok((summary, content)) => (summary, Some(content)),
+                    Err(error) => (json!({"error":format!("Could not read tool media: {error}")}).to_string(), None),
+                }
+            } else {
+                (transformed.as_str().map(str::to_owned).unwrap_or_else(|| transformed.to_string()), None)
+            }
+        } else if approved {
+            (plugin_hooks::after_tool_call(mcp, &call, result).await, None)
+        } else {
+            (result, None)
+        };
+        let result = if call.name == "skills_list" && let Some(scope) = allowed_skills {
+            let mut value = serde_json::from_str::<Value>(&result).unwrap_or_else(|_| json!({"skills":[]}));
+            if let Some(skills) = value["skills"].as_array_mut() {
+                skills.retain(|skill| skill["id"].as_str().is_some_and(|id| scope.contains(id)));
+            }
+            value.to_string()
+        } else {
+            result
+        };
+        let result = if call.name == "read_file" { result } else { self.settings.bound_tool_result(result) };
+        self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
+        self.publish(events, defer_history)
     }
 
     fn apply_corrections(
@@ -1320,6 +1440,33 @@ fn unavailable_tool() -> Value {
 
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {
     settings::ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(name))
+}
+
+fn pinned_tool_is_current(
+    owner: Option<&str>, spec: Option<&Value>, live_owner: Option<&str>, live_spec: Option<&Value>,
+) -> bool {
+    let Some((owner, spec)) = owner.zip(spec) else { return false; };
+    if live_owner != Some(owner) {
+        return false;
+    }
+    match owner {
+        "notes" => true,
+        "delegate" => live_spec.is_some(),
+        _ => live_spec == Some(spec),
+    }
+}
+
+#[test]
+fn a_tool_with_a_pinned_schema_requires_its_live_owner_and_supported_definition() {
+    let pinned = json!({"definition":"pinned"});
+    let updated = json!({"definition":"refreshed"});
+    assert!(pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&pinned)));
+    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&updated)));
+    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("other"), Some(&pinned)));
+    assert!(!pinned_tool_is_current(Some("stock"), None, Some("stock"), Some(&pinned)));
+    assert!(pinned_tool_is_current(Some("notes"), Some(&pinned), Some("notes"), Some(&updated)));
+    assert!(pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), Some(&updated)));
+    assert!(!pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), None));
 }
 
 fn redact_system(system: &mut String, redact: bool, provider: &Config) {
