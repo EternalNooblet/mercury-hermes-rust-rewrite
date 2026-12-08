@@ -141,6 +141,9 @@ jobs:
       - run: cargo test --locked -p hermes-engine bot_desktop -- --include-ignored
   # Lint fails a broken build in minutes; the slow jobs start only once it passes.
   build:
+    # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
+    # reports alone: one producer, whether macOS was built or not needed.
+    name: ${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
     needs: [lint]
     strategy:
       fail-fast: false
@@ -431,22 +434,42 @@ jobs:
           name: mutants-${{ strategy.job-index }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
-  # Branch protection requires a check named for the macOS build. When the change needs no macOS
-  # build, this reports in its place from Linux instead of waiting on a scarce macOS runner.
-  build-macos-not-needed:
+  # The only producer of the required `build (macos-15)` check. It passes when the macOS build
+  # passed, or when scripts/needs-macos.sh showed the change cannot build differently on macOS.
+  build-macos:
     name: build (macos-15)
-    needs: [lint]
-    if: needs.lint.outputs.macos == 'false'
+    needs: [lint, build]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: read
     steps:
-      - run: echo "Nothing in this change builds differently on macOS (scripts/needs-macos.sh), so the Linux and Windows builds cover it." >> "$GITHUB_STEP_SUMMARY"
+      - env:
+          LINT: ${{ needs.lint.result }}
+          NEEDED: ${{ needs.lint.outputs.macos }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [[ "$LINT" != success ]]; then
+            echo "::error::lint did not pass, so nothing was built on macOS."
+            exit 1
+          fi
+          if [[ "$NEEDED" == false ]]; then
+            echo "Nothing in this change can build differently on macOS (scripts/needs-macos.sh)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          result=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
+            --jq '.jobs[] | select(.name == "macOS build") | .conclusion')
+          echo "macOS build: ${result:-did not run}"
+          [[ "$result" == success ]]
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
     name: Build passed
     if: always()
-    needs: [lint, build, rust-only, bot-screen, mutants]
+    needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
