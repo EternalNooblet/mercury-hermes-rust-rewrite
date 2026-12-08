@@ -29,6 +29,13 @@ pub(super) struct DraftFiles {
     pub(super) pending: usize,
     /// Prevent a picker or drop from starting a capture before the archive reply arrives.
     pub(super) archive_pending: Option<(String, u64)>,
+    /// A file picker open for this chat. Archiving waits for it, so its choice is never dropped.
+    pub(super) picking: Option<(String, u64)>,
+}
+
+/// Whether `slot` belongs to this chat in this run (a reopened chat starts a new run).
+fn held_for(slot: &Option<(String, u64)>, owner: &str, epoch: u64) -> bool {
+    slot.as_ref().is_some_and(|(id, original_epoch)| id == owner && *original_epoch == epoch)
 }
 
 impl DraftFiles {
@@ -45,9 +52,8 @@ impl DraftFiles {
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
         Ok(Self { files, ..Self::default() })
     }
-    pub(super) fn archiving(&self, owner: &str, epoch: u64) -> bool {
-        self.archive_pending.as_ref().is_some_and(|(id, original_epoch)| id == owner && *original_epoch == epoch)
-    }
+    pub(super) fn picking(&self, owner: &str, epoch: u64) -> bool { held_for(&self.picking, owner, epoch) }
+    pub(super) fn archiving(&self, owner: &str, epoch: u64) -> bool { held_for(&self.archive_pending, owner, epoch) }
     pub(super) fn replace(&mut self, dir: &Path, files: Vec<Attachment>) -> Result<(), String> {
         Attachment::validate_set(&files).map_err(|e| e.to_string())?;
         let mut temp = NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
@@ -106,6 +112,7 @@ impl super::Hermes {
             Action::Choose => {
                 if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 self.attach_menu = false;
+                self.draft_files.picking = Some((id.clone(), epoch));
                 return Task::perform(
                     async {
                         tokio::task::spawn_blocking(choose)
@@ -120,6 +127,7 @@ impl super::Hermes {
                 if owner != id || original_epoch != epoch {
                     return Task::none();
                 }
+                self.draft_files.picking = None;
                 match result {
                     Ok(Some(path)) => return self.attachment_action(Action::Drop(path)),
                     Err(e) => self.error(e),
@@ -242,6 +250,47 @@ mod tests {
 
             let next = open_chat(&mut app, "Next chat");
             assert_eq!(app.current.as_ref().unwrap().id, next.id, "the finished capture cannot stall the next chat");
+        });
+    }
+
+    #[test]
+    fn an_open_picker_holds_archiving_so_its_choice_stays_attached() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Picker open");
+            let epoch = app.run_id;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("note.txt");
+            fs::write(&path, "Chosen while Archive was pressed").unwrap();
+            let picker = app.attachment_action(Action::Choose);
+            assert!(iced_runtime::task::into_stream(picker).is_some());
+
+            let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_none(), "archiving waits for the open picker");
+            assert_eq!(app.current.as_ref().unwrap().id, chat.id);
+            assert!(!app.library.as_ref().unwrap().session(&chat.id).unwrap().archived);
+
+            let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, Ok(Some(path.clone()))));
+            assert!(iced_runtime::task::into_stream(capture).is_some(), "the first choice is captured without picking again");
+            let file = Attachment::capture(&chat.directory, &path).unwrap();
+            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, Ok(file.clone())));
+            assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
+
+            let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_some(), "a closed picker no longer holds archiving");
+        });
+    }
+
+    #[test]
+    fn a_cancelled_picker_releases_archiving() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Picker cancelled");
+            let epoch = app.run_id;
+            let _ = app.attachment_action(Action::Choose);
+            let _ = app.attachment_action(Action::Selected(chat.id.clone(), epoch, Ok(None)));
+            let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_some());
         });
     }
 

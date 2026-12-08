@@ -1470,6 +1470,7 @@ impl Hermes {
                 if self.running && is_current { self.note("Stop the current response before archiving this session."); return Task::none(); }
                 if is_current && self.draft_files.archiving(&id, self.run_id) { self.note("This chat is still being archived."); return Task::none(); }
                 if archived && is_current && self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before archiving this session."); return Task::none(); }
+                if archived && is_current && self.draft_files.picking(&id, self.run_id) { self.note("Finish choosing the attachment before archiving this session."); return Task::none(); }
                 if is_current && let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
                 let summary = self.find_chat(&id).or_else(|| (!self.chat.is_remote()).then(|| self.library.as_ref().and_then(|library| library.session(&id).ok())).flatten());
                 if summary.as_ref().is_some_and(|summary| summary.source == SessionSource::Native) {
