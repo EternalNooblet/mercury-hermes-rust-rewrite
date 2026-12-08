@@ -65,6 +65,10 @@ If a file has both staged and unstaged edits, open **Review**, select the file, 
 
 Open **Connections → Webhooks** to see the profile’s subscriptions or create a new one. Choose **Messaging** on the same page to return to the messaging connections.
 
+## Voice
+
+On Windows and Linux, Mercury provides [local Rust dictation and a personalized wake phrase](native-voice.md).
+
 ## KDE Plasma on Wayland
 
 Right-click the composer to paste, or select text and right-click to copy or cut. Opening the menu keeps the composer’s selection.

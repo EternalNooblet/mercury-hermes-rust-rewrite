@@ -524,3 +524,7 @@ node scripts/verify_stock_node_gateway.mjs STOCK_CHECKOUT RUST_GATEWAY_EXECUTABL
 ```
 
 The Rust transport test additionally connects this client to the real native Rust server, disconnects it while a clock tool awaits approval, completes the turn through another viewer, and verifies one replayed terminal event after reconnect, a valid history barrier, the saved transcript, and concurrent RPCs. These checks establish the ported replay behavior and essential native flow; they do not claim a full port of the original Desktop screens, JS callback registry, or all upstream canonical mutation adapters.
+
+### Local speech recognition
+
+The default voice-note service uses the [local Rust speech recognizer](../../docs/native-voice.md). It still requires an authorized media read and normalized PCM WAV. The recognizer downloads pinned weights on first use and transcribes locally, without the Python plugin host.
