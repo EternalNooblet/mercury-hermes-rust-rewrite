@@ -51,6 +51,37 @@ A moved profile can reopen a chat whose private workspace path no longer exists.
 
 If the gateway reports `session_busy`, identify the process still holding the conversation, then close it gracefully. Protect the existing profile and try a disposable profile to distinguish setup problems from corrupt or unreadable saved state.
 
+## Configure child agent routes and background work
+
+In the profile's `agent-settings.json`, define named inference routes and the roles that can use them. A route can inherit the chat's backend, choose a saved endpoint with `endpoint:<id>`, or select a managed account with `account:<id>`. Set `allow_profile_fallbacks` on a role to use the profile's existing delegation fallback chain. Each child uses the parent's workspace and a tool grant no broader than its parent's.
+
+```json
+{
+  "delegation": {
+    "default_role": "research",
+    "routes": {
+      "quick": { "provider": "chat", "model": "your-model-id" }
+    },
+    "roles": {
+      "research": {
+        "routes": ["parent", "quick"],
+        "max_depth": 1,
+        "max_concurrent": 2,
+        "max_turns": 5,
+        "timeout_seconds": 120,
+        "max_output_tokens": 2048,
+        "allow_background": true,
+        "terminal_tools": false
+      }
+    }
+  }
+}
+```
+
+Foreground delegation returns the children's answers in task order. Children with depth remaining can delegate within their role and wait for the results. With `background: true`, the conversation's turn returns task IDs while permitted children keep running. A background child declines requests that would need interactive tool approval. The parent can use the tool's `status` and `cancel` actions, and the owner can use `delegation.list` and `delegation.cancel` on the attached conversation. Supply a task ID to cancel only that child, or a delegation ID to cancel its batch.
+
+Reopening the conversation restores the saved child statuses and results. An owner restart marks unfinished children as interrupted so their previous work can be reconciled.
+
 ## Related docs
 
 - [How a chat runs](architecture.md)

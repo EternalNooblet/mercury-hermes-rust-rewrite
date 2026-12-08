@@ -974,6 +974,11 @@ impl Hermes {
                         return self.gateway_update(Update::PolicyChanged);
                     }
                 }
+                if let Some(tasks) = snapshot["delegations"].as_array() {
+                    self.subagents = tasks.iter().filter_map(|task| {
+                        serde_json::from_value::<hermes_engine::subagents::Progress>(task.clone()).ok()
+                    }).collect();
+                }
                 if self.chat.is_remote() {
                     self.chat.remote_model = snapshot["info"]["model"].as_str()
                         .filter(|model| !model.is_empty()).map(str::to_owned);
