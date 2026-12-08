@@ -740,8 +740,7 @@ fn sealed_config(
             }
             None => {
                 sealed.remove(&field.key);
-                let preserve_existing = before.get(&field.key).filter(|value| {
-                    let Some(text) = value.as_str() else { return false };
+                let preserve_existing = before.get(&field.key).and_then(Value::as_str).filter(|text| {
                     if text.trim().is_empty() {
                         return false;
                     }
@@ -751,8 +750,17 @@ fn sealed_config(
                         crate::secret::is_sealed(text) && crate::secret::unseal(text).is_err()
                     }
                 });
-                if let Some(kept) = preserve_existing {
-                    sealed.insert(field.key.clone(), kept.clone());
+                if let Some(existing) = preserve_existing {
+                    // Older plugin configs may still contain plaintext secrets. A blank form
+                    // field means "leave unchanged", not "write plaintext back to disk".
+                    // Upgrade legacy values to sealed storage while preserving unreadable
+                    // ciphertext verbatim so an unrelated settings edit cannot destroy it.
+                    let kept = if crate::secret::is_sealed(existing) {
+                        existing.to_owned()
+                    } else {
+                        crate::secret::seal(root, existing)?
+                    };
+                    sealed.insert(field.key.clone(), kept.into());
                 }
             }
         }
@@ -1658,7 +1666,15 @@ def register(ctx):
         save_config_form(root.path(), "kit", &form, &clears).unwrap();
         assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
 
-        // 5. Legacy blank and plaintext secret entries report Unset vs Saved accurately.
+        // 5. Legacy plaintext secrets are sealed when left blank in the form.
+        fs::write(config_path(root.path(), "kit"), r#"{"api_key":"legacy-plaintext"}"#).unwrap();
+        form.insert("api_key".into(), String::new());
+        save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+        let upgraded = saved_config(root.path(), "kit");
+        assert!(crate::secret::is_sealed(upgraded["api_key"].as_str().unwrap()));
+        assert_eq!(config(root.path(), "kit")["api_key"], Value::String("legacy-plaintext".into()));
+
+        // Legacy blank secret entries report Unset accurately.
         fs::write(config_path(root.path(), "kit"), r#"{"api_key":"   "}"#).unwrap();
         assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
         fs::write(config_path(root.path(), "kit"), r#"{"api_key":"plaintext-key"}"#).unwrap();
