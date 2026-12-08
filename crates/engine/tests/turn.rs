@@ -1027,12 +1027,16 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
         assert!(child["updated_at"].as_i64().unwrap() > 0);
     }
     tokio::time::timeout(Duration::from_secs(5), fixture.first_started.notified()).await.unwrap();
-    let progress = controls.list(None);
+    // Check task identity separately from the ledger's timestamp order.
+    let mut progress = controls.list(None);
+    progress.sort_by_key(|child| child.task_index);
     assert_eq!((progress[0].status.as_str(), progress[1].status.as_str()), ("running", "queued"));
     assert_eq!(fixture.child_requests.lock().unwrap().len(), 1);
     assert_eq!(controls.cancel(Some(&progress[0].id)).unwrap(), 1);
     tokio::time::timeout(Duration::from_secs(5), controls.wait_idle()).await.unwrap();
-    let result = controls.list(Some(&progress[0].delegation_id));
+    let listed = controls.list(Some(&progress[0].delegation_id));
+    let mut result = listed.clone();
+    result.sort_by_key(|child| child.task_index);
     assert_eq!((result[0].status.as_str(), result[1].status.as_str()), ("interrupted", "completed"));
     for (settled, admitted) in result.iter().zip(children) {
         assert_eq!(admitted["id"], settled.id);
@@ -1050,7 +1054,7 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap();
-    assert_eq!(reopened.delegation_controls().list(None), result);
+    assert_eq!(reopened.delegation_controls().list(None), listed);
     let other = Session::open_for_profile(&profile.path().join("other"), Some(profile.path()), profile.path()).unwrap();
     assert!(other.delegation_controls().list(Some(&result[1].id)).is_empty());
     assert_eq!(other.delegation_controls().cancel(Some(&result[1].id)).unwrap(), 0);

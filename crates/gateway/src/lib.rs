@@ -983,6 +983,8 @@ struct View {
     started: Option<f64>,
     cancel: Option<CancellationToken>,
     current_admission: Option<String>,
+    // Current idle queue blocker, scoped to this live view and never persisted.
+    queued_claim_failure: Option<Value>,
     turn_approval_mode: Option<String>,
     corrections: Option<(async_channel::Sender<hermes_engine::TurnCorrection>, async_channel::Receiver<hermes_engine::TurnCorrection>)>,
     correction_receipts: VecDeque<(String, ring::digest::Digest)>,
@@ -996,7 +998,44 @@ struct View {
     mutations: VecDeque<(String, String, Value)>,
 }
 
+struct GroupRoundOutcome<'a> {
+    status: &'a str,
+    error: Option<&'a str>,
+}
+
+impl<'a> GroupRoundOutcome<'a> {
+    fn settled(&self) -> bool {
+        !matches!(self.status, "pending" | "parked" | "unknown")
+    }
+
+    fn value(&self, round: &str) -> Value {
+        json!({"group_round_id":round,"status":self.status,"error":self.error})
+    }
+}
+
+struct OpenGroupRound<'a>(&'a str);
+
 impl View {
+    fn open_group_round<'a>(&self, round: Option<&'a str>) -> Option<OpenGroupRound<'a>> {
+        round.filter(|round| {
+            self.authority.group_round(round, self.running)
+                .is_some_and(|outcome| matches!(outcome.status, "pending" | "parked"))
+        }).map(OpenGroupRound)
+    }
+
+    fn queued_claim_failure(&self) -> Option<&Value> {
+        let failure = self.queued_claim_failure.as_ref()?;
+        let head = self.authority.receipts.iter().find(|receipt| receipt.status != "terminal")?;
+        (!self.running && self.authority.route.is_native() && self.authority.route.matches_receipt(head)
+            && head.status == "queued" && failure["admission_id"] == head.id.as_str()).then_some(failure)
+    }
+
+    fn clear_claim_failure_for(&mut self, admission: &str) {
+        if self.queued_claim_failure.as_ref().is_some_and(|failure| failure["admission_id"] == admission) {
+            self.queued_claim_failure = None;
+        }
+    }
+
     fn replay_requires_snapshot(&self, cursor: u64, epoch: Option<&str>) -> bool {
         epoch.is_some_and(|epoch| epoch != self.replay_epoch)
             || (cursor != 0 && epoch.is_none())
@@ -1375,6 +1414,7 @@ impl Shared {
                 started: None,
                 cancel: None,
                 current_admission: None,
+                queued_claim_failure: None,
                 turn_approval_mode: None,
                 corrections: None,
                 correction_receipts: VecDeque::new(),
@@ -1401,6 +1441,17 @@ impl Shared {
 
     fn emit_locked(&self, session: &LiveSession, id: &str, view: &mut View, kind: &str, payload: Value) {
         self.emit_scoped_locked(session, id, view, kind, payload, EventScope::ActiveAdmission);
+    }
+
+    fn emit_group_round_settlement_locked(
+        &self, session: &LiveSession, id: &str, view: &mut View, round: Option<OpenGroupRound<'_>>,
+    ) {
+        if let Some(OpenGroupRound(round)) = round
+            && let Some(outcome) = view.authority.group_round(round, view.running)
+            && outcome.settled()
+        {
+            self.emit_scoped_locked(session, id, view, "group.round.settled", outcome.value(round), EventScope::Session);
+        }
     }
 
     fn emit_scoped_locked(
@@ -2073,6 +2124,7 @@ impl Shared {
             .as_u64()
             .or_else(|| params["last_seen"].as_u64());
         let supplied_epoch = optional_string(params, "replay_epoch")?;
+        let group_round = optional_string(params, "group_round_id")?;
         let omit = params["omit_messages"].as_bool().unwrap_or(false);
         let detach_others = params["detach_others"] == true;
         // The table stays locked while the destination and any reclaimed slot
@@ -2104,6 +2156,19 @@ impl Shared {
             let mut snapshot_required = gap
                 || cursor.is_some_and(|cursor| view.replay_requires_snapshot(cursor, epoch));
             let mut snapshot = self.snapshot_locked(peer, omit, &configured_approval_mode, &summary, &settings, &config, &view);
+            if peer.canonical
+                && let Some(round) = group_round.or_else(|| {
+                    view.authority.implicit_group_round(view.current_admission.as_deref().filter(|_| view.running))
+                })
+                && let Some(outcome) = view.authority.group_round(round, view.running)
+            {
+                snapshot["group_round"] = outcome.value(round);
+            }
+            if peer.canonical && peer.check_native_route(&view).is_ok()
+                && let Some(failure) = view.queued_claim_failure()
+            {
+                snapshot["queued_claim_failure"] = failure.clone();
+            }
             if !already_live {
                 let frames = match cursor {
                     Some(cursor) if !snapshot_required => view.replay_after(cursor).map(|event| {
@@ -2509,7 +2574,7 @@ impl Shared {
                     }
                 }
             };
-            let messages = transcript(&summary.id, &history, None);
+            let message_count = message_count(&history);
             let model = settings
                 .model
                 .unwrap_or_else(|| self.provider().model.clone());
@@ -2526,10 +2591,10 @@ impl Shared {
             });
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
-                    "message_count":messages.len(),"model":model,"preview":preview,"session_key":summary.id,
+                    "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
                     "source":settings.source,"started_at":epoch_time(&summary.created_at),"status":if running {"running"} else {"idle"},"title":summary.title}));
             } else {
-                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":messages.len(),"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
+                let mut row = json!({"id":summary.id,"title":summary.title,"preview":preview,"started_at":epoch_time(&summary.created_at),"message_count":message_count,"source":settings.source,"archived":summary.archived,"pinned":summary.pinned});
                 if filter.canonical {
                     row["session_id"] = json!(summary.id);
                     row["project_id"] = json!(summary.project_id);
@@ -2619,8 +2684,9 @@ impl Shared {
                 pending.outcome = Some("cancelled".into());
                 let result = pending.value(&self.profile_id, &id, self.authority_epoch, false);
                 let round = pending.group.as_ref().map(|group| group.round.clone());
+                let open_round = view.open_group_round(round.as_deref());
                 let occurrence = pending.loop_occurrence.clone();
-                if let Some(round) = round { next.cancel_group(&round); }
+                if let Some(round) = &round { next.cancel_group(round); }
                 if let Some(occurrence) = occurrence
                     && let Some(state) = next.session_loop.as_mut()
                 {
@@ -2630,7 +2696,9 @@ impl Shared {
                     next.persist(&session.writer, None).map_err(RpcError::internal)
                 })?;
                 view.authority = next;
+                view.clear_claim_failure_for(admission_id);
                 view.revision += 1;
+                self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
                 drop(view);
                 self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
@@ -3028,6 +3096,8 @@ impl Shared {
     ) -> bool {
         let governed = self.governed_memory_selected().unwrap_or(true);
         let restricted = admission.member_turn.is_some() || governed;
+        let summary = lock(&session.summary).clone();
+        let id = summary.id.clone();
         if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
             let mut view = lock(&session.view);
             let mut authority = view.authority.clone();
@@ -3037,9 +3107,16 @@ impl Shared {
                 if let Some(group) = &admission.group {
                     authority.cancel_group(&group.round);
                 }
-                if authority.persist(&session.writer, None).is_ok() {
-                    view.authority = authority;
-                    view.revision += 1;
+                match authority.persist(&session.writer, None) {
+                    Ok(()) => {
+                        view.authority = authority;
+                        view.revision += 1;
+                    }
+                    Err(error) => {
+                        eprintln!("Could not park turn {}: {error:#}", admission.id);
+                        self.emit_locked(&session, &id, &mut view, "error",
+                            json!({"message":"Could not save parked turn"}));
+                    }
                 }
             }
             view.running = false;
@@ -3047,12 +3124,12 @@ impl Shared {
             view.cancel = None;
             view.started = None;
             view.corrections = None;
+            drop(view);
+            self.emit(&session, "session.info", self.info(&session));
             return false;
         }
         config.model.clone_from(&admission.model);
         let judge_config = admission.loop_occurrence.as_ref().map(|_| config.clone());
-        let summary = lock(&session.summary).clone();
-        let id = summary.id.clone();
         let selected_memory = if restricted {
             profile_memory::Selected::default()
         } else {
@@ -3349,6 +3426,7 @@ impl Shared {
                 self.hold_hosted_turn_unknown(&session, &id, &mut view, &admission, cause);
                 return false;
             }
+            let open_round = view.open_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             view.revision += 1;
             let receipt = &mut authority.receipts[claim];
@@ -3459,6 +3537,7 @@ impl Shared {
             // to completion must see the committed receipt and consistent snapshot.
             self.emit_locked(&session, &id, &mut view, "message.complete", payload);
             view.current_admission = None;
+            self.emit_group_round_settlement_locked(&session, &id, &mut view, open_round);
         }
         drop(committing_engine);
         if restricted { session.engine.lock().await.accept_committed_history(history); }
@@ -3727,6 +3806,11 @@ fn read_history(dir: &Path) -> Result<History> {
 }
 fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -> String {
     receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
+}
+
+// The transcript emits one prompt row per turn and one row per entry.
+fn message_count(history: &History) -> usize {
+    history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
 }
 
 fn transcript(sid: &str, history: &History, authority: Option<&Authority>) -> Vec<Value> {
@@ -4349,6 +4433,46 @@ mod scoped_projection_tests {
         assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
         let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
         assert_eq!(project_event(&ordinary, true), ordinary);
+    }
+
+    #[test]
+    fn message_count_matches_transcript_row_count() {
+        let empty = History::default();
+        assert_eq!(message_count(&empty), 0);
+        assert_eq!(message_count(&empty), transcript("sid", &empty, None).len());
+
+        let mut single_prompt = History::default();
+        single_prompt.turns.push(hermes_engine::Turn {
+            prompt: "hello".into(),
+            attachments: Vec::new(),
+            context: String::new(),
+            model: "test".into(),
+            entries: Vec::new(),
+            status: hermes_engine::Status::Complete,
+        });
+        assert_eq!(message_count(&single_prompt), 1);
+        assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
+
+        let mut multi = single_prompt.clone();
+        multi.turns.push(hermes_engine::Turn {
+            prompt: "next".into(),
+            attachments: Vec::new(),
+            context: String::new(),
+            model: "test".into(),
+            entries: vec![
+                Entry::Assistant { text: "reply".into(), calls: Vec::new(), continuation: None },
+                Entry::Tool {
+                    id: "call-1".into(),
+                    name: "echo".into(),
+                    result: "ok".into(),
+                    approved: true,
+                    content: None,
+                },
+            ],
+            status: hermes_engine::Status::Complete,
+        });
+        assert_eq!(message_count(&multi), 4);
+        assert_eq!(message_count(&multi), transcript("sid", &multi, None).len());
     }
 }
 

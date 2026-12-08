@@ -47,6 +47,47 @@ Status reports private readiness and any storage, configuration, disk or messagi
 
 Drain fences new work for the selected profile while existing turns, approvals and committed deliveries settle. The grace period defaults to 15 seconds and can be set from 0 to 60 seconds. Repeating the request keeps the first deadline. The command succeeds after that owner releases the profile lock. A supervisor can then start the replacement. Other profiles on a shared listener keep serving.
 
+### Chat and administration from a terminal
+
+`gateway chat` and `gateway admin` connect to a running owner; they never start one. Use `--data-dir PATH` to select a local home, or `--profile NAME` to select a profile from its registry. Even from a named profile, `--profile default` selects the registry's default profile and `--profile research` selects its `research` profile. Use `--url URL` instead of a local selector to connect to a deployment. With no selector, `HERMES_GATEWAY_URL` selects the deployment if configured; otherwise the client uses the current local home. A deployment accepts `--token-file PATH` and, for a private CA, `--tls-ca PATH`.
+
+```sh
+hermes-gateway gateway chat --data-dir "$home" --profile research --title 'Clock check' 'What time is it?'
+hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" --resume --after "$seq" --epoch "$epoch"
+```
+
+Chat writes one JSON record per line. Save the `session_id` and the last `seq` and `replay_epoch` you received. Closing the terminal disconnects the viewer; it does not cancel the turn. `--resume` never resubmits the prompt. With a valid cursor it prints missed events without repeating the transcript. Omit the cursor for the current transcript; if the owner can no longer replay a cursor, the client recovers from a full snapshot. Sending a follow-up or answering an approval does not print old messages again. To answer a pending approval, use its prompt ID and execution generation:
+
+```sh
+hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
+  --respond "$prompt_id" --generation "$generation" --choice deny
+```
+
+After a peer hands a chat back to its native owner, use the `generation` from the handback receipt for your next message. This is the route generation, not the execution generation used to answer an approval:
+
+```sh
+hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
+  --expected-route-generation "$route_generation" 'Continue the review.'
+```
+
+If the owner returns `stale_route`, the message was not admitted. The CLI does not resend it. Check the current route with `session.route` as the private native owner before deciding whether to send again. A session-scoped credential remains bound to the generation at which it was issued; this option does not change that binding.
+
+When you send a message to a group and the round starts, chat follows the replies in order through the last bot, not just the first `message.complete`. To reconnect, resume the session with its cursor. If an interrupted bot is put back in the queue, a session resume follows the active work rather than reopening the old round.
+
+Administration prints the owner's JSON reply. Use `commands`, `resolve`, or `complete` to discover commands. Pass an existing `session_id` in `--params` to see what's available in that chat, including with `command '/help title'`; omit it for profile-level discovery. The owner decides whether a command can run. The `profiles`, `settings`, `sessions`, and `routines` groups expose supported actions; `sessions list` defaults to stored sessions, including ones not loaded by the running owner. For example:
+
+```sh
+hermes-gateway gateway admin --data-dir "$home" --profile research settings show
+hermes-gateway gateway admin --data-dir "$home" --profile research sessions list
+hermes-gateway gateway admin --data-dir "$home" --profile research resolve title --params "{\"session_id\":\"$sid\"}"
+hermes-gateway gateway admin --data-dir "$home" --profile research command '/title Clock notes' --params "{\"session_id\":\"$sid\"}"
+hermes-gateway gateway admin --url https://gateway.example.com --token-file "$token_file" routines list
+```
+
+Use `gateway admin --help` for available actions and `gateway chat --help` for chat options. `hermes-gateway`, `hermes-cliproxyapi-gateway`, and `hermes-desktop gateway` return a nonzero exit status and print a JSON error on stderr when chat or administration fails. Connection failures identify the startup stage; an RPC refusal preserves the owner's code and data.
+
+For an interactive Windows terminal, use `hermes-gateway.exe`. The release `hermes-desktop.exe` is a GUI application; when invoking its `gateway` role from a script, capture or redirect stdout and stderr.
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
