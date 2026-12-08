@@ -323,9 +323,8 @@ impl Hermes {
                     border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text(label).size(11), tooltip::Position::Bottom).into()
         };
         let head = row![
-            column![text("Hermes").size(30).font(appearance::DISPLAY_FONT).line_height(1.2),
-                text("// Nous Research").size(12).font(mono()).color(muted)].spacing(4).width(Fill),
-            head_button("check-all", "Mark all read", Message::Statusbar(statusbar::Action::Close)),
+            column![text("Hermes Agent").size(30).font(appearance::DISPLAY_FONT).line_height(1.2),
+                text(caption("// Nous Research")).size(11).font(mono()).color(muted)].spacing(4).width(Fill),
             head_button("search", "Search chats", Message::ToggleChatSearch),
         ].spacing(6).align_y(Alignment::Start);
 
@@ -336,21 +335,15 @@ impl Hermes {
             true => None,
             false => Some(Message::Navigate(Screen::Profiles)),
         };
-        let pill = agent.chars().take(3).collect::<String>().to_uppercase();
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
             .style(move |_| panel(roles::ink(dark, 0.10), 3.0, None));
-        let mut new_chat = button(container(row![icon("comment", 16, p.foreground), text("New chat").size(14).font(medium()), Space::new().width(Fill), keycap("⌘"), keycap("N")]
+        let mut new_chat = button(container(row![icon("comment", 16, p.foreground), text("New session").size(14).font(medium()), Space::new().width(Fill), keycap("⌘"), keycap("N")]
             .spacing(10).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 12]).width(Fill).style(move |_, status| button::Style {
                 background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
                 border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
         if !self.running { new_chat = new_chat.on_press(Message::NewChat); }
-        let agent_pill = button(container(row![container(text(pill).size(11).font(mono())).padding([2, 6]).style(move |_| panel(roles::ink(dark, 0.08), 2.0, None)),
-            icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).center_y(Fill)).height(44).padding([0, 10])
-            .on_press_maybe(manage_agents.clone()).style(move |_, status| button::Style {
-                background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.07 } else { 0.05 }).into()), text_color: p.foreground,
-                border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
-        let actions = row![new_chat, container(Space::new().width(1).height(44)).style(move |_| panel(roles::ink(dark, 0.08), 0.0, None)), agent_pill];
+        let actions = new_chat;
 
         let agents = self.profiles.agents();
         let count = if stock { self.connections.stock_profiles.len() } else { agents.len().max(1) };
@@ -358,9 +351,8 @@ impl Hermes {
             button(row![text("Agents").size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
                 .on_press_maybe(manage_agents.clone()),
             Space::new().width(Fill),
-            container(text(count.to_string()).size(11).font(mono()).color(shell_art::accent().ink(dark))).padding([1, 7])
-                .style(move |_| panel(roles::over(dark, shell_art::accent().fill(), 0.25), 9.0, None)),
-            button(icon("add", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents),
+            tooltip(button(icon("ellipsis", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents),
+                text(format!("Manage agents ({count})")).size(11), tooltip::Position::Bottom),
         ].spacing(8).align_y(Alignment::Center).padding([0, 8]);
 
         let connected = if stock { self.chat.connected() } else { self.library.is_some() && self.chat.ready };
@@ -371,6 +363,39 @@ impl Hermes {
             text(caption(if connected { "Connected" } else { "Offline" })).size(11).font(mono()).color(if connected { roles::online(dark) } else { quiet }),
             button(icon("add", 14, muted)).padding(3).style(quiet_button).on_press(Message::SettingsView(settings::View::Gateways)),
         ].spacing(10).align_y(Alignment::Center).padding([0, 10]).height(44);
+        // Search filters every list below it, so it sits above Pinned.
+        let mut lists = column![].spacing(0);
+        if self.chat_search {
+            lists = lists.push(container(row![icon("search", 13, muted), text_input("Search chats…", &self.search).id("hermes-session-search").on_input(Message::Search).size(13).padding([6, 0])
+                .style(move |theme, status| { let mut s = iced::widget::text_input::default(theme, status); s.background = Color::TRANSPARENT.into(); s.border = Border::default(); s })]
+                .spacing(8).align_y(Alignment::Center)).padding([2, 12]));
+        }
+        let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
+        let now = chrono::Utc::now().timestamp_millis();
+        // Pinned chats are a section of their own, above the agents (the official sidebar's Pinned).
+        if visible.iter().any(|s| s.pinned) {
+            let open = !self.pinned_collapsed;
+            lists = lists.push(container(button(row![text("Pinned").size(14).color(muted), icon(if open { "chevron-down" } else { "chevron-right" }, 11, muted)]
+                .spacing(6).align_y(Alignment::Center)).padding(0).style(button::text).on_press(Message::TogglePinnedSection)).padding([4, 8]));
+            if open {
+                let mut pinned = column![].spacing(0);
+                for summary in visible.iter().filter(|s| s.pinned) { pinned = pinned.push(self.portal_chat_row(summary, now)); }
+                if self.pin_drag.is_some() { pinned = pinned.push(self.pin_end_slot()); }
+                lists = lists.push(container(pinned).padding([2, 2]));
+            }
+            lists = lists.push(Space::new().height(14));
+        }
+        lists = lists.push(agents_head).push(Space::new().height(8));
+
+        let mut chats = column![].spacing(0);
+        for summary in visible.iter().filter(|s| !s.pinned) {
+            chats = chats.push(self.portal_chat_row(summary, now));
+        }
+        if visible.is_empty() {
+            chats = chats.push(container(text(if self.search.is_empty() { "No chats yet" } else { "No chats match this search" }).size(13).color(quiet)).padding([10, 14]));
+        }
+        if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats = chats.push(self.cron_section()); }
+
         let mut machine = column![machine_head].spacing(6);
         let current_chats = self.sessions.iter().filter(|s| !s.archived).count();
         let show_selected = match (stock, connected) {
@@ -378,7 +403,11 @@ impl Hermes {
             _ => true,
         };
         if show_selected {
-            machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, None));
+            machine = machine.push(self.agent_card(&agent, &format!("{current_chats} chat{}", if current_chats == 1 { "" } else { "s" }), true, Some(Message::ToggleAgentChats)));
+            // The open agent's chats nest under its card; its card folds them away.
+            if !self.agent_chats_collapsed { machine = machine.push(container(chats).padding([0, 2])); }
+        } else {
+            machine = machine.push(container(chats).padding([0, 2]));
         }
         if stock {
             for other in self.connections.stock_profiles.iter().filter(|profile| profile.name != agent) {
@@ -397,33 +426,11 @@ impl Hermes {
         }
         let machine = container(machine).padding(5).width(Fill).style(move |_| panel(roles::ink(dark, 0.02), 12.0, None));
 
-        let mut chats = column![].spacing(0);
-        if self.chat_search {
-            chats = chats.push(container(row![icon("search", 13, muted), text_input("Search chats…", &self.search).id("hermes-session-search").on_input(Message::Search).size(13).padding([6, 0])
-                .style(move |theme, status| { let mut s = iced::widget::text_input::default(theme, status); s.background = Color::TRANSPARENT.into(); s.border = Border::default(); s })]
-                .spacing(8).align_y(Alignment::Center)).padding([2, 12]));
-        }
-        let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
-        let now = chrono::Utc::now().timestamp_millis();
-        for summary in visible.iter().filter(|s| s.pinned) {
-            chats = chats.push(self.portal_chat_row(summary, now));
-        }
-        if self.pin_drag.is_some() { chats = chats.push(self.pin_end_slot()); }
-        for summary in visible.iter().filter(|s| !s.pinned) {
-            chats = chats.push(self.portal_chat_row(summary, now));
-        }
-        if visible.is_empty() {
-            chats = chats.push(container(text(if self.search.is_empty() { "No chats yet" } else { "No chats match this search" }).size(13).color(quiet)).padding([10, 14]));
-        }
-        if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats = chats.push(self.cron_section()); }
-
         let body = column![
             container(head).padding(Padding { top: 30.0, right: 18.0, bottom: 26.0, left: 28.0 }),
             container(actions).padding([0, 18]),
             Space::new().height(18),
-            container(agents_head).padding([0, 14]),
-            Space::new().height(8),
-            scrollable(column![machine, container(chats).padding([6, 2])].spacing(0).padding([0, 14])).height(Fill),
+            scrollable(column![lists, machine].spacing(0).padding([0, 14])).height(Fill),
         ];
         container(body).width(SIDEBAR).height(Fill).style(move |_| container::Style {
             background: Some(roles::sidebar(dark).into()), border: Border { radius: corners(true, false), ..Default::default() }, ..Default::default()
@@ -433,13 +440,12 @@ impl Hermes {
     /// An agent card (sidebar.css --portal-sidebar-agent-*): the selected one wears the brand ramp.
     fn agent_card<'a>(&self, name: &str, detail: &str, selected: bool, open: Option<Message>) -> Element<'a, Message> {
         let dark = self.dark; let accent = shell_art::accent();
-        let tile = if selected { accent.fill() } else { Color::from_rgb8(0x7c, 0x3a, 0xed) };
-        let badge = container(icon("robot", 15, Color::WHITE)).width(30).height(30).center_x(30).center_y(30).style(move |_| panel(tile, 5.0, None));
+        let badge = avatar(name, 30.0);
         let ink = if selected { Color::WHITE } else { roles::ink(dark, 1.0) };
         let sub = if selected { Color { a: 0.72, ..Color::WHITE } } else { roles::ink(dark, 0.55) };
         let content = row![badge,
             column![text(name.to_owned()).size(14).font(medium()).color(ink), text(ui::short(detail, 30)).size(12).color(sub)].spacing(2).width(Fill),
-            icon(if selected { "chevron-down" } else { "chevron-right" }, 12, sub)].spacing(10).align_y(Alignment::Center);
+            icon(if !selected { "chevron-right" } else if self.agent_chats_collapsed { "chevron-down" } else { "chevron-up" }, 12, sub)].spacing(10).align_y(Alignment::Center);
         button(content).padding(Padding { top: 10.0, right: 14.0, bottom: 10.0, left: 8.0 }).width(Fill)
             .on_press_maybe(open)
             .style(move |_, status| {
@@ -468,7 +474,7 @@ impl Hermes {
         let dark = self.dark; let p = ui::palette(dark);
         let selected = self.current.as_ref().is_some_and(|c| c.id == summary.id) && self.screen == Screen::Chat;
         let age = (now - date_groups::millis(summary.recency())).max(0) / 1000;
-        let age = match age { s if s < 3600 => format!("{}m", (s / 60).max(1)), s if s < 86_400 => format!("{}h", s / 3600), s => format!("{}d", s / 86_400) };
+        let age = chat_age(age);
         // A pinned chat's pin is its grip (reorderable-list.tsx): press it and drag over the list.
         let dragging = self.pin_drag.as_ref().is_some_and(|drag| drag.id == summary.id);
         let dot: Element<'_, Message> = if summary.pinned && !self.chat.is_remote() {
@@ -478,11 +484,11 @@ impl Hermes {
         } else if summary.pinned {
             icon("pinned", 11, roles::ink(dark, 0.6)).into()
         } else {
-            container(Space::new().width(5).height(5)).style(move |_| panel(if selected { shell_art::accent().ink(dark) } else { roles::ink(dark, 0.4) }, 3.0, None)).into()
+            container(Space::new().width(5).height(5)).style(move |_| panel(if selected { roles::online(dark) } else { roles::ink(dark, 0.4) }, 3.0, None)).into()
         };
         let ink = if selected { p.foreground } else { roles::ink(dark, 0.82) };
         let mut chat = button(row![container(dot).width(12).center_x(12), text(ui::short(&summary.title, 30)).size(14).font(medium()).color(ink).width(Fill),
-            text(age).size(12).font(mono()).color(roles::ink(dark, 0.45))].spacing(8).align_y(Alignment::Center))
+            text(age).size(12).color(roles::ink(dark, 0.45))].spacing(8).align_y(Alignment::Center))
             .height(36).padding([0, 10]).width(Fill)
             .style(move |_, status| button::Style {
                 background: (selected || matches!(status, button::Status::Hovered)).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
@@ -618,6 +624,36 @@ impl Hermes {
 }
 
 /// The page column (--portal-column-page): a page's content centres in the stage at this width.
+/// An agent's round avatar (the official sidebar's orb): a two-tone sphere whose hues come from the
+/// agent's name, so each agent keeps its own colour across launches and machines.
+pub(super) fn avatar<'a, M: 'a>(name: &str, size: f32) -> Element<'a, M> {
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    let hue = (hash % 360) as f32;
+    let light = hsl(hue, 0.85, 0.72);
+    let deep = hsl((hue + 40.0) % 360.0, 0.80, 0.30);
+    let initial = name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    container(text(initial).size(size * 0.42).font(medium()).color(Color::WHITE)).width(size).height(size).center_x(size).center_y(size)
+        .style(move |_| container::Style {
+            background: Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(2.4))
+                .add_stop(0.0, light).add_stop(1.0, deep)))),
+            border: Border { radius: (size / 2.0).into(), width: 1.0, color: Color { a: 0.25, ..Color::WHITE } },
+            ..Default::default()
+        }).into()
+}
+
+fn hsl(hue: f32, saturation: f32, lightness: f32) -> Color {
+    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+    let x = chroma * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
+    let (r, g, b) = match hue as u32 / 60 { 0 => (chroma, x, 0.0), 1 => (x, chroma, 0.0), 2 => (0.0, chroma, x), 3 => (0.0, x, chroma), 4 => (x, 0.0, chroma), _ => (chroma, 0.0, x) };
+    let m = lightness - chroma / 2.0;
+    Color::from_rgb(r + m, g + m, b + m)
+}
+
+/// A chat's age as the sidebar shows it: "Now" for the last minute, then minutes, hours and days.
+pub(super) fn chat_age(seconds: i64) -> String {
+    match seconds { s if s < 60 => "Now".to_owned(), s if s < 3600 => format!("{}m", s / 60), s if s < 86_400 => format!("{}h", s / 3600), s => format!("{}d", s / 86_400) }
+}
+
 pub(super) const PAGE_COLUMN: f32 = 980.0;
 
 /// The redesign's one page header (page-header.tsx): the display-face H1 with its actions at the

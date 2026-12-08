@@ -927,6 +927,14 @@ impl Hermes {
                         turn_block = turn_block.push(assistant_block);
                     }
                     Entry::Tool { id, name, approved, result, .. } => {
+                        let start = super::tool_summary::run_start(&turn.entries, entry_index);
+                        let run = super::tool_summary::Run::of(turn, start);
+                        let open = run.opens_itself() || self.tool_runs_open.contains(&(self.run_id, turn_index, start));
+                        if entry_index == start {
+                            let toggle = Message::ToggleToolRun(self.run_id, turn_index, start);
+                            turn_block = turn_block.push(container(super::tool_summary::pill(&run, run.label(tool_label), open, toggle, p)).padding([0, 12]));
+                        }
+                        if !open { continue; }
                         let failed = serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some());
                         let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
@@ -1169,7 +1177,7 @@ impl Hermes {
 
 pub(super) fn medium() -> Font { Font { weight: iced::font::Weight::Medium, ..appearance::font() } }
 pub(super) fn short(value: &str, limit: usize) -> String { if value.chars().count() > limit { format!("{}…", value.chars().take(limit.saturating_sub(1)).collect::<String>()) } else { value.into() } }
-fn tool_label(name: &str) -> &str { match name { "get_current_time" => "Read system clock", "read_file" => "Read file", "list_directory" => "List directory", "search_files" => "Search files", "write_file" => "Write file", "skills_list" => "Skills", "skill_view" => "Read skill", _ => name } }
+pub(super) fn tool_label(name: &str) -> &str { match name { "get_current_time" => "Read system clock", "read_file" => "Read file", "list_directory" => "List directory", "search_files" => "Search files", "write_file" => "Write file", "skills_list" => "Skills", "skill_view" => "Read skill", _ => name } }
 fn section_label(label: &str, count: Option<String>, p: Palette) -> Element<'_, Message> {
     // sidebar-label.tsx: an 8px dithered square in the theme primary, not a glyph.
     let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
