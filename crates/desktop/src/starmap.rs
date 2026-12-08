@@ -242,6 +242,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_edge_is_drawn_between_its_own_two_nodes() {
+        let mut map = graph("edge", 4);
+        map.edges = vec![("edge-3".into(), "edge-1".into()), ("edge-0".into(), "missing".into())];
+        let view = Map { graph: &map, revision: 0, selected: None, dark: false };
+        assert_eq!(view.edge_indices("edge-3", "edge-1"), Some((3, 1)), "each end is its own node, not the unrelated ones");
+        assert_eq!(view.edge_indices("edge-1", "edge-3"), Some((1, 3)));
+        assert_eq!(view.edge_indices("edge-0", "missing"), None, "an edge to a node not in the map is not drawn");
+    }
+
     fn load_share(state: &mut State, graph: &Graph) {
         let code = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(graph).unwrap());

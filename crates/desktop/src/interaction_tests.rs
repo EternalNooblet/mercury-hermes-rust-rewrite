@@ -1648,3 +1648,21 @@ async fn an_open_files_pane_follows_a_switch_to_another_chat() {
     assert_eq!(window.app.current.as_ref().unwrap().id, b.id);
     window.until(|app| texts(app).iter().any(|text| text == "second.txt")).await;
 }
+
+/// Agents is a rail destination in the portal shell (a page, nothing floating over it) and a card
+/// over the chat in the classic shell. Either way its view is drawn once.
+#[test]
+fn the_agents_destination_is_a_page_in_the_portal_and_an_overlay_in_the_classic_shell() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let count = |app: &Hermes| element_texts(app.view()).iter().filter(|text| *text == "Provider").count();
+        for (artwork, floating) in [(Some(shell_art::Artwork::Ascend), None), (None, Some("Agents".to_owned()))] {
+            app.artwork = artwork;
+            app.screen = Screen::Chat;
+            let without = count(&app);
+            app.screen = Screen::Agents;
+            assert_eq!(count(&app), without + 1, "the agents view is drawn exactly once (portal: {})", artwork.is_some());
+            assert_eq!(app.floating_surface(), floating, "portal: {}", artwork.is_some());
+        }
+    });
+}
