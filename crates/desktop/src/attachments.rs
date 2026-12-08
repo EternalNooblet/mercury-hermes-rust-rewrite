@@ -112,6 +112,8 @@ impl super::Hermes {
             Action::Choose => {
                 if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 self.attach_menu = false;
+                // One picker at a time: a second would replace the marker that holds archiving.
+                if self.draft_files.picking(&id, epoch) { return Task::none(); }
                 self.draft_files.picking = Some((id.clone(), epoch));
                 return Task::perform(
                     async {
@@ -278,6 +280,28 @@ mod tests {
 
             let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
             assert!(iced_runtime::task::into_stream(archive).is_some(), "a closed picker no longer holds archiving");
+        });
+    }
+
+    #[test]
+    fn a_second_choose_while_the_picker_is_open_is_ignored() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Picker twice");
+            let epoch = app.run_id;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("note.txt");
+            fs::write(&path, "Chosen in the first picker").unwrap();
+            assert!(iced_runtime::task::into_stream(app.attachment_action(Action::Choose)).is_some());
+            assert!(iced_runtime::task::into_stream(app.attachment_action(Action::Choose)).is_none(), "no second picker opens");
+            let archive = app.update_inner(Message::ArchiveSession(chat.id.clone(), true));
+            assert!(iced_runtime::task::into_stream(archive).is_none(), "the open picker still holds archiving");
+
+            let capture = app.attachment_action(Action::Selected(chat.id.clone(), epoch, Ok(Some(path.clone()))));
+            assert!(iced_runtime::task::into_stream(capture).is_some(), "the one picker's choice is captured");
+            let file = Attachment::capture(&chat.directory, &path).unwrap();
+            let _ = app.attachment_action(Action::Captured(chat.id.clone(), epoch, Ok(file.clone())));
+            assert_eq!(DraftFiles::load(&chat.directory).unwrap().files, vec![file]);
         });
     }
 
