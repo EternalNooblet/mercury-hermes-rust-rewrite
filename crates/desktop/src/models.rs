@@ -1957,6 +1957,30 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_from_the_previous_endpoint_never_decides_image_support() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://first.example.test/v1".into(), model: "shared".into(), api_key: "fixture-key".into(), cliproxyapi: None };
+            let first = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            let first_generation = app.models.generation;
+            let mut model = route_model("shared", "chat_completions", &[]);
+            model.supports_vision = Some(true);
+            // The route switches before the first endpoint's catalog arrives.
+            app.config.base_url = "https://second.example.test/v1".into();
+            app.models.invalidate();
+            for generation in [first_generation, app.models.generation] {
+                let _ = app.update(Message::Models(Action::Loaded(generation, first.clone(), Ok(vec![model.clone()]))));
+                assert!(app.models.catalog.is_empty(), "generation {generation} leaked the first endpoint's catalog");
+            }
+            // The second endpoint's own catalog gives the verdict.
+            let second = scope_for(&app.config.base_url, app.config.kind).unwrap();
+            model.supports_vision = Some(false);
+            let _ = app.update(Message::Models(Action::Loaded(app.models.generation, second, Ok(vec![model]))));
+            assert_eq!(app.models.catalog.iter().find(|model| model.id == "shared").unwrap().supports_vision, Some(false));
+        });
+    }
+
+    #[test]
     fn a_loaded_non_go_catalog_does_not_take_a_native_route() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Hermes::new();
