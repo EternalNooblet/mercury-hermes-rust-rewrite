@@ -683,8 +683,7 @@ impl Session {
             plugins::PluginRuntime::new_route(self.profile_root.clone(), Some(active_provider_route(&provider)))
         }).clone());
         let turn = &self.history.turns[index];
-        let native_contributions = allow_tools && input == SessionInput::Native
-            && !self.scheduled && !self.child && !controls.restricted && self.settings.mcp_tools;
+        let native_contributions = matches!((scope, self.settings.mcp_tools), ("native", true));
         let plugin_references = if native_contributions {
             references::parse_plugins(&turn.prompt)
         } else {
@@ -851,7 +850,7 @@ impl Session {
                 }
                 if native_contributions && let Some(runtime) = &runtime {
                     (candidate.plugin_prompt, candidate.plugin_references) =
-                        plugins::contributions::pin(runtime, &inventory, &active_route, &plugin_context).await;
+                        plugins::contributions::pin(runtime, &inventory, &active_route, &plugin_context, &self.profile_root).await;
                     redact_system(&mut candidate.plugin_prompt, self.settings.redact_secrets, provider.config());
                 }
                 let credentials = provider.failed_credentials();
@@ -890,7 +889,7 @@ impl Session {
         let mut attachment_reads = Vec::new();
         'round: for round in 0..=self.settings.max_turns {
             self.apply_corrections(index, controls, &mut pending, events)?;
-            let size = context::conversation_size(&self.history, advertised) + system.len().div_ceil(4);
+            let size = context::conversation_size(&self.history, advertised).saturating_add(system.len().div_ceil(4));
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
             if size > budget && context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory).await? {

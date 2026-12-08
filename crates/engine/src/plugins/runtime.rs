@@ -77,6 +77,34 @@ impl PluginStatus {
     }
 }
 
+#[cfg(test)]
+mod contribution_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_reports_owner_kind_and_activation_for_each_registration() {
+        use ContributionKind::*;
+        let types = [
+            (Tool, "tool", "next_session"),
+            (Command, "command", "now"),
+            (Hook, "hook", "now"),
+            (Provider, "provider", "reload"),
+            (Platform, "platform", "reload"),
+            (ContextReference, "context_reference", "next_session"),
+            (SystemPromptSection, "system_prompt_section", "next_session"),
+        ];
+        let status = PluginStatus {
+            id: "fixture".into(), title: "Fixture".into(), commands: vec![], provider: None,
+            issue: None, unsupported: vec![], handle: None,
+            contributions: types.iter().map(|&(kind, key, _)| PluginContribution { kind, key: key.into() }).collect(),
+        };
+        let expected: Vec<_> = types.into_iter().map(|(_, kind, activation)| {
+            json!({"owner":"fixture","kind":kind,"key":kind,"activation":activation})
+        }).collect();
+        assert_eq!(status.contribution_catalog(), expected);
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
 struct Registration {
     #[serde(default)]

@@ -852,6 +852,28 @@ fn toolsets(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod catalog_tests {
     use super::*;
+
+    #[test]
+    fn plugin_runtime_view_describes_each_activation_boundary() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            app.capabilities.gateway_plugins = vec![json!({
+                "id":"fixture", "title":"Fixture",
+                "contributions":[
+                    {"kind":"command","key":"inspect","activation":"now"},
+                    {"kind":"provider","key":"route","activation":"reload"},
+                    {"kind":"context_reference","key":"guide","activation":"next_session"},
+                    {"kind":"tool","key":"unknown-fixture","activation":"unexpected"},
+                ],
+            })];
+            let rows = crate::interaction_tests::element_texts(plugins(&app));
+            assert!(rows.iter().any(|row| row == "Active now"));
+            assert!(rows.iter().any(|row| row == "Applies on plugin reload"));
+            assert!(rows.iter().any(|row| row == "Applies to new chats"));
+            assert!(rows.iter().any(|row| row == "context reference · guide"));
+            assert!(rows.iter().all(|row| !row.contains("unknown-fixture")));
+        });
+    }
     #[test]
     fn name_sort_opens_the_full_skill_catalog() {
         let state = State { sort:Sort::Name, ..Default::default() };
