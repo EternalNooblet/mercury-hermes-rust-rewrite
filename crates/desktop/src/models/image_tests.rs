@@ -31,6 +31,38 @@ fn verdict(state: &State, config: &Config) -> Option<bool> {
 }
 
 #[test]
+fn a_cached_proxy_catalog_restores_its_endpoint_scope() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            hermes_cliproxyapi_plugin::register();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = Config {
+                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                kind: ProviderKind::CliProxyApi,
+                api_key: "fixture-key".into(),
+                ..config()
+            };
+            let app = axum::Router::new().route("/v1/models", axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"data":[{"id":"shared","name":"Cached model",
+                    "architecture":{"input_modalities":["text"]}}]}))
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            hermes_engine::models::discover(config.clone()).await.unwrap();
+            server.abort();
+            let _ = server.await;
+
+            let state = State::open(&mut config, None);
+            let scope = scope_for(&config.base_url, config.kind).unwrap();
+            assert_eq!(state.model_label(&config), "Cached model");
+            assert_eq!(state.catalog[0].supports_vision, Some(false));
+            assert_eq!(state.catalog_scope.as_ref(), Some(&scope));
+            assert_eq!(state.catalog_endpoint.as_ref(), Some(&scope));
+        });
+    });
+}
+
+#[test]
 fn image_support_uses_the_selected_groups_own_verdict() {
     let config = config();
     let mut state = text_only_catalog(&config);
@@ -46,6 +78,12 @@ fn image_support_uses_the_selected_groups_own_verdict() {
         state.options.provider_group = group.map(str::to_owned);
         assert_eq!(verdict(&state, &config), expected, "{group:?}");
     }
+
+    state.catalog[0].provider_groups = vec!["image".into()];
+    state.options.provider_group = Some("image".into());
+    assert_eq!(verdict(&state, &config), Some(true));
+    state.options.provider_group = Some("text".into());
+    assert_eq!(verdict(&state, &config), None, "metadata cannot substitute for group membership");
 }
 
 #[test]
@@ -53,11 +91,15 @@ fn a_catalog_from_the_previous_endpoint_never_decides_image_support() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Hermes::new();
         app.config = config();
+        app.models = text_only_catalog(&app.config);
         let first = scope_for(&app.config.base_url, app.config.kind).unwrap();
         let first_generation = app.models.generation;
         let mut model = Model { id: app.config.model.clone(), supports_vision: Some(true), ..Default::default() };
         app.config.base_url = "https://second.example.test/v1".into();
         app.models.invalidate();
+        assert_ne!(app.models.generation, first_generation);
+        assert!(app.models.catalog.is_empty());
+        assert!(app.models.catalog_scope.is_none() && app.models.catalog_endpoint.is_none());
         for generation in [first_generation, app.models.generation] {
             let _ = app.update(Message::Models(Action::Loaded(
                 generation, first.clone(), Ok((first.clone(), vec![model.clone()])),
