@@ -24,5 +24,13 @@ EOF
   fetch_packages "$@"
 fi
 
-# Only bound the network phases so a timeout cannot interrupt dpkg.
-sudo apt-get "${apt_options[@]}" install -y --no-download "$@"
+# Apt needs its normal acquisition path to pass a local .deb's filename to dpkg.
+# Repository dependencies were prefetched, and no timeout wraps dpkg.
+install_options=(--no-download)
+for package; do
+  if [[ $package == */*.deb ]]; then
+    install_options=()
+    break
+  fi
+done
+sudo apt-get "${apt_options[@]}" install -y "${install_options[@]}" "$@"
