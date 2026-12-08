@@ -4,8 +4,8 @@
 # (scripts/ci-failures.sh), so a contributor sees the failed test, the compiler error or the missed
 # mutant without opening the log.
 #
-# The comment carries a marker and is edited in place. It is first posted when a job fails, so a
-# pull request whose CI passes gets no comment; one posted earlier is updated to say it now passes.
+# The comment is edited in place after a failure or cancellation. A
+# pull request that passes without failures or cancellations gets no comment.
 #
 # Usage: scripts/ci-review-comment.sh <owner/repo> <head-sha> [pr-number]
 # WORKFLOWS (newline-separated names) picks the workflows reported; DRY_RUN=1 prints the comment.
@@ -29,28 +29,31 @@ head=$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)
 
 # The newest run of each reported workflow for this commit, then every job in it (latest attempt).
 runs=$(gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" --paginate \
-  --jq '.workflow_runs[] | select(.event == "pull_request") | [.name, .id, .run_number, .run_attempt] | @tsv' |
-  sort -t$'\t' -k1,1 -k3,3nr -k4,4nr | awk -F'\t' '!seen[$1]++')
-jobs=$(while IFS=$'\t' read -r name id _ _; do
-  [[ -n "$name" ]] && grep -qxF "$name" <<<"$workflows" || continue
+  --jq '.workflow_runs[] | select(.event == "pull_request") | [.name, .id, .run_number, .run_attempt, .status, (.conclusion // "")] | @tsv' |
+  sort -t$'\t' -k1,1 -k3,3nr -k4,4nr |
+  awk -F'\t' -v workflows="$workflows" '
+    BEGIN { split(workflows, names, "\n"); for (i in names) report[names[i]] = 1 }
+    report[$1] && !seen[$1]++')
+[[ -n "$runs" ]] || { echo "No CI workflows yet for $sha."; exit 0; }
+jobs=$(while IFS=$'\t' read -r name id _; do
   WF=$name gh api "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" --paginate \
     --jq '.jobs[] | [env.WF, .name, .status, (.conclusion // ""), .html_url, .id] | @tsv'
 done <<<"$runs")
-[[ -n "$jobs" ]] || { echo "No CI jobs yet for $sha."; exit 0; }
 
-# The aggregate gate repeats what its jobs already say; leave it out.
-jobs=$(awk -F'\t' '$2 != "Build passed"' <<<"$jobs")
-failed=$(awk -F'\t' '$3 == "completed" && ($4 == "failure" || $4 == "timed_out" || $4 == "startup_failure")' <<<"$jobs")
+failed=$(awk -F'\t' '$3 == "completed" && ($4 == "failure" || $4 == "timed_out" || $4 == "startup_failure" || $4 == "action_required")' <<<"$jobs")
 running=$(awk -F'\t' '$3 != "completed"' <<<"$jobs")
 passed=$(awk -F'\t' '$4 == "success"' <<<"$jobs" | grep -c . || true)
 skipped=$(awk -F'\t' '$4 == "skipped" || $4 == "neutral"' <<<"$jobs" | grep -c . || true)
 cancelled=$(awk -F'\t' '$4 == "cancelled"' <<<"$jobs" | grep -c . || true)
 n_failed=$(grep -c . <<<"$failed" || true)
 n_running=$(grep -c . <<<"$running" || true)
+failed_runs=$(awk -F'\t' '$6 ~ /^(failure|timed_out|startup_failure|action_required)$/ {print $1}' <<<"$runs")
+cancelled_runs=$(awk -F'\t' '$6 == "cancelled" {print $1}' <<<"$runs")
+pending_runs=$(awk -F'\t' 'NF && $5 != "completed" {print $1}' <<<"$runs")
 
 existing=$(gh api "repos/$repo/issues/$pr/comments" --paginate \
   --jq ".[] | select(.user.type == \"Bot\" and (.body | contains(\"$marker\"))) | .id" | tail -1)
-if (( n_failed == 0 )) && [[ -z "$existing" ]]; then
+if (( n_failed == 0 && cancelled == 0 )) && [[ -z "$failed_runs" && -z "$cancelled_runs" && -z "$existing" ]]; then
   echo "Nothing has failed and there is no comment to update."; exit 0
 fi
 
@@ -61,8 +64,12 @@ fence() { sed 's/```/` ` `/g'; }
   echo "$marker"
   if (( n_failed > 0 )); then
     echo "### ❌ CI: $n_failed failing"
-  elif (( n_running > 0 )); then
-    echo "### ⏳ CI: nothing failing so far, $n_running still running"
+  elif [[ -n "$failed_runs" ]]; then
+    echo "### ❌ CI: workflow failed"
+  elif (( cancelled > 0 )) || [[ -n "$cancelled_runs" ]]; then
+    echo "### ⚪ CI cancelled"
+  elif (( n_running > 0 )) || [[ -n "$pending_runs" ]]; then
+    echo "### ⏳ CI still running"
   else
     echo "### ✅ CI passed"
   fi
@@ -79,6 +86,8 @@ fence() { sed 's/```/` ` `/g'; }
       echo "</details>"
     done <<<"$failed"
   fi
+  if [[ -n "$failed_runs" ]]; then printf '\nFailed workflows: %s\n' "$(tr '\n' ' ' <<<"$failed_runs")"; fi
+  if [[ -n "$cancelled_runs" ]]; then printf '\nCancelled workflows: %s\n' "$(tr '\n' ' ' <<<"$cancelled_runs")"; fi
   if (( n_running > 0 )); then
     echo
     echo "<details><summary>Still running ($n_running)</summary>"
