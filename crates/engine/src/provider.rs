@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -1243,6 +1244,40 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
     Permanent
 }
 
+fn configured_ssl_cert_file() -> Option<PathBuf> {
+    let raw = std::env::var_os("SSL_CERT_FILE")?;
+    if raw.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn apply_ca_bundle(
+    mut builder: reqwest::ClientBuilder,
+    bundle: Option<&Path>,
+) -> Result<reqwest::ClientBuilder> {
+    let Some(path) = bundle else {
+        return Ok(builder);
+    };
+    let pem = std::fs::read(path)
+        .with_context(|| format!("Could not read SSL_CERT_FILE '{}'", path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).with_context(|| {
+        format!(
+            "Invalid PEM certificate bundle in SSL_CERT_FILE '{}'",
+            path.display()
+        )
+    })?;
+    ensure!(
+        !certs.is_empty(),
+        "SSL_CERT_FILE '{}' contains no valid PEM certificates",
+        path.display()
+    );
+    for cert in certs {
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder)
+}
+
 fn transient(message: &'static str) -> anyhow::Error {
     ProviderFailure::new(FailureKind::Transient, message).into()
 }
@@ -1657,13 +1692,25 @@ impl Provider {
                 concat!("HermesRust/", env!("CARGO_PKG_VERSION"))
             })
             .redirect(reqwest::redirect::Policy::none());
+        let ca_bundle = (endpoint.scheme() == "https")
+            .then(configured_ssl_cert_file)
+            .flatten();
+        let builder = apply_ca_bundle(builder, ca_bundle.as_deref())?;
         let builder = if config.kind == ProviderKind::CliProxyApi {
             cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
         } else {
             builder
         };
-        let client = builder.build()
-            .map_err(|_| anyhow!("Could not initialize the model provider connection"))?;
+        let client = builder.build().map_err(|error| {
+            if let Some(path) = ca_bundle.as_deref() {
+                anyhow!(
+                    "Could not initialize the model provider connection with SSL_CERT_FILE '{}': {error}",
+                    path.display()
+                )
+            } else {
+                anyhow!("Could not initialize the model provider connection")
+            }
+        })?;
         Ok(Self {
             client,
             config,

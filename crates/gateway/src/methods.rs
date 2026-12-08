@@ -1,5 +1,5 @@
 //! Profile-level methods of the published gateway contract, over the native library.
-//! Reading needs a native session; changing the profile needs its private local client.
+//! Most reads need a native session. Changes need the private local client.
 use super::*;
 use hermes_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
 
@@ -26,6 +26,7 @@ pub(super) const METHODS: &[&str] = &[
     "llm.oneshot",
     "mcp.servers.list",
     "model.options",
+    "onboarding.state",
     "plugins.list",
     "profiles.create",
     "profiles.describe",
@@ -298,7 +299,9 @@ impl Shared {
         if !METHODS.contains(&method) {
             return Err(unknown());
         }
-        if !peer.canonical {
+        // Stock Desktop probes readiness on its legacy connection before opening a chat.
+        let startup_read = matches!(method, "onboarding.state" | "setup.runtime_check" | "setup.status");
+        if !peer.canonical && !startup_read {
             return Err(RpcError::unsupported("A native session is required"));
         }
         let changes = method == "cron.manage" && params["action"].as_str().is_some_and(|action| action != "list");
@@ -521,6 +524,9 @@ impl Shared {
                     let live = inventory.iter().find(|status| status.id == plugin.name);
                     json!({"name":plugin.name,"version":plugin.version,"enabled":plugin.enabled,"key":plugin.name,
                         "commands":if provenance.state == plugins::ProvenanceState::Trusted { live.map_or(0, |status| status.commands.len()) } else { 0 },
+                        "contributions":if provenance.state == plugins::ProvenanceState::Trusted {
+                            live.map_or_else(Vec::new, |status| status.contribution_catalog())
+                        } else { Vec::new() },
                         "error":provenance.reason.clone().or_else(|| live.and_then(|status| status.issue.clone())),
                         "source_pin":plugin.provenance.as_ref().map(|evidence| &evidence.source),
                         "provenance":provenance})
@@ -622,6 +628,7 @@ impl Shared {
                 let attempt = params.get("attempt").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
                 Ok(json!({"accepted": free_tier::record_challenge_outcome(url, attempt, outcome)}))
             }
+            "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
                 Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true}))
