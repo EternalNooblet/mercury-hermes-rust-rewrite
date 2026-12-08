@@ -824,6 +824,29 @@ fn a_profile_whose_deletion_did_not_finish_is_marked_and_finished_from_the_list(
 }
 
 #[test]
+fn a_profile_whose_deletion_finished_removing_but_not_recording_is_listed_until_finished() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let _ = app.update(Message::Navigate(Screen::Profiles));
+        for step in [profiles::Action::New, profiles::Action::NewName("work".into()), profiles::Action::Create] { let _ = app.update(Message::Profile(step)); }
+        let registry = app.library.as_ref().unwrap().registry().unwrap().root().to_owned();
+        std::fs::write(registry.join("profile-delete-work"), b"incomplete\n").unwrap();
+        std::fs::remove_dir_all(registry.join("profiles/work")).unwrap();
+        let _ = app.update(Message::Profile(profiles::Action::Refresh));
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t.contains("Delete incomplete")), "the directory-less profile is still listed and marked: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("did not finish")), "the stage offers recovery: {shown:?}");
+        let _ = app.update(Message::Profile(profiles::Action::Delete));
+        let _ = app.update(Message::Profile(profiles::Action::ConfirmDelete));
+        assert!(!registry.join("profile-delete-work").exists(), "finishing clears the pending record");
+        assert!(!texts(&app).iter().any(|t| t == "work"), "the finished profile leaves the list: {:?}", texts(&app));
+    });
+}
+
+#[test]
 fn a_message_typed_before_portal_sign_in_is_held_not_lost_and_sign_up_starts_the_sign_in() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();

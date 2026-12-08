@@ -170,25 +170,26 @@ impl Library {
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
+        // A profile whose deletion was recorded and did not finish does not open as a normal
+        // profile: its remaining files are preserved until the deletion is finished from the
+        // registry. The registry (default) library itself always opens, so the finish operation
+        // stays reachable from the profile list. This runs before anything creates or repairs
+        // inside the folder — including creating the folder itself — so opening the remnants
+        // cannot resurrect the profile.
+        if profiles::name_for_home(root.as_ref()) != "default" {
+            if let Some(registry) = profiles::named_registry(root.as_ref()) {
+                ensure!(
+                    profiles::read_delete_state(&registry, profiles::name_for_home(root.as_ref())) != Some(profiles::DeleteState::Incomplete),
+                    "Deleting {} did not finish and its remaining files are preserved; finish the deletion from the profile list before opening it",
+                    profiles::name_for_home(root.as_ref())
+                );
+            }
+        }
         fs::create_dir_all(root.as_ref())
             .context("Could not create the native library directory")?;
         let root = fs::canonicalize(root.as_ref())
             .context("Could not resolve the native library directory")?;
         let library = Self { root };
-        // A profile whose deletion was recorded and did not finish does not open as a normal
-        // profile: its remaining files are preserved until the deletion is finished from the
-        // registry. The registry (default) library itself always opens, so the finish operation
-        // stays reachable from the profile list. This runs before anything creates or repairs
-        // inside the folder, so opening the remnants cannot resurrect the profile.
-        if profiles::name_for_home(&library.root) != "default" {
-            if let Some(registry) = profiles::named_registry(&library.root) {
-                ensure!(
-                    profiles::read_delete_state(&registry, profiles::name_for_home(&library.root)) != Some(profiles::DeleteState::Incomplete),
-                    "Deleting {} did not finish and its remaining files are preserved; finish the deletion from the profile list before opening it",
-                    profiles::name_for_home(&library.root)
-                );
-            }
-        }
         let sessions = library.root.join("sessions");
         if sessions.exists() {
             ensure!(
