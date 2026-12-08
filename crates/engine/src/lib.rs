@@ -1403,7 +1403,11 @@ impl Session {
         } else {
             result
         };
-        let result = skill_page::bound_tool(&call.name, result, &self.settings);
+        let result = if call.name == "skill_view" && approved {
+            delivered_skill_page(&self.profile_root, result, &self.settings)
+        } else {
+            skill_page::bound_tool(&call.name, result, &self.settings)
+        };
         self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
         self.publish(events, defer_history)
     }
@@ -1585,10 +1589,9 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             context.configure(&current);
             let local = tools::invoke(&call.name, &args, &context);
             if matches!(call.name.as_str(),"skills_list"|"skill_view"){
-                merge_skills(profile,&call.name,&args,local).and_then(|mut value| {
-                    if call.name == "skill_view" { record_skill_read(profile, &mut value)?; }
-                    Ok(value)
-                })
+                // A skill read is recorded in `finish_tool`, once the page delivered to the model is
+                // known to hold skill content.
+                merge_skills(profile,&call.name,&args,local)
             }else{local}
         },
     }.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
@@ -1623,37 +1626,84 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
     Ok(value)
 }
 
+/// Fit a skill page to the output limits, then record the read only if the page delivered holds
+/// skill content: a line too long for any page is refused, and a refused read is not a use.
+fn delivered_skill_page(profile: &Path, result: String, settings: &settings::ProfileSettings) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&result) else { return skill_page::bound_tool("skill_view", result, settings) };
+    let read = skill_use(&mut value);
+    let page = skill_page::bound_tool("skill_view", value.to_string(), settings);
+    let delivered = serde_json::from_str::<Value>(&page).ok().filter(|page| page.get("error").is_none())
+        .is_some_and(|page| page["lines_returned"].as_u64().map_or_else(|| page["content"].as_str().is_some_and(|text| !text.is_empty()), |lines| lines > 0));
+    match read.filter(|_| delivered).map(|read| managed_skills::Store::new(profile).record_use(read)) {
+        Some(Err(error)) => json!({"error":format!("{error:#}")}).to_string(),
+        _ => page,
+    }
+}
+
 // Usage reflects successful content reads, never task outcomes. Do not expose
 // content if its usage record cannot be committed.
 fn record_skill_read(profile: &Path, value: &mut Value) -> Result<()> {
-    use managed_skills::{SkillSource, SkillUse, Store};
+    if let Some(read) = skill_use(value) { managed_skills::Store::new(profile).record_use(read)?; }
+    Ok(())
+}
+
+/// Take the revision metadata a skill read carries, and the use it would record if the content
+/// reaches the model. The metadata never reaches the model.
+fn skill_use(value: &mut Value) -> Option<managed_skills::SkillUse> {
+    use managed_skills::{SkillSource, SkillUse};
     let qualified_id = value.as_object_mut().and_then(|v| v.remove("_skill_id"))
         .and_then(|v| v.as_str().map(str::to_owned));
     let scope = value.as_object_mut().and_then(|v| v.remove("_skill_scope"))
         .and_then(|v| v.as_str().map(str::to_owned));
     let fingerprint = value.as_object_mut().and_then(|v| v.remove("_skill_revision"))
         .and_then(|v| v.as_str().map(str::to_owned));
-    if value["lines_returned"].as_u64() == Some(0) && value["total_lines"].as_u64().unwrap_or(0) > 0 { return Ok(()); }
-    let Some(id) = qualified_id.as_deref().or_else(|| value["id"].as_str()) else { return Ok(()); };
+    if value["lines_returned"].as_u64() == Some(0) && value["total_lines"].as_u64().unwrap_or(0) > 0 { return None; }
+    let id = qualified_id.as_deref().or_else(|| value["id"].as_str())?;
     let name = value["name"].as_str().unwrap_or(id);
     let (source, revision) = if id.starts_with("managed:") {
-        let Some(revision) = value["revision"].as_u64() else { return Ok(()); };
-        (SkillSource::Managed, revision.to_string())
+        (SkillSource::Managed, value["revision"].as_u64()?.to_string())
     } else if id.starts_with("catalog:") {
-        let Some(revision) = fingerprint else { return Ok(()); };
-        (SkillSource::Installed, revision)
+        (SkillSource::Installed, fingerprint?)
     } else {
-        let Some(revision) = fingerprint else { return Ok(()); };
-        (SkillSource::External, revision)
+        (SkillSource::External, fingerprint?)
     };
     let id = if matches!(source, SkillSource::External) { format!("workspace:{}:{id}", scope.unwrap_or_default()) } else if matches!(source, SkillSource::Managed) { id.strip_prefix("managed:").unwrap_or(id).to_owned() } else { id.to_owned() };
-    Store::new(profile).record_use(SkillUse { source, id, name: name.to_owned(), revision })?;
-    Ok(())
+    Some(SkillUse { source, id, name: name.to_owned(), revision })
 }
 
 #[cfg(test)]
 mod skill_usage_tests {
     use super::*;
+
+    #[test]
+    fn only_a_delivered_skill_page_is_recorded_as_a_read() {
+        use managed_skills::{FileEdit, Operation, SkillAction, Store};
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        let body = format!("---\nname: demo\ndescription: Example\n---\nShort line\n{}\n", "x".repeat(40));
+        let proposal = store.propose(vec![Operation {
+            name: "demo".into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: body }],
+        }]).unwrap();
+        store.resolve(&proposal.id, &proposal.revision, true).unwrap();
+        let settings = settings::ProfileSettings { tool_output_line_length: 32, ..Default::default() };
+        let read = |offset: u64| {
+            let args = json!({"name":"managed:demo","offset":offset,"limit":1});
+            let value = merge_skills(profile.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
+            serde_json::from_str::<Value>(&delivered_skill_page(profile.path(), value.to_string(), &settings)).unwrap()
+        };
+        let reads = || store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap()["skills"][0]["usage"]
+            .as_array().map_or(0, |usage| usage.iter().filter_map(|row| row["read_count"].as_u64()).sum::<u64>());
+
+        let refused = read(6);
+        assert!(refused["error"].as_str().is_some_and(|error| error.contains("exceeds the configured output limit")), "{refused}");
+        assert_eq!(reads(), 0, "a read that delivered no skill content is not a use");
+
+        let accepted = read(5);
+        assert_eq!(accepted["content"].as_str().map(str::trim_end), Some("5|Short line"), "{accepted}");
+        assert!(accepted.get("_skill_revision").is_none() && accepted.get("_skill_id").is_none(), "metadata stays out of the page");
+        assert_eq!(reads(), 1, "the delivered page is one read");
+    }
 
     #[test]
     fn managed_view_records_the_served_revision() {
