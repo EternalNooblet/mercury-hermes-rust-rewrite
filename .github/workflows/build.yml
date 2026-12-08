@@ -43,6 +43,7 @@ jobs:
   lint:
     outputs:
       mutation-shards: ${{ steps.mutations.outputs.shards }}
+      macos: ${{ steps.platforms.outputs.macos }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -50,6 +51,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      # A pull request builds on macOS only when it touches something macOS builds differently
+      # (scripts/needs-macos.sh). Main and tags always do, so every release is built on macOS.
+      - name: Decide whether this change needs the macOS build
+        id: platforms
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            macos=$(scripts/needs-macos.sh HEAD^1 HEAD)
+          else
+            macos=true
+          fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "macOS build needed: $macos" >> "$GITHUB_STEP_SUMMARY"
       - run: rustup update stable && rustup component add clippy
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
@@ -124,7 +137,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: ${{ fromJSON(needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -406,6 +419,16 @@ jobs:
           name: mutants-${{ strategy.job-index }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
+  # Branch protection requires a check named for the macOS build. When the change needs no macOS
+  # build, this reports in its place from Linux instead of waiting on a scarce macOS runner.
+  build-macos-not-needed:
+    name: build (macos-15)
+    needs: [lint]
+    if: needs.lint.outputs.macos == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "Nothing in this change builds differently on macOS (scripts/needs-macos.sh), so the Linux and Windows builds cover it." >> "$GITHUB_STEP_SUMMARY"
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
