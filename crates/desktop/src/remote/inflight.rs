@@ -129,6 +129,9 @@ pub(super) fn restore(
         .into_iter()
         .enumerate()
     {
+        // After a correction the producer opens the next round with a paragraph separator, which
+        // the saved rounds do not have.
+        let live_text = if segment > 0 { live_text.strip_prefix("\n\n").unwrap_or(live_text) } else { live_text };
         let start = turn.entries.len();
         while let Some(entry) = saved.next_if(|e| !matches!(e, Entry::User { .. })) {
             turn.entries.push(entry);
@@ -234,6 +237,24 @@ mod tests {
             assert_eq!(history.turns.len(), 2);
             assert!(history.turns.iter().all(|turn| turn.entries.is_empty()));
         }
+    }
+
+    #[test]
+    fn a_saved_tool_round_after_a_correction_is_not_replayed() {
+        let history = super::super::history(&json!({"running":true,
+            "messages":[{"role":"user","text":"hello","display_metadata":{"submission_id":"id"}},
+                {"role":"assistant","text":"First"},
+                {"role":"user","text":"redirect","display_kind":"steer"},
+                {"role":"assistant","text":"Checking","tool_calls":[{"id":"t","function":{"name":"time","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"t","content":"ok"}],
+            "inflight":{"user":"hello","display_metadata":{"submission_id":"id"},
+                "assistant":"First\n\nChecking\n\nResult","corrections":["redirect"],"correction_offsets":[5]}})).unwrap();
+        assert_eq!(history.turns.len(), 1);
+        let texts: Vec<&str> = history.turns[0].entries.iter().map(|entry| match entry {
+            Entry::Assistant { text, .. } | Entry::User { text } => text.as_str(),
+            Entry::Tool { .. } => "<tool>",
+        }).collect();
+        assert_eq!(texts, ["First", "redirect", "Checking", "<tool>", "Result"], "the saved round is not drawn again under itself");
     }
 
     #[test]
