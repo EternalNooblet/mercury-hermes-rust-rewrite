@@ -7,11 +7,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileIdInfo, FileStandardInfo,
     GetFileInformationByHandleEx,
 };
+#[cfg(windows)]
+use std::mem::size_of;
 use std::{
     fs::{self, File},
     io::{self, ErrorKind},
-    #[cfg(windows)]
-    mem::size_of,
     path::Path,
 };
 
