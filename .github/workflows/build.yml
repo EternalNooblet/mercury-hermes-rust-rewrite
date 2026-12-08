@@ -38,11 +38,20 @@ jobs:
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE=$(git rev-parse "$HEAD_SHA^" 2>/dev/null || git hash-object -t tree /dev/null)
           fi
-          scripts/check-rust-only.sh "$(git merge-base "$BASE" "$HEAD_SHA" 2>/dev/null || echo "$BASE")" "$HEAD_SHA" "$BRANCH"
+          base=$(git merge-base "$BASE" "$HEAD_SHA" 2>/dev/null || echo "$BASE")
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          scripts/check-rust-only.sh "$base" "$HEAD_SHA" "$BRANCH"
+      # The code-size ratchet from stock Hermes, for Rust: files stay under 2,000 lines, and one
+      # already over may only shrink (scripts/check-rust-size.sh).
+      - name: Check no Rust file grows past 2,000 lines
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/check-rust-size.sh "$BASE" "$HEAD_SHA"
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
     outputs:
       mutation-shards: ${{ steps.mutations.outputs.shards }}
+      macos: ${{ steps.platforms.outputs.macos }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -50,6 +59,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      # A pull request builds on macOS only when it touches something macOS builds differently
+      # (scripts/needs-macos.sh). Main and tags always do, so every release is built on macOS.
+      - name: Decide whether this change needs the macOS build
+        id: platforms
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            macos=$(scripts/needs-macos.sh HEAD^1 HEAD)
+          else
+            macos=true
+          fi
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+          echo "macOS build needed: $macos" >> "$GITHUB_STEP_SUMMARY"
       - run: rustup update stable && rustup component add clippy
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
@@ -120,11 +141,14 @@ jobs:
       - run: cargo test --locked -p hermes-engine bot_desktop -- --include-ignored
   # Lint fails a broken build in minutes; the slow jobs start only once it passes.
   build:
+    # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
+    # reports alone: one producer, whether macOS was built or not needed.
+    name: ${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
     needs: [lint]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: ${{ fromJSON(needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -306,6 +330,10 @@ jobs:
           fi
       # macOS and Windows package and smoke-test on main and tags; a pull request packages on Linux only.
       - if: runner.os == 'Linux'
+        env:
+          # A pull request packages only to smoke-test it: the dev build reuses the test step's crates
+          # (about 2 minutes instead of a 20-minute release build). Main and tags ship release builds.
+          PACKAGE_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || 'release' }}
         run: scripts/package-linux.sh
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/package-windows.ps1
@@ -416,12 +444,42 @@ jobs:
           name: mutants-${{ strategy.job-index }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
+  # The only producer of the required `build (macos-15)` check. It passes when the macOS build
+  # passed, or when scripts/needs-macos.sh showed the change cannot build differently on macOS.
+  build-macos:
+    name: build (macos-15)
+    needs: [lint, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - env:
+          LINT: ${{ needs.lint.result }}
+          NEEDED: ${{ needs.lint.outputs.macos }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [[ "$LINT" != success ]]; then
+            echo "::error::lint did not pass, so nothing was built on macOS."
+            exit 1
+          fi
+          if [[ "$NEEDED" == false ]]; then
+            echo "Nothing in this change can build differently on macOS (scripts/needs-macos.sh)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          result=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
+            --jq '.jobs[] | select(.name == "macOS build") | .conclusion')
+          echo "macOS build: ${result:-did not run}"
+          [[ "$result" == success ]]
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
     name: Build passed
     if: always()
-    needs: [lint, build, rust-only, bot-screen, mutants]
+    needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
