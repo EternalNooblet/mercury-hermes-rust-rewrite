@@ -217,6 +217,8 @@ mod tests {
         assert!(matches!(label.align_x, iced::advanced::text::Alignment::Center));
         assert_eq!((label.position.x, label.position.y), (100.0, 62.0));
         assert_eq!(label.content, "Hermes");
+        assert_eq!(label.color, super::Color::WHITE, "the label takes the colour it is given");
+        assert_eq!(label.size, iced::Pixels(11.0));
     }
 
     use super::*;
