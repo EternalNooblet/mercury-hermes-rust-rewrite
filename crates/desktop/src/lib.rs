@@ -2045,7 +2045,7 @@ impl Hermes {
                     }
                 }
                 if let connections::Action::GatewaySignedIn(_, url, Ok(())) | connections::Action::GatewaySignedOut(url, Ok(())) = &action {
-                    let stale: Vec<_> = self.gateway_pool.keys().filter(|route| matches!(route, remote::Route::Remote { origin, .. } if origin == url.trim().trim_end_matches('/'))).cloned().collect();
+                    let stale: Vec<_> = self.gateway_pool.keys().filter(|route| route.auth_origin() == Some(url.trim().trim_end_matches('/'))).cloned().collect();
                     for route in stale {
                         if matches!(action, connections::Action::GatewaySignedOut(..)) {
                             self.discard_signed_out(&route);
@@ -2056,7 +2056,7 @@ impl Hermes {
                         if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
                     }
                 }
-                let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_)
+                let switch = matches!(&action, connections::Action::Save | connections::Action::UseSaved(_) | connections::Action::StockProfile(_)
                     | connections::Action::Mode(connections::Mode::Local)
                     | connections::Action::GatewaySignedIn(_, _, Ok(()))
                     | connections::Action::ResetUnreadableGatewaySignIns

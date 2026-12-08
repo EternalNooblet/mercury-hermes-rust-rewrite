@@ -19,6 +19,24 @@ Run the app using [the platform instructions](../README.md#build-from-source). T
 | Local chat data | [Storage and concurrency](../crates/library/README.md#storage-and-concurrency) shows `mercury.db`, session attachments and draft files, and how older JSON files migrate. |
 | Backups | The desktop [backup screen](../crates/desktop/src/backup.rs) previews native backups before restoring them through [the library](../crates/library/src/native_backup.rs). A restored chat keeps each message's original send time, including across a later backup and restore. |
 
+## Run independent MCP calls on one HTTP session
+
+In the calling profile's `agent-settings.json`, add the server's exact configured URL under `mcp_server_settings`. Enable overlap for an HTTP server whose tools can run independently and whose session runs without sampling or elicitation.
+
+```json
+{
+  "mcp_server_settings": {
+    "https://tools.example.com/mcp": {
+      "supports_parallel_tool_calls": true,
+      "sampling": { "enabled": false },
+      "elicitation": { "enabled": false }
+    }
+  }
+}
+```
+
+Mercury connects and discovers tools before sending the batch. It checks permission and approval for each call, then runs consecutive approved calls to the same negotiated Streamable HTTP session together. Each result belongs to its original call and appears in the model's call order. The default, legacy SSE, stdio, and sessions using sampling or elicitation execute serially.
+
 ## Diagnose a gateway startup failure
 
 Open **Settings → Gateways** and select the **Local** connection. If **Start** fails, check whether the profile directory and owner lock are accessible. The launcher waits up to 15 seconds for the control endpoint. Check for an existing owner of the same profile before retrying.
@@ -32,6 +50,37 @@ Reconnect to the same profile and open the existing chat. If replay reports a ga
 A moved profile can reopen a chat whose private workspace path no longer exists. An existing external working directory remains attached. Once a remote session reports its model, the composer and context meter use that model's capabilities. Edits to reasoning and generation options apply to the gateway session while preserving its model, provider group, and unrelated options.
 
 If the gateway reports `session_busy`, identify the process still holding the conversation, then close it gracefully. Protect the existing profile and try a disposable profile to distinguish setup problems from corrupt or unreadable saved state.
+
+## Configure child agent routes and background work
+
+In the profile's `agent-settings.json`, define named inference routes and the roles that can use them. A route can inherit the chat's backend, choose a saved endpoint with `endpoint:<id>`, or select a managed account with `account:<id>`. Set `allow_profile_fallbacks` on a role to use the profile's existing delegation fallback chain. Each child uses the parent's workspace and a tool grant no broader than its parent's.
+
+```json
+{
+  "delegation": {
+    "default_role": "research",
+    "routes": {
+      "quick": { "provider": "chat", "model": "your-model-id" }
+    },
+    "roles": {
+      "research": {
+        "routes": ["parent", "quick"],
+        "max_depth": 1,
+        "max_concurrent": 2,
+        "max_turns": 5,
+        "timeout_seconds": 120,
+        "max_output_tokens": 2048,
+        "allow_background": true,
+        "terminal_tools": false
+      }
+    }
+  }
+}
+```
+
+Foreground delegation returns the children's answers in task order. Children with depth remaining can delegate within their role and wait for the results. With `background: true`, the conversation's turn returns task IDs while permitted children keep running. A background child declines requests that would need interactive tool approval. The parent can use the tool's `status` and `cancel` actions, and the owner can use `delegation.list` and `delegation.cancel` on the attached conversation. Supply a task ID to cancel only that child, or a delegation ID to cancel its batch.
+
+Reopening the conversation restores the saved child statuses and results. An owner restart marks unfinished children as interrupted so their previous work can be reconciled.
 
 ## Related docs
 
