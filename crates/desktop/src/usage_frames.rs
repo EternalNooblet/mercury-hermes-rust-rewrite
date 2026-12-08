@@ -143,6 +143,16 @@ impl Journal {
         self.pending.sort_by(|left, right| left.day.cmp(&right.day));
     }
 
+    /// Take the open slot when it belongs to `day`. A slot another window already carried into the next
+    /// day is left where it is: consuming it here would drop that window's checkpoint.
+    fn take_open(&mut self, day: &str) -> Option<Day> {
+        if self.today.as_ref().is_some_and(|open| open.day == day) {
+            self.today.take()
+        } else {
+            None
+        }
+    }
+
     /// Claim the oldest day no other window is sending, so two windows never report one day twice.
     fn claim(&mut self, attempt: String, now: i64) -> Option<(Day, String)> {
         let day = self.pending.iter().find(|entry| !self.claims.contains_key(&entry.day))?.clone();
@@ -462,8 +472,9 @@ impl State {
         let Some(scope) = self.scope.clone() else { return };
         let stable = day.day.clone();
         match change_shared(&scope, |journal| {
-            let open = journal.today.take().filter(|open| open.day == stable);
-            let total = open.unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() }).plus(&fresh);
+            let total = journal.take_open(&stable)
+                .unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() })
+                .plus(&fresh);
             if !total.is_empty() {
                 journal.freeze(total);
             }
@@ -486,8 +497,7 @@ impl State {
         let fresh = day.on_top_of(&self.written);
         let stable = day.day.clone();
         match change_shared(&scope, |journal| {
-            let kept = journal.today.take().filter(|open| open.day == stable)
-                .unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() });
+            let kept = journal.take_open(&stable).unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() });
             journal.today = Some(kept.plus(&fresh)).filter(|open| !open.is_empty());
         }) {
             Ok(Some((journal, ()))) => {
@@ -1288,6 +1298,51 @@ mod tests {
         let yesterday = mine("2026-12-04", 60_000, &[("gte_5s", 9)]);
         assert_eq!(live.on_top_of(&yesterday).visible_ms, 1_600, "a copy from another day is no baseline");
         assert_eq!(live.on_top_of(&yesterday).frames.get("1s_to_5s"), Some(&2));
+    }
+
+    #[test]
+    fn the_open_slot_is_taken_only_for_the_day_that_asks_for_it() {
+        let mut journal = Journal::default();
+        journal.today = Some(mine("2026-12-05", 1_000, &[("gte_5s", 1)]));
+        assert_eq!(journal.take_open("2026-12-06"), None, "a slot the next day already owns is left alone");
+        assert_eq!(journal.today.as_ref().map(|day| day.day.as_str()), Some("2026-12-05"), "{journal:?}");
+        assert_eq!(journal.take_open("2026-12-05").map(|day| day.visible_ms), Some(1_000));
+        assert_eq!(journal.today, None);
+        assert_eq!(journal.take_open("2026-12-05"), None, "a slot is taken once");
+    }
+
+    #[test]
+    fn a_late_rollover_keeps_the_new_day_another_window_already_checkpointed() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| {
+            journal.today = Some(mine("2026-12-05", 60_000, &[("gte_5s", 1)]));
+        }).unwrap();
+        let before = at("2026-12-05T23:59:00Z");
+        let after = at("2026-12-06T00:00:30Z");
+        let mut first = State::open(Some(path.clone()), before);
+        let mut second = State::open(Some(path.clone()), before);
+
+        // The first window rolls over and checkpoints a frame for the new day.
+        first.since = None;
+        let (started, seen) = frame(120);
+        first.observe(after, true, started, seen);
+        first.tick(at("2026-12-06T00:01:00Z"), true);
+        let slot = read(&journal_path(&path)).today.unwrap();
+        assert_eq!(slot.day, "2026-12-06", "{slot:?}");
+        assert_eq!(slot.frames.get("100ms_to_250ms"), Some(&1), "{slot:?}");
+
+        // The second window rolls over late: freezing the old day must leave the new day's slot alone.
+        second.since = None;
+        let (started, seen) = frame(300);
+        second.observe(at("2026-12-06T00:02:00Z"), true, started, seen);
+        second.tick(at("2026-12-06T00:02:30Z"), true);
+        let journal = read(&journal_path(&path));
+        let slot = journal.today.clone().unwrap();
+        assert_eq!(slot.day, "2026-12-06");
+        assert_eq!(slot.frames.get("100ms_to_250ms"), Some(&1), "the earlier checkpoint survives: {slot:?}");
+        assert_eq!(slot.frames.get("250ms_to_1s"), Some(&1), "and the late one is added");
+        assert_eq!(journal.pending.len(), 1, "the old day is still frozen once: {journal:?}");
+        assert_eq!(journal.pending[0].day, "2026-12-05");
     }
 
     #[test]
