@@ -97,13 +97,27 @@ pub fn initialize(
     Ok(PolicyCatalog::open(&path, profile)?)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
 
     #[test]
+    fn initializes_only_after_checking_the_catalog_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("invalid\0.sqlite3");
+        let issuer = "https://accounts.google.com";
+        let owner = VerifiedIdentity::from_verified_claims(issuer, "owner");
+        let error = initialize(&path, issuer, owner, ProfileId::new(), ScopeId::from_bytes([1; 16]))
+            .err()
+            .expect("the catalog filename is invalid");
+        assert_eq!(error.to_string(), "Could not check the Teams policy catalog");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn catalog_accepts_directory_aliases_and_rejects_catalog_file_aliases() {
+        use std::os::unix::fs::symlink;
+
         let root = tempfile::tempdir().unwrap();
         let profile_dir = root.path().join("profile");
         fs::create_dir(&profile_dir).unwrap();
