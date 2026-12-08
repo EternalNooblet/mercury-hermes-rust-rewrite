@@ -38,7 +38,15 @@ jobs:
           if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             BASE=$(git rev-parse "$HEAD_SHA^" 2>/dev/null || git hash-object -t tree /dev/null)
           fi
-          scripts/check-rust-only.sh "$(git merge-base "$BASE" "$HEAD_SHA" 2>/dev/null || echo "$BASE")" "$HEAD_SHA" "$BRANCH"
+          base=$(git merge-base "$BASE" "$HEAD_SHA" 2>/dev/null || echo "$BASE")
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          scripts/check-rust-only.sh "$base" "$HEAD_SHA" "$BRANCH"
+      # The code-size ratchet from stock Hermes, for Rust: files stay under 2,000 lines, and one
+      # already over may only shrink (scripts/check-rust-size.sh).
+      - name: Check no Rust file grows past 2,000 lines
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/check-rust-size.sh "$BASE" "$HEAD_SHA"
   # Likely mistakes (not style) and known vulnerabilities in the locked dependencies.
   lint:
     outputs:
@@ -313,6 +321,10 @@ jobs:
           fi
       # macOS and Windows package and smoke-test on main and tags; a pull request packages on Linux only.
       - if: runner.os == 'Linux'
+        env:
+          # A pull request packages only to smoke-test it: the dev build reuses the test step's crates
+          # (about 2 minutes instead of a 20-minute release build). Main and tags ship release builds.
+          PACKAGE_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || 'release' }}
         run: scripts/package-linux.sh
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/package-windows.ps1
