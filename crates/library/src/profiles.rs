@@ -1521,6 +1521,46 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_missing_incomplete_profile_is_refused_before_its_folder_is_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
+        fs::remove_dir_all(&work.path).unwrap();
+        // Equivalent spellings of the existing parent (and of the missing folder itself): only a
+        // check that resolves the existing parent can refuse before recreating the folder.
+        for spelling in [dir.path().join("PROFILES").join("work"), library.profiles_dir().join("WORK")] {
+            assert!(!spelling.exists(), "{spelling:?} starts missing");
+            let error = Library::open(&spelling).unwrap_err();
+            assert!(error.to_string().contains("did not finish"), "refused before creation: {error:#}");
+            assert!(!work.path.exists(), "the refused open recreates no folder");
+        }
+        library.delete_profile("work").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_incomplete_profile_is_refused_before_its_folder_is_recreated() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
+        fs::remove_dir_all(&work.path).unwrap();
+        // The parent reached through a link: lexically not this store's profiles folder, the same
+        // folder once the existing parent is resolved.
+        let link_root = dir.path().join("linkroot");
+        symlink(dir.path(), &link_root).unwrap();
+        let spelling = link_root.join("profiles/work");
+        assert!(!spelling.exists());
+        let error = Library::open(&spelling).unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "refused before creation: {error:#}");
+        assert!(!work.path.exists(), "the refused open recreates no folder");
+        library.delete_profile("work").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn an_equivalent_spelling_of_an_incomplete_profile_still_refuses_to_open() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
