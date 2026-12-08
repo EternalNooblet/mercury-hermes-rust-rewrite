@@ -745,6 +745,33 @@ async fn replay_cutoff_then_resume_warms_a_completed_turn_after_the_result() {
 }
 
 #[tokio::test]
+async fn a_listed_chat_is_active_when_a_message_completes_and_not_when_it_is_renamed() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client.ok("session.create", json!({"title":"Activity"})).await["session_id"].as_str().unwrap().to_owned();
+    async fn active(client: &mut Client, sid: &str) -> f64 {
+        let listed = client.ok("session.list", json!({})).await;
+        listed["sessions"].as_array().unwrap().iter().find(|row| row["id"] == sid).unwrap()["last_active_at"].as_f64().unwrap()
+    }
+    let created = active(&mut client, &sid).await;
+    assert!(created > 0.0, "a chat without messages is active from its creation");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"first","text":"hello"})).await;
+    client.event("message.complete").await;
+    let replied = active(&mut client, &sid).await;
+    assert!(replied > created, "a completed message is activity");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    client.ok("session.title", json!({"session_id":sid,"title":"Renamed"})).await;
+    assert_eq!(active(&mut client, &sid).await, replied, "a rename is not activity");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn stale_stream_identity_is_fenced_after_close_and_reopen_with_overlapping_sequences() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();

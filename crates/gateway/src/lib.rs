@@ -2543,7 +2543,9 @@ impl Shared {
                     row["last_reply"] = json!(last_reply);
                     row["cwd"] = json!(cwd);
                     row["workspace"] = row["cwd"].clone();
-                    row["last_active_at"] = json!(epoch_time(&summary.updated_at));
+                    // Conversation activity, as the library orders chats: a rename or a pin changes
+                    // `updated_at` but is not activity.
+                    row["last_active_at"] = json!(epoch_time(summary.recency()));
                 }
                 rows.push(row);
             }
