@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams"]
+members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams"]
 default-members = ["crates/desktop"]
 exclude = ["vendor"]
 resolver = "2"
@@ -24,6 +24,19 @@ incremental = false
 [profile.mutants]
 inherits = "dev"
 incremental = true
+
+# Keep real-model neural speech fixtures practical for each mutation.
+[profile.mutants.package.candle-core]
+opt-level = 2
+
+[profile.mutants.package.candle-nn]
+opt-level = 2
+
+[profile.mutants.package.candle-transformers]
+opt-level = 2
+
+[profile.mutants.package.rustfft]
+opt-level = 2
 
 [profile.release]
 strip = true
