@@ -222,6 +222,25 @@ fn failed_capture_retries_keep_the_draft_and_submission_identity() {
 }
 
 #[test]
+fn a_failed_composer_send_is_not_offered_in_quick_entry() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        draft_chat(&mut app, false);
+        app.composer = text_editor::Content::with_text("Sent from the composer");
+        let _ = app.update(Message::Send);
+        let pending = app.chat.pending.as_ref().expect("the composer submits its prompt");
+        assert!(pending.from_composer);
+        let id = pending.id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(id, Err("fixture failure".into())));
+        // Only a Quick Entry capture is kept for retry; the composer still holds its own text.
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+        assert!(app.quick_entry.window.is_some(), "Quick Entry offered the composer's prompt");
+        assert_eq!(app.composer.text().trim(), "Sent from the composer");
+    });
+}
+
+#[test]
 fn deferred_capture_prompts_preserve_local_and_remote_drafts() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
