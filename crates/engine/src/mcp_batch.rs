@@ -423,6 +423,7 @@ mod tests {
         session.settings.tool_output_bytes = 512;
         session.history.turns.push(Turn {
             prompt: "fixture".into(),
+            message_times: vec![],
             attachments: vec![],
             context: String::new(),
             model: "fixture".into(),
