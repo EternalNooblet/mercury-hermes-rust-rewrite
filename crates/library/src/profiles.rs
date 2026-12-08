@@ -55,15 +55,7 @@ impl Library {
         Library::open(root)
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
-    pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
-        let path = self.root().join("profiles.lock");
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            ensure!(metadata.file_type().is_file(), "Profile lock must be a regular file");
-        }
-        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-        lock.lock_exclusive()?;
-        Ok(lock)
-    }
+    pub(crate) fn lock_profiles(&self) -> Result<fs::File> { lock_registry(self.root()) }
     pub(crate) fn ensure_profiles_dir(&self) -> Result<PathBuf> {
         let path = self.profiles_dir();
         fs::create_dir_all(&path)?;
@@ -151,10 +143,38 @@ impl Library {
     /// projection, a name inside this profile store, and nothing at the recorded name, so a profile
     /// copied from another installation stays as it is for the host to refuse. Repeating either
     /// step does nothing.
-    pub fn recover_projection_binding(&self) -> Result<()> {
+    pub fn recover_projection_binding(&self) -> Result<()> { self.recover_projection_binding_holding(None) }
+
+    /// `held` is the registry lock when the caller already holds it: an export opens the profile it
+    /// is archiving, and must not wait for a lock it owns. Otherwise the recovery takes the lock and
+    /// keeps it across the read, the binding and the cleanup, because a record read without it can be
+    /// out of date by the time it is cleared: a locked mutation finishes that repair and records a
+    /// newer rename, and removing the record "the one that was read" would delete the newer one.
+    pub(crate) fn recover_projection_binding_holding(&self, held: Option<&fs::File>) -> Result<()> {
         if name_for_home(self.root()) == "default" { return Ok(()) }
+        let Some(registry) = self.root().parent().and_then(Path::parent) else { return Ok(()) };
+        // An open usually has nothing to repair, and taking the registry lock on every profile open
+        // would serialize opens behind a running export. This look is read-only; the decision below
+        // is made again under the lock, against the record the registry holds then.
+        if !self.repair_pending(registry) { return Ok(()) }
+        let _lock = match held { Some(_) => None, None => Some(lock_registry(registry)?) };
         // The record sits in the registry root, one level above `profiles/`.
-        if let Some(registry) = self.root().parent().and_then(Path::parent) { finish_recorded_rename(registry, |record| record.to == name_for_home(self.root()))? }
+        finish_recorded_rename(registry, |record| record.to == name_for_home(self.root()))?;
+        self.repair_stale_projection()
+    }
+
+    /// Whether opening this profile has anything to decide at all: a rename record this store holds,
+    /// or a projection that names a folder other than this one.
+    fn repair_pending(&self, registry: &Path) -> bool {
+        if fs::symlink_metadata(rename_record_path(registry)).is_ok() { return true }
+        // A file this app cannot read names no folder it may bind, so it is not a reason to take the
+        // lock: the pass under it reports the file, and the open goes on either way.
+        projection_owner(self.root()).is_ok_and(|owner| owner.is_some_and(|owner| ordinary(Path::new(&owner)) != ordinary(self.root())))
+    }
+
+    /// The repair that needs no record: this app's projection, a name inside this profile store, and
+    /// nothing at the name it still records.
+    fn repair_stale_projection(&self) -> Result<()> {
         let Some(owner) = projection_owner(self.root())? else { return Ok(()) };
         let (owner, home) = (ordinary(Path::new(&owner)), ordinary(self.root()));
         if owner == home { return Ok(()) }
@@ -216,7 +236,7 @@ impl Library {
         // The profile's catalog stays locked from the snapshot until tar has read every chat
         // folder: a chat deleted in between would leave a catalog entry with no folder, which the
         // restored profile refuses to open.
-        let archive = Library::open(&profile)?.holding_catalog(|| {
+        let archive = Library::open_holding(&profile, Some(&_lock))?.holding_catalog(|| {
             let _ = fs::remove_file(&copy);
             hermes_engine::db::snapshot(&profile, &copy)?;
             // The archive holds the profile's chats and settings: tar fills a private file, which
@@ -371,6 +391,19 @@ fn bind_projection_at(profile: &Path, home: &Path) -> Result<()> {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RenameRecord { from: String, to: String }
 
+/// The registry's mutation lock. Every change to the profile folders and to the rename record takes
+/// it, and so does an open that has something to repair, so a record is read, applied and cleared
+/// without another mutation replacing it in between.
+fn lock_registry(registry: &Path) -> Result<fs::File> {
+    let path = registry.join("profiles.lock");
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        ensure!(metadata.file_type().is_file(), "Profile lock must be a regular file");
+    }
+    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+    lock.lock_exclusive()?;
+    Ok(lock)
+}
+
 fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
 
 fn write_rename_record(registry: &Path, from: &str, to: &str) -> Result<()> {
@@ -379,6 +412,18 @@ fn write_rename_record(registry: &Path, from: &str, to: &str) -> Result<()> {
     let body = serde_json::to_vec(&RenameRecord { from: from.into(), to: to.into() })?;
     fs::write(rename_record_path(registry), body).context("Could not record the profile rename")?;
     Ok(())
+}
+
+/// Remove the record this pass read and judged, and only that one. A newer mutation replaces the
+/// file with a record of its own, so clearing whatever sits at the path would lose the newer rename's
+/// recovery; the registry lock keeps a replacement from landing between the read and the removal, and
+/// the comparison keeps a caller that holds no lock from removing a record it never judged.
+fn clear_judged_rename_record(registry: &Path, record: &RenameRecord) -> Result<()> {
+    let Ok(body) = fs::read(rename_record_path(registry)) else { return Ok(()) };
+    match serde_json::from_slice::<RenameRecord>(&body) {
+        Ok(current) if current.from == record.from && current.to == record.to => clear_rename_record(registry),
+        _ => Ok(()),
+    }
 }
 
 fn clear_rename_record(registry: &Path) -> Result<()> {
@@ -407,7 +452,7 @@ fn finish_recorded_rename(registry: &Path, allowed: impl Fn(&RenameRecord) -> bo
             if ordinary(Path::new(&owner)) != home { bind_projection_at(&destination, &home)?; }
         }
     }
-    clear_rename_record(registry)
+    clear_judged_rename_record(registry, &record)
 }
 
 /// The memory host stores and compares the ordinary drive or UNC path, while Windows canonicalizes to
@@ -1078,5 +1123,123 @@ mod tests {
         library.create_profile("work").unwrap();
         Library::open(&copy.path).unwrap();
         assert_eq!(claimed(&copy.path), ordinary(&work.path).to_string_lossy(), "only a recorded rename, never a reused name on its own, rebinds a projection");
+    }
+
+    #[test]
+    fn an_open_leaves_the_record_of_a_rename_that_replaced_the_one_it_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        // Office moved off `work` and stopped before binding, so opening Office has a record to finish:
+        // this is the record that opener reads before it reaches the registry lock.
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        library.record_rename("work", "office").unwrap();
+        let office = library.profile_path("office").unwrap();
+        fs::rename(&work.path, &office).unwrap();
+        let judged = RenameRecord { from: "work".into(), to: "office".into() };
+        // A locked mutation finishes that repair and then starts `studio` -> `lab`, which stops after
+        // its move: the shared record now names Lab, and nothing else explains the move.
+        finish_recorded_rename(dir.path(), |_| true).unwrap();
+        let studio = library.create_profile("studio").unwrap();
+        owned_projection(&studio.path, ordinary(&studio.path));
+        library.record_rename("studio", "lab").unwrap();
+        let lab = library.profile_path("lab").unwrap();
+        fs::rename(&studio.path, &lab).unwrap();
+        assert_eq!(claimed(&lab), ordinary(&studio.path).to_string_lossy(), "the moved folder still names the name it left");
+        // The older opener now clears what it judged, which is no longer there.
+        clear_judged_rename_record(dir.path(), &judged).unwrap();
+        assert!(dir.path().join(RENAME_RECORD).is_file(), "an older recovery never removes a newer rename's record");
+        // Reusing Studio finishes the newer rename, so Lab's projection follows the folder that exists.
+        library.create_profile("studio").unwrap();
+        assert_eq!(claimed(&lab), ordinary(&fs::canonicalize(&lab).unwrap()).to_string_lossy(), "the newer repair survived the older opener");
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "the finished rename leaves no record");
+        Library::open(&lab).unwrap();
+        assert_eq!(claimed(&lab), ordinary(&fs::canonicalize(&lab).unwrap()).to_string_lossy(), "Lab stays usable");
+    }
+
+    #[test]
+    fn an_open_locks_only_when_it_has_something_to_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        fs::remove_file(dir.path().join("profiles.lock")).unwrap();
+        // A healthy profile opens without the registry lock, so no lock file appears.
+        Library::open(&work.path).unwrap();
+        assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
+        assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
+        // A record to finish makes the same open take it.
+        library.record_rename("work", "office").unwrap();
+        let office = library.profile_path("office").unwrap();
+        fs::rename(&work.path, &office).unwrap();
+        assert!(!dir.path().join("profiles.lock").exists());
+        Library::open(&office).unwrap();
+        assert!(dir.path().join("profiles.lock").exists(), "an open with a record to finish holds the registry lock");
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy());
+        // A profile with no projection at all has nothing to repair either.
+        let bare = library.create_profile("bare").unwrap().path;
+        fs::remove_file(dir.path().join("profiles.lock")).unwrap();
+        Library::open(&bare).unwrap();
+        assert!(!dir.path().join("profiles.lock").exists(), "a profile with no projection takes no lock");
+        // A lock that is not a regular file is refused, not opened.
+        let hostile = tempfile::tempdir().unwrap();
+        fs::create_dir(hostile.path().join("profiles.lock")).unwrap();
+        let error = Library::open(hostile.path()).unwrap().lock_profiles().unwrap_err();
+        assert_eq!(error.to_string(), "Profile lock must be a regular file");
+    }
+
+    #[test]
+    fn a_cleanup_keeps_a_record_for_the_same_source_and_another_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        library.create_profile("work").unwrap();
+        // The record a pass read was `work` -> `office`; the file now reads `work` -> `home`, another
+        // rename of the same profile, so it is a different record and must survive.
+        write_rename_record(dir.path(), "work", "office").unwrap();
+        let judged = RenameRecord { from: "work".into(), to: "office".into() };
+        write_rename_record(dir.path(), "work", "home").unwrap();
+        clear_judged_rename_record(dir.path(), &judged).unwrap();
+        assert!(dir.path().join(RENAME_RECORD).is_file(), "another destination is another record");
+        // The record this pass read is the one it clears.
+        let judged = RenameRecord { from: "work".into(), to: "home".into() };
+        clear_judged_rename_record(dir.path(), &judged).unwrap();
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "the record that was read is cleared");
+    }
+
+    #[test]
+    fn an_open_handed_the_registry_lock_takes_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        library.record_rename("work", "office").unwrap();
+        let office = library.profile_path("office").unwrap();
+        fs::rename(&work.path, &office).unwrap();
+        fs::remove_file(dir.path().join("profiles.lock")).unwrap();
+        // An export hands the registry lock it holds to the open it makes, so the recovery uses that
+        // lock and takes no second one: an open never waits for a lock its own caller holds.
+        let held = tempfile::tempfile().unwrap();
+        Library::open_holding(&office, Some(&held)).unwrap();
+        assert!(!dir.path().join("profiles.lock").exists(), "an open handed a lock takes none");
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy(), "the recovery still binds the projection");
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "the finished rename leaves no record");
+    }
+
+    #[test]
+    fn an_open_clears_a_record_left_after_its_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        owned_projection(&work.path, ordinary(&work.path));
+        library.record_rename("work", "office").unwrap();
+        let office = library.profile_path("office").unwrap();
+        fs::rename(&work.path, &office).unwrap();
+        // The move ran and the projection was bound, then the process stopped before the record went.
+        bind_projection(&office).unwrap();
+        assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy());
+        assert!(dir.path().join(RENAME_RECORD).is_file(), "the record outlived its bind");
+        // Nothing is left to bind, but the record still has to go: a later rename must not inherit it.
+        Library::open(&office).unwrap();
+        assert!(!dir.path().join(RENAME_RECORD).exists(), "an open clears the record of a bind that already ran");
     }
 }
