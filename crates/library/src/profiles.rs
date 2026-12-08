@@ -51,15 +51,23 @@ const PROJECTION_VERSION: i64 = 1;
 /// profile after another profile takes its old name.
 const RENAME_RECORD: &str = "profile-rename.json";
 
+/// Locate the registry of a canonical profile home without opening either directory.
+pub fn registry_root(home: &Path) -> Result<&Path> {
+    if name_for_home(home) == "default" {
+        return Ok(home);
+    }
+    home.parent().and_then(Path::parent).context("A profile folder has no registry")
+}
+
 impl Library {
     /// The library that holds every profile. A named profile's home is `<root>/profiles/<name>`;
     /// its own folder holds no other profiles, so listing or creating them there would make a
     /// nested registry.
     pub fn registry(&self) -> Result<Library> {
-        if name_for_home(self.root()) == "default" {
+        let root = registry_root(self.root())?;
+        if root == self.root() {
             return Ok(self.clone());
         }
-        let root = self.root().parent().and_then(Path::parent).context("A profile folder has no registry")?;
         Library::open(root)
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
@@ -609,6 +617,24 @@ mod tests {
         assert_eq!(fs::read_to_string(restored.join("project/backend_migration/env.bak")).unwrap(),
             "project/backend_migration");
         assert!(profile.join("backend_migration/env.bak").is_file());
+    }
+
+    #[test]
+    fn default_and_named_profiles_see_the_same_registry_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let default = Library::open(root.path().join("owner/library")).unwrap();
+        let work = Library::open(default.create_profile("work").unwrap().path).unwrap();
+        let sibling = default.create_profile("sibling").unwrap();
+
+        for (caller, library) in [("default", &default), ("work", &work)] {
+            let profiles = library.registry().unwrap().profiles().unwrap();
+            let observed = profiles.iter().find(|profile| profile.name == sibling.name);
+            assert_eq!(
+                observed.map(|profile| &profile.path),
+                Some(&sibling.path),
+                "{caller} should see the owning registry's sibling",
+            );
+        }
     }
 
     #[test]

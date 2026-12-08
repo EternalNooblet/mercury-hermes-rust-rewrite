@@ -9,6 +9,7 @@ mod transport;
 mod transport;
 use crate::{SessionGrant, Shared, client::GatewayClient};
 use anyhow::{Context, Result, bail, ensure};
+pub use cli::operator_error_json;
 pub use cli::{dispatch_role, serve};
 pub(super) use holder::{address_holder, bind_error};
 use hermes_engine::Config;
