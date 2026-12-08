@@ -513,15 +513,20 @@ impl State {
             let kept = journal.take_open(&stable);
             if kept.is_none() && journal.today.is_some() {
                 // The slot belongs to another day, which its own window is collecting: keep it. This
-                // tick's counts stay with this window and are frozen with the day at its rollover.
-                return;
+                // tick's counts are not written, so they stay unmarked and are frozen with the day at
+                // its rollover.
+                return false;
             }
             let day_open = kept.unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() });
             journal.today = Some(day_open.plus(&fresh)).filter(|open| !open.is_empty());
+            true
         }) {
-            Ok(Some((journal, ()))) => {
+            Ok(Some((journal, persisted))) => {
                 self.journal = journal;
-                self.written = day;
+                if persisted {
+                    // Only the counts this edit actually put in the journal are written off.
+                    self.written = day;
+                }
             }
             Ok(None) => self.revoke(),
             Err(_) => {}
@@ -1328,6 +1333,25 @@ mod tests {
         assert_eq!(journal.take_open("2026-12-05").map(|day| day.visible_ms), Some(1_000));
         assert_eq!(journal.today, None);
         assert_eq!(journal.take_open("2026-12-05"), None, "a slot is taken once");
+    }
+
+    #[test]
+    fn a_deferred_tick_still_freezes_its_own_counts_at_the_rollover() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| {
+            journal.today = Some(mine("2026-12-06", 1_000, &[("100ms_to_250ms", 1)]));
+        }).unwrap();
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T23:59:00Z"));
+        state.live = mine("2026-12-05", 0, &[("250ms_to_1s", 1)]);
+        state.save(at("2026-12-05T23:59:30Z"));
+
+        // The tick that lands after midnight freezes day 1, which still carries the deferred frame.
+        state.since = None;
+        state.tick(at("2026-12-06T00:00:30Z"), true);
+        let journal = read(&journal_path(&path));
+        let pending = journal.pending.iter().find(|day| day.day == "2026-12-05").expect("day 1 is pending");
+        assert_eq!(pending.frames.get("250ms_to_1s"), Some(&1), "the deferred frame is not lost: {journal:?}");
+        assert_eq!(journal.today.as_ref().map(|day| day.day.as_str()), Some("2026-12-06"), "and day 2's slot is kept");
     }
 
     #[test]
