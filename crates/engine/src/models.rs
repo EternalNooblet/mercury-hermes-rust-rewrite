@@ -677,8 +677,11 @@ fn catalog_entries(
         {
             supported_parameters.push("temperature".into());
         }
+        // OpenAI-style catalogs list `modalities.input`; Nous Portal (and OpenRouter) publish
+        // `architecture.input_modalities`.
         let inputs: Vec<&str> = entry
             .pointer("/modalities/input")
+            .or_else(|| entry.pointer("/architecture/input_modalities"))
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -1044,6 +1047,22 @@ mod opencode_go_catalog_tests {
             assert_eq!(model.supports_vision, Some(true), "{id}");
             assert_eq!(model.supports_pdf, Some(true), "{id}");
         }
+    }
+
+    #[test]
+    fn portal_input_modalities_give_a_vision_verdict_and_keep_unknown_apart() {
+        let entries = json!([
+            {"id":"nous/vision","architecture":{"input_modalities":["text","image"]}},
+            {"id":"nous/text","architecture":{"input_modalities":["text"]}},
+            {"id":"nous/unlisted","architecture":{"tokenizer":"fixture"}},
+            {"id":"nous/bare"}
+        ]);
+        let models = catalog_entries(entries.as_array().unwrap(), &|_, _| None, true).unwrap();
+        let vision = |id: &str| models.iter().find(|model| model.id == id).unwrap().supports_vision;
+        assert_eq!(vision("nous/vision"), Some(true));
+        assert_eq!(vision("nous/text"), Some(false), "text-only is a verdict, not unknown");
+        assert_eq!(vision("nous/unlisted"), None);
+        assert_eq!(vision("nous/bare"), None);
     }
 
     #[tokio::test]
