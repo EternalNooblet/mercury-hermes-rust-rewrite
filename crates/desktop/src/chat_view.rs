@@ -1210,10 +1210,15 @@ impl Hermes {
             }
             Update::Submitted(id, result) => {
                 self.chat.submitting = false;
+                let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && !pending.from_composer)
+                    .and_then(|pending| pending.params["text"].as_str()).map(str::to_owned);
                 if let Err(e) = result {
+                    // Quick Entry closed when it sent; offer the capture there again.
+                    if let Some(prompt) = capture { self.quick_entry.keep_for_retry(prompt); }
                     self.error(e);
                     return Task::none();
                 }
+                if capture.is_some() { self.quick_entry.delivered(); }
                 if let Some(pending) = self.chat.pending.take()
                     && pending.id == id
                 {

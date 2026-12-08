@@ -28,6 +28,8 @@ pub(super) struct State {
     target: Option<Target>,
     /// Focus settles for a moment after the window opens over another app.
     opened_at: Option<std::time::Instant>,
+    /// A capture the gateway rejected, offered again the next time the window opens.
+    failed: Option<String>,
 }
 
 /// The hotkey arrives while another app is in front: bring Hermes forward so
@@ -41,6 +43,10 @@ pub(super) fn activate_app() {
 }
 
 impl State {
+    /// Keep a rejected capture so reopening Quick Entry can retry it without retyping.
+    pub fn keep_for_retry(&mut self, prompt: String) { self.failed = Some(prompt); }
+    /// The capture was accepted; there is nothing left to retry.
+    pub fn delivered(&mut self) { self.failed = None; }
     /// Register the global shortcut. Must run on the main thread (AppKit).
     pub fn register(&mut self) {
         let modifier = if cfg!(target_os = "macos") { Modifiers::META } else { Modifiers::CONTROL };
@@ -83,7 +89,11 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             });
             open.map(|id| Message::QuickEntry(Action::Opened(id)))
         }
-        Action::Opened(id) => { app.quick_entry.window = Some(id); Task::batch([window::gain_focus(id), iced::widget::operation::focus(INPUT)]) }
+        Action::Opened(id) => {
+            app.quick_entry.window = Some(id);
+            if app.quick_entry.text.is_empty() && let Some(failed) = app.quick_entry.failed.clone() { app.quick_entry.text = failed; }
+            Task::batch([window::gain_focus(id), iced::widget::operation::focus(INPUT)])
+        }
         Action::Text(v) => { app.quick_entry.text = v; Task::none() }
         Action::Target(t) => { app.quick_entry.target = Some(t); Task::none() }
         Action::Dismiss => close(app),

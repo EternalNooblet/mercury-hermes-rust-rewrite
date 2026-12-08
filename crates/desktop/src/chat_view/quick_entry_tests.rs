@@ -202,10 +202,22 @@ fn failed_capture_retries_keep_the_draft_and_submission_identity() {
             Err("fixture failure".into()),
         ));
         assert_draft(&app, &summary);
-        submit(&mut app, DRAFT, quick_entry::Target::Current);
-        assert_eq!(app.chat.pending.as_ref().unwrap().id, id);
+        assert!(app.quick_entry.window.is_none(), "sending closed Quick Entry");
+        // Reopening offers the rejected capture, so Enter retries it without retyping.
+        let reopen = |app: &mut Hermes| {
+            let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+        };
+        reopen(&mut app);
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+        assert!(app.quick_entry.window.is_none(), "Enter sent the offered capture");
+        assert!(app.chat.submitting);
+        assert_eq!(app.chat.pending.as_ref().unwrap().id, id, "the retry keeps the submission identity");
+        assert_draft(&app, &summary);
         acknowledge(&mut app, DRAFT);
         assert_draft(&app, &summary);
+        reopen(&mut app);
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+        assert!(app.quick_entry.window.is_some(), "a delivered capture is not offered again");
     });
 }
 
