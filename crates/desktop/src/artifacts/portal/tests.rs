@@ -265,3 +265,13 @@ fn a_bare_file_name_downloads_into_the_working_folder() {
         assert_eq!(std::fs::read(folder.join("saved.png")).unwrap(), b"bare name bytes");
     });
 }
+
+#[test]
+fn a_download_is_staged_beside_its_destination() {
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder.path().join("report.pdf");
+    assert_eq!(staging_dir(&destination), folder.path(), "an explicit folder stages on its own filesystem");
+    assert_eq!(staging_dir(Path::new("report.pdf")), Path::new("."), "a bare filename stages in the working directory");
+    let staged = stage_download(&destination).unwrap();
+    assert_eq!(staged.path().parent(), Some(folder.path()));
+}

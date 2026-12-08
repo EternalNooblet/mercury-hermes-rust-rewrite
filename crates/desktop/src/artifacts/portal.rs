@@ -366,7 +366,13 @@ fn copy_local_download(source: &Path, destination: &Path) -> std::io::Result<()>
 
 // Stage on the destination filesystem so publishing the finished copy is an atomic rename.
 fn stage_download(destination: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-    tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))
+    tempfile::NamedTempFile::new_in(staging_dir(destination))
+}
+
+/// The folder a download is staged in: the destination's own folder, or the working directory
+/// for a bare relative filename (whose parent is empty).
+fn staging_dir(destination: &Path) -> &Path {
+    destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 // ── Labels (library-collections.tsx, lib/external-link.tsx) ──
