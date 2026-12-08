@@ -121,6 +121,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "complete.path" => on(Workspace, &["browse_workspace_paths"]),
         "shell.exec" => on(Workspace, &["run_shell"]),
         "process.list" => on(Session, &["list_processes"]),
+        "delegation.list" | "delegation.cancel" => on(UnscopedProfile, &[]),
         "process.stop" => on(Session, &["stop_process"]),
         "process.kill" => on(Session, &["kill_process"]),
         "rollback.list" => on(Session, &["view_snapshots"]),
