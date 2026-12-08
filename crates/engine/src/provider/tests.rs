@@ -1423,7 +1423,11 @@ async fn rate_limit_and_long_service_retry_after_preserve_the_route_cooldown() {
             observed.fetch_add(1, Ordering::SeqCst);
             async move { (status, [("retry-after", "30")]) }
         }))).await;
-        let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+        // An ephemeral port can be reused before a previous route's cooldown expires.
+        let provider = Provider::new(Config {
+            model: format!("retry-after-{}", status.as_u16()),
+            ..config(format!("{base}/v1"))
+        }).unwrap();
         let started = Instant::now();
         let error = provider.stream(user_messages(), |_| Ok(())).await.unwrap_err();
         assert_eq!(error.downcast_ref::<ProviderFailure>().unwrap().kind, kind);
@@ -1914,7 +1918,7 @@ async fn opencode_go_rate_limits_keep_the_retry_path() {
         (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "3")], "slow down")
     }));
     let (base, server) = serve(router).await;
-    let provider = Provider::new(Config { base_url: base, model: "kimi-k3".into(), api_key: "go-fixture-key".into(), kind: ProviderKind::OpenCodeGo, ..Default::default() }).unwrap();
+    let provider = Provider::new(Config { base_url: base, model: "kimi-k3".into(), api_key: "go-retry-after-fixture-key".into(), kind: ProviderKind::OpenCodeGo, ..Default::default() }).unwrap();
     let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
     assert!(can_fallback(&error), "ordinary 429s stay on the retry/fallback path");
     assert!(retry_until(&error).is_some());
