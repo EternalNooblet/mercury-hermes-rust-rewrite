@@ -26,6 +26,14 @@ fn is_migration_store(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
 }
 
+fn map_profile_create_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        anyhow::anyhow!("A profile with that name already exists")
+    } else {
+        error.into()
+    }
+}
+
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let skill_count = hermes_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
@@ -109,7 +117,7 @@ impl Library {
         ensure!(!self.bots()?.iter().any(|bot| bot.name == name), "A bot with that name already exists");
         ensure!(name != "default" && !path.exists(), "A profile with that name already exists");
         self.ensure_profiles_dir()?;
-        fs::create_dir(&path).context("A profile with that name already exists")?;
+        fs::create_dir(&path).map_err(map_profile_create_error)?;
         Ok(describe(name, &path, false, false))
     }
     pub fn rename_profile(&self, from: &str, to: &str) -> Result<()> {
@@ -653,6 +661,69 @@ mod tests {
         assert_eq!(profile.path, first.profile_path("work").unwrap());
         let names: Vec<_> = second.profiles().unwrap().into_iter().map(|profile| profile.name).collect();
         assert_eq!(names, ["default", "work"]);
+    }
+
+    #[test]
+    fn profile_create_error_mapping_preserves_non_duplicate_filesystem_errors() {
+        let duplicate = map_profile_create_error(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+        assert_eq!(duplicate.to_string(), "A profile with that name already exists");
+        assert_eq!(format!("{duplicate:#}"), "A profile with that name already exists");
+
+        let denied = map_profile_create_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        assert_ne!(denied.to_string(), "A profile with that name already exists");
+        assert!(denied.to_string().contains("permission denied"));
+        assert!(format!("{denied:#}").contains("permission denied"));
+        assert_eq!(
+            denied.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_profile_reports_unwritable_profiles_directory_instead_of_duplicate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let profiles_dir = library.profiles_dir();
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let _restore = RestorePermissions(profiles_dir.clone());
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = library.create_profile("work").unwrap_err();
+        assert_ne!(error.to_string(), "A profile with that name already exists");
+        assert_ne!(format!("{error:#}"), "A profile with that name already exists");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_profile_reports_already_exists_for_occupied_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let profiles_dir = library.profiles_dir();
+        fs::create_dir_all(&profiles_dir).unwrap();
+        // A dangling symlink makes `path.exists()` false while `fs::create_dir` fails with AlreadyExists.
+        std::os::unix::fs::symlink(root.path().join("missing"), profiles_dir.join("work")).unwrap();
+        let error = library.create_profile("work").unwrap_err();
+        assert_eq!(error.to_string(), "A profile with that name already exists");
     }
 
     #[test]
