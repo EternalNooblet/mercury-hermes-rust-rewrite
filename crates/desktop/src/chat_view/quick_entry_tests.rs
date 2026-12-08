@@ -337,6 +337,70 @@ fn a_rejected_new_chat_capture_retries_in_the_chat_it_created() {
     });
 }
 
+/// Open `summary` the way the sidebar does, then let it connect.
+fn navigate(app: &mut Hermes, summary: &SessionSummary) {
+    app.open_gateway_chat(summary.clone());
+    assert_eq!(app.current.as_ref().map(|current| current.id.as_str()), Some(summary.id.as_str()));
+    let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+    app.chat.ready = true;
+}
+
+fn reopen_and_send(app: &mut Hermes) {
+    let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+    let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+}
+
+#[test]
+fn a_rejected_capture_retries_with_its_submission_after_opening_its_chat_again() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let first = draft_chat(&mut app, false);
+        submit(&mut app, "Meant for the first chat", quick_entry::Target::Current);
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(id.clone(), Err("fixture failure".into())));
+
+        let other = app.library.as_ref().unwrap().create_session(None, Some("Another chat")).unwrap();
+        navigate(&mut app, &other);
+        reopen_and_send(&mut app);
+        assert!(!app.chat.submitting, "nothing is sent to a chat the capture was not meant for");
+
+        navigate(&mut app, &first);
+        assert!(app.chat.pending.is_none(), "opening the chat cleared its pending submission");
+        reopen_and_send(&mut app);
+        let pending = app.chat.pending.as_ref().expect("the retry is sent");
+        assert_eq!((pending.id.as_str(), pending.params["session_id"].as_str()), (id.as_str(), Some(first.id.as_str())),
+            "the retry keeps the chat and the submission it was first sent with");
+    });
+}
+
+#[test]
+fn a_rejected_capture_waits_for_its_own_gateway() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        draft_chat(&mut app, false);
+        submit(&mut app, "Meant for this gateway", quick_entry::Target::Current);
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(id.clone(), Err("fixture failure".into())));
+        let local = app.chat.connection.clone().unwrap();
+
+        // The same session id on another gateway is another chat.
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let origin = "http://127.0.0.1:1";
+        app.connections.config.mode = connections::Mode::Remote;
+        app.connections.config.url = origin.into();
+        connections::save_test_token(&root, origin, "fixture-token").unwrap();
+        let elsewhere = remote::Route::selected(&root, &app.connections).unwrap();
+        app.chat.connection = Some(remote::Connection::new(root, elsewhere, app.config.clone()));
+        reopen_and_send(&mut app);
+        assert!(!app.chat.submitting, "a session id from another gateway is not the capture's chat");
+
+        app.connections.config.mode = connections::Mode::Local;
+        app.chat.connection = Some(local);
+        reopen_and_send(&mut app);
+        assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()));
+    });
+}
+
 #[test]
 fn a_rejected_capture_is_not_retried_into_a_different_chat() {
     crate::interaction_tests::isolated_ui_test(|| {

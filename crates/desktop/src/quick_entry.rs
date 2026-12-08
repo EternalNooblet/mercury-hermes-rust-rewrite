@@ -32,10 +32,17 @@ pub(super) struct State {
     failed: Option<Retry>,
 }
 
-/// A rejected capture and the chat it was sent to. A retry goes back to that chat, so a New chat
-/// capture does not create a second chat or a second submission.
-#[derive(Debug, Clone)]
-struct Retry { prompt: String, session: Option<String> }
+/// A rejected capture, the chat it was sent to and its submission. A retry goes back to that chat
+/// on that gateway with the same submission, so a New chat capture does not create a second chat
+/// and a retry after opening the chat again does not send a second message. Session ids are
+/// scoped to their gateway, so the route is part of the chat's identity.
+#[derive(Clone)]
+pub(super) struct Retry {
+    pub prompt: String,
+    pub route: Option<super::remote::Route>,
+    pub session: Option<String>,
+    pub submission: Option<(String, serde_json::Value)>,
+}
 
 /// The hotkey arrives while another app is in front: bring Hermes forward so
 /// the capture window takes keyboard focus.
@@ -50,8 +57,8 @@ pub(super) fn activate_app() {
 impl State {
     /// Keep a rejected capture so reopening Quick Entry can retry it without retyping, in the chat
     /// it was sent to (which a New chat capture has already created).
-    pub fn keep_for_retry(&mut self, prompt: String, session: Option<String>) {
-        self.failed = Some(Retry { prompt, session });
+    pub fn keep_for_retry(&mut self, retry: Retry) {
+        self.failed = Some(retry);
         self.target = Some(Target::Current);
     }
     /// The capture was accepted; there is nothing left to retry.
@@ -115,11 +122,15 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let mut target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
             if app.running || app.chat.submitting { return Task::none(); }
             // Retrying a rejected capture: send it again in its own chat, keeping its submission.
-            if let Some(retry) = app.quick_entry.failed.as_ref().filter(|retry| retry.prompt == prompt && target == Target::Current) {
-                if retry.session.as_ref().is_some_and(|session| app.current.as_ref().is_none_or(|current| &current.id != session)) {
+            if let Some(retry) = app.quick_entry.failed.clone().filter(|retry| retry.prompt == prompt && target == Target::Current) {
+                let route = app.chat.connection().map(|connection| connection.route.clone());
+                let session = app.current.as_ref().map(|current| current.id.clone());
+                if (retry.session.is_some() && retry.session != session) || retry.route != route {
                     app.note("Open the chat this capture was sent to, then press Enter to retry it.");
                     return Task::none();
                 }
+                // Opening the chat again cleared its pending submission; the retry restores it.
+                if let Some((id, params)) = retry.submission { app.restore_capture_submission(id, params); }
                 target = Target::Current;
             }
             if target == Target::NewChat {

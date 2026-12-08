@@ -86,6 +86,14 @@ struct PendingSubmission {
 }
 
 impl Hermes {
+    /// A Quick Entry retry sends its capture under the submission it was first sent with, even
+    /// after opening the chat again cleared the pending one.
+    pub(super) fn restore_capture_submission(&mut self, id: String, params: Value) {
+        if self.chat.pending.as_ref().is_none_or(|pending| pending.id != id) {
+            self.chat.pending = Some(PendingSubmission { id, params, from_composer: false });
+        }
+    }
+
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
         if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
             self.save_draft()?;
@@ -1259,10 +1267,17 @@ impl Hermes {
             Update::Submitted(id, result) => {
                 self.chat.submitting = false;
                 let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && !pending.from_composer)
-                    .and_then(|pending| pending.params["text"].as_str()).map(str::to_owned);
+                    .and_then(|pending| Some((pending.params["text"].as_str()?.to_owned(), pending.id.clone(), pending.params.clone())));
                 if let Err(e) = result {
                     // Quick Entry closed when it sent; offer the capture there again.
-                    if let Some(prompt) = capture { self.quick_entry.keep_for_retry(prompt, self.current.as_ref().map(|current| current.id.clone())); }
+                    if let Some((prompt, id, params)) = capture {
+                        self.quick_entry.keep_for_retry(quick_entry::Retry {
+                            prompt,
+                            route: self.chat.connection.as_ref().map(|connection| connection.route.clone()),
+                            session: self.current.as_ref().map(|current| current.id.clone()),
+                            submission: Some((id, params)),
+                        });
+                    }
                     self.error(e);
                     return Task::none();
                 }
