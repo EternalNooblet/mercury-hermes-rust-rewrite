@@ -131,3 +131,29 @@ fn stamp_validation_and_per_destination_election() {
 }
 
 mod receiver;
+
+/// Prints this process's lease folder for the test below; run only as its child.
+#[test]
+#[ignore = "run by a_login_and_a_service_launch_share_one_lease_folder"]
+fn print_lease_dir() {
+    println!("lease-dir={}", lease_dir().unwrap().display());
+}
+
+#[test]
+fn a_login_and_a_service_launch_share_one_lease_folder() {
+    let runtime = tempfile::tempdir().unwrap();
+    let launch = |with_runtime: bool| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "status_report::tests::print_lease_dir", "--ignored", "--nocapture", "--test-threads=1"]);
+        if with_runtime { child.env("XDG_RUNTIME_DIR", runtime.path()); } else { child.env_remove("XDG_RUNTIME_DIR"); }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            stdout.lines().find_map(|line| line.split_once("lease-dir=").map(|(_, dir)| dir.to_owned())).unwrap_or_else(|| panic!("{stdout}"))
+        }
+    };
+    let (login, service) = (launch(true), launch(false));
+    assert_eq!(login, service, "both launches elect through the same lock");
+    assert!(!Path::new(&login).starts_with(runtime.path()));
+}

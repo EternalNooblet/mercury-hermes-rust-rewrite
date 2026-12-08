@@ -45,15 +45,7 @@ pub(super) fn start(shared: &Arc<Shared>, root: &Path) {
     if hermes_library::profiles::name_for_home(root) != "default" {
         return;
     }
-    // The election is shared by independent profile roots running as this OS user.
-    let Some(dirs) = directories::ProjectDirs::from("org", "HermesRust", "Hermes Rust Desktop")
-    else {
-        return;
-    };
-    let leases = dirs
-        .runtime_dir()
-        .unwrap_or_else(|| dirs.data_local_dir())
-        .join("status-report-leases");
+    let Some(leases) = lease_dir() else { return };
     let Ok(client) = target::client().build() else {
         return;
     };
@@ -65,6 +57,14 @@ pub(super) fn start(shared: &Arc<Shared>, root: &Path) {
         shared.admission_paused.clone(),
         shared.shutdown.clone(),
     ));
+}
+
+/// Where the election lock lives. It is shared by independent profile roots running as this OS
+/// user, so it must not depend on the launch environment: a login session has `XDG_RUNTIME_DIR`
+/// and a service under the same account often does not, and two lock folders would let both send.
+fn lease_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("org", "HermesRust", "Hermes Rust Desktop")
+        .map(|dirs| dirs.data_local_dir().join("status-report-leases"))
 }
 
 fn jitter() -> i16 {
