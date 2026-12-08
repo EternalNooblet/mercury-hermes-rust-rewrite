@@ -664,7 +664,7 @@ fn texts(app: &Hermes) -> Vec<String> {
 }
 
 /// Every text `element` draws at 1220×800.
-fn element_texts(element: Element<'_, Message>) -> Vec<String> {
+pub(super) fn element_texts(element: Element<'_, Message>) -> Vec<String> {
     use iced_core::{Rectangle, renderer::Headless, widget::{Id, Operation}};
     struct Texts(Vec<String>);
     impl Operation for Texts {

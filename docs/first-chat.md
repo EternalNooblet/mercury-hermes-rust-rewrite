@@ -23,6 +23,12 @@ From the floating HUD, opening **Keyboard Shortcuts** or another settings page b
 
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
 
+## Open a Hermes Cloud chat
+
+Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, select a cloud agent, and choose **Connect**. If Hermes prompts for certificate trust, check the gateway and certificate before accepting.
+
+The **Agents** section of the chat sidebar lists profiles on the connected cloud gateway. Select a profile to see its chats. Every profile on that gateway uses the same dashboard sign-in, and a chat opens with the history saved under its selected profile.
+
 ## Use OpenCode Go
 
 **Settings → Providers → Accounts → OpenCode Go** (or **API keys → OpenCode Go**) opens the OpenCode Go key form; saving a key for `https://opencode.ai/inference/go`, then **Discover models** lists the models that key can use. Mercury also accepts the older `https://opencode.ai/zen/go/v1` URL, but the documented `/inference/go` base is the preferred and verified route.
