@@ -93,7 +93,7 @@ fn append_file_payload(
     tar: &mut tar::Builder<impl Write>,
     header: &mut tar::Header,
     member: &Path,
-    file: &mut File,
+    file: &mut fs::File,
     size: u64,
     source: &Path,
 ) -> Result<()> {
@@ -128,6 +128,16 @@ fn member_header(metadata: &fs::Metadata) -> tar::Header {
         }
     }
     header.set_metadata(metadata);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let seconds = metadata.mtime();
+        if seconds < 0 {
+            // tar 0.4.46 casts signed Unix mtime to u64 in Header::set_metadata.
+            // Re-encode negative timestamps with GNU tar signed base-256 (all 12 bytes sign-extended).
+            header.as_old_mut().mtime.copy_from_slice(&i128::from(seconds).to_be_bytes()[4..]);
+        }
+    }
     header
 }
 
@@ -315,5 +325,44 @@ mod tests {
                 assert_eq!(restored, native, "{}", path.display());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_pre_1970_mtime_on_unix() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("work");
+        let file = Path::new("notes/old.txt");
+        let dir = Path::new("notes");
+        fs::create_dir_all(profile.join(dir)).unwrap();
+        fs::write(profile.join(file), "ordinary text").unwrap();
+        let times = [(file, -1_i64), (dir, -123_456_i64)];
+        for (path, seconds) in times {
+            let mtime = UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs());
+            let full = profile.join(path);
+            let f = fs::File::open(&full).unwrap();
+            f.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+            assert_eq!(fs::metadata(&full).unwrap().modified().unwrap(), mtime);
+        }
+
+        let backup = write(&profile, "work", &root.path().join("backup.tar.gz"), &[], |_| false).unwrap();
+        let gzip = flate2::read::GzDecoder::new(fs::File::open(&backup).unwrap());
+        let mut parsed = tar::Archive::new(gzip);
+        let mut checked = [false; 2];
+        for entry in parsed.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path().unwrap();
+            let relative = path.strip_prefix("work").unwrap();
+            let index = times.iter().position(|(path, _)| *path == relative)
+                .unwrap_or_else(|| panic!("unexpected archive member: {}", path.display()));
+            assert!(!checked[index], "duplicate archive member: {}", path.display());
+            checked[index] = true;
+            let header = entry.header();
+            assert_eq!(header.as_gnu().unwrap().mtime[..4], [0xff; 4]);
+            assert_eq!(header.mtime().unwrap() as i64, times[index].1, "{}", path.display());
+        }
+        assert_eq!(checked, [true; 2]);
     }
 }
