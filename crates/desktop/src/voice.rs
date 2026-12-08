@@ -407,11 +407,12 @@ impl Hermes {
                     if let Some(command) = hermes_engine::transcribe::wake_command(self.voice.preferences.active_wake_phrase(), &text)
                         && !self.running
                     {
+                        let has_draft = self.composer_has_payload() || self.draft_files.pending > 0;
                         if command.is_empty() {
-                            return self.voice_update(Action::Conversation(true));
+                            return self.voice_update(if has_draft { Action::Record } else { Action::Conversation(true) });
                         }
                         self.voice.transcript = command.to_owned();
-                        if !self.composer.text().trim().is_empty() {
+                        if has_draft {
                             use iced::widget::text_editor;
                             self.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                             self.finish_dictation();
@@ -1295,6 +1296,45 @@ mod conversation_tests {
             ));
             assert_eq!(app.composer.text(), "Keep my draft. open my notes.");
             assert!(!app.voice.wake_listening && !app.voice.conversation && !app.running);
+
+            let directory = tempfile::tempdir().unwrap();
+            let file = hermes_engine::Attachment::capture_bytes(
+                directory.path(), "notes.txt".into(), b"draft fixture",
+            ).unwrap();
+            for pending in [false, true] {
+                app.composer = iced::widget::text_editor::Content::new();
+                app.draft_files.files = if pending { vec![] } else { vec![file.clone()] };
+                app.draft_files.pending = usize::from(pending);
+                app.voice.wake_listening = true;
+                let epoch = app.voice.epoch;
+                let _ = app.voice_update(Action::Signal(
+                    epoch, Signal::Transcript("Hey Jerry, open my notes.".into(), true),
+                ));
+                assert_eq!(app.composer.text(), "open my notes.");
+                assert_eq!(app.draft_files.files.len(), usize::from(!pending));
+                assert!(!app.voice.conversation && !app.running);
+            }
+
+            app.composer = iced::widget::text_editor::Content::new();
+            app.draft_files.pending = 0;
+            app.draft_files.files = vec![file];
+            app.voice.microphone = recorder::SILENT_MICROPHONE;
+            app.voice.dictation_check = || None;
+            app.voice.wake_listening = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Signal(
+                epoch, Signal::Transcript("Hey Jerry".into(), true),
+            ));
+            assert!(app.voice.recording && !app.voice.conversation);
+            let _ = app.voice_update(Action::CancelRecord);
+
+            app.draft_files.files.clear();
+            app.voice.wake_listening = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Signal(
+                epoch, Signal::Transcript("Hey Jerry, open my notes.".into(), true),
+            ));
+            assert!(app.voice.conversation);
         });
     }
 
