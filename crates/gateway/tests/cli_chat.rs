@@ -41,6 +41,8 @@ const INTERIM: &str = "The clock needs approval.";
 const ANSWER: &str = "Clock read successfully.";
 const FAILURE_PROMPT: &str = "provider-error";
 const FAILURE_MESSAGE: &str = "fixture rejected";
+const HANDBACK_PROMPT: &str = "Continue after the route returns.";
+const HANDBACK_ANSWER: &str = "The returned session is ready.";
 const GROUP_PROMPT: &str = "Review this plan.";
 const GROUP_FAILURE_PROMPT: &str = "Review this plan. Fail at Grace.";
 const GROUP_INTERRUPT_PROMPT: &str = "Hold the first review.";
@@ -265,6 +267,11 @@ async fn fixture_model(
         let body = event(json!({"content":answer}), Some("stop"));
         return ([(header::CONTENT_TYPE, "text/event-stream")], format!("{body}data: [DONE]\n\n"));
     }
+    if last["role"] == "user" && last["content"] == HANDBACK_PROMPT {
+        requests.submissions.fetch_add(1, Ordering::Relaxed);
+        let body = event(json!({"content":HANDBACK_ANSWER}), Some("stop"));
+        return ([(header::CONTENT_TYPE, "text/event-stream")], format!("{body}data: [DONE]\n\n"));
+    }
     let body = if last["role"] == "tool" && last["tool_call_id"] == "clock_call" {
         requests.continuations.fetch_add(1, Ordering::Relaxed);
         let clock: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
@@ -331,6 +338,122 @@ async fn chat_reports_missing_owner_at_discovery() -> Result<()> {
     let error: Value = serde_json::from_str(&output.stderr).with_context(|| output.stderr.clone())?;
     assert_eq!(error["error"]["stage"], "discovery");
     assert!(error["error"]["message"].as_str().is_some_and(|message| !message.is_empty()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_rejects_invalid_expected_route_generation_arguments() -> Result<()> {
+    let root = tempdir()?;
+    let flag = "--expected-route-generation";
+    let context = "requires submitting a message to an existing --session";
+    let number = "must be a route generation number";
+    let cases: &[(&[&str], &str)] = &[
+        (&[flag, "3", HANDBACK_PROMPT], context),
+        (&["--session", "session", "--resume", flag, "3"], context),
+        (&["--session", "session", "--respond", "approval", "--generation", "1", "--choice", "once", flag, "3"], context),
+        (&["--session", "session", HANDBACK_PROMPT, flag], "requires a value"),
+        (&["--session", "session", flag, "not-a-number", HANDBACK_PROMPT], number),
+        (&["--session", "session", flag, "18446744073709551616", HANDBACK_PROMPT], number),
+        (&["--session", "session", flag, "2", flag, "3", HANDBACK_PROMPT], "was supplied more than once"),
+    ];
+    for &(args, message) in cases {
+        // Local discovery is explicit and there is no owner or profile in this directory.
+        let output = Process::start(discovered_chat(root.path()).args(args))?.finish().await?;
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", output.stdout);
+        let error: Value = serde_json::from_str(&output.stderr).with_context(|| output.stderr.clone())?;
+        assert_eq!(error["error"]["stage"], "command", "{args:?}: {error}");
+        let text = error["error"]["message"].as_str().context("argument error message")?;
+        assert!(text.starts_with(flag) && text.contains(message), "{args:?}: {error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_submits_once_with_the_generation_from_a_peer_handback() -> Result<()> {
+    let root = tempdir()?;
+    let home = Library::open(root.path())?.create_profile(PROFILE)?.path;
+    ProfileSettings::update(&home, json!({"memory_provider":"off"}).as_object().unwrap())?;
+    let (base_url, requests) = start_model().await?;
+    let token_file = home.join("gateway.token");
+    let (gateway, origin) = start_owner(&home, &base_url, &token_file).await?;
+    let native = GatewayClient::new(ClientOptions::default());
+    owner::discover(&home).await?.context("running test owner")?.connect(&native).await?;
+    let created = native.request("session.create", json!({"title":"Peer handback", "source":"cli"})).await?;
+    let sid = created["session_id"].as_str().context("created session ID")?;
+    let session = json!({"session_id":sid});
+    let initial = native.request("session.route", session.clone()).await?;
+    let peer = json!({"agent":"fixture-agent", "tenant":"fixture-team", "actor":"fixture-actor", "context_id":"fixture-context"});
+    let away = native.request("session.handoff", json!({
+        "session_id":sid, "expected_route_generation":initial["generation"], "request_id":"to-peer", "peer":peer,
+    })).await?;
+    assert_eq!(away["peer"], peer);
+    let back = native.request("session.handoff", json!({
+        "session_id":sid, "expected_route_generation":away["generation"], "request_id":"to-native", "peer":null,
+    })).await?;
+    assert_eq!(back["previous_generation"], away["generation"]);
+    assert_eq!(back["peer"], Value::Null);
+    let retired = away["generation"].as_u64().context("peer route generation")?;
+    let current = back["generation"].as_u64().context("handback route generation")?;
+    assert!(current > retired, "{back}");
+
+    // A URL/token connection can send and read, but cannot look up the owner-only route.
+    // Use the same credential path for the packaged CLI so a hidden lookup would fail it.
+    let viewer = GatewayClient::new(ClientOptions::default());
+    let token = tokio::fs::read_to_string(&token_file).await?;
+    viewer.connect_native(&origin, token.trim()).await?;
+    let denied = viewer.request("session.route", session.clone()).await.unwrap_err();
+    assert_eq!(denied.reason(), Some("permission_denied"), "{denied}");
+    let submit = |generation: &str| {
+        Process::start(binary(root.path())
+            .args(["chat", "--url", &origin, "--token-file"])
+            .arg(&token_file)
+            .args(["--session", sid, "--expected-route-generation", generation, HANDBACK_PROMPT]))
+    };
+    let reject = |output: Output, code: i64, reason: &str| -> Result<Value> {
+        assert!(!output.status.success(), "{reason}: {}", output.stdout);
+        let error: Value = serde_json::from_str(&output.stderr).with_context(|| output.stderr.clone())?;
+        assert_eq!(error["error"]["stage"], "rpc", "{error}");
+        assert_eq!(error["error"]["code"], code, "{error}");
+        assert_eq!(error["error"]["reason"], reason, "{error}");
+        assert!(output.stdout_records().iter().all(|record| record["type"] != "prompt.accepted"));
+        Ok(error)
+    };
+
+    let stale = reject(submit(&retired.to_string())?.finish().await?, 4001, "stale_route")?;
+    assert_eq!(stale["error"]["data"]["route_generation"], current, "{stale}");
+    let unchanged = viewer.request("session.resume", session.clone()).await?;
+    assert_eq!(unchanged["messages"], json!([]));
+    assert_eq!(unchanged["pending"], json!([]));
+    assert!(unchanged["latest_receipt"].is_null());
+    assert_eq!(requests.submissions.load(Ordering::Relaxed), 0);
+
+    let sent = submit(&current.to_string())?.finish().await?;
+    assert!(sent.status.success(), "submit with handback generation {current}: {}", sent.stderr);
+    let records = sent.stdout_records();
+    let accepted = only_record(&records, "prompt.accepted");
+    assert_eq!(accepted["session_id"], sid);
+    let admission = accepted["payload"]["admission_id"].as_str().context("returned admission ID")?;
+    let complete = only_record(&records, "message.complete");
+    assert_eq!(complete["session_id"], sid);
+    assert_eq!(complete["payload"]["status"], "complete");
+    assert_eq!(complete["payload"]["text"], HANDBACK_ANSWER);
+
+    reject(submit("0")?.finish().await?, -32602, "invalid_params")?;
+    let finished = viewer.request("session.resume", session).await?;
+    assert_eq!(finished["pending"], json!([]));
+    assert_eq!(finished["latest_receipt"]["admission_id"], admission);
+    assert_eq!(finished["latest_receipt"]["outcome"], "complete");
+    let messages = finished["messages"].as_array().context("returned session transcript")?;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[0]["text"], HANDBACK_PROMPT);
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["text"], HANDBACK_ANSWER);
+    assert_eq!(requests.submissions.load(Ordering::Relaxed), 1);
+    viewer.close();
+    native.close();
+    stop_owner(&home, gateway).await?;
     Ok(())
 }
 

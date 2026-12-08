@@ -7,12 +7,13 @@ use std::io::{self, Write};
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 const USAGE: &str = "Usage: hermes-gateway chat [TARGET] [--title TITLE] [--model MODEL] MESSAGE
-       hermes-gateway chat [TARGET] --session ID MESSAGE
+       hermes-gateway chat [TARGET] --session ID [--expected-route-generation N] MESSAGE
        hermes-gateway chat [TARGET] --session ID --resume [--after N [--epoch E]]
        hermes-gateway chat [TARGET] --session ID --respond PROMPT_ID --generation N --choice once|deny [--after N [--epoch E]]
 
 Target: --data-dir PATH [--profile NAME] or --url URL [--token-file PATH] [--tls-ca PATH].
 Without a target selector, HERMES_GATEWAY_URL can select a remote owner; --data-dir or --profile selects a local owner.
+Use the route generation from session.handoff or the owner-only session.route, not the approval --generation.
 Output is JSON Lines. Keep the latest seq and replay_epoch for --resume or --respond.
 Disconnecting does not cancel a turn. Resume never submits a message or decides an approval.";
 
@@ -24,7 +25,12 @@ struct Chat {
 }
 
 enum Action {
-    Submit { text: String, title: Option<String>, model: Option<String> },
+    Submit {
+        text: String,
+        title: Option<String>,
+        model: Option<String>,
+        expected_route_generation: Option<u64>,
+    },
     Resume,
     Respond { prompt: String, generation: u64, choice: String },
 }
@@ -33,6 +39,7 @@ impl Chat {
     fn parse(args: Vec<String>) -> Result<Option<Self>> {
         let (mut session, mut message, mut title, mut model) = (None, None, None, None);
         let (mut after, mut epoch, mut prompt, mut generation, mut choice) = (None, None, None, None, None);
+        let mut expected_route_generation = None;
         let mut resume = false;
         let mut positional = false;
         let mut args = args.into_iter();
@@ -60,6 +67,7 @@ impl Chat {
                 "--epoch" => &mut epoch,
                 "--respond" => &mut prompt,
                 "--generation" => &mut generation,
+                "--expected-route-generation" => &mut expected_route_generation,
                 "--choice" => &mut choice,
                 _ => bail!("Unknown chat option: {arg}"),
             };
@@ -69,6 +77,10 @@ impl Chat {
         }
         ensure!(epoch.is_none() || after.is_some(), "--epoch requires --after");
         let after = after.map(|s| s.parse::<u64>().context("--after must be a sequence number")).transpose()?;
+        ensure!(
+            expected_route_generation.is_none() || (session.is_some() && !resume && prompt.is_none()),
+            "--expected-route-generation requires submitting a message to an existing --session"
+        );
         let action = if resume || prompt.is_some() {
             ensure!(session.is_some(), "--resume and --respond require --session");
             ensure!(message.is_none() && title.is_none() && model.is_none(), "Resume and response do not take a message, title or model");
@@ -88,7 +100,10 @@ impl Chat {
             ensure!(after.is_none(), "--after requires --resume or --respond");
             ensure!(session.is_none() || (title.is_none() && model.is_none()), "--title and --model only apply to a new chat");
             let text = message.filter(|s| !s.trim().is_empty()).context("Pass a message, --resume or --respond")?;
-            Action::Submit { text, title, model }
+            let expected_route_generation = expected_route_generation
+                .map(|s| s.parse::<u64>().context("--expected-route-generation must be a route generation number"))
+                .transpose()?;
+            Action::Submit { text, title, model, expected_route_generation }
         };
         Ok(Some(Self { session, after, epoch, action }))
     }
@@ -115,10 +130,14 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     stream.write_snapshot(&mut snapshot)?;
 
     let follow = match chat.action {
-        Action::Submit { text, .. } => {
-            let receipt = stream.client.request("prompt.submit", json!({
+        Action::Submit { text, expected_route_generation, .. } => {
+            let mut params = json!({
                 "session_id":stream.session, "submission_id":crate::new_id(), "text":text,
-            })).await.context("prompt.submit")?;
+            });
+            if let Some(generation) = expected_route_generation {
+                params["expected_route_generation"] = json!(generation);
+            }
+            let receipt = stream.client.request("prompt.submit", params).await.context("prompt.submit")?;
             let id = receipt["admission_id"].as_str().context("Missing owner admission ID")?;
             write_line(&json!({
                 "type":"prompt.accepted", "session_id":stream.session, "admission_id":id, "payload":receipt,

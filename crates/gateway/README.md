@@ -61,6 +61,15 @@ hermes-gateway gateway chat --data-dir "$home" --profile research --session "$si
   --respond "$prompt_id" --generation "$generation" --choice deny
 ```
 
+After a peer hands a chat back to its native owner, use the `generation` from the handback receipt for your next message. This is the route generation, not the execution generation used to answer an approval:
+
+```sh
+hermes-gateway gateway chat --data-dir "$home" --profile research --session "$sid" \
+  --expected-route-generation "$route_generation" 'Continue the review.'
+```
+
+If the owner returns `stale_route`, the message was not admitted. The CLI does not resend it. Check the current route with `session.route` as the private native owner before deciding whether to send again. A session-scoped credential remains bound to the generation at which it was issued; this option does not change that binding.
+
 When you send a message to a group and the round starts, chat follows the replies in order through the last bot, not just the first `message.complete`. To reconnect, resume the session with its cursor. If an interrupted bot is put back in the queue, a session resume follows the active work rather than reopening the old round.
 
 Administration prints the owner's JSON reply. Use `commands`, `resolve`, or `complete` to discover commands. Pass an existing `session_id` in `--params` to see what's available in that chat, including with `command '/help title'`; omit it for profile-level discovery. The owner decides whether a command can run. The `profiles`, `settings`, `sessions`, and `routines` groups expose supported actions; `sessions list` defaults to stored sessions, including ones not loaded by the running owner. For example:
