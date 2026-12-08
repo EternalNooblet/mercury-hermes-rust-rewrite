@@ -17,6 +17,9 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 pub(super) mod cliproxyapi;
 pub(super) mod fallbacks;
 
+#[cfg(test)]
+mod image_tests;
+
 #[derive(Clone)]
 pub(super) enum Action {
     Open,
@@ -2003,63 +2006,6 @@ mod tests {
             let route = vault.native_route(&saved.id).unwrap().unwrap();
             assert_eq!(route.protocol.as_deref(), Some("responses"));
             assert_eq!(route.base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
-        });
-    }
-
-    #[test]
-    fn image_support_uses_the_selected_groups_own_verdict() {
-        let config = Config {
-            base_url: "https://first.example.test/v1".into(),
-            model: "shared".into(),
-            ..Default::default()
-        };
-        let mut model = Model {
-            id: config.model.clone(),
-            supports_vision: Some(false),
-            provider_groups: vec!["image".into(), "text".into(), "unknown".into()],
-            ..Default::default()
-        };
-        for (group, supports_vision) in [("image", Some(true)), ("text", Some(false)), ("unknown", None)] {
-            model.group_metadata.insert(group.into(), hermes_engine::models::ModelMetadata {
-                supports_vision, ..Default::default()
-            });
-        }
-        let mut state = State {
-            catalog: vec![model],
-            catalog_scope: scope_for(&config.base_url, config.kind).ok(),
-            catalog_endpoint: image_endpoint(&config),
-            ..Default::default()
-        };
-        for (group, expected) in [
-            (Some("image"), Some(true)), (Some("text"), Some(false)),
-            (Some("unknown"), None), (Some("other"), None), (None, None),
-        ] {
-            state.options.provider_group = group.map(str::to_owned);
-            assert_eq!(state.selected_image_support(&config).map(|(_, supported)| supported), expected, "{group:?}");
-        }
-    }
-
-    #[test]
-    fn a_catalog_from_the_previous_endpoint_never_decides_image_support() {
-        crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _) = crate::Hermes::new();
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://first.example.test/v1".into(), model: "shared".into(), api_key: "fixture-key".into(), cliproxyapi: None };
-            let first = scope_for(&app.config.base_url, app.config.kind).unwrap();
-            let first_generation = app.models.generation;
-            let mut model = route_model("shared", "chat_completions", &[]);
-            model.supports_vision = Some(true);
-            // The route switches before the first endpoint's catalog arrives.
-            app.config.base_url = "https://second.example.test/v1".into();
-            app.models.invalidate();
-            for generation in [first_generation, app.models.generation] {
-                let _ = app.update(Message::Models(Action::Loaded(generation, first.clone(), Ok((first.clone(), vec![model.clone()])))));
-                assert!(app.models.catalog.is_empty(), "generation {generation} leaked the first endpoint's catalog");
-            }
-            // The second endpoint's own catalog gives the verdict.
-            let second = scope_for(&app.config.base_url, app.config.kind).unwrap();
-            model.supports_vision = Some(false);
-            let _ = app.update(Message::Models(Action::Loaded(app.models.generation, second.clone(), Ok((second, vec![model])))));
-            assert_eq!(app.models.catalog.iter().find(|model| model.id == "shared").unwrap().supports_vision, Some(false));
         });
     }
 
