@@ -372,25 +372,38 @@ impl State {
 
     fn resume(&mut self, now: DateTime<Utc>) {
         let Some(scope) = self.scope.clone() else { return };
-        let path = journal_path(&scope);
-        let mut journal = read(&path);
-        journal.prune(now.timestamp());
-        if let Some(today) = journal.today.take() {
-            if today.day == now.date_naive().to_string() {
-                self.written = today.clone();
-                self.live = today;
-            } else if !today.day.is_empty() {
-                // A day the app was collecting when it stopped is complete; keep it for delivery.
-                if let Ok(Some((stored, ()))) = change_shared(&scope, |stored| {
-                    stored.today = None;
-                    stored.freeze(today);
-                }) {
-                    journal = stored;
-                }
-            }
+        let today = now.date_naive().to_string();
+        // Nothing to consume or freeze: no lock and no write, so loading an empty profile leaves no file.
+        let seen = read(&journal_path(&scope));
+        if seen.today.is_none() {
+            self.journal = seen;
+            self.since = Some(now);
+            return;
         }
-        self.journal = journal;
-        self.since = Some(now);
+        let at = now.timestamp();
+        // Another window may checkpoint between any unlocked read and the lock, so the slot this window
+        // consumes is the one the locked journal holds now: today's is continued here, an older day the
+        // app stopped collecting is frozen, and a slot already carried past this window's day is left
+        // where it is.
+        match change_shared(&scope, |journal| {
+            journal.prune(at);
+            if let Some(stale) = journal.today.take_if(|slot| slot.day.as_str() < today.as_str()) {
+                journal.freeze(stale);
+            }
+            // Today's slot stays in the journal: this window continues it and saves into it.
+            journal.today.clone().filter(|slot| slot.day == today)
+        }) {
+            Ok(Some((journal, open))) => {
+                self.journal = journal;
+                if let Some(open) = open {
+                    self.written = open.clone();
+                    self.live = open;
+                }
+                self.since = Some(now);
+            }
+            Ok(None) => self.revoke(),
+            Err(_) => {}
+        }
     }
 
     /// Make `live` the day containing `now`, returning the day the clock just left.
@@ -497,8 +510,14 @@ impl State {
         let fresh = day.on_top_of(&self.written);
         let stable = day.day.clone();
         match change_shared(&scope, |journal| {
-            let kept = journal.take_open(&stable).unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() });
-            journal.today = Some(kept.plus(&fresh)).filter(|open| !open.is_empty());
+            let kept = journal.take_open(&stable);
+            if kept.is_none() && journal.today.is_some() {
+                // The slot belongs to another day, which its own window is collecting: keep it. This
+                // tick's counts stay with this window and are frozen with the day at its rollover.
+                return;
+            }
+            let day_open = kept.unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() });
+            journal.today = Some(day_open.plus(&fresh)).filter(|open| !open.is_empty());
         }) {
             Ok(Some((journal, ()))) => {
                 self.journal = journal;
@@ -1309,6 +1328,33 @@ mod tests {
         assert_eq!(journal.take_open("2026-12-05").map(|day| day.visible_ms), Some(1_000));
         assert_eq!(journal.today, None);
         assert_eq!(journal.take_open("2026-12-05"), None, "a slot is taken once");
+    }
+
+    #[test]
+    fn a_tick_from_an_older_day_does_not_roll_the_slot_back() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| {
+            journal.today = Some(mine("2026-12-06", 1_000, &[("100ms_to_250ms", 1)]));
+        }).unwrap();
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T23:59:00Z"));
+        state.live = mine("2026-12-05", 0, &[("250ms_to_1s", 1)]);
+        state.save(at("2026-12-05T23:59:30Z"));
+        let slot = read(&journal_path(&path)).today.unwrap();
+        assert_eq!(slot.day, "2026-12-06", "the newer day's slot is kept: {slot:?}");
+        assert_eq!(slot.frames.get("100ms_to_250ms"), Some(&1), "and its frame survives: {slot:?}");
+    }
+
+    #[test]
+    fn a_resume_keeps_a_slot_another_window_already_moved_to_the_next_day() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| {
+            journal.today = Some(mine("2026-12-06", 1_000, &[("100ms_to_250ms", 1)]));
+        }).unwrap();
+        let state = State::open(Some(path.clone()), at("2026-12-05T23:59:00Z"));
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.today.as_ref().map(|day| day.day.as_str()), Some("2026-12-06"), "the newer slot is left alone");
+        assert_eq!(journal.pending.len(), 0, "and it is not frozen as a finished day: {journal:?}");
+        assert!(state.live.day.is_empty(), "the window does not adopt another day's open day");
     }
 
     #[test]
