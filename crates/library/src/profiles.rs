@@ -1519,6 +1519,42 @@ mod tests {
         library.create_profile("work").unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn an_equivalent_spelling_of_an_incomplete_profile_still_refuses_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
+        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
+        assert!(Library::open(&work.path).is_err(), "the direct path refuses");
+        // The same folder under a different-case spelling: lexically a default-shaped path, the
+        // same folder once resolved. The resolved check refuses it too.
+        let spelling = dir.path().join("PROFILES").join("WORK");
+        let error = Library::open(&spelling).unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "the resolved profile is refused under any spelling: {error:#}");
+        assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_spelling_of_an_incomplete_profile_still_refuses_to_open() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
+        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
+        assert!(Library::open(&work.path).is_err(), "the direct path refuses");
+        // The same folder reached through a link under another name: lexically a different profile
+        // with no record, the same folder once resolved.
+        let link = library.profiles_dir().join("linked");
+        symlink(&work.path, &link).unwrap();
+        let error = Library::open(&link).unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "the resolved profile is refused through a link: {error:#}");
+        assert!(work.path.join("preserved-note.txt").is_file());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_linked_record_path_is_never_followed() {
