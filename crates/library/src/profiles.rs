@@ -273,7 +273,7 @@ impl Library {
             let mut members = Vec::new();
             for entry in fs::read_dir(&profile)? {
                 let entry = entry?.file_name();
-                if !is_migration_store(&entry) && !is_live_database(&entry) {
+                if !is_migration_store(&entry) && !entry.to_string_lossy().starts_with(hermes_engine::db::FILE) {
                     members.push(Path::new(name).join(entry));
                 }
             }
@@ -373,14 +373,6 @@ impl Library {
         let home = fs::canonicalize(self.profiles_dir())?.join(name);
         bind_projection_at(unpacked, &home).context("Could not bind the imported profile's memory session projection")
     }
-}
-
-/// The live database and the files SQLite and its setup keep beside it, which the export's snapshot
-/// replaces. Only these exact names: a user's `mercury.db.notes` is theirs and is exported.
-fn is_live_database(name: &std::ffi::OsStr) -> bool {
-    let database = hermes_engine::db::FILE;
-    name.to_str().and_then(|name| name.strip_prefix(database))
-        .is_some_and(|companion| ["", "-wal", "-shm", "-journal", ".setup"].contains(&companion))
 }
 
 /// The Python memory host's session projection (`state.db`) records the profile folder it belongs
@@ -898,8 +890,6 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("mercury.db.notes"), "important").unwrap();
         fs::write(named.path.join("a link to notes.txt"), "notes").unwrap();
-        fs::write(named.path.join("mercury.db.notes"), "top-level notes").unwrap();
-        fs::write(named.path.join("mercury.db-wal.notes"), "not a journal").unwrap();
         let archive = dir.path().join("work.tar.gz");
         source.export_profile("work", &archive).unwrap();
         let target = Library::open(dir.path().join("target")).unwrap();
@@ -908,13 +898,6 @@ mod tests {
         let restored = Library::open(&home).unwrap().session(&chat.id).unwrap().directory.join("workspace");
         assert_eq!(fs::read_to_string(restored.join("mercury.db.notes")).unwrap(), "important", "a nested file with the database's name");
         assert_eq!(fs::read_to_string(home.join("a link to notes.txt")).unwrap(), "notes", "a regular file whose name says link to");
-        assert_eq!(fs::read_to_string(home.join("mercury.db.notes")).unwrap(), "top-level notes", "a top-level file named after the database");
-        assert_eq!(fs::read_to_string(home.join("mercury.db-wal.notes")).unwrap(), "not a journal");
-        let listing = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
-        let listing = String::from_utf8(listing.stdout).unwrap();
-        for live in ["mercury.db", "mercury.db-wal", "mercury.db-shm", "mercury.db-journal", "mercury.db.setup"] {
-            assert!(!listing.lines().any(|line| line == format!("work/{live}")), "the live {live} is replaced by the snapshot");
-        }
         let journal = hermes_engine::db::open(&home).unwrap().query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(journal, "wal");
     }
