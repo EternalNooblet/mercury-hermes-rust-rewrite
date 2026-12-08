@@ -5,6 +5,7 @@ use async_channel::Sender;
 use serde_json::{Value, json};
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Parent {
     pub config: Config,
     pub options: GenerationOptions,
@@ -302,4 +303,107 @@ async fn run_children(
         progress
     });
     futures_util::future::join_all(jobs).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parent(profile: &std::path::Path, settings: crate::settings::ProfileSettings) -> Parent {
+        let path = profile.join("parent");
+        let (writer, _) = ConversationWriter::open(&path).unwrap();
+        Parent {
+            config: Config::default(),
+            options: GenerationOptions::default(),
+            wire: None,
+            profile: profile.into(),
+            workspace: profile.into(),
+            native_enrolled: false,
+            processes: None,
+            runtime: crate::plugins::PluginRuntime::new(profile.into(), None),
+            controls: DelegationControls::open(&path).unwrap(),
+            writer: Arc::new(writer),
+            settings,
+            grant: None,
+            unattended: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_cancellation_requires_an_id_and_leaves_other_children_queued() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = parent(profile.path(), Default::default());
+        let controls = parent.controls.clone();
+        let rows = ["first", "second"].map(|id| Progress {
+            id: id.into(),
+            status: "queued".into(),
+            ..Default::default()
+        });
+        let cancel = CancellationToken::new();
+        let tokens = controls.enqueue(&rows, &cancel).unwrap();
+        let (events, _rx) = async_channel::unbounded();
+        let completion = Completion {
+            controls: controls.clone(),
+            cancel: tokens[1].clone(),
+            progress: Some(rows[1].clone()),
+        };
+        let invalid = delegate(json!({"action":"cancel","id":""}), parent.clone(), events.clone(), cancel.clone()).await;
+        assert_eq!(invalid["error"], "Specify a delegation or task ID");
+        assert!(!tokens[0].is_cancelled() && !tokens[1].is_cancelled());
+
+        let cancelled = delegate(json!({"action":"cancel","id":"first"}), parent, events, cancel).await;
+        assert_eq!(cancelled["cancelled"], 1);
+        assert_eq!(cancelled["results"][0]["id"], "first");
+        assert!(tokens[0].is_cancelled());
+        assert!(!tokens[1].is_cancelled());
+        assert_eq!(controls.list(Some("second"))[0].status, "queued");
+        drop(completion);
+        assert!(tokens[1].is_cancelled());
+        assert_eq!(controls.list(Some("second"))[0].status, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn a_queued_child_never_uses_a_replaced_role_or_route() {
+        for change in [
+            json!({"roles":{"research":{"routes":["worker"],"max_concurrent":2}}}),
+            json!({"routes":{"worker":{"provider":"chat","model":"replacement"}}}),
+        ] {
+            let profile = tempfile::tempdir().unwrap();
+            let original = json!({
+                "roles":{"research":{"routes":["worker"]}},
+                "routes":{"worker":{"provider":"chat","model":"original"}}
+            });
+            let mut live = original.clone();
+            live.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            let settings = crate::settings::ProfileSettings::update(
+                profile.path(), json!({"delegation": original}).as_object().unwrap(),
+            ).unwrap();
+            let role_config = settings.delegation.role("research").unwrap();
+            let target = settings.delegation.routes.get("worker").cloned();
+            let grant = ChildGrant::child("research", role_config.clone(), &settings, None, false).unwrap();
+            let progress = Progress {
+                id: "queued".into(),
+                role: "research".into(),
+                route: "worker".into(),
+                status: "queued".into(),
+                session_dir: profile.path().join("queued-child"),
+                ..Default::default()
+            };
+            let parent = parent(profile.path(), settings);
+            crate::settings::ProfileSettings::update(
+                profile.path(), json!({"delegation": live}).as_object().unwrap(),
+            ).unwrap();
+            let cancel = parent.controls.enqueue(std::slice::from_ref(&progress), &CancellationToken::new())
+                .unwrap().remove(0);
+            let child = Child { goal: "Run with the original policy".into(), context: String::new(), grant, role_config, target };
+            let completion = Completion { controls: parent.controls.clone(), cancel, progress: Some(progress) };
+            let settled = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                run_children(parent, vec![(child, completion)], None),
+            ).await.unwrap();
+            assert_eq!(settled[0].status, "failed");
+            assert_eq!(settled[0].summary.as_deref(), Some("The delegation role or route changed before this child started."));
+            assert!(!settled[0].session_dir.exists());
+        }
+    }
 }

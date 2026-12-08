@@ -149,7 +149,10 @@ impl ChildGrant {
             "smart" => 1,
             _ => 0,
         };
-        if strictness(&settings.approval_mode) < strictness(&self.approval_mode) {
+        if strictness(&settings.approval_mode)
+            .cmp(&strictness(&self.approval_mode))
+            .is_lt()
+        {
             settings.approval_mode.clone_from(&self.approval_mode);
         }
     }
@@ -260,4 +263,74 @@ fn a_nested_child_keeps_its_role_and_parent_limits() {
     assert_eq!(next.max_turns, 3);
     assert_eq!(next.approval_mode, "manual");
     assert_eq!(options.max_output_tokens, Some(128));
+}
+
+#[test]
+fn delegation_role_names_accept_only_the_documented_alphabet_and_length() {
+    for (name, allowed) in [
+        ("a-0_z".to_owned(), true),
+        ("a".repeat(64), true),
+        (String::new(), false),
+        ("a".repeat(65), false),
+        ("Research".into(), false),
+        ("a/b".into(), false),
+    ] {
+        let policy = DelegationSettings {
+            roles: BTreeMap::from([(name.clone(), DelegationRole::default())]),
+            ..Default::default()
+        };
+        assert_eq!(policy.validate().is_ok(), allowed, "{name:?}");
+    }
+}
+
+#[test]
+fn nested_delegation_intersects_live_tools_and_pins_approval() {
+    let enabled = ProfileSettings {
+        file_tools: true,
+        terminal_tools: true,
+        mcp_tools: true,
+        memory_tool: true,
+        approval_mode: "smart".into(),
+        ..Default::default()
+    };
+    let disabled = ProfileSettings {
+        file_tools: false,
+        terminal_tools: false,
+        mcp_tools: false,
+        memory_tool: false,
+        ..enabled.clone()
+    };
+    let role = DelegationRole {
+        max_depth: 2,
+        allow_profile_fallbacks: true,
+        ..Default::default()
+    };
+    let allowed = ChildGrant::child("research", role.clone(), &enabled, None, false).unwrap();
+    assert!(allowed.may_delegate());
+    assert!(allowed.may_fallback());
+    assert!(DelegationSettings::default().role("default").unwrap().allow_profile_fallbacks);
+
+    let denied_role = DelegationRole {
+        allow_profile_fallbacks: false,
+        ..role.clone()
+    };
+    let parent = ChildGrant::child("research", denied_role, &disabled, None, false).unwrap();
+    let nested = ChildGrant::child("research", role, &enabled, Some(&parent), false).unwrap();
+    assert!(!nested.may_delegate());
+    assert!(!nested.may_fallback());
+    let mut live = enabled.clone();
+    live.approval_mode = "off".into();
+    let mut options = GenerationOptions::default();
+    nested.apply(&mut live, &mut options);
+    assert_eq!(
+        [live.file_tools, live.terminal_tools, live.mcp_tools, live.memory_tool],
+        [false; 4]
+    );
+    assert_eq!(live.approval_mode, "smart");
+
+    let mut live = disabled;
+    live.approval_mode = "manual".into();
+    allowed.apply(&mut live, &mut options);
+    assert!(!live.mcp_tools);
+    assert_eq!(live.approval_mode, "manual");
 }

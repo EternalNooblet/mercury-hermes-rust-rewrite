@@ -185,13 +185,7 @@ async fn run_child(
         }
     });
     let expires_at = crate::hosted_effects::expires_at_ms();
-    let controls = crate::TurnControls {
-        unattended: parent.unattended || progress.background,
-        volatile_history: expires_at.is_some(),
-        hosted_lease_expires_at_ms: expires_at,
-        delegate_wire: wire,
-        ..Default::default()
-    };
+    let controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
     let result = {
         let turn = child.execute(config, options, prompt, vec![], tx, cancel.clone(), expires_at.is_none(), controls);
         tokio::pin!(turn);
@@ -215,4 +209,33 @@ async fn run_child(
         (_, Some(Status::Failed(why))) => fail(progress, why),
         _ => fail(progress, "The subagent stopped without an answer".into()),
     }
+}
+
+fn child_turn_controls(
+    parent_unattended: bool,
+    background: bool,
+    expires_at: Option<i64>,
+    wire: Option<crate::cliproxyapi::Wire>,
+) -> crate::TurnControls {
+    crate::TurnControls {
+        unattended: parent_unattended || background,
+        volatile_history: expires_at.is_some(),
+        hosted_lease_expires_at_ms: expires_at,
+        delegate_wire: wire,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn children_keep_the_parent_lease_and_cannot_prompt_when_unattended() {
+    for (unattended, background, expected) in [(true, false, true), (false, true, true), (false, false, false)] {
+        let controls = child_turn_controls(unattended, background, Some(42), Some(crate::cliproxyapi::Wire::CodexResponses));
+        assert_eq!(controls.unattended, expected);
+        assert!(controls.volatile_history);
+        assert_eq!(controls.hosted_lease_expires_at_ms, Some(42));
+        assert!(matches!(controls.delegate_wire, Some(crate::cliproxyapi::Wire::CodexResponses)));
+    }
+    let local = child_turn_controls(false, false, None, None);
+    assert!(!local.volatile_history);
+    assert_eq!(local.hosted_lease_expires_at_ms, None);
 }

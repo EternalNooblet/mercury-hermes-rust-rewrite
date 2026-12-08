@@ -224,9 +224,16 @@ impl DelegationControls {
         progress.updated_at = super::now();
         state.cancellations.remove(&progress.id);
         state.running.remove(&progress.id);
-        state.records.insert(progress.id.clone(), progress.clone());
+        let id = progress.id.clone();
+        state.records.insert(id.clone(), progress.clone());
+        let saved = persist(&self.0.path, &state.records);
+        if let Err(error) = &saved {
+            progress.status = "failed".into();
+            progress.summary = Some(format!("{error:#}"));
+            state.records.insert(id, progress.clone());
+        }
         self.0.changed.notify_waiters();
-        persist(&self.0.path, &state.records)?;
+        saved?;
         Ok(progress)
     }
 }
@@ -264,7 +271,10 @@ async fn recovery_marks_only_unfinished_owned_children_interrupted() {
     let tokens = controls
         .enqueue(&[running.clone(), settled.clone()], &cancel)
         .unwrap();
-    assert!(controls.start(&mut running, 2, &tokens[0]).await.unwrap());
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        controls.start(&mut running, 2, &tokens[0])
+    ).await.unwrap().unwrap());
     settled.status = "completed".into();
     settled.summary = Some("A saved result".into());
     controls.finish(settled).unwrap();
@@ -299,4 +309,57 @@ fn shutting_down_cancels_queued_work_and_prevents_new_work() {
         ..Default::default()
     };
     assert!(controls.enqueue(&[late], &parent).is_err());
+}
+
+#[tokio::test]
+async fn a_concurrency_slot_is_shared_by_children_of_the_same_role() {
+    use std::{pin::pin, time::Duration};
+
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let task = |id: &str, role: &str| Progress {
+        id: id.into(),
+        role: role.into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    let (mut first, mut second, mut other) = (
+        task("first", "research"),
+        task("second", "research"),
+        task("other", "writer"),
+    );
+    let tokens = controls
+        .enqueue(&[first.clone(), second.clone(), other.clone()], &CancellationToken::new())
+        .unwrap();
+    let deadline = Duration::from_secs(3);
+    assert!(tokio::time::timeout(deadline, controls.start(&mut first, 1, &tokens[0]))
+        .await.unwrap().unwrap());
+    let mut queued = pin!(controls.start(&mut second, 1, &tokens[1]));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    assert!(tokio::time::timeout(deadline, controls.start(&mut other, 1, &tokens[2]))
+        .await.unwrap().unwrap());
+    first.status = "completed".into();
+    controls.finish(first).unwrap();
+    assert!(tokio::time::timeout(deadline, queued).await.unwrap().unwrap());
+}
+
+#[test]
+fn when_the_ledger_cannot_save_a_result_its_live_status_reports_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let mut task = Progress {
+        id: "a".into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    controls.enqueue(std::slice::from_ref(&task), &CancellationToken::new()).unwrap();
+    let path = directory.path().join("delegations.json");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    task.status = "completed".into();
+    let error = controls.finish(task).unwrap_err();
+    assert!(!controls.has_running_jobs());
+    let failed = controls.list(Some("a"));
+    assert_eq!(failed[0].status, "failed");
+    assert_eq!(failed[0].summary, Some(format!("{error:#}")));
 }

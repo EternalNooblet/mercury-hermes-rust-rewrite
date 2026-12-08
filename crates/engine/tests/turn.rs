@@ -682,6 +682,20 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
     tokio::time::timeout(Duration::from_secs(5),
         session.turn(config, "Start two background children.".into(), events, CancellationToken::new()))
         .await.expect("the parent must not wait for background work").unwrap();
+    let queued = session.history().turns[0].entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } if name == "delegate_task" => Some(result),
+        _ => None,
+    }).expect("the parent received its queued delegation");
+    let queued: Value = serde_json::from_str(queued).unwrap();
+    let delegation = queued["delegation_id"].as_str().unwrap();
+    assert!(!delegation.is_empty());
+    for (index, child) in queued["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(child["delegation_id"], delegation);
+        assert_eq!(child["task_index"], index);
+        assert_eq!(child["task_count"], 2);
+        assert_eq!(child["model"], "child-model");
+        assert!(child["updated_at"].as_i64().unwrap() > 0);
+    }
     tokio::time::timeout(Duration::from_secs(5), fixture.first_started.notified()).await.unwrap();
     let progress = controls.list(None);
     assert_eq!((progress[0].status.as_str(), progress[1].status.as_str()), ("running", "queued"));
@@ -918,7 +932,9 @@ async fn a_delegated_child_can_run_commands_when_its_parent_can() {
     let (config, seen) = delegating_server().await;
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
+    assert!(session.process_controls().is_none());
     session.enable_local_processes("conversation").unwrap();
+    assert!(session.process_controls().is_some());
     let (tx, rx) = async_channel::unbounded();
     let run = tokio::spawn(async move { session.turn(config, "Build and test".into(), tx, CancellationToken::new()).await.unwrap() });
     while rx.recv().await.is_ok() {}

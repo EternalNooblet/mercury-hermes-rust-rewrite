@@ -550,12 +550,9 @@ impl Session {
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
-            let routes = if controls.model_route_pinned
-                || self.delegation_grant.as_ref().is_some_and(|grant| !grant.may_fallback())
-            {
-                Vec::new()
-            } else {
-                fallback::routes(&self.profile_root, &self.settings, self.child)
+            let routes = match (controls.model_route_pinned, self.delegation_grant.as_ref().map(subagents::ChildGrant::may_fallback)) {
+                (false, None | Some(true)) => fallback::routes(&self.profile_root, &self.settings, self.child),
+                _ => Vec::new(),
             };
             let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes);
             let mut tried = std::collections::HashSet::new();
@@ -1141,10 +1138,9 @@ impl Session {
                 } else {
                     false
                 };
-                let available = owner.is_some() && spec.is_some() && live.owners.get(&call.name) == owner
-                    && (live_spec == spec || owner.is_some_and(|owner| {
-                        owner == "notes" || owner == "delegate" && live_spec.is_some()
-                    }))
+                let available = pinned_tool_is_current(
+                    owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
+                )
                     && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|current| {
                         if let Some(memory) = python_tool {
                             return memory_eligible && current_python && current.memory_tool
@@ -1353,6 +1349,33 @@ fn unavailable_tool() -> Value {
 
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {
     settings::ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(name))
+}
+
+fn pinned_tool_is_current(
+    owner: Option<&str>, spec: Option<&Value>, live_owner: Option<&str>, live_spec: Option<&Value>,
+) -> bool {
+    let Some((owner, spec)) = owner.zip(spec) else { return false; };
+    if live_owner != Some(owner) {
+        return false;
+    }
+    match owner {
+        "notes" => true,
+        "delegate" => live_spec.is_some(),
+        _ => live_spec == Some(spec),
+    }
+}
+
+#[test]
+fn a_tool_with_a_pinned_schema_requires_its_live_owner_and_supported_definition() {
+    let pinned = json!({"definition":"pinned"});
+    let updated = json!({"definition":"refreshed"});
+    assert!(pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&pinned)));
+    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("stock"), Some(&updated)));
+    assert!(!pinned_tool_is_current(Some("stock"), Some(&pinned), Some("other"), Some(&pinned)));
+    assert!(!pinned_tool_is_current(Some("stock"), None, Some("stock"), Some(&pinned)));
+    assert!(pinned_tool_is_current(Some("notes"), Some(&pinned), Some("notes"), Some(&updated)));
+    assert!(pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), Some(&updated)));
+    assert!(!pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), None));
 }
 
 fn redact_system(system: &mut String, redact: bool, provider: &Config) {
