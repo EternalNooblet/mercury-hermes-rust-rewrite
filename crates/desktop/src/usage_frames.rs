@@ -18,10 +18,9 @@
 //! separate files, so a window still holding a stale answer would otherwise bring back the journal the
 //! answering window deleted on withdrawal, and so would a delivery that completes after it.
 //!
-//! Known limit: the open day has one slot in the journal, so two windows of one profile that are
-//! collecting the same day overwrite each other's in-progress counts between ticks (last write wins).
-//! A window freezes only the counts it added on top of the copy it restored, and that restored copy is
-//! frozen once, so two windows rolling the same day over still report the day once.
+//! The open day has one slot in the journal and every window merges its own new counts into it, so two
+//! windows of one profile report the day as one package. A window that restored the slot adds only what
+//! it measured on top of it, and the slot is frozen once when the day rolls over.
 use super::{Hermes, Message};
 use chrono::{DateTime, Duration as Chrono, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -73,8 +72,10 @@ impl Day {
 
     /// What this window measured on top of a copy it restored from the journal. Two windows that
     /// restore the same copy must not both carry the restored counts into the finished day, so only the
-    /// difference belongs to the window that measured it.
+    /// difference belongs to the window that measured it. A copy from another day is no baseline.
     fn on_top_of(&self, baseline: &Day) -> Day {
+        let empty = Day::default();
+        let baseline = if baseline.day == self.day { baseline } else { &empty };
         let frames = self.frames.iter()
             .filter_map(|(bucket, count)| {
                 let mine = count.saturating_sub(baseline.frames.get(bucket).copied().unwrap_or_default());
@@ -87,6 +88,15 @@ impl Day {
             visible_ms: self.visible_ms.saturating_sub(baseline.visible_ms),
             frames,
         }
+    }
+
+    /// Fold another window's counts in: the open slot is one day shared by every window of the profile.
+    fn plus(mut self, other: &Day) -> Day {
+        self.visible_ms = self.visible_ms.saturating_add(other.visible_ms);
+        for (bucket, count) in &other.frames {
+            *self.frames.entry(bucket.clone()).or_default() += count;
+        }
+        self
     }
 }
 
@@ -281,9 +291,10 @@ pub(super) struct State {
     sharing: bool,
     /// The day still being collected.
     live: Day,
-    /// The copy of the open day this window restored from the journal, so counts another window already
-    /// persisted are not frozen a second time when the day rolls over.
-    baseline: Option<Day>,
+    /// The counts of `live` this window has already merged into the journal's open slot. Only what goes
+    /// beyond this is its own new measurement, so a slot another window also wrote is never counted
+    /// twice.
+    written: Day,
     /// When the clock last credited this window as visible; `None` while it is hidden.
     since: Option<DateTime<Utc>>,
     /// The redraw that was last counted, so one frame is never counted twice.
@@ -343,7 +354,7 @@ impl State {
             }
         }
         self.live = Day::default();
-        self.baseline = None;
+        self.written = Day::default();
         self.journal = Journal::default();
         self.since = None;
         self.last_frame = None;
@@ -356,7 +367,7 @@ impl State {
         journal.prune(now.timestamp());
         if let Some(today) = journal.today.take() {
             if today.day == now.date_naive().to_string() {
-                self.baseline = Some(today.clone());
+                self.written = today.clone();
                 self.live = today;
             } else if !today.day.is_empty() {
                 // A day the app was collecting when it stopped is complete; keep it for delivery.
@@ -441,31 +452,20 @@ impl State {
         finished
     }
 
-    /// Freeze a finished day and clear the open slot it came from, in one durable step. Only the counts
-    /// this window measured go on top of what it restored, and the restored copy is frozen once, by
-    /// whichever window still finds the open slot: two windows rolling the same day over must not each
-    /// carry the persisted counts into the pending day.
+    /// Freeze a finished day and clear the open slot it came from, in one durable step. The slot holds
+    /// what every window saved, so the finished day is that slot plus the counts this window measured on
+    /// top of what it wrote; a window that freezes second finds the slot gone and adds only its own
+    /// remainder.
     fn freeze(&mut self, day: Day) {
-        let baseline = self.baseline.take().filter(|baseline| baseline.day == day.day);
-        let new = match &baseline {
-            Some(baseline) => day.on_top_of(baseline),
-            None => day.clone(),
-        };
-        let restored = baseline.filter(|baseline| !baseline.is_empty());
-        if new.is_empty() && restored.is_none() {
-            return;
-        }
+        let written = std::mem::take(&mut self.written);
+        let fresh = day.on_top_of(&written);
         let Some(scope) = self.scope.clone() else { return };
         let stable = day.day.clone();
         match change_shared(&scope, |journal| {
-            if journal.today.as_ref().is_some_and(|open| open.day == stable) {
-                journal.today = None;
-                if let Some(restored) = restored {
-                    journal.freeze(restored);
-                }
-            }
-            if !new.is_empty() {
-                journal.freeze(new);
+            let open = journal.today.take().filter(|open| open.day == stable);
+            let total = open.unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() }).plus(&fresh);
+            if !total.is_empty() {
+                journal.freeze(total);
             }
         }) {
             Ok(Some((journal, ()))) => self.journal = journal,
@@ -474,16 +474,26 @@ impl State {
         }
     }
 
-    /// Write the day still being collected down, keeping the pending days another window added.
+    /// Write the day still being collected down. The open slot is shared, so this merges the counts this
+    /// window has not written yet into whatever another window already saved there instead of replacing
+    /// it: one window's checkpoint never drops another window's measurements.
     fn save(&mut self, now: DateTime<Utc>) {
         let Some(scope) = self.scope.clone() else { return };
-        let open = (self.live.day == now.date_naive().to_string() && !self.live.day.is_empty()
-            && (self.live.visible_ms > 0 || !self.live.frames.is_empty())).then(|| self.live.clone());
-        if open.is_none() && read(&journal_path(&scope)) == Journal::default() {
+        let day = self.live.clone();
+        if day.day != now.date_naive().to_string() || day.is_empty() {
             return;
         }
-        match change_shared(&scope, |journal| journal.today = open) {
-            Ok(Some((journal, ()))) => self.journal = journal,
+        let fresh = day.on_top_of(&self.written);
+        let stable = day.day.clone();
+        match change_shared(&scope, |journal| {
+            let kept = journal.today.take().filter(|open| open.day == stable)
+                .unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() });
+            journal.today = Some(kept.plus(&fresh)).filter(|open| !open.is_empty());
+        }) {
+            Ok(Some((journal, ()))) => {
+                self.journal = journal;
+                self.written = day;
+            }
             Ok(None) => self.revoke(),
             Err(_) => {}
         }
@@ -1121,7 +1131,7 @@ mod tests {
         let kept = read(&journal_path(&framed)).today.and_then(|day| day.frames.get("gte_5s").copied());
         assert_eq!(kept, Some(2), "frames without a credited span are still saved");
 
-        // An empty open slot still clears today when the journal holds another window's days.
+        // A window with nothing of its own leaves the slot another window filled alone.
         let (_d, shared) = scope(Some("shared"));
         change(&journal_path(&shared), |journal| {
             journal.pending.push(mine("2026-12-04", 60_000, &[("gte_5s", 1)]));
@@ -1130,8 +1140,9 @@ mod tests {
         let mut state = State::open(Some(shared.clone()), now);
         state.live = Day::default();
         state.save(now);
-        assert_eq!(read(&journal_path(&shared)).today, None, "the open slot is cleared beside a pending day");
-        assert_eq!(read(&journal_path(&shared)).pending.len(), 1, "the other window's day is kept");
+        let journal = read(&journal_path(&shared));
+        assert_eq!(journal.today.as_ref().map(|day| day.visible_ms), Some(60_000), "the slot is left alone");
+        assert_eq!(journal.pending.len(), 1, "the other window's day is kept");
     }
 
     #[test]
@@ -1274,6 +1285,40 @@ mod tests {
         assert!(behind.on_top_of(&baseline).is_empty(), "a copy behind the baseline adds nothing");
         let frames_only = mine("2026-12-05", 1_000, &[("gte_5s", 4)]);
         assert!(!frames_only.on_top_of(&baseline).is_empty(), "a frame without visible time is a measurement");
+        let yesterday = mine("2026-12-04", 60_000, &[("gte_5s", 9)]);
+        assert_eq!(live.on_top_of(&yesterday).visible_ms, 1_600, "a copy from another day is no baseline");
+        assert_eq!(live.on_top_of(&yesterday).frames.get("1s_to_5s"), Some(&2));
+    }
+
+    #[test]
+    fn two_windows_saving_the_open_day_keep_each_others_counts() {
+        let (_dir, path) = scope(Some("shared"));
+        let now = at("2026-12-05T10:00:00Z");
+        let mut first = State::open(Some(path.clone()), now);
+        let mut second = State::open(Some(path.clone()), now);
+
+        // The first window draws a 120 ms frame and checkpoints on close.
+        let (started, seen) = frame(120);
+        first.observe(at("2026-12-05T10:00:01Z"), true, started, seen);
+        first.tick(at("2026-12-05T10:00:02Z"), true);
+        let slot = read(&journal_path(&path)).today.unwrap();
+        assert_eq!(slot.frames.get("100ms_to_250ms"), Some(&1), "{slot:?}");
+
+        // The second window, still open, saves a 300 ms frame: the slot carries both frames.
+        let (started, seen) = frame(300);
+        second.observe(at("2026-12-05T10:00:03Z"), true, started, seen);
+        second.tick(at("2026-12-05T10:00:04Z"), true);
+        let slot = read(&journal_path(&path)).today.unwrap();
+        assert_eq!(slot.frames.get("100ms_to_250ms"), Some(&1), "the closed window's frame survives: {slot:?}");
+        assert_eq!(slot.frames.get("250ms_to_1s"), Some(&1), "and the new one is added");
+        assert_eq!(slot.visible_ms, 6_000, "both windows' credited spans are kept: {slot:?}");
+
+        // A second checkpoint from the first window adds only the span since its last one (3 s), not
+        // the frame it already wrote nor the counts it wrote the first time.
+        first.tick(at("2026-12-05T10:00:05Z"), true);
+        let slot = read(&journal_path(&path)).today.unwrap();
+        assert_eq!(slot.frames.get("100ms_to_250ms"), Some(&1), "a repeated checkpoint does not double the frame");
+        assert_eq!(slot.visible_ms, 9_000, "only the new span is added: {slot:?}");
     }
 
     #[test]
