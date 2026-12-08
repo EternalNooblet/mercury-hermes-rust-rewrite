@@ -794,6 +794,36 @@ fn another_agents_settings_are_edited_in_place_and_saved_to_its_own_folder() {
 }
 
 #[test]
+fn a_profile_whose_deletion_did_not_finish_is_marked_and_finished_from_the_list() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let _ = app.update(Message::Navigate(Screen::Profiles));
+        for step in [profiles::Action::New, profiles::Action::NewName("work".into()), profiles::Action::Create] { let _ = app.update(Message::Profile(step)); }
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        assert!(!texts(&app).iter().any(|t| t.contains("Delete incomplete")), "a normal profile carries no incomplete mark: {:?}", texts(&app));
+        assert!(texts(&app).iter().any(|t| t == "Open in its window"), "the stage is showing the new profile: {:?}", texts(&app));
+        let named = |delete_incomplete: bool| hermes_library::profiles::Profile { name: "work".into(), path: std::path::PathBuf::new(), is_default: false, is_bot: false, delete_incomplete, model: String::new(), skill_count: 0, sessions: 0 };
+        assert_eq!(profiles::delete_copy(&named(false)), ("Delete work and everything in it?".to_string(), "Delete", "Delete\u{2026}"));
+        assert_eq!(profiles::delete_copy(&named(true)), ("Finish deleting work and everything left in it?".to_string(), "Finish delete", "Finish delete\u{2026}"));
+        let registry = app.library.as_ref().unwrap().registry().unwrap().root().to_owned();
+        std::fs::write(registry.join("profile-delete-work"), b"incomplete\n").unwrap();
+        let _ = app.update(Message::Profile(profiles::Action::Refresh));
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t.contains("Delete incomplete")), "the list marks the profile: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("did not finish")), "the stage names the unfinished deletion: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("Finish delete")), "the finish operation is offered: {shown:?}");
+        assert!(!shown.iter().any(|t| t == "Export" || t == "Rename"), "export and rename are not offered over the leftovers: {shown:?}");
+        let _ = app.update(Message::Profile(profiles::Action::Delete));
+        let _ = app.update(Message::Profile(profiles::Action::ConfirmDelete));
+        assert!(!texts(&app).iter().any(|t| t == "work"), "finishing the deletion removes the profile from the list: {:?}", texts(&app));
+        assert!(!registry.join("profiles/work").exists());
+    });
+}
+
+#[test]
 fn a_message_typed_before_portal_sign_in_is_held_not_lost_and_sign_up_starts_the_sign_in() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();

@@ -49,6 +49,8 @@ deleted. It is readable only by the user's account.
 
 Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.
 
+Deleting a named profile records the deletion in the registry root (`profile-delete-<name>`) before anything is removed. If the cleanup or removal refuses, or the process stops, the record stays incomplete: the profile is listed as delete incomplete, and opening it, creating or importing under its name, renaming it and editing its SOUL.md all refuse while its remaining files are preserved. Deleting the name again finishes the deletion under the profiles lock. A record that does not read as finished protects the leftovers the same way, so only a finished record lets a same-name create replace a shell a stale writer remade. Bot profiles are deleted from the Bots page and are not covered by this record.
+
 The engine stores the conversation's prompt snapshots in a private table keyed by conversation and execution scope. The table is created when a snapshot is first saved. Saved transcript summaries keep their existing format. Native chat and profile backups preserve the snapshots.
 
 Native admission receipts can retain the saved endpoint scope and model options for queued execution and background memory processing. Completed receipts can report the effective provider route. These records store route identifiers and scope checks alongside the transcript.

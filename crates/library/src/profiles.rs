@@ -8,7 +8,7 @@ use fs2::FileExt;
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
+pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub delete_incomplete: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -22,6 +22,13 @@ pub fn name_for_home(home: &Path) -> &str {
         .unwrap_or("default")
 }
 
+/// The registry root owning a named profile folder (`<root>/profiles/<name>`), when this folder is one.
+pub(crate) fn named_registry(home: &Path) -> Option<PathBuf> {
+    let parent = home.parent()?;
+    if !parent.file_name().is_some_and(|name| name == "profiles") { return None }
+    parent.parent().map(Path::to_owned)
+}
+
 fn is_migration_store(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
 }
@@ -30,7 +37,10 @@ fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile 
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let skill_count = hermes_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
     let sessions = crate::session_count(path);
-    Profile { name: name.into(), path: path.into(), is_default, is_bot, model: prefs["model"].as_str().unwrap_or_default().into(), skill_count, sessions }
+    // A deletion that did not finish is shown as the profile it still is on disk, marked: its
+    // remaining files are here, and treating it as a normal profile would start it back up.
+    let delete_incomplete = !is_default && named_registry(path).is_some_and(|registry| delete_incomplete_in(&registry, name));
+    Profile { name: name.into(), path: path.into(), is_default, is_bot, delete_incomplete, model: prefs["model"].as_str().unwrap_or_default().into(), skill_count, sessions }
 }
 
 /// A profile's chat database inside its archive.
@@ -42,6 +52,10 @@ const PROJECTION_VERSION: i64 = 1;
 /// removes the record once the projection is bound. The record is what identifies a moved
 /// profile after another profile takes its old name.
 const RENAME_RECORD: &str = "profile-rename.json";
+/// One deletion record per name in the registry root, written before destructive cleanup: a delete
+/// that stops partway leaves it `incomplete`, a finished removal rewrites it `deleted` before the
+/// record is cleared. It lives outside the profile folder so the removal cannot take it with the files.
+const DELETE_RECORD_PREFIX: &str = "profile-delete-";
 
 impl Library {
     /// The library that holds every profile. A named profile's home is `<root>/profiles/<name>`;
@@ -98,6 +112,17 @@ impl Library {
         // to a new profile, or nothing would identify the profile that moved away.
         self.finish_pending_rename(|record| record.from == name)?;
         let path = self.profile_path(name)?;
+        match read_delete_state(self.root(), name) {
+            // A deletion that did not finish keeps its remaining files: the name is not handed to a
+            // new profile over them. Finish the deletion first; creating the name is then deliberate.
+            Some(DeleteState::Incomplete) => bail!("Deleting {name} did not finish and its remaining files are preserved; finish the deletion (delete {name} again) before creating a profile with this name"),
+            Some(DeleteState::Finished) => {
+                clear_delete_record(self.root(), name)?;
+                // A shell a stale writer remade at a finished delete's name is replaced, not adopted.
+                if path.exists() { hermes_engine::plugins::remove_dir(&path)?; }
+            }
+            None => {}
+        }
         ensure!(!self.bots()?.iter().any(|bot| bot.name == name), "A bot with that name already exists");
         ensure!(name != "default" && !path.exists(), "A profile with that name already exists");
         self.ensure_profiles_dir()?;
@@ -112,6 +137,11 @@ impl Library {
         let (a, b) = (self.profile_path(from)?, self.profile_path(to)?);
         ensure!(a.is_dir(), "No such profile");
         ensure!(!b.exists(), "A profile with that name already exists");
+        // A profile whose deletion did not finish is not renamed into a fresh start, and a name
+        // recorded incomplete is not handed to a rename either: neither move may launder the
+        // preserved leftovers into a normal profile, and a refused rename leaves the record as it is.
+        ensure!(!delete_incomplete_in(self.root(), from), "Deleting {from} did not finish; finish the deletion before renaming it");
+        ensure!(!delete_incomplete_in(self.root(), to), "Deleting {to} did not finish; finish that deletion before reusing its name");
         // The record goes down before the move and the binding finishes after it: everything before
         // the move is undone, everything after it is finished.
         let projection = self.record_rename(from, to)?;
@@ -214,15 +244,52 @@ impl Library {
         self.delete_profile_with_cleanup(name, |_| Ok(()))
     }
 
+    /// Whether `name` has a recorded deletion that did not finish. A registry library answers from
+    /// its own root; a named profile's library answers from the registry that owns it.
+    pub fn profile_delete_incomplete(&self, name: &str) -> bool {
+        if name_for_home(self.root()) == "default" { return delete_incomplete_in(self.root(), name); }
+        match named_registry(self.root()) {
+            Some(registry) => delete_incomplete_in(&registry, name),
+            None => delete_incomplete_in(self.root(), name),
+        }
+    }
+
     /// Run host cleanup while profile directory mutations are fenced.
     pub fn delete_profile_with_cleanup(&self, name: &str, cleanup: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let _lock = self.lock_profiles()?;
-        let profile = self.profile_path_for_deletion(name)?;
-        cleanup(&profile)?;
-        hermes_engine::plugins::remove_dir(&profile)
+        let profile = match self.profile_path_for_deletion(name) {
+            Ok(profile) => profile,
+            Err(error) => {
+                // No folder remains to remove. Only a recorded deletion may finish here, by clearing
+                // its record under the same lock: the removal already landed, or the record outlived
+                // it. A missing profile with no record keeps the refusal it had.
+                let absent = self.profile_path(name).is_ok_and(|path| !path.exists());
+                if !absent || read_delete_state(self.root(), name).is_none() { return Err(error); }
+                clear_delete_record(self.root(), name)?;
+                return Ok(());
+            }
+        };
+        // The incomplete record goes down before any destructive step, so a cleanup or removal that
+        // refuses — or a process that stops — leaves a profile the registry can name as unfinished
+        // instead of a partial folder that opens as if nothing happened. Deleting the name again is
+        // the finish operation: it re-runs this same path under this same lock.
+        write_delete_state(self.root(), name, DeleteState::Incomplete)?;
+        cleanup(&profile).with_context(|| format!("Deleting {name} did not finish; its remaining files are preserved. Delete {name} again to finish the deletion"))?;
+        hermes_engine::plugins::remove_dir(&profile).with_context(|| format!("Deleting {name} did not finish; its remaining files are preserved. Delete {name} again to finish the deletion"))?;
+        // The record is rewritten as finished before it is cleared, under the lock this whole delete
+        // holds, so a stop in between leaves a finished record behind — which creating the name
+        // clears — instead of an incomplete one over files that are already gone. A rewrite that
+        // fails leaves the record unreadable-as-finished, so the name stays refused until the
+        // deletion is finished by deleting it again.
+        write_delete_state(self.root(), name, DeleteState::Finished)
+            .with_context(|| format!("Profile {name} was removed, but its deletion could not be recorded as finished. If {name} later shows as delete incomplete, finish it by deleting {name} again"))?;
+        clear_delete_record(self.root(), name)
+            .with_context(|| format!("Deleting {name} finished, but its record could not be removed. Delete {name} again to clear it"))?;
+        Ok(())
     }
     pub fn profile_soul(&self, name: &str) -> Result<String> { Ok(fs::read_to_string(self.profile_path(name)?.join("SOUL.md")).unwrap_or_default()) }
     pub fn set_profile_soul(&self, name: &str, text: &str) -> Result<()> {
+        ensure!(!self.profile_delete_incomplete(name), "Deleting {name} did not finish; its remaining files are preserved. Finish the deletion before editing this profile");
         let path = self.profile_path(name)?;
         fs::create_dir_all(&path)?;
         let file = tempfile::NamedTempFile::new_in(&path)?;
@@ -306,6 +373,7 @@ impl Library {
         ensure!(listing.lines().filter(|line| line.starts_with('h'))
             .all(|line| line.match_indices(" link to ").all(|(at, separator)| inside(line[at + separator.len()..].trim()))),
             "The archive holds a hard link to a file outside its profile");
+        ensure!(read_delete_state(self.root(), name) != Some(DeleteState::Incomplete), "Deleting {name} did not finish and its remaining files are preserved; finish that deletion before importing under this name");
         ensure!(!self.profiles_dir().join(name).exists(), "A profile named {name} already exists");
         ensure!(!self.bots()?.iter().any(|bot| bot.name == *name), "A bot with that name already exists");
         self.ensure_profiles_dir()?;
@@ -427,6 +495,53 @@ fn clear_judged_rename_record(registry: &Path, record: &RenameRecord) -> Result<
 
 fn clear_rename_record(registry: &Path) -> Result<()> {
     match fs::remove_file(rename_record_path(registry)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// A recorded profile deletion: still under way (or interrupted), or one whose removal finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteState { Incomplete, Finished }
+
+impl DeleteState {
+    fn bytes(self) -> &'static [u8] {
+        match self { DeleteState::Incomplete => b"incomplete\n", DeleteState::Finished => b"deleted\n" }
+    }
+}
+
+/// Only a record that reads as a finished delete lets a name be reused: a retry rewrites the record
+/// in place, and a stop between the rewrite and the write leaves an empty or torn record that must
+/// keep the leftovers, not read as a shell a create may replace.
+pub(crate) fn delete_state_of(bytes: &[u8]) -> DeleteState {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if text.trim() == "deleted" => DeleteState::Finished,
+        _ => DeleteState::Incomplete,
+    }
+}
+
+fn delete_record_path(registry: &Path, name: &str) -> PathBuf { registry.join(format!("{DELETE_RECORD_PREFIX}{name}")) }
+
+/// The recorded deletion state for `name`, or none when no deletion was recorded. A record that
+/// cannot be read still counts as incomplete: preserving the files it may guard costs a retry.
+pub(crate) fn read_delete_state(registry: &Path, name: &str) -> Option<DeleteState> {
+    match fs::read(delete_record_path(registry, name)) {
+        Ok(bytes) => Some(delete_state_of(&bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(DeleteState::Incomplete),
+    }
+}
+
+fn delete_incomplete_in(registry: &Path, name: &str) -> bool { read_delete_state(registry, name) == Some(DeleteState::Incomplete) }
+
+fn write_delete_state(registry: &Path, name: &str, state: DeleteState) -> Result<()> {
+    fs::write(delete_record_path(registry, name), state.bytes())
+        .with_context(|| format!("Could not record the deletion state of profile {name}"))?;
+    Ok(())
+}
+
+fn clear_delete_record(registry: &Path, name: &str) -> Result<()> {
+    match fs::remove_file(delete_record_path(registry, name)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
@@ -1222,6 +1337,215 @@ mod tests {
         assert!(!dir.path().join("profiles.lock").exists(), "an open handed a lock takes none");
         assert_eq!(claimed(&office), ordinary(&fs::canonicalize(&office).unwrap()).to_string_lossy(), "the recovery still binds the projection");
         assert!(!dir.path().join(RENAME_RECORD).exists(), "the finished rename leaves no record");
+    }
+
+    #[test]
+    fn a_refused_delete_is_shown_as_delete_incomplete_until_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
+        fs::write(work.path.join("gone.txt"), "going").unwrap();
+        // Destructive cleanup is refused partway: one file goes, the note stays.
+        let refused = library.delete_profile_with_cleanup("work", |home| {
+            fs::remove_file(home.join("gone.txt")).unwrap();
+            anyhow::bail!("cleanup refused")
+        });
+        let error = refused.unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "the refusal names the unfinished deletion: {error:#}");
+        assert_eq!(fs::read(delete_record_path(dir.path(), "work")).unwrap(), b"incomplete\n", "the record went down before the destructive step and stays incomplete");
+        assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me", "remaining files are preserved");
+        let all = library.profiles().unwrap();
+        assert!(all[0].name == "default" && !all[0].delete_incomplete, "the default profile is untouched");
+        let shown = all.iter().find(|profile| profile.name == "work").unwrap();
+        assert!(shown.delete_incomplete, "the registry shows the profile as delete incomplete, not normal");
+        assert!(Library { root: work.path.clone() }.profile_delete_incomplete("work"), "a named library answers from its registry");
+        let open = Library::open(&work.path).unwrap_err();
+        assert!(open.to_string().contains("did not finish"), "ordinary startup refuses the remnants: {open:#}");
+        let create = library.create_profile("work").unwrap_err();
+        assert!(create.to_string().contains("did not finish"), "same-name creation names the unfinished deletion: {create:#}");
+        let rename = library.rename_profile("work", "office").unwrap_err();
+        assert!(rename.to_string().contains("did not finish"), "renaming the remnants is refused: {rename:#}");
+        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete), "the refused rename leaves the record as it is");
+        assert!(!library.profile_path("office").unwrap().exists());
+        let soul = library.set_profile_soul("work", "edited").unwrap_err();
+        assert!(soul.to_string().contains("did not finish"), "editing the remnants is refused: {soul:#}");
+        // The explicit finish operation is deleting again, under the same registry lock.
+        library.delete_profile("work").unwrap();
+        assert!(!work.path.exists() && !delete_record_path(dir.path(), "work").exists(), "the retry removes the leftovers and their record");
+        assert_eq!(listed(&library), ["default"]);
+        library.create_profile("work").unwrap();
+        assert!(!library.profiles().unwrap()[1].delete_incomplete, "deliberate reuse of the name starts a normal profile");
+    }
+
+    #[test]
+    fn only_a_finished_delete_record_lets_create_replace_the_leftovers() {
+        // (record bytes, create replaces the shell): a retry rewrites the record in place, so a stop
+        // in between leaves an empty or torn record that must keep the leftovers.
+        let cases: &[(&[u8], bool)] = &[(b"", false), (b"incom", false), (b"incomplete\n", false), (b"deleted\n", true), (b"deleted\r\n", true)];
+        for (record, replaced) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let library = Library::open(dir.path()).unwrap();
+            let work = library.create_profile("work").unwrap();
+            fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
+            fs::write(delete_record_path(dir.path(), "work"), record).unwrap();
+            let created = library.create_profile("work");
+            if *replaced {
+                created.unwrap();
+                assert!(!work.path.join("preserved-note.txt").exists(), "a finished delete's shell is replaced, record {record:?}");
+                assert!(!delete_record_path(dir.path(), "work").exists(), "creating under a finished record clears it");
+            } else {
+                let error = created.unwrap_err();
+                assert!(error.to_string().contains("did not finish"), "record {record:?} keeps the leftovers refused: {error:#}");
+                assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me");
+            }
+        }
+        // A record that cannot be read at all keeps them too.
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
+        fs::create_dir(delete_record_path(dir.path(), "work")).unwrap();
+        let error = library.create_profile("work").unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "an unreadable record is not a finished delete: {error:#}");
+        assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn delete_record_bytes_name_their_state() {
+        let dir = tempfile::tempdir().unwrap();
+        write_delete_state(dir.path(), "work", DeleteState::Incomplete).unwrap();
+        assert_eq!(fs::read(delete_record_path(dir.path(), "work")).unwrap(), b"incomplete\n");
+        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete));
+        write_delete_state(dir.path(), "work", DeleteState::Finished).unwrap();
+        assert_eq!(fs::read(delete_record_path(dir.path(), "work")).unwrap(), b"deleted\n");
+        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Finished));
+        assert_eq!(read_delete_state(dir.path(), "office"), None, "no record, no recorded deletion");
+        clear_delete_record(dir.path(), "office").unwrap();
+        for (bytes, expected) in [
+            (b"deleted".as_slice(), DeleteState::Finished),
+            (b"deleted\n".as_slice(), DeleteState::Finished),
+            (b"deleted\r\n".as_slice(), DeleteState::Finished),
+            (b" deleted ".as_slice(), DeleteState::Finished),
+            (b"".as_slice(), DeleteState::Incomplete),
+            (b"incom".as_slice(), DeleteState::Incomplete),
+            (b"incomplete\n".as_slice(), DeleteState::Incomplete),
+            (b"deletedx".as_slice(), DeleteState::Incomplete),
+            (b"DELETED".as_slice(), DeleteState::Incomplete),
+            (b"deleted\nx".as_slice(), DeleteState::Incomplete),
+            (&[0xff, 0xfe][..], DeleteState::Incomplete),
+        ] {
+            assert_eq!(delete_state_of(bytes), expected, "{bytes:?}");
+        }
+        // A record that is a directory cannot be read: incomplete, so its files are preserved.
+        fs::create_dir(delete_record_path(dir.path(), "office")).unwrap();
+        assert_eq!(read_delete_state(dir.path(), "office"), Some(DeleteState::Incomplete));
+    }
+
+    #[test]
+    fn a_finished_removal_whose_record_cannot_be_rewritten_says_how_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let record = delete_record_path(dir.path(), "work");
+        // The removal lands, but rewriting the record as finished fails (a reader holds it, here a
+        // directory stands in its place): the record stays incomplete and the error names the finish.
+        let error = library.delete_profile_with_cleanup("work", |_home| {
+            fs::remove_file(&record).unwrap();
+            fs::create_dir(&record).unwrap();
+            Ok(())
+        }).unwrap_err();
+        assert!(error.to_string().contains("could not be recorded as finished"), "the failure is named: {error:#}");
+        assert!(error.to_string().contains("finish it by deleting work again"), "the error says how to finish: {error:#}");
+        assert!(!work.path.exists(), "the removal itself landed");
+        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete));
+        assert!(library.create_profile("work").unwrap_err().to_string().contains("did not finish"), "the name stays refused until finished");
+        fs::remove_dir(&record).unwrap();
+        fs::write(&record, b"incomplete
+").unwrap();
+        library.delete_profile("work").unwrap();
+        assert!(!record.exists(), "deleting again finishes it");
+        library.create_profile("work").unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_delete_of_an_already_removed_profile_finishes_by_deleting_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
+        // The removal lands and the process stops before the record is finished.
+        fs::remove_dir_all(&work.path).unwrap();
+        library.delete_profile("work").unwrap();
+        assert!(!delete_record_path(dir.path(), "work").exists(), "deleting again clears the record of the landed removal");
+        assert!(library.delete_profile("ghost").is_err(), "a missing profile with no record keeps its refusal");
+        library.create_profile("work").unwrap();
+    }
+
+    #[test]
+    fn a_rename_refuses_a_name_whose_deletion_did_not_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        write_delete_state(dir.path(), "office", DeleteState::Incomplete).unwrap();
+        let error = library.rename_profile("work", "office").unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "the destination name's unfinished deletion is named: {error:#}");
+        assert!(work.path.is_dir() && !library.profile_path("office").unwrap().exists(), "nothing moved");
+        assert_eq!(read_delete_state(dir.path(), "office"), Some(DeleteState::Incomplete), "the refused rename leaves the record as it is");
+        library.delete_profile("office").unwrap();
+        library.rename_profile("work", "office").unwrap();
+        assert!(library.profile_path("office").unwrap().is_dir(), "once finished, the name takes the rename");
+    }
+
+    #[test]
+    fn an_import_under_a_name_whose_deletion_did_not_finish_is_refused() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = Library::open(source_dir.path()).unwrap();
+        source.create_profile("work").unwrap();
+        let archive = source_dir.path().join("work.tar.gz");
+        source.export_profile("work", &archive).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        write_delete_state(dir.path(), "work", DeleteState::Incomplete).unwrap();
+        let error = library.import_profile(&archive).unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "the import names the unfinished deletion: {error:#}");
+        assert!(!library.profile_path("work").unwrap().exists(), "nothing is published over the leftovers");
+        library.delete_profile("work").unwrap();
+        assert_eq!(library.import_profile(&archive).unwrap(), "work", "once finished, the same archive imports");
+    }
+
+    #[test]
+    fn a_stray_record_does_not_stop_the_default_profile_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("outer").join("home");
+        let library = Library::open(&home).unwrap();
+        // A record naming default at either candidate registry location: the default profile has no
+        // deletion to finish, so it opens and lists as itself.
+        fs::write(dir.path().join("profile-delete-default"), b"incomplete\n").unwrap();
+        fs::write(dir.path().join("outer").join("profile-delete-default"), b"incomplete\n").unwrap();
+        Library::open(&home).unwrap();
+        assert!(!library.profiles().unwrap()[0].delete_incomplete);
+        assert!(library.delete_profile("default").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_refuses_the_removal_and_keeps_the_profile_delete_incomplete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
+        let _held = fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(work.path.join("held.txt")).unwrap();
+        assert!(library.delete_profile("work").is_err(), "the removal is refused while a file inside is held open");
+        assert!(work.path.is_dir(), "the folder is still there");
+        let shown = library.profiles().unwrap().into_iter().find(|profile| profile.name == "work").unwrap();
+        assert!(shown.delete_incomplete, "the registry shows the refused removal as delete incomplete");
+        assert!(Library::open(&work.path).is_err(), "ordinary startup refuses the remnants");
+        assert!(library.create_profile("work").unwrap_err().to_string().contains("did not finish"));
+        drop(_held);
+        library.delete_profile("work").unwrap();
+        assert!(!work.path.exists(), "once released, deleting again finishes it");
     }
 
     #[test]

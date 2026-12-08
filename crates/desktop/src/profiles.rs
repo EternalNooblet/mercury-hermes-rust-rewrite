@@ -267,6 +267,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         let selected = state.selected.as_deref() == Some(profile.name.as_str());
         let mut label = row![ui::icon(if profile.is_bot { "hubot" } else { "account" }, 14, p.muted), text(profile.name.clone()).size(13)].spacing(8).align_y(Alignment::Center);
         if profile.name == current { label = label.push(text("this window").size(10).color(p.accent)); }
+        if profile.delete_incomplete { label = label.push(text("Delete incomplete").size(10).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
         list = list.push(button(label).width(Fill).padding([6, 8]).on_press(act(Action::Select(profile.name.clone())))
             .style(move |t, s| { let mut st = ui::quiet_button(t, s); if selected { st.background = Some(Color { a: 0.08, ..p.accent }.into()); } st }));
     }
@@ -282,8 +283,9 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             let mut head = row![text(profile.name.clone()).size(20).font(ui::medium())].spacing(8).align_y(Alignment::Center);
             if profile.is_default { head = head.push(container(text("Default").size(10).color(p.accent)).padding([2, 6]).style(move |_| ui::panel(Color { a: 0.1, ..p.accent }, 4.0, None))); }
             if profile.is_bot { head = head.push(text("Bot").size(11).color(p.muted)); }
+            if profile.delete_incomplete { head = head.push(container(text("Delete incomplete").size(10).color(Color::from_rgb8(0xd1, 0x43, 0x43))).padding([2, 6]).style(move |_| ui::panel(Color { a: 0.12, ..Color::from_rgb8(0xd1, 0x43, 0x43) }, 4.0, None))); }
             head = head.push(Space::new().width(Fill));
-            if profile.name != current { head = head.push(button(text(format!("Switch to {}", profile.name)).size(12)).padding([6, 12]).on_press(act(Action::Open(profile.name.clone())))); }
+            if profile.name != current && !profile.delete_incomplete { head = head.push(button(text(format!("Switch to {}", profile.name)).size(12)).padding([6, 12]).on_press(act(Action::Open(profile.name.clone())))); }
             let facts = column![
                 row![text("Model").size(12).color(p.muted).width(120), text(if profile.model.is_empty() { "Not set".to_owned() } else { profile.model.clone() }).size(12)],
                 row![text("Skills").size(12).color(p.muted).width(120), text(profile.skill_count.to_string()).size(12)],
@@ -297,18 +299,19 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                     button(text("Save SOUL.md").size(12)).padding([5, 12]).on_press_maybe(dirty.then(|| act(Action::SaveSoul)))].spacing(10).align_y(Alignment::Center),
                 text_editor(&state.soul).on_action(move |a| act(Action::Soul(a))).height(220).size(13).padding(10),
             ].spacing(8);
+            let (delete_prompt, delete_label, finish_label) = delete_copy(profile);
             let mut actions = row![].spacing(8).align_y(Alignment::Center);
             if !profile.is_default {
-                actions = actions.push(button(text("Export…").size(12)).style(ui::quiet_button).on_press(act(Action::Export)));
-                if !profile.is_bot {
+                if !profile.delete_incomplete { actions = actions.push(button(text("Export…").size(12)).style(ui::quiet_button).on_press(act(Action::Export))); }
+                if !profile.is_bot && !profile.delete_incomplete {
                     actions = match &state.renaming {
                         Some(v) => actions.push(text_input("new-name", v).on_input(move |v| act(Action::RenameValue(v))).on_submit(act(Action::RenameSave)).size(12).padding([4, 8]).width(180))
                             .push(button(text("Rename").size(12)).padding([4, 10]).on_press(act(Action::RenameSave))).push(button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))),
                         None => actions.push(button(text("Rename…").size(12)).style(ui::quiet_button).on_press(act(Action::Rename))),
                     };
                     actions = actions.push(Space::new().width(Fill));
-                    actions = if state.deleting { actions.push(text(format!("Delete {} and everything in it?", profile.name)).size(12).color(p.muted)).push(button(text("Delete").size(12)).padding([4, 10]).on_press(act(Action::ConfirmDelete))).push(button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))) }
-                        else { actions.push(button(text("Delete…").size(12)).style(ui::quiet_button).on_press(act(Action::Delete))) };
+                    actions = if state.deleting { actions.push(text(delete_prompt).size(12).color(p.muted)).push(button(text(delete_label).size(12)).padding([4, 10]).on_press(act(Action::ConfirmDelete))).push(button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))) }
+                        else { actions.push(button(text(finish_label).size(12)).style(ui::quiet_button).on_press(act(Action::Delete))) };
                 }
             }
             let mut body = column![head, facts, soul, actions].spacing(18);
@@ -354,6 +357,7 @@ pub(super) fn portal_list(app: &Hermes) -> Element<'_, Message> {
         let mut row = row![agent_tile(&profile.name, 22.0, dark), text(profile.name.clone()).size(13).font(if selected { ui::medium() } else { crate::appearance::font() }).color(ink).width(Fill)]
             .spacing(10).align_y(Alignment::Center);
         if profile.is_default { row = row.push(default_chip(dark)); }
+        if profile.delete_incomplete { row = row.push(text("Delete incomplete").size(10).color(roles::danger(dark))); }
         list = list.push(button(container(row).center_y(Fill)).height(40).padding([0, 10]).width(Fill).on_press(act(Action::Select(profile.name.clone())))
             .style(move |_, status| button::Style {
                 background: (selected || matches!(status, button::Status::Hovered)).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
@@ -412,18 +416,19 @@ pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
     ].spacing(8).align_y(Alignment::Center);
     if profile.is_default { meta = meta.push(default_chip(dark)); }
     if profile.is_bot { meta = meta.push(text("Bot").size(12).color(roles::ink(dark, 0.55))); }
-    let open = if this_window { Message::Navigate(super::Screen::Chat) } else { act(Action::Open(profile.name.clone())) };
+    if profile.delete_incomplete { meta = meta.push(text("Delete incomplete").size(12).color(roles::danger(dark))); }
+    let open = if profile.delete_incomplete { None } else if this_window { Some(Message::Navigate(super::Screen::Chat)) } else { Some(act(Action::Open(profile.name.clone()))) };
     let brand = super::shell_art::accent().fill();
     let open_chat = button(container(text(if this_window { "Open chat" } else { "Open in its window" }).size(14).font(ui::medium())).center_y(Fill))
-        .height(40).padding([0, 16]).on_press(open)
+        .height(40).padding([0, 16]).on_press_maybe(open)
         .style(move |_, status| button::Style { background: Some((if matches!(status, button::Status::Hovered) { roles::over(dark, brand, 0.85) } else { brand }).into()),
             text_color: Color::WHITE, border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
     let mut actions = row![open_chat].spacing(8).align_y(Alignment::Center);
     if !profile.is_default {
-        actions = actions.push(icon_button("\u{eac3}", "Export", Some(act(Action::Export)), dark));
+        if !profile.delete_incomplete { actions = actions.push(icon_button("\u{eac3}", "Export", Some(act(Action::Export)), dark)); }
         if !profile.is_bot {
-            actions = actions.push(icon_button("\u{ea73}", "Rename", Some(act(Action::Rename)), dark))
-                .push(icon_button("\u{ea81}", "Delete", Some(act(Action::Delete)), dark));
+            if !profile.delete_incomplete { actions = actions.push(icon_button("\u{ea73}", "Rename", Some(act(Action::Rename)), dark)); }
+            actions = actions.push(icon_button("\u{ea81}", if profile.delete_incomplete { "Finish delete" } else { "Delete" }, Some(act(Action::Delete)), dark));
         }
     }
     let titles = column![text(profile.name.clone()).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), meta].spacing(8).width(Fill);
@@ -448,6 +453,11 @@ pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
     let facts = container(facts).padding([16, 18]).width(Fill).style(move |_| ui::panel(roles::ink(dark, 0.03), 9.0, Some(roles::ink(dark, 0.07))));
     let soul = soul_editor(state, dark);
     let mut body = column![facts].spacing(28);
+    if profile.delete_incomplete {
+        let (_, _, finish_label) = delete_copy(profile);
+        body = body.push(row![text(format!("Deleting {} did not finish; its remaining files are preserved.", profile.name)).size(13).color(roles::danger(dark)).width(Fill),
+            button(text(finish_label).size(12)).padding([4, 10]).on_press(act(Action::Delete))].spacing(8).align_y(Alignment::Center));
+    }
     if profile.is_bot { body = body.push(super::bot_screen::hero(app, &profile.name, &profile.path)); }
     let mut body = body.push(soul);
     if let Some(name) = &state.renaming {
@@ -455,13 +465,24 @@ pub(super) fn portal_stage<'a>(app: &'a Hermes) -> Element<'a, Message> {
             button(text("Rename").size(12)).padding([6, 12]).on_press(act(Action::RenameSave)), button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))].spacing(8).align_y(Alignment::Center));
     }
     if state.deleting {
-        body = body.push(row![text(format!("Delete {} and everything in it?", profile.name)).size(13).color(roles::ink(dark, 0.7)).width(Fill),
+        let (prompt, label, _) = delete_copy(profile);
+        body = body.push(row![text(prompt).size(13).color(roles::ink(dark, 0.7)).width(Fill),
             button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
-            button(text("Delete").size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
+            button(text(label).size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
     }
     if let Some(e) = &state.error { body = body.push(text(e.clone()).size(13).color(roles::danger(dark))); }
     else if let Some(n) = &state.notice { body = body.push(text(n.clone()).size(13).color(roles::ink(dark, 0.55))); }
     page(scrollable(body).height(Fill).into())
+}
+
+/// The delete wording for a profile: finishing a deletion that did not finish says so, instead of
+/// offering the ordinary delete over files that are still there.
+pub(super) fn delete_copy(profile: &Profile) -> (String, &'static str, &'static str) {
+    if profile.delete_incomplete {
+        (format!("Finish deleting {} and everything left in it?", profile.name), "Finish delete", "Finish delete\u{2026}")
+    } else {
+        (format!("Delete {} and everything in it?", profile.name), "Delete", "Delete\u{2026}")
+    }
 }
 
 /// SOUL.md, with Save while it has unsaved changes.
@@ -502,8 +523,13 @@ fn settings_body<'a>(app: &'a Hermes, profile: &'a Profile, section: Section, th
                 line("Model", if profile.model.is_empty() { "Not set".into() } else { profile.model.clone() }),
             ];
             if !profile.is_default {
-                let mut actions = row![secondary("Export", act(Action::Export))].spacing(8);
-                if !profile.is_bot { actions = actions.push(secondary("Rename", act(Action::Rename))).push(secondary("Delete", act(Action::Delete))); }
+                let mut actions = row![].spacing(8);
+                if profile.delete_incomplete {
+                    actions = actions.push(secondary("Finish delete", act(Action::Delete)));
+                } else {
+                    actions = actions.push(secondary("Export", act(Action::Export)));
+                    if !profile.is_bot { actions = actions.push(secondary("Rename", act(Action::Rename))).push(secondary("Delete", act(Action::Delete))); }
+                }
                 rows.push(super::settings::card_row("Manage", "Export a copy, rename it or delete it.", actions.into(), dark));
             }
             let mut body = column![super::settings::card(rows, dark)].spacing(16);
@@ -513,9 +539,10 @@ fn settings_body<'a>(app: &'a Hermes, profile: &'a Profile, section: Section, th
                     button(text("Rename").size(12)).padding([6, 12]).on_press(act(Action::RenameSave)), button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel))].spacing(8).align_y(Alignment::Center));
             }
             if state.deleting {
-                body = body.push(row![text(format!("Delete {} and everything in it?", profile.name)).size(13).color(roles::ink(dark, 0.7)).width(Fill),
+                let (prompt, label, _) = delete_copy(profile);
+                body = body.push(row![text(prompt).size(13).color(roles::ink(dark, 0.7)).width(Fill),
                     button(text("Cancel").size(12)).style(ui::quiet_button).on_press(act(Action::Cancel)),
-                    button(text("Delete").size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
+                    button(text(label).size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::ConfirmDelete))].spacing(8).align_y(Alignment::Center));
             }
             if let Some(e) = &state.error { body = body.push(text(e.clone()).size(13).color(roles::danger(dark))); }
             else if let Some(n) = &state.notice { body = body.push(text(n.clone()).size(13).color(roles::ink(dark, 0.55))); }
