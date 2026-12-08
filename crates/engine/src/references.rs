@@ -13,6 +13,10 @@ const SENSITIVE: &[&str] = &[".ssh", ".bashrc", ".zshrc", ".profile", ".bash_pro
 static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
     r#"(?:^|[^\w/])@(?:(?P<simple>diff|staged)\b|(?P<kind>file|folder|git|url):(?P<value>(?:`[^`\n]+`|"[^"\n]+"|'[^'\n]+')(?::\d+(?:-\d+)?)?|\S+))"#).unwrap());
 
+static PLUGIN_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+    r#"(?:^|[^\w/])@(?P<kind>[a-z0-9][a-z0-9._-]{0,63}):(?P<value>`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)"#
+).unwrap());
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reference { pub raw: String, pub kind: String, pub value: String }
 
@@ -22,6 +26,20 @@ pub fn parse(prompt: &str) -> Vec<Reference> {
         let raw = if value.is_empty() { format!("@{kind}") } else { format!("@{kind}:{value}") };
         Reference { raw, kind, value }
     }).collect()
+}
+
+pub(crate) fn parse_plugins(prompt: &str) -> Vec<Reference> {
+    PLUGIN_PATTERN.captures_iter(prompt).filter_map(|capture| {
+        let kind = &capture["kind"];
+        if matches!(kind, "diff" | "staged" | "file" | "folder" | "git" | "url" | "skill" | "prompt") {
+            return None;
+        }
+        let value = trim_value(&capture["value"]);
+        let target = ['`', '"', '\''].into_iter().find_map(|quote| {
+            value.strip_prefix(quote)?.strip_suffix(quote)
+        }).unwrap_or(&value);
+        Some(Reference { raw: format!("@{kind}:{value}"), kind: kind.into(), value: target.into() })
+    }).take(MAX_REFS).collect()
 }
 /// `text` with its references made inert, for text the user did not write (a webhook's payload):
 /// a word joiner after each `@` keeps the text readable and stops it reading files or links.
