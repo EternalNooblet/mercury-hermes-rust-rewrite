@@ -28,9 +28,14 @@ fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
         let labels = element_texts(app.portal_sidebar());
         assert!(!labels.contains(&"default".to_owned()));
         app.connections.stock_profiles = vec![
-            remote::StockProfile { name: "default".into(), model: Some("default-model".into()) },
             remote::StockProfile { name: "worker".into(), model: Some("worker-model".into()) },
         ];
+        let labels = element_texts(app.portal_sidebar());
+        assert!(labels.contains(&"worker-model".to_owned()));
+        assert!(!labels.contains(&"default".to_owned()));
+        app.connections.stock_profiles.push(remote::StockProfile {
+            name: "default".into(), model: Some("default-model".into()),
+        });
         let labels = element_texts(app.portal_sidebar());
         assert_eq!(labels.iter().filter(|label| label.as_str() == "default").count(), 1);
         assert!(labels.contains(&"worker-model".to_owned()));
