@@ -379,9 +379,7 @@ impl Gateway {
             Some(tls) => Some(tls::config(tls).await?),
             None => None,
         };
-        let listener = TcpListener::bind(config.bind)
-            .await
-            .context("Could not bind gateway")?;
+        let listener = bind_gateway(config.bind, &config.library_root).await?;
         let bound = listener.local_addr()?;
         let (mut runtime, router) = Self::build_profile(
             config, profile_id, profile_name, owner_lock, bound, String::new(),
@@ -525,6 +523,7 @@ impl Gateway {
             provider,
             token: config.token,
             address,
+            listen: bound,
             mount,
             tls: tls_enabled,
             epoch: new_id(),
@@ -602,7 +601,20 @@ impl Gateway {
 
 async fn bind_listener(bind: SocketAddr) -> Result<TcpListener> {
     ensure!(bind.ip().is_loopback(), "The Rust gateway only binds to a loopback address");
-    TcpListener::bind(bind).await.context("Could not bind gateway")
+    TcpListener::bind(bind).await.map_err(|error| owner::bind_error(bind, error, None))
+}
+
+/// Bind a profile's listener. An address conflict also names the Mercury owner
+/// that holds it, when the profile store's private identity proves one does.
+async fn bind_gateway(bind: SocketAddr, home: &Path) -> Result<TcpListener> {
+    match TcpListener::bind(bind).await {
+        Ok(listener) => Ok(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            let holder = owner::address_holder(home, bind).await;
+            Err(owner::bind_error(bind, error, holder.as_ref()))
+        }
+        Err(error) => Err(owner::bind_error(bind, error, None)),
+    }
 }
 
 async fn serve_listener(listener: TcpListener, router: Router, stop: CancellationToken) -> Result<()> {
@@ -712,6 +724,9 @@ struct Shared {
     provider: Arc<StdMutex<provider::ProviderState>>,
     token: String,
     address: SocketAddr,
+    /// The address the listener really bound; `address` is the loopback
+    /// projection clients dial when that bind is a wildcard.
+    listen: SocketAddr,
     mount: String,
     tls: bool,
     epoch: String,
