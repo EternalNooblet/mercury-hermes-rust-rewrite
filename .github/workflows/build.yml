@@ -167,6 +167,12 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - if: runner.os == 'Linux'
+        name: Run native voice tests with neural speech fixtures
+        run: |
+          bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
+          MERCURY_TEST_WHISPER_MODEL="$RUNNER_TEMP/whisper-base-q8" RAYON_NUM_THREADS=2 \
+            cargo test --locked --profile mutants -p mercury-native-speech --lib
       # Every failing test is reported, not only the first crate's.
       - run: cargo test --locked --workspace --features hermes-cliproxyapi-launcher/gateway --no-fail-fast
         shell: bash
@@ -373,6 +379,10 @@ jobs:
       # cargo-mutants tests each package in a copy without the workspace's other binaries. Build
       # the host the engine tests spawn and point them at it from the copy.
       - run: cargo build --locked -p hermes-python-host
+      - name: Provision the pinned native voice model for mutation tests
+        run: |
+          bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
+          echo "MERCURY_TEST_WHISPER_MODEL=$RUNNER_TEMP/whisper-base-q8" >> "$GITHUB_ENV"
       - name: Break each changed line and require a test to notice
         env:
           SHARD: ${{ matrix.shard }}
