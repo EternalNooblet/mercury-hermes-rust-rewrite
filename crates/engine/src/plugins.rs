@@ -28,7 +28,8 @@ pub use provenance::{
 };
 pub(crate) use provenance::PluginAdmission;
 use provenance::require_admitted;
-pub use runtime::{PluginCommand, PluginRuntime, PluginStatus, PythonMemory, PythonPlugin};
+pub use runtime::{ContributionKind, PluginCommand, PluginContribution, PluginRuntime, PluginStatus, PythonMemory, PythonPlugin};
+pub(crate) mod contributions;
 
 const PLUGIN_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
 const MCP_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
