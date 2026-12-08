@@ -14,9 +14,14 @@
 //! backend that refuses the histogram cannot take the day's ordinary activity package down with it.
 //! Nothing is collected, kept or sent unless this profile answered Share.
 //!
+//! Every journal write re-reads the share answer under the journal's lock: consent and journal are
+//! separate files, so a window still holding a stale answer would otherwise bring back the journal the
+//! answering window deleted on withdrawal, and so would a delivery that completes after it.
+//!
 //! Known limit: the open day has one slot in the journal, so two windows of one profile that are
 //! collecting the same day overwrite each other's in-progress counts between ticks (last write wins).
-//! A finished day is still frozen, merged and latched once, so the day is never duplicated.
+//! A window freezes only the counts it added on top of the copy it restored, and that restored copy is
+//! frozen once, so two windows rolling the same day over still report the day once.
 use super::{Hermes, Message};
 use chrono::{DateTime, Duration as Chrono, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -58,6 +63,31 @@ pub(super) struct Day {
     pub(super) visible_ms: u64,
     #[serde(default)]
     pub(super) frames: BTreeMap<String, u64>,
+}
+
+impl Day {
+    /// Nothing counted and no visible time: not worth a journal entry and not a package.
+    fn is_empty(&self) -> bool {
+        self.visible_ms == 0 && self.frames.is_empty()
+    }
+
+    /// What this window measured on top of a copy it restored from the journal. Two windows that
+    /// restore the same copy must not both carry the restored counts into the finished day, so only the
+    /// difference belongs to the window that measured it.
+    fn on_top_of(&self, baseline: &Day) -> Day {
+        let frames = self.frames.iter()
+            .filter_map(|(bucket, count)| {
+                let mine = count.saturating_sub(baseline.frames.get(bucket).copied().unwrap_or_default());
+                (mine > 0).then(|| (bucket.clone(), mine))
+            })
+            .collect();
+        Day {
+            day: self.day.clone(),
+            package_id: String::new(),
+            visible_ms: self.visible_ms.saturating_sub(baseline.visible_ms),
+            frames,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,16 +176,32 @@ fn read(path: &Path) -> Journal {
     }
 }
 
-/// Read, change and durably replace the journal under the settings lock every window shares.
-fn change<T>(path: &Path, edit: impl FnOnce(&mut Journal) -> T) -> Result<(Journal, T), String> {
+/// Read, change and durably replace the journal under the settings lock every window shares. An edit
+/// that returns `None` leaves the journal untouched, so a write can be refused without recreating the
+/// file it was meant to change.
+fn locked<T>(path: &Path, edit: impl FnOnce(&mut Journal) -> Option<T>) -> Result<Option<(Journal, T)>, String> {
     let folder = path.parent().ok_or("No settings folder was found.")?;
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let _lock = super::credential_files::lock(path)?;
     let mut journal = read(path);
-    let result = edit(&mut journal);
+    let Some(result) = edit(&mut journal) else { return Ok(None) };
     let bytes = serde_json::to_vec(&journal).map_err(|error| error.to_string())?;
     super::credential_files::replace(path, &bytes)?;
-    Ok((journal, result))
+    Ok(Some((journal, result)))
+}
+
+/// Seed or read a journal for fixtures.
+#[cfg(test)]
+fn change<T>(path: &Path, edit: impl FnOnce(&mut Journal) -> T) -> Result<(Journal, T), String> {
+    Ok(locked(path, |journal| Some(edit(journal)))?.expect("an unguarded edit always writes"))
+}
+
+/// Edit the journal one scope keeps, but only while that scope still answers Share. The answer is read
+/// again inside the journal's lock, because consent and journal are separate files: a window whose
+/// cached answer went stale must not write the journal the answering window deleted on withdrawal, and
+/// neither must a delivery that completes after it.
+fn change_shared<T>(scope: &Path, edit: impl FnOnce(&mut Journal) -> T) -> Result<Option<(Journal, T)>, String> {
+    locked(&journal_path(scope), |journal| super::usage_stats::shared(scope).then(|| edit(journal)))
 }
 
 /// The closed duration bucket of one frame, or `None` below the 50 ms the browser reports.
@@ -235,6 +281,9 @@ pub(super) struct State {
     sharing: bool,
     /// The day still being collected.
     live: Day,
+    /// The copy of the open day this window restored from the journal, so counts another window already
+    /// persisted are not frozen a second time when the day rolls over.
+    baseline: Option<Day>,
     /// When the clock last credited this window as visible; `None` while it is hidden.
     since: Option<DateTime<Utc>>,
     /// The redraw that was last counted, so one frame is never counted twice.
@@ -286,24 +335,32 @@ impl State {
     pub(super) fn revoke(&mut self) {
         self.sharing = false;
         if let Some(path) = self.scope.as_deref().map(journal_path) {
-            let _ = std::fs::remove_file(path);
+            // Delete under the journal's lock: a window that is mid-write either lands before this
+            // delete and is dropped here, or lands after it and finds the withdrawn answer in
+            // `change_shared` instead of recreating the file.
+            if super::credential_files::lock(&path).is_ok() {
+                let _ = std::fs::remove_file(path);
+            }
         }
         self.live = Day::default();
+        self.baseline = None;
         self.journal = Journal::default();
         self.since = None;
         self.last_frame = None;
     }
 
     fn resume(&mut self, now: DateTime<Utc>) {
-        let Some(path) = self.scope.as_deref().map(journal_path) else { return };
+        let Some(scope) = self.scope.clone() else { return };
+        let path = journal_path(&scope);
         let mut journal = read(&path);
         journal.prune(now.timestamp());
         if let Some(today) = journal.today.take() {
             if today.day == now.date_naive().to_string() {
+                self.baseline = Some(today.clone());
                 self.live = today;
             } else if !today.day.is_empty() {
                 // A day the app was collecting when it stopped is complete; keep it for delivery.
-                if let Ok((stored, ())) = change(&path, |stored| {
+                if let Ok(Some((stored, ()))) = change_shared(&scope, |stored| {
                     stored.today = None;
                     stored.freeze(today);
                 }) {
@@ -388,33 +445,51 @@ impl State {
         finished
     }
 
-    /// Freeze a finished day and clear the open slot it came from, in one durable step.
+    /// Freeze a finished day and clear the open slot it came from, in one durable step. Only the counts
+    /// this window measured go on top of what it restored, and the restored copy is frozen once, by
+    /// whichever window still finds the open slot: two windows rolling the same day over must not each
+    /// carry the persisted counts into the pending day.
     fn freeze(&mut self, day: Day) {
-        if day.visible_ms == 0 && day.frames.is_empty() {
+        let baseline = self.baseline.take().filter(|baseline| baseline.day == day.day);
+        let new = match &baseline {
+            Some(baseline) => day.on_top_of(baseline),
+            None => day.clone(),
+        };
+        let restored = baseline.filter(|baseline| !baseline.is_empty());
+        if new.is_empty() && restored.is_none() {
             return;
         }
-        let Some(path) = self.journal_path() else { return };
+        let Some(scope) = self.scope.clone() else { return };
         let stable = day.day.clone();
-        if let Ok((journal, ())) = change(&path, |journal| {
+        match change_shared(&scope, |journal| {
             if journal.today.as_ref().is_some_and(|open| open.day == stable) {
                 journal.today = None;
+                if let Some(restored) = restored {
+                    journal.freeze(restored);
+                }
             }
-            journal.freeze(day);
+            if !new.is_empty() {
+                journal.freeze(new);
+            }
         }) {
-            self.journal = journal;
+            Ok(Some((journal, ()))) => self.journal = journal,
+            Ok(None) => self.revoke(),
+            Err(_) => {}
         }
     }
 
     /// Write the day still being collected down, keeping the pending days another window added.
     fn save(&mut self, now: DateTime<Utc>) {
-        let Some(path) = self.journal_path() else { return };
+        let Some(scope) = self.scope.clone() else { return };
         let open = (self.live.day == now.date_naive().to_string() && !self.live.day.is_empty()
             && (self.live.visible_ms > 0 || !self.live.frames.is_empty())).then(|| self.live.clone());
-        if open.is_none() && read(&path) == Journal::default() {
+        if open.is_none() && read(&journal_path(&scope)) == Journal::default() {
             return;
         }
-        if let Ok((journal, ())) = change(&path, |journal| journal.today = open) {
-            self.journal = journal;
+        match change_shared(&scope, |journal| journal.today = open) {
+            Ok(Some((journal, ()))) => self.journal = journal,
+            Ok(None) => self.revoke(),
+            Err(_) => {}
         }
     }
 
@@ -423,31 +498,39 @@ impl State {
         if !self.sharing {
             return None;
         }
-        let path = self.journal_path()?;
+        let scope = self.scope.clone()?;
         let at = now.timestamp();
-        let (journal, claimed) = change(&path, |journal| {
+        let (journal, claimed) = match change_shared(&scope, |journal| {
             journal.prune(at);
             journal.claim(uuid::Uuid::new_v4().to_string(), at)
-        }).ok()?;
+        }) {
+            Ok(Some(claimed)) => claimed,
+            Ok(None) => { self.revoke(); return None }
+            Err(_) => return None,
+        };
         self.journal = journal;
         claimed
     }
 
     /// The backend took the day: latch it so it is never sent again.
     pub(super) fn accept(&mut self, day: &str, attempt: &str, now: DateTime<Utc>) -> Result<(), String> {
-        let path = self.journal_path().ok_or("No settings folder was found.")?;
+        let scope = self.scope.clone().ok_or("No settings folder was found.")?;
         let at = now.timestamp();
-        let (journal, ()) = change(&path, |journal| journal.accept(day, attempt, at))?;
-        self.journal = journal;
-        Ok(())
+        match change_shared(&scope, |journal| journal.accept(day, attempt, at)) {
+            Ok(Some((journal, ()))) => { self.journal = journal; Ok(()) }
+            Ok(None) => { self.revoke(); Ok(()) }
+            Err(error) => Err(error),
+        }
     }
 
     /// The report failed: release the claim so the same frozen day retries later.
     pub(super) fn release(&mut self, day: &str, attempt: &str) -> Result<(), String> {
-        let path = self.journal_path().ok_or("No settings folder was found.")?;
-        let (journal, ()) = change(&path, |journal| journal.release(day, attempt))?;
-        self.journal = journal;
-        Ok(())
+        let scope = self.scope.clone().ok_or("No settings folder was found.")?;
+        match change_shared(&scope, |journal| journal.release(day, attempt)) {
+            Ok(Some((journal, ()))) => { self.journal = journal; Ok(()) }
+            Ok(None) => { self.revoke(); Ok(()) }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1178,5 +1261,114 @@ mod tests {
             let _ = app.update(Message::Close);
             assert!(app.usage_frames.since.is_none(), "a window closed while minimized was not visible");
         });
+    }
+
+    #[test]
+    fn only_the_counts_a_window_added_survive_the_restored_copy() {
+        let baseline = mine("2026-12-05", 1_000, &[("gte_5s", 3), ("1s_to_5s", 1)]);
+        let live = mine("2026-12-05", 1_600, &[("gte_5s", 3), ("1s_to_5s", 2)]);
+        let added = live.on_top_of(&baseline);
+        assert_eq!(added.day, "2026-12-05");
+        assert_eq!(added.visible_ms, 600);
+        assert_eq!(added.frames.len(), 1, "only the bucket this window added: {:?}", added.frames);
+        assert_eq!(added.frames.get("1s_to_5s"), Some(&1));
+        assert!(added.package_id.is_empty(), "a window's own counts mint no package id");
+        assert!(live.on_top_of(&live).is_empty(), "a copy of the baseline adds nothing");
+        let behind = mine("2026-12-05", 10, &[("gte_5s", 1)]);
+        assert!(behind.on_top_of(&baseline).is_empty(), "a copy behind the baseline adds nothing");
+        let frames_only = mine("2026-12-05", 1_000, &[("gte_5s", 4)]);
+        assert!(!frames_only.on_top_of(&baseline).is_empty(), "a frame without visible time is a measurement");
+    }
+
+    #[test]
+    fn a_window_holding_a_stale_answer_cannot_recreate_a_revoked_journal() {
+        let (_dir, path) = scope(Some("shared"));
+        let now = at("2026-12-05T10:00:00Z");
+        let mut first = State::open(Some(path.clone()), now);
+        let mut second = State::open(Some(path.clone()), now);
+        let (started, seen) = frame(120);
+        first.observe(at("2026-12-05T10:00:30Z"), true, started, seen);
+        first.tick(at("2026-12-05T10:01:00Z"), true);
+        second.tick(at("2026-12-05T10:01:00Z"), true);
+        assert!(journal_path(&path).exists(), "a sharing profile keeps its open day");
+
+        // The first window answers No thanks: the answer flips and that window drops the journal.
+        crate::usage_stats::change_saved(&path, |saved| saved.answer = Some(crate::usage_stats::Answer::Declined)).unwrap();
+        first.reload_at(Some(path.clone()), at("2026-12-05T10:02:00Z"));
+        assert!(!journal_path(&path).exists(), "the withdrawal drops the journal");
+
+        // The second window still caches Share, and its next beat must not bring the journal back.
+        second.tick(at("2026-12-05T10:02:30Z"), true);
+        assert!(!journal_path(&path).exists(), "a stale window must not recreate the journal");
+        assert!(!second.sharing(), "and it stops collecting once it reads the answer");
+    }
+
+    #[test]
+    fn a_delivery_that_finishes_after_the_withdrawal_latches_nothing_and_recreates_nothing() {
+        let (_dir, path) = scope(Some("shared"));
+        let now = at("2026-12-05T10:00:00Z");
+        change(&journal_path(&path), |journal| journal.freeze(mine("2026-12-04", 60_000, &[("gte_5s", 1)]))).unwrap();
+        let mut window = State::open(Some(path.clone()), now);
+        let (day, attempt) = window.claim(now).unwrap();
+        assert_eq!(day.day, "2026-12-04");
+
+        // The profile withdraws while the package is in flight, and the journal goes with it.
+        crate::usage_stats::change_saved(&path, |saved| saved.answer = Some(crate::usage_stats::Answer::Declined)).unwrap();
+        std::fs::remove_file(journal_path(&path)).unwrap();
+
+        // The acknowledgement lands afterwards: nothing to latch, nothing to recreate.
+        window.accept(&day.day, &attempt, now).unwrap();
+        assert!(!journal_path(&path).exists(), "a late acknowledgement must not recreate the journal");
+        assert!(!window.sharing());
+        assert!(window.claim(now).is_none(), "and nothing is left to claim");
+    }
+
+    #[test]
+    fn two_windows_that_restore_the_same_day_freeze_it_once() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| {
+            journal.today = Some(mine("2026-12-05", 60_000, &[("gte_5s", 1)]));
+        }).unwrap();
+        let before = at("2026-12-05T23:59:00Z");
+        let after = at("2026-12-06T00:00:30Z");
+        let mut first = State::open(Some(path.clone()), before);
+        let mut second = State::open(Some(path.clone()), before);
+        first.since = None;
+        second.since = None;
+        first.tick(after, true);
+        second.tick(after, true);
+
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.pending.len(), 1, "one day, one pending package: {journal:?}");
+        assert_eq!(journal.pending[0].day, "2026-12-05");
+        assert_eq!(journal.pending[0].visible_ms, 60_000, "the restored minute is kept once");
+        assert_eq!(journal.pending[0].frames.get("gte_5s"), Some(&1), "and its frame once");
+        assert_eq!(journal.today, None);
+    }
+
+    #[test]
+    fn a_window_freezes_its_own_counts_on_top_of_the_restored_day() {
+        let (_dir, path) = scope(Some("shared"));
+        change(&journal_path(&path), |journal| {
+            journal.today = Some(mine("2026-12-05", 60_000, &[("gte_5s", 1)]));
+        }).unwrap();
+        let before = at("2026-12-05T23:59:00Z");
+        let after = at("2026-12-06T00:00:30Z");
+        let mut first = State::open(Some(path.clone()), before);
+        let mut second = State::open(Some(path.clone()), before);
+        // One window draws a frame and sits half a minute more; the other has nothing new.
+        let (started, seen) = frame(120);
+        first.observe(at("2026-12-05T23:59:30Z"), true, started, seen);
+        first.since = None;
+        second.since = None;
+        first.tick(after, true);
+        second.tick(after, true);
+
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.pending.len(), 1, "{journal:?}");
+        let day = &journal.pending[0];
+        assert_eq!(day.visible_ms, 90_000, "the restored minute plus this window's half minute");
+        assert_eq!(day.frames.get("gte_5s"), Some(&1), "the restored frame is counted once");
+        assert_eq!(day.frames.get("100ms_to_250ms"), Some(&1), "the frame this window drew is kept");
     }
 }
