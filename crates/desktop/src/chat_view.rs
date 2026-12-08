@@ -1262,7 +1262,7 @@ impl Hermes {
                     .and_then(|pending| pending.params["text"].as_str()).map(str::to_owned);
                 if let Err(e) = result {
                     // Quick Entry closed when it sent; offer the capture there again.
-                    if let Some(prompt) = capture { self.quick_entry.keep_for_retry(prompt); }
+                    if let Some(prompt) = capture { self.quick_entry.keep_for_retry(prompt, self.current.as_ref().map(|current| current.id.clone())); }
                     self.error(e);
                     return Task::none();
                 }

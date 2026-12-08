@@ -29,8 +29,13 @@ pub(super) struct State {
     /// Focus settles for a moment after the window opens over another app.
     opened_at: Option<std::time::Instant>,
     /// A capture the gateway rejected, offered again the next time the window opens.
-    failed: Option<String>,
+    failed: Option<Retry>,
 }
+
+/// A rejected capture and the chat it was sent to. A retry goes back to that chat, so a New chat
+/// capture does not create a second chat or a second submission.
+#[derive(Debug, Clone)]
+struct Retry { prompt: String, session: Option<String> }
 
 /// The hotkey arrives while another app is in front: bring Hermes forward so
 /// the capture window takes keyboard focus.
@@ -43,8 +48,12 @@ pub(super) fn activate_app() {
 }
 
 impl State {
-    /// Keep a rejected capture so reopening Quick Entry can retry it without retyping.
-    pub fn keep_for_retry(&mut self, prompt: String) { self.failed = Some(prompt); }
+    /// Keep a rejected capture so reopening Quick Entry can retry it without retyping, in the chat
+    /// it was sent to (which a New chat capture has already created).
+    pub fn keep_for_retry(&mut self, prompt: String, session: Option<String>) {
+        self.failed = Some(Retry { prompt, session });
+        self.target = Some(Target::Current);
+    }
     /// The capture was accepted; there is nothing left to retry.
     pub fn delivered(&mut self) { self.failed = None; }
     /// Register the global shortcut. Must run on the main thread (AppKit).
@@ -91,7 +100,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::Opened(id) => {
             app.quick_entry.window = Some(id);
-            if app.quick_entry.text.is_empty() && let Some(failed) = app.quick_entry.failed.clone() { app.quick_entry.text = failed; }
+            if app.quick_entry.text.is_empty() && let Some(failed) = &app.quick_entry.failed { app.quick_entry.text = failed.prompt.clone(); }
             Task::batch([window::gain_focus(id), iced::widget::operation::focus(INPUT)])
         }
         Action::Text(v) => { app.quick_entry.text = v; Task::none() }
@@ -103,8 +112,16 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Submit => {
             let prompt = app.quick_entry.text.trim().to_owned();
             if prompt.is_empty() { return Task::none(); }
-            let target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
+            let mut target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
             if app.running || app.chat.submitting { return Task::none(); }
+            // Retrying a rejected capture: send it again in its own chat, keeping its submission.
+            if let Some(retry) = app.quick_entry.failed.as_ref().filter(|retry| retry.prompt == prompt && target == Target::Current) {
+                if retry.session.as_ref().is_some_and(|session| app.current.as_ref().is_none_or(|current| &current.id != session)) {
+                    app.note("Open the chat this capture was sent to, then press Enter to retry it.");
+                    return Task::none();
+                }
+                target = Target::Current;
+            }
             if target == Target::NewChat {
                 if app.chat.roster_audience.is_some() {
                     app.note("Return to General or a project to create a new chat.");

@@ -313,6 +313,48 @@ fn new_chat_capture_keeps_the_old_draft_and_sends_in_the_created_chat() {
 }
 
 #[test]
+fn a_rejected_new_chat_capture_retries_in_the_chat_it_created() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let old = draft_chat(&mut app, false);
+        submit(&mut app, "A new conversation", quick_entry::Target::NewChat);
+        let new = app.library.as_ref().unwrap().create_session(None, Some("Capture destination")).unwrap();
+        let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
+        let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(id.clone(), Err("fixture failure".into())));
+
+        // Reopening offers the capture aimed at the chat it created; Enter retries it there.
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+        assert!(!app.chat.creating, "the retry does not create a second chat");
+        assert_eq!(app.current.as_ref().unwrap().id, new.id);
+        let pending = app.chat.pending.as_ref().unwrap();
+        assert_eq!((pending.id.as_str(), pending.params["session_id"].as_str()), (id.as_str(), Some(new.id.as_str())),
+            "the retry keeps the first chat and submission");
+        acknowledge(&mut app, "A new conversation");
+        assert_eq!(std::fs::read_to_string(old.directory.join("draft.txt")).unwrap().trim(), DRAFT);
+    });
+}
+
+#[test]
+fn a_rejected_capture_is_not_retried_into_a_different_chat() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        draft_chat(&mut app, false);
+        submit(&mut app, "Meant for the first chat", quick_entry::Target::Current);
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(id, Err("fixture failure".into())));
+        let other = app.library.as_ref().unwrap().create_session(None, Some("Another chat")).unwrap();
+        app.current = Some(other);
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
+        assert!(!app.chat.submitting, "nothing is sent to a chat the capture was not meant for");
+        assert!(app.quick_entry.window.is_some(), "Quick Entry stays open with the capture");
+    });
+}
+
+#[test]
 fn capture_commands_keep_the_main_draft_and_run_their_existing_actions() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
