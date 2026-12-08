@@ -80,7 +80,7 @@ jobs:
           shared-key: lint
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
       - run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
@@ -133,7 +133,7 @@ jobs:
           shared-key: bot-screen
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
       - run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           tigervnc-standalone-server xfce4-panel xfwm4 xfdesktop4 xfce4-settings xfce4-terminal
           dbus-x11 x11-xserver-utils x11-utils x11-xkb-utils xauth fonts-dejavu-core
@@ -179,7 +179,7 @@ jobs:
       # Iced (winit, wgpu), the OS webview (wry → WebKitGTK), global-hotkey (X11) and audio.
       - if: runner.os == 'Linux'
         run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       # The pinned standalone CPython hermes-python-host embeds (and the packages ship), for every
@@ -374,7 +374,7 @@ jobs:
       # Start the packaged app on a real desktop of each kind and require its window.
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y ./dist/Hermes-linux-*.deb xvfb xdotool imagemagick mesa-vulkan-drivers
+          scripts/ci-apt-install.sh ./dist/Hermes-linux-*.deb xvfb xdotool imagemagick mesa-vulkan-drivers
           xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Hermes-linux-x86_64.tar.gz dist/smoke-linux.png
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/smoke-windows.ps1 dist/Hermes-windows-AMD64.zip dist/smoke-windows.png
@@ -425,7 +425,7 @@ jobs:
           bun-version: 1.4.5
           no-cache: true # a cache written by a pull request must not reach a release build
       - run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
