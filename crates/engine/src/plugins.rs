@@ -702,7 +702,6 @@ fn same_effective_config(
             let effective = |value: Option<&Value>| -> Option<(u8, String)> {
                 match value {
                     None => None,
-                    Some(Value::String(text)) if text.trim().is_empty() => None,
                     Some(Value::String(text)) if crate::secret::is_sealed(text) => {
                         Some(match crate::secret::unseal(text) {
                             Ok(plaintext) => (0, plaintext),
@@ -1794,6 +1793,76 @@ def register(ctx):
             before_migration_revision,
             "blank form save only migrates the stored representation",
         );
+    }
+
+    #[test]
+    fn clearing_legacy_blank_secret_invalidates_memory_when_default_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = root.path().join("plugins/kit");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("__init__.py"), "").unwrap();
+        fs::write(
+            pkg.join("plugin.yaml"),
+            "name: kit
+version: 1.0.0
+description: Kit
+",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("plugin.json"),
+            r#"{"name":"kit","extensions":{"com.nousresearch.hermes":{"config_schema":{"api_key":{"type":"str","secret":true,"default":"fallback-secret"},"label":{"type":"str"}}}}}"#,
+        )
+        .unwrap();
+        save(
+            root.path(),
+            &[stamp_fixture(
+                root.path(),
+                Installed {
+                    name: "kit".into(),
+                    title: "Kit".into(),
+                    enabled: true,
+                    servers: vec!["python".into()],
+                    ..Default::default()
+                },
+            )],
+        )
+        .unwrap();
+        let mut patch = serde_json::Map::new();
+        patch.insert("memory_provider".into(), Value::String("plugin:kit".into()));
+        crate::settings::ProfileSettings::update(root.path(), &patch).unwrap();
+
+        for legacy_value in ["", "   "] {
+            let cfg_path = config_path(root.path(), "kit");
+            fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+            fs::write(
+                &cfg_path,
+                serde_json::json!({ "api_key": legacy_value, "label": "a" }).to_string(),
+            )
+            .unwrap();
+            let before = crate::settings::ProfileSettings::load(root.path())
+                .unwrap()
+                .memory_provider_revision;
+
+            let form = BTreeMap::from([
+                ("api_key".to_owned(), String::new()),
+                ("label".to_owned(), "a".to_owned()),
+            ]);
+            let clears = std::collections::BTreeSet::from(["api_key".to_owned()]);
+            save_config_form(root.path(), "kit", &form, &clears).unwrap();
+
+            assert!(
+                !saved_config(root.path(), "kit").contains_key("api_key"),
+                "clearing legacy blank {legacy_value:?} removes the stored override"
+            );
+            let after = crate::settings::ProfileSettings::load(root.path())
+                .unwrap()
+                .memory_provider_revision;
+            assert!(
+                after > before,
+                "clearing legacy stored {legacy_value:?} must advance memory_provider_revision (before={before}, after={after})"
+            );
+        }
     }
 
     fn shout_plugin(root: &Path, code: &str) {
