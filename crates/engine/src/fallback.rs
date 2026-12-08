@@ -90,6 +90,11 @@ pub(crate) fn routes(
     native.fallback_providers.clone().or(imported.primary).unwrap_or_default()
 }
 
+/// Whether the primary turn can fall back to another configured provider.
+pub fn has_primary_fallbacks(profile: &Path, settings: &crate::settings::ProfileSettings) -> bool {
+    !routes(profile, settings, false).is_empty()
+}
+
 pub(crate) fn validate(routes: &[FallbackProvider]) -> Result<()> {
     ensure!(routes.len() <= 8, "Set up to eight provider fallbacks");
     let mut seen = HashSet::new();
@@ -249,6 +254,20 @@ mod route_selection_tests {
         let mut entries = COOLDOWNS.lock().unwrap();
         entries.remove(&live);
         entries.remove(&expired);
+    }
+
+    #[test]
+    fn primary_fallback_check_uses_the_effective_profile_list() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut settings = crate::settings::ProfileSettings::default();
+        assert!(!has_primary_fallbacks(profile.path(), &settings));
+        settings.fallback_providers = Some(vec![FallbackProvider {
+            provider: "chat".into(), model: "fallback".into(),
+            provider_group: None, api_mode: None, base_url: None,
+        }]);
+        assert!(has_primary_fallbacks(profile.path(), &settings));
+        settings.fallback_providers = Some(Vec::new());
+        assert!(!has_primary_fallbacks(profile.path(), &settings));
     }
 
     #[test]

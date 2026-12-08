@@ -15,6 +15,8 @@
 
 If there is no usable model, check the connected provider under **Settings → Providers** and select one of its models in the chat picker. If the UI cannot attach to a local profile or a reply was interrupted, see [local runtime and recovery](local-runtime.md#recover-a-chat-without-resending). For an isolated test of a code change, the [contributor guide](../CONTRIBUTING.md#run-your-first-test) has a local test that uses a temporary catalog.
 
+If Mercury confirms the selected local model accepts only text, an image stays in your draft and the app asks you to choose an image-capable model or remove the image. Local profiles with configured fallback providers can still attempt the turn.
+
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
 
 ## Open a Hermes Cloud chat
