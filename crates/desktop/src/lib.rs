@@ -149,24 +149,28 @@ fn group_prompt(prompt: &str) -> (&str, Option<&str>) {
     match (parts.next(), parts.next()) { (Some(name), Some(_)) => (visible, Some(name)), _ => (prompt, None) }
 }
 
-#[cfg(windows)]
-fn attach_gateway_control_console() {
-    use windows_sys::Win32::{
-        Foundation::INVALID_HANDLE_VALUE,
-        System::Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
-        },
-    };
-    // The GUI executable can start without a console. Preserve inherited pipes and files.
-    unsafe {
-        let missing = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].into_iter().all(|stream| {
-            let handle = GetStdHandle(stream);
-            handle.is_null() || handle == INVALID_HANDLE_VALUE
-        });
-        if missing {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+#[cfg(any(windows, test))]
+fn gateway_cli_needs_console(command: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
+    matches!(command.and_then(std::ffi::OsStr::to_str), Some("status" | "drain"))
+        && missing_output && missing_error
+}
+
+#[test]
+fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
+    for command in ["status", "drain", "run", "host"] {
+        for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
+            let expected = match command {
+                "status" | "drain" => missing_output && missing_error,
+                _ => false,
+            };
+            assert_eq!(
+                gateway_cli_needs_console(Some(std::ffi::OsStr::new(command)), missing_output, missing_error),
+                expected,
+                "gateway {command} with missing output {missing_output} and missing error {missing_error}",
+            );
         }
     }
+    assert!(!gateway_cli_needs_console(None, true, true));
 }
 
 pub fn run() -> iced::Result {
@@ -175,8 +179,21 @@ pub fn run() -> iced::Result {
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|arg| arg == "gateway") {
         #[cfg(windows)]
-        if args.next().is_some_and(|arg| arg == "status" || arg == "drain") {
-            attach_gateway_control_console();
+        {
+            use windows_sys::Win32::{
+                Foundation::INVALID_HANDLE_VALUE,
+                System::Console::{
+                    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+                },
+            };
+            // The GUI executable can start without a console. Preserve inherited pipes and files.
+            let [missing_output, missing_error] = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|stream| {
+                let handle = unsafe { GetStdHandle(stream) };
+                [std::ptr::null_mut(), INVALID_HANDLE_VALUE].contains(&handle)
+            });
+            if gateway_cli_needs_console(args.next().as_deref(), missing_output, missing_error) {
+                unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+            }
         }
         let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from)
             .and_then(|runtime| runtime.block_on(hermes_gateway::owner::serve(std::env::args().skip(2))));
