@@ -55,7 +55,15 @@ impl Library {
         Library::open(root)
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
-    pub(crate) fn lock_profiles(&self) -> Result<fs::File> { lock_registry(self.root()) }
+    pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
+        let path = self.root().join("profiles.lock");
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            ensure!(metadata.file_type().is_file(), "Profile lock must be a regular file");
+        }
+        let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
+        lock.lock_exclusive()?;
+        Ok(lock)
+    }
     pub(crate) fn ensure_profiles_dir(&self) -> Result<PathBuf> {
         let path = self.profiles_dir();
         fs::create_dir_all(&path)?;
@@ -391,18 +399,10 @@ fn bind_projection_at(profile: &Path, home: &Path) -> Result<()> {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RenameRecord { from: String, to: String }
 
-/// The registry's mutation lock. Every change to the profile folders and to the rename record takes
-/// it, and so does an open that has something to repair, so a record is read, applied and cleared
-/// without another mutation replacing it in between.
-fn lock_registry(registry: &Path) -> Result<fs::File> {
-    let path = registry.join("profiles.lock");
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
-        ensure!(metadata.file_type().is_file(), "Profile lock must be a regular file");
-    }
-    let lock = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
-    lock.lock_exclusive()?;
-    Ok(lock)
-}
+/// The registry's mutation lock, reached from the registry path: every change to the profile folders
+/// and to the rename record takes it, and so does an open that has something to repair, so a record is
+/// read, applied and cleared without another mutation replacing it in between.
+fn lock_registry(registry: &Path) -> Result<fs::File> { Library { root: registry.to_owned() }.lock_profiles() }
 
 fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
 
