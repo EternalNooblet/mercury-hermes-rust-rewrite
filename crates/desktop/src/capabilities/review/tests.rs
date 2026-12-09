@@ -296,11 +296,13 @@ fn a_review_whose_revision_moved_on_is_closed_and_cannot_be_approved() {
 }
 
 #[test]
-fn the_tools_command_opens_the_capabilities_page() {
+fn page_commands_next_to_skills_still_open_their_pages() {
     isolated_ui_test(|| {
         let mut app = skills_page();
-        app.screen = Screen::Chat;
-        let _ = slash::run(&mut app, "/tools").unwrap();
-        assert!(app.screen == Screen::Tools);
+        for (command, screen) in [("/tools", Screen::Tools), ("/agents", Screen::Agents), ("/tasks", Screen::Agents)] {
+            app.screen = Screen::Chat;
+            let _ = slash::run(&mut app, command).unwrap();
+            assert!(app.screen == screen, "{command}");
+        }
     });
 }
