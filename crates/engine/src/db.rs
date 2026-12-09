@@ -127,6 +127,25 @@ fn exists(path: &Path) -> Result<bool> {
         Err(error) => Err(error).context("Could not open the chat database"),
     }
 }
+/// Open an initialized database for inspection without setting up SQLite or any Hermes schema.
+pub fn open_current_read_only(root: &Path) -> Result<Option<Connection>> {
+    let path = root.join(FILE);
+    if !exists(&path)? { return Ok(None) }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(path.canonicalize()?, flags)?;
+    db.busy_timeout(Duration::from_secs(15))?;
+    let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if version(&db)? != SCHEMA_VERSION || !journal.eq_ignore_ascii_case("wal") {
+        return Ok(None);
+    }
+    let extensions: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('search_messages', 'skill_proposal_sources')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok((extensions == 2).then_some(db))
+}
+
 /// The profile's database, if it has one yet.
 pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
     let path = root.join(FILE);

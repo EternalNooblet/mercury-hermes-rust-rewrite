@@ -266,7 +266,7 @@ impl Library {
 
     /// Whether opening this profile has anything to decide at all: a rename record this store holds,
     /// or a projection that names a folder other than this one.
-    fn repair_pending(&self, registry: &Path) -> bool {
+    pub(crate) fn repair_pending(&self, registry: &Path) -> bool {
         if fs::symlink_metadata(rename_record_path(registry)).is_ok() { return true }
         // A file this app cannot read names no folder it may bind, so it is not a reason to take the
         // lock: the pass under it reports the file, and the open goes on either way.
@@ -528,7 +528,7 @@ fn projection_owner(profile: &Path) -> Result<Option<String>> {
     let path = profile.join("state.db");
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) { return Ok(None) }
     // A damaged file is not a projection this app can bind; the host refuses it either way.
-    let Ok(db) = rusqlite::Connection::open(&path) else { return Ok(None) };
+    let Ok(db) = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Ok(None) };
     let owned = db.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0)).is_ok_and(|id| id == PROJECTION_APPLICATION_ID)
         && db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).is_ok_and(|version| version == PROJECTION_VERSION);
     if !owned { return Ok(None) }
@@ -577,23 +577,19 @@ pub(crate) fn lock_named_open(home: &Path, held: Option<&fs::File>) -> Result<Op
     if !hermes_engine::profile_home::is_named_home(home) { return Ok(None) }
     let registry = registry_root(home)?;
     let managed = registry.join("profiles.lock").is_file();
+    let lock = if held.is_some() { None } else {
+        fs::create_dir_all(registry)?;
+        Some(lock_registry(registry)?)
+    };
     Library::refuse_incomplete_deletion(home)?;
-    // A healthy home has nothing to decide: the open reads it without the registry lock, so it
-    // does not wait behind an export or another profile's mutation.
-    if home.is_dir() { return Ok(None) }
     // A first run may point directly at a standalone named home. Once its registry manages
     // profiles, only creation and import can bring a missing name back.
     ensure!(
-        !managed && held.is_none() && !registry.join("profiles").exists(),
+        home.is_dir() || (!managed && held.is_none() && !registry.join("profiles").exists()),
         "Profile '{}' no longer exists; create it again or open another profile",
         name_for_home(home)
     );
-    // The one open that changes the registry is the first run that creates the home; it holds the
-    // lock while it decides and creates it.
-    fs::create_dir_all(registry)?;
-    let lock = lock_registry(registry)?;
-    fs::create_dir_all(home)?;
-    Ok(Some(lock))
+    Ok(lock)
 }
 
 /// The id a profile's home records, minting the first one for a profile that predates identity
@@ -1521,15 +1517,18 @@ mod tests {
     }
 
     #[test]
-    fn an_open_locks_only_when_it_has_something_to_repair() {
+    fn healthy_opens_skip_the_lock_but_initialization_and_repair_take_it() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
         let work = library.create_profile("work").unwrap();
         owned_projection(&work.path, ordinary(&work.path));
+        Library::open(&work.path).unwrap();
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
-        // A healthy profile opens without the registry lock, so no lock file appears.
+        fs::remove_file(work.path.join("library.lock")).unwrap();
+        // A healthy profile opens without creating either application lock.
         Library::open(&work.path).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
+        assert!(!work.path.join("library.lock").exists(), "a healthy open does not enter the catalog writer");
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
         // A record to finish makes the same open take it.
         library.record_rename("work", "office").unwrap();
@@ -1543,7 +1542,14 @@ mod tests {
         let bare = library.create_profile("bare").unwrap().path;
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         Library::open(&bare).unwrap();
+        assert!(dir.path().join("profiles.lock").exists(), "initializing a bare profile takes the lock");
+        fs::remove_file(dir.path().join("profiles.lock")).unwrap();
+        Library::open(&bare).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a profile with no projection takes no lock");
+    }
+
+    #[test]
+    fn a_registry_lock_must_be_a_regular_file() {
         // A lock that is not a regular file is refused, not opened.
         let hostile = tempfile::tempdir().unwrap();
         fs::create_dir(hostile.path().join("profiles.lock")).unwrap();

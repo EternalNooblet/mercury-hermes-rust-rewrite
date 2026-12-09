@@ -191,6 +191,17 @@ pub fn conversation_turns(dir: &Path) -> Result<usize> {
     Ok(read_conversation(dir)?.0.turns.len())
 }
 
+/// Whether a catalog entry with no activity needs its conversation checked under the mutation lock.
+pub fn conversation_may_have_turns(db: &rusqlite::Connection, dir: &Path) -> Result<bool> {
+    let (_, id) = db::place(dir);
+    let has_turns = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation = ?1)",
+        [&id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(has_turns || dir.join(LEGACY).try_exists()?)
+}
+
 /// Save a chat that does not exist yet.
 pub fn create_conversation(dir: &Path, history: &History) -> Result<()> {
     let (root, id) = db::place(dir);

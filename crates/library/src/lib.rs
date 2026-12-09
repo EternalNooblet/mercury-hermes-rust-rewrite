@@ -206,12 +206,14 @@ impl Library {
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
         let root = Self::resolved_for_check(&std::path::absolute(root.as_ref())?)?;
-        let opened = profiles::lock_named_open(&root, held)?;
-        // A named home was created above when this open was allowed to create it, so only a default
-        // or custom home is created here: a named one a delete removed meanwhile is never put back.
-        if !hermes_engine::profile_home::is_named_home(&root) {
-            fs::create_dir_all(&root).context("Could not create the native library directory")?;
+        if held.is_none()
+            && hermes_engine::profile_home::is_named_home(&root)
+            && let Ok(Some(library)) = Self::open_ready_named(&root)
+        {
+            return Ok(library);
         }
+        let opened = profiles::lock_named_open(&root, held)?;
+        fs::create_dir_all(&root).context("Could not create the native library directory")?;
         let root = fs::canonicalize(&root).context("Could not resolve the native library directory")?;
         Self::refuse_incomplete_deletion(&root)?;
         let identity = profiles::named_home_identity(&root)?;
@@ -280,6 +282,42 @@ impl Library {
         // must not stop a profile from opening when the projection is damaged.
         let _ = library.recover_projection_binding(held.or(opened.as_ref()));
         Ok(library)
+    }
+
+    /// A complete named home needs no writes at open. Anything needing setup or repair uses the
+    /// registry lock instead, including a catalog or an identity this probe could not read.
+    fn open_ready_named(root: &Path) -> Result<Option<Self>> {
+        Self::refuse_incomplete_deletion(root)?;
+        if !fs::symlink_metadata(root.join("sessions"))?.file_type().is_dir() { return Ok(None) }
+        let Some(identity) = hermes_engine::profile_home::identity(root)? else { return Ok(None) };
+        let Some(mut db) = db::open_current_read_only(root)? else { return Ok(None) };
+        let Some(document) = db::read_document(&mut db, CATALOG)? else { return Ok(None) };
+        let catalog = Catalog::from_document(&document)?;
+        validate_catalog(&catalog)?;
+        let library = Self { root: root.to_owned(), identity: Some(identity) };
+        if !catalog.activity_migrated || !catalog.pending_deletion.is_empty()
+            || library.repair_pending(profiles::registry_root(root)?)
+        {
+            return Ok(None);
+        }
+        let groups = catalog.sessions.iter().any(|record| record.bot.as_deref().is_some_and(|owner| owner.starts_with("group:")))
+            .then(|| library.groups().ok()).flatten();
+        for record in &catalog.sessions {
+            let Ok(directory) = library.checked_directory(&record.id) else { continue };
+            if record.last_active.is_none() && matches!(record.source, SessionSource::Native)
+                && hermes_engine::conversation_may_have_turns(&db, &directory)?
+            {
+                return Ok(None);
+            }
+            if let Some(group) = record.bot.as_deref().and_then(|owner| owner.strip_prefix("group:"))
+                && groups.as_ref().is_some_and(|groups| !groups.iter().any(|existing| existing.id == group))
+            {
+                return Ok(None);
+            }
+        }
+        Self::refuse_incomplete_deletion(root)?;
+        let current = hermes_engine::profile_home::identity(root)?;
+        Ok((current == library.identity).then_some(library))
     }
 
     pub fn root(&self) -> &Path {

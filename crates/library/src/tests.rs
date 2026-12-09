@@ -650,17 +650,21 @@ fn a_missing_chat_folder_leaves_the_other_chats_usable() {
 #[test]
 fn a_chat_saved_without_its_activity_is_listed_and_never_reused() {
     let temporary = tempfile::tempdir().unwrap();
-    let library = Library::open(temporary.path()).unwrap();
-    let chat = library.create_session(None, None).unwrap();
-    let mut history = History::default();
-    history.turns.push(Turn { context: String::new(), attachments: vec![], prompt: "Saved before a crash".into(),
-        model: "test".into(), entries: vec![], status: Status::Complete });
-    // The turn is saved, and the process stops before the catalog records it.
-    save_history(&chat.directory, &history);
-    assert_ne!(library.create_session(None, None).unwrap().id, chat.id, "a chat with a turn is not a new one");
-    let reopened = Library::open(temporary.path()).unwrap();
-    assert!(reopened.session(&chat.id).unwrap().last_active.is_some());
-    assert_ne!(reopened.create_session(None, None).unwrap().id, chat.id);
+    let registry = Library::open(temporary.path()).unwrap();
+    let named = registry.create_profile("work").unwrap();
+    for home in [registry.root(), named.path.as_path()] {
+        let library = Library::open(home).unwrap();
+        let chat = library.create_session(None, None).unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn { context: String::new(), attachments: vec![], prompt: "Saved before a crash".into(),
+            model: "test".into(), entries: vec![], status: Status::Complete });
+        // The turn is saved, and the process stops before the catalog records it.
+        save_history(&chat.directory, &history);
+        assert_ne!(library.create_session(None, None).unwrap().id, chat.id, "a chat with a turn is not a new one");
+        let reopened = Library::open(home).unwrap();
+        assert!(reopened.session(&chat.id).unwrap().last_active.is_some());
+        assert_ne!(reopened.create_session(None, None).unwrap().id, chat.id);
+    }
 }
 
 #[test]
