@@ -1597,6 +1597,41 @@ mod tests {
     }
 
     #[test]
+    fn named_open_repairs_activity_and_session_deletion_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let opened = Library::open(&work.path).unwrap();
+        let lock = dir.path().join("profiles.lock");
+
+        opened.with_catalog(true, |catalog| {
+            catalog.activity_migrated = false;
+            assert!(catalog.pending_deletion.is_empty());
+            Ok(())
+        }).unwrap();
+        fs::remove_file(&lock).unwrap();
+        let reopened = Library::open(&work.path).unwrap();
+        assert!(lock.is_file(), "an unfinished activity migration takes the registry lock");
+        assert!(reopened.with_catalog(false, |catalog| Ok(catalog.activity_migrated)).unwrap());
+
+        let chat = reopened.create_session(None, Some("Archived chat")).unwrap();
+        // The catalog commit finished before the process could remove the session files.
+        reopened.with_catalog(true, |catalog| {
+            assert!(catalog.activity_migrated);
+            catalog.active_session = None;
+            catalog.sessions.retain(|record| record.id != chat.id);
+            catalog.pending_deletion.push(chat.id.clone());
+            Ok(())
+        }).unwrap();
+        assert!(chat.directory.is_dir());
+        fs::remove_file(&lock).unwrap();
+        let recovered = Library::open(&work.path).unwrap();
+        assert!(lock.is_file(), "a pending session deletion takes the registry lock");
+        assert!(!chat.directory.exists());
+        assert!(recovered.with_catalog(false, |catalog| Ok(catalog.pending_deletion.is_empty())).unwrap());
+    }
+
+    #[test]
     fn a_registry_lock_must_be_a_regular_file() {
         // A lock that is not a regular file is refused, not opened.
         let hostile = tempfile::tempdir().unwrap();
