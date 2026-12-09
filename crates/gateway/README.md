@@ -497,6 +497,8 @@ The private profile client can start or stop the screen, fetch a thumbnail, and 
 
 ## Verification
 
+The launcher integration test allows a discovery probe to time out while the local owner starts. Subsequent probes share the original startup deadline. A permanent discovery error ends the test immediately. [Launcher integration tests](../providers/cliproxyapi-launcher/tests/gateway.rs)
+
 ```sh
 cargo test -p hermes-gateway-core --lib messaging::
 cargo test -p hermes-discord-plugin

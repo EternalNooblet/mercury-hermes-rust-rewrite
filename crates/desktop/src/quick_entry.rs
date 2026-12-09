@@ -119,7 +119,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Submit => {
             let prompt = app.quick_entry.text.trim().to_owned();
             if prompt.is_empty() { return Task::none(); }
-            let mut target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
+            let target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
             if app.running || app.chat.submitting { return Task::none(); }
             // Retrying a rejected capture: send it again in its own chat, keeping its submission.
             if let Some(retry) = app.quick_entry.failed.clone().filter(|retry| retry.prompt == prompt && target == Target::Current) {
@@ -129,9 +129,15 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                     app.note("Open the chat this capture was sent to, then press Enter to retry it.");
                     return Task::none();
                 }
+                if !app.chat.ready {
+                    app.note("Wait for this chat to connect, then press Enter to retry.");
+                    return Task::none();
+                }
                 // Opening the chat again cleared its pending submission; the retry restores it.
                 if let Some((id, params)) = retry.submission { app.restore_capture_submission(id, params); }
-                target = Target::Current;
+                let hide = close(app);
+                app.screen = super::Screen::Chat;
+                return Task::batch([hide, app.send_prompt(prompt, false)]);
             }
             if target == Target::NewChat {
                 if app.chat.roster_audience.is_some() {

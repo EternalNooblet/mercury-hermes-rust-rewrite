@@ -427,7 +427,7 @@ fn hex_digest(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut value = String::with_capacity(64);
     for byte in digest(&SHA256, bytes).as_ref() {

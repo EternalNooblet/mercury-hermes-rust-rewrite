@@ -17,6 +17,9 @@ use std::{collections::BTreeMap, io::Write, path::PathBuf};
 pub(super) mod cliproxyapi;
 pub(super) mod fallbacks;
 
+#[cfg(test)]
+mod image_tests;
+
 #[derive(Clone)]
 pub(super) enum Action {
     Open,
@@ -24,7 +27,7 @@ pub(super) enum Action {
     Close,
     Query(String),
     Refresh,
-    Loaded(u64, String, Result<Vec<Model>, String>),
+    Loaded(u64, String, Result<(String, Vec<Model>), String>),
     Select(String, Option<String>),
     CliproxyApi(cliproxyapi::Action),
     Fallback(fallbacks::Action),
@@ -124,6 +127,7 @@ pub(super) struct State {
     pub disconnecting: bool,
     generation: u64,
     catalog_scope: Option<String>,
+    catalog_endpoint: Option<String>,
     vault: Option<EndpointStore>,
     dir: Option<PathBuf>,
     saved: SavedOptions,
@@ -153,6 +157,7 @@ impl Default for State {
             disconnecting: false,
             generation: 0,
             catalog_scope: None,
+            catalog_endpoint: None,
             vault: None,
             dir: None,
             saved: SavedOptions::default(),
@@ -277,6 +282,37 @@ impl State {
         self.model_for_group(&config.model, self.options.provider_group.as_deref())
     }
 
+    pub(super) fn selected_image_support(&self, config: &Config) -> Option<(String, bool)> {
+        let scope = scope_for(&config.base_url, config.kind).ok()?;
+        let endpoint = image_endpoint(config)?;
+        if self.catalog_scope.as_ref() != Some(&scope)
+            || self.catalog_endpoint.as_ref() != Some(&endpoint)
+            || self.error.is_some()
+            || config.model == portal::AUTO_MODEL
+            || self.options.api_base_url.as_deref().is_some_and(|base| {
+                scope_for(base, config.kind).ok().as_ref() != Some(&endpoint)
+            })
+            || config.cliproxyapi.as_deref().is_some_and(|proxy| {
+                proxy.billing.is_some() || proxy.imported.is_some()
+            })
+        {
+            return None;
+        }
+        let mut matches = self.catalog.iter().filter(|model| model.id == config.model);
+        let model = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let support = match self.options.provider_group.as_deref() {
+            Some(group) if model.provider_groups.iter().any(|listed| listed == group) => {
+                model.group_metadata.get(group)?.supports_vision
+            }
+            None if !model.group_only && model.provider_groups.is_empty() && model.group_metadata.is_empty() => model.supports_vision,
+            _ => None,
+        }?;
+        Some((endpoint, support))
+    }
+
     pub(super) fn model_for_group(&self, id: &str, group: Option<&str>) -> Option<std::borrow::Cow<'_, Model>> {
         let model = self.catalog.iter().find(|model| model.id == id)?;
         Some(if group.is_some_and(|group| model.group_metadata.contains_key(group)) {
@@ -306,6 +342,7 @@ impl State {
         if let Some(models) = hermes_engine::models::cached_catalog(config) {
             self.catalog = models;
             self.catalog_scope = scope_for(&config.base_url, config.kind).ok();
+            self.catalog_endpoint.clone_from(&self.catalog_scope);
         }
     }
 
@@ -314,6 +351,7 @@ impl State {
         self.loading = false;
         self.catalog.clear();
         self.catalog_scope = None;
+        self.catalog_endpoint = None;
         self.error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
@@ -431,6 +469,20 @@ impl State {
     }
 }
 
+pub(super) fn image_endpoint(config: &Config) -> Option<String> {
+    let scope = scope_for(&config.base_url, config.kind).ok()?;
+    if portal::is_portal(&scope) && config.api_key.is_empty() {
+        if !config.kind.is_auto() {
+            return None;
+        }
+        let endpoint = portal::current_inference_endpoint()?;
+        let endpoint = scope_for(&endpoint, config.kind).ok()?;
+        // The welcome host chooses its own model instead of the desktop's selection.
+        return (endpoint != portal::WELCOME).then_some(endpoint);
+    }
+    Some(scope)
+}
+
 impl Hermes {
     pub(super) fn discover_models(&mut self) -> Task<Message> {
         self.load_model_catalog(true)
@@ -451,7 +503,7 @@ impl Hermes {
         let config = self.config.clone();
         Task::perform(
             async move {
-                hermes_engine::models::list_catalog(config, refresh)
+                hermes_engine::models::list_catalog_with_endpoint(config, refresh)
                     .await
                     .map_err(|e| format!("{e:#}"))
             },
@@ -595,9 +647,10 @@ impl Hermes {
                 }
                 self.models.loading = false;
                 match result {
-                    Ok(catalog) => {
+                    Ok((endpoint, catalog)) => {
                         self.models.catalog = catalog;
                         self.models.catalog_scope = Some(source);
+                        self.models.catalog_endpoint = scope_for(&endpoint, self.config.kind).ok();
                         self.models.error = None;
                         self.portal_connected = portal::is_available();
                         if self.config.kind == ProviderKind::OpenCodeGo {
@@ -1943,8 +1996,8 @@ mod tests {
             let generation = app.models.generation;
             let _ = app.update(Message::Models(Action::Loaded(
                 generation,
-                source,
-                Ok(vec![route_model("other", "messages", &[]), route_model("kimi-k3", "responses", &[])]),
+                source.clone(),
+                Ok((source, vec![route_model("other", "messages", &[]), route_model("kimi-k3", "responses", &[])])),
             )));
             assert_eq!(app.models.catalog.len(), 2);
             assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
@@ -1965,8 +2018,8 @@ mod tests {
             let generation = app.models.generation;
             let _ = app.update(Message::Models(Action::Loaded(
                 generation,
-                source,
-                Ok(vec![route_model("kimi-k3", "responses", &[])]),
+                source.clone(),
+                Ok((source, vec![route_model("kimi-k3", "responses", &[])])),
             )));
             assert_eq!(app.models.options.api_protocol, None);
         });

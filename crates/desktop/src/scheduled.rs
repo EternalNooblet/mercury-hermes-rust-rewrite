@@ -86,7 +86,7 @@ impl TriggerResult {
 #[derive(Clone, Debug)]
 pub struct Data {
     jobs: Vec<Job>,
-    runs: Vec<Run>,
+    runs: BTreeMap<String, Vec<Run>>,
     live: Vec<Run>,
     selected: Option<String>,
 }
@@ -168,7 +168,7 @@ pub struct Scheduled {
     workspace: Option<PathBuf>,
     store: Option<Store>,
     jobs: Vec<Job>,
-    runs: Vec<Run>,
+    runs: BTreeMap<String, Vec<Run>>,
     selected: Option<String>,
     search: String,
     editor: Option<Editor>,
@@ -194,7 +194,7 @@ impl Scheduled {
             workspace: None,
             store: None,
             jobs: vec![],
-            runs: vec![],
+            runs: BTreeMap::new(),
             selected: None,
             search: String::new(),
             editor: None,
@@ -310,12 +310,12 @@ impl Scheduled {
                     let selected = selected
                         .filter(|id| jobs.iter().any(|job| job.id == *id))
                         .or_else(|| jobs.first().map(|job| job.id.clone()));
-                    let runs = if let Some(id) = &selected {
-                        store.runs(id).map_err(|error| format!("{error:#}"))?
-                    } else {
-                        vec![]
-                    };
-                    let live = store.live_runs().map_err(|error| format!("{error:#}"))?;
+                    let history = store.all_runs().map_err(|error| format!("{error:#}"))?;
+                    let live = history.iter().filter(|run| run.status.live()).cloned().collect();
+                    let mut runs: BTreeMap<String, Vec<Run>> = BTreeMap::new();
+                    for run in history {
+                        runs.entry(run.job_id.clone()).or_default().push(run);
+                    }
                     Ok(Data {
                         jobs,
                         runs,
@@ -596,9 +596,12 @@ impl Scheduled {
     pub fn running_for(&self, job: &str) -> Option<u64> { self.live.iter().filter(|run| run.job_id == job).map(running_seconds).max() }
     /// The job's newest live run: seconds running. Its chat shows what it has written.
     pub fn live(&self, job: &str) -> Option<u64> { self.live.iter().filter(|run| run.job_id == job).map(running_seconds).min() }
+    fn runs_for(&self, job: &str) -> &[Run] {
+        self.runs.get(job).map(Vec::as_slice).unwrap_or_default()
+    }
     /// The job's most recent runs, newest first: (run id, when it started).
     pub fn recent_runs(&self, job: &str, limit: usize) -> Vec<(String, String)> {
-        let mut runs: Vec<&Run> = self.runs.iter().filter(|r| r.job_id == job).collect();
+        let mut runs: Vec<&Run> = self.runs_for(job).iter().collect();
         runs.sort_by(|a, b| b.claimed_at.cmp(&a.claimed_at));
         runs.into_iter().take(limit).map(|r| (r.id.clone(), r.started_at.clone().unwrap_or_else(|| r.claimed_at.clone()))).collect()
     }
@@ -898,7 +901,7 @@ impl Scheduled {
         let chip = container(text(caption(chip)).size(10).font(mono()).color(tone)).padding([3, 8])
             .style(move |_| ui::panel(roles::over(dark, tone, 0.14), 3.0, None));
         let title = row![text(short(job.title(), 48)).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), chip].spacing(14).align_y(Alignment::Center);
-        let live = self.runs.iter().find(|run| run.status.live());
+        let live = self.runs_for(&job.id).iter().find(|run| run.status.live());
         let run: Element<'_, Action> = match live {
             Some(run) => portal_text_button("\u{ead7}", "Stop", Some(Action::Stop(run.id.clone())), false, dark),
             None => portal_text_button("\u{eb2c}", if job.enabled { "Run now" } else { "Run routine" }, (!self.busy).then(|| Action::Trigger(job.id.clone())), true, dark),
@@ -933,7 +936,8 @@ impl Scheduled {
     /// The open routine. In the portal its title, status and actions ride the page header
     /// (`portal_detail_header`), so `portal` leaves them out here.
     fn detail<'a>(&'a self, job: &'a Job, portal: bool) -> Element<'a, Action> {
-        let live = self.runs.iter().find(|run| run.status.live());
+        let runs = self.runs_for(&job.id);
+        let live = runs.iter().find(|run| run.status.live());
         let mut actions = row![
             button(text(if job.enabled { "Pause" } else { "Resume" }).size(12))
                 .on_press_maybe((!self.busy).then(|| if job.enabled {
@@ -1013,10 +1017,10 @@ impl Scheduled {
                 },
             ));
         }
-        if self.runs.is_empty() {
+        if runs.is_empty() {
             detail = detail.push(text("No runs yet").size(12).style(muted));
         }
-        for run in &self.runs {
+        for run in runs {
             if let Some(id) = &run.gateway_session {
                 detail = detail.push(button(text("Open run chat").size(11)).on_press(Action::OpenRunChat(id.clone())).style(quiet));
             }
@@ -1255,12 +1259,51 @@ mod trigger_tests {
         Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
     }
 
-    async fn refresh(scheduled: &mut Scheduled) {
-        let task = scheduled.update(Action::Refresh, config());
+    async fn apply(scheduled: &mut Scheduled, action: Action) {
+        let task = scheduled.update(action, config());
         let mut actions = iced_runtime::task::into_stream(task).unwrap();
         while let Some(action) = actions.next().await {
             if let iced_runtime::Action::Output(action) = action { let _ = scheduled.update(action, config()); }
         }
+    }
+
+    async fn refresh(scheduled: &mut Scheduled) {
+        apply(scheduled, Action::Refresh).await;
+    }
+
+    #[tokio::test]
+    async fn sidebar_history_keeps_each_routines_runs_when_another_is_selected() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let now = cron::instant("2026-12-01T09:00:00Z").unwrap();
+        let first = store.create(Draft { prompt: "First routine".into(), ..Draft::default() }, now).unwrap();
+        let second = store.create(Draft { prompt: "Second routine".into(), ..Draft::default() }, now).unwrap();
+        let first_run = store.claim_gateway_now(&first.id, "first-run", now).unwrap();
+        store.finish(&first_run, Outcome::Completed { output: "first result".into() }, now).unwrap();
+        let second_run = store.claim_gateway_now(&second.id, "second-run", now).unwrap();
+        store.finish(&second_run, Outcome::Completed { output: "second result".into() }, now).unwrap();
+
+        let mut scheduled = Scheduled::new();
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        apply(&mut scheduled, Action::Select(first.id.clone())).await;
+        assert_eq!(scheduled.selected.as_deref(), Some(first.id.as_str()));
+        assert_eq!(scheduled.recent_runs(&first.id, 5), vec![(first_run.run.id.clone(), cron::stamp(now))]);
+        assert_eq!(scheduled.recent_runs(&second.id, 5), vec![(second_run.run.id.clone(), cron::stamp(now))]);
+        assert_eq!(scheduled.runs_for(&first.id).len(), 1);
+        assert_eq!(scheduled.runs_for(&second.id).len(), 1);
+
+        let later = now + chrono::Duration::minutes(1);
+        let latest = store.claim_gateway_now(&second.id, "second-again", later).unwrap();
+        store.finish(&latest, Outcome::Completed { output: "new result".into() }, later).unwrap();
+        apply(&mut scheduled, Action::Tick).await;
+        assert_eq!(scheduled.selected.as_deref(), Some(first.id.as_str()));
+        assert_eq!(scheduled.recent_runs(&second.id, 1), vec![(latest.run.id.clone(), cron::stamp(later))]);
+        assert_eq!(scheduled.recent_runs(&second.id, 5), vec![(latest.run.id, cron::stamp(later)), (second_run.run.id, cron::stamp(now))]);
+
+        apply(&mut scheduled, Action::Select(second.id.clone())).await;
+        assert_eq!(scheduled.recent_runs(&first.id, 5), vec![(first_run.run.id, cron::stamp(now))]);
+        assert_eq!(scheduled.runs_for(&first.id).len(), 1);
+        assert_eq!(scheduled.runs_for(&second.id).len(), 2);
     }
 
     #[tokio::test]
@@ -1330,7 +1373,7 @@ mod trigger_tests {
         }
         assert_eq!(scheduled.selected.as_deref(), Some(job.id.as_str()));
         assert_eq!(scheduled.shown_run.as_deref(), Some(claim.run.id.as_str()));
-        let shown = scheduled.runs.iter().find(|run| Some(run.id.as_str()) == scheduled.shown_run.as_deref()).unwrap();
+        let shown = scheduled.runs_for(&job.id).iter().find(|run| Some(run.id.as_str()) == scheduled.shown_run.as_deref()).unwrap();
         assert_eq!(shown.output, "disk ok");
         assert!(shown.gateway_session.is_none());
     }

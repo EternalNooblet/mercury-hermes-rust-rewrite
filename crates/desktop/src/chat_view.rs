@@ -89,9 +89,7 @@ impl Hermes {
     /// A Quick Entry retry sends its capture under the submission it was first sent with, even
     /// after opening the chat again cleared the pending one.
     pub(super) fn restore_capture_submission(&mut self, id: String, params: Value) {
-        if self.chat.pending.as_ref().is_none_or(|pending| pending.id != id) {
-            self.chat.pending = Some(PendingSubmission { id, params, from_composer: false });
-        }
+        self.chat.pending = Some(PendingSubmission { id, params, from_composer: false });
     }
 
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
@@ -764,6 +762,12 @@ impl Hermes {
             params["attachments"] = json!(files);
         }
         let local = conn.route == remote::Route::Local;
+        let text_only_endpoint = if local && files.iter().any(|file| file.media_type.starts_with("image/")) {
+            self.models.selected_image_support(&self.config)
+                .and_then(|(endpoint, supported)| (!supported).then_some(endpoint))
+        } else {
+            None
+        };
         let provider = self.config.clone();
         let options = self.models.options.clone();
         let explicit = self.chat.settings_explicit;
@@ -823,7 +827,7 @@ impl Hermes {
                         params["attachments"] = Value::Array(refs);
                     }
                 }
-                if local { conn.submit_selected(&sid, params, &provider, &options, selection, explicit).await }
+                if local { conn.submit_selected(&sid, params, &provider, &options, selection, explicit, text_only_endpoint.as_deref()).await }
                 else { conn.request("prompt.submit", params).await }
             }.await;
                 (id, result)
@@ -1337,6 +1341,114 @@ fn append_stock_attachment(params: &mut Value, upload: &Value) -> Result<(), Str
 mod transcript_resend_tests {
     use super::*;
     use iced::futures::StreamExt;
+
+    #[test]
+    fn image_submission_uses_only_the_selected_route_verdict() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+                let (mut app, _boot) = Hermes::new();
+                let library = app.library.as_ref().unwrap().clone();
+                let root = library.root();
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+                let router = Router::new().route("/v1/chat/completions", post(move |Json(request): Json<Value>| {
+                    let requests = requests.clone();
+                    async move {
+                        let _ = requests.send(request);
+                        StatusCode::BAD_REQUEST
+                    }
+                }));
+                let selected = Config {
+                    base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                    model: "shared".into(),
+                    ..Default::default()
+                };
+                let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+                let gateway = hermes_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+                gateway.start_profile(
+                    hermes_gateway::GatewayConfig::new(root, selected.clone()),
+                ).await.unwrap();
+                let conn = remote::Connection::new(root.to_owned(), remote::Route::Local, selected.clone());
+                let image = ("image.png", &b"\x89PNG\r\n\x1a\n"[..]);
+                let cases = [
+                    ("vision", Some(true), image, None, None, false, false),
+                    ("text-only", Some(false), image, None, None, false, true),
+                    ("unknown", None, image, None, None, false, false),
+                    ("previous endpoint, same model", Some(false), image, Some("http://127.0.0.1:2/v1"), None, false, false),
+                    ("different effective endpoint", Some(false), image, None, Some("http://127.0.0.1:2/v1"), false, false),
+                    ("configured fallback", Some(false), image, None, None, true, false),
+                    ("text file", Some(false), ("notes.txt", &b"notes"[..]), None, None, false, false),
+                    ("PDF", Some(false), ("notes.pdf", &b"%PDF-1.7\n"[..]), None, None, false, false),
+                ];
+                for (name, vision, (file_name, contents), previous, effective, fallback, blocked) in cases {
+                    let routes = if fallback { json!([{"provider":"chat","model":"fallback"}]) } else { json!([]) };
+                    let settings = json!({"fallback_providers": routes});
+                    hermes_engine::settings::ProfileSettings::update(root, settings.as_object().unwrap()).unwrap();
+                    let created = conn.request("session.create", json!({})).await.unwrap();
+                    let id = created["session_id"].as_str().unwrap().to_owned();
+                    let session = library.session(&id).unwrap();
+                    app.chat = View::default();
+                    app.chat.connection = Some(conn.clone());
+                    app.chat.sid = Some(id);
+                    app.chat.ready = true;
+                    app.current = Some(session.clone());
+                    app.composer = text_editor::Content::with_text("Keep this draft");
+                    app.draft_files = Default::default();
+                    let file = hermes_engine::Attachment::capture_bytes(&session.directory, file_name.into(), contents).unwrap();
+                    app.draft_files.replace(&session.directory, vec![file.clone()]).unwrap();
+                    app.save_draft().unwrap();
+
+                    app.config = selected.clone();
+                    if let Some(previous) = previous { app.config.base_url = previous.into(); }
+                    let source = hermes_engine::credentials::scope_for(&app.config.base_url, app.config.kind).unwrap();
+                    let endpoint = effective.unwrap_or(&app.config.base_url).to_owned();
+                    let model = hermes_engine::models::Model {
+                        id: app.config.model.clone(), supports_vision: vision, ..Default::default()
+                    };
+                    app.models = models::State::default();
+                    let _ = app.update(Message::Models(models::Action::Loaded(0, source, Ok((endpoint, vec![model])))));
+                    app.config = selected.clone();
+                    app.banner = None;
+                    let task = app.update(Message::Send);
+                    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+                    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while let Some(action) = stream.next().await {
+                            if let iced_runtime::Action::Output(message) = action
+                                && let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message
+                            {
+                                let result = result.clone();
+                                let _ = app.update(message);
+                                return result;
+                            }
+                        }
+                        panic!("{name} produced no submission response");
+                    }).await.unwrap();
+                    if blocked {
+                        assert!(result.unwrap_err().contains("does not support image attachments"), "{name}");
+                        assert_eq!(app.composer.text().trim(), "Keep this draft");
+                        assert_eq!(app.draft_files.files, vec![file.clone()]);
+                        assert_eq!(attachments::DraftFiles::load(&session.directory).unwrap().files, vec![file]);
+                        assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("Choose an image-capable model")));
+                    } else {
+                        assert!(result.unwrap_or_else(|error| panic!("{name}: {error}"))["admission_id"].is_string(), "{name}");
+                        if name == "vision" {
+                            let request = tokio::time::timeout(std::time::Duration::from_secs(10), received.recv())
+                                .await.expect("the vision request reaches its provider").unwrap();
+                            assert!(request["messages"].as_array().unwrap().iter()
+                                .filter(|message| message["role"] == "user")
+                                .flat_map(|message| message["content"].as_array().into_iter().flatten())
+                                .any(|part| part["image_url"]["url"] == "data:image/png;base64,iVBORw0KGgo="));
+                        }
+                    }
+                }
+                conn.close();
+                gateway.shutdown().await.unwrap();
+                server.abort();
+            });
+        });
+    }
 
     #[test]
     fn paced_deltas_respect_utf16_offsets_and_correction_boundaries() {

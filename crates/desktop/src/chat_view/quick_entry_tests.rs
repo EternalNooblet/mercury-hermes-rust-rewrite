@@ -364,12 +364,47 @@ fn a_rejected_capture_retries_with_its_submission_after_opening_its_chat_again()
         reopen_and_send(&mut app);
         assert!(!app.chat.submitting, "nothing is sent to a chat the capture was not meant for");
 
-        navigate(&mut app, &first);
+        app.open_gateway_chat(first.clone());
+        assert!(!app.chat.ready, "the original chat is still connecting");
         assert!(app.chat.pending.is_none(), "opening the chat cleared its pending submission");
+        reopen_and_send(&mut app);
+        assert!(app.chat.quick_prompt.is_none(), "a retry must not become an unbound deferred prompt");
+        assert!(app.chat.pending.is_none(), "submission state is restored only at dispatch");
+        assert!(app.quick_entry.window.is_some(), "the retry stays available");
+        let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+        assert!(!app.chat.submitting, "connecting alone does not send the capture");
         reopen_and_send(&mut app);
         let pending = app.chat.pending.as_ref().expect("the retry is sent");
         assert_eq!((pending.id.as_str(), pending.params["session_id"].as_str()), (id.as_str(), Some(first.id.as_str())),
             "the retry keeps the chat and the submission it was first sent with");
+    });
+}
+
+#[test]
+fn changing_a_rejected_capture_or_choosing_new_chat_starts_a_new_submission() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        draft_chat(&mut app, false);
+        submit(&mut app, "Original capture", quick_entry::Target::Current);
+        let id = app.chat.pending.as_ref().unwrap().id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(id.clone(), Err("fixture failure".into())));
+        let other = app.library.as_ref().unwrap().create_session(None, Some("Another chat")).unwrap();
+        navigate(&mut app, &other);
+        submit(&mut app, "Edited capture", quick_entry::Target::Current);
+        let pending = app.chat.pending.as_ref().expect("edited capture can be sent in another chat");
+        assert_ne!(pending.id, id);
+        assert_eq!(pending.params["session_id"], other.id);
+        let edited = pending.id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(edited.clone(), Err("fixture failure".into())));
+
+        submit(&mut app, "Edited capture", quick_entry::Target::NewChat);
+        assert!(app.chat.creating, "explicit New chat creates a separate destination");
+        let new = app.library.as_ref().unwrap().create_session(None, Some("New capture")).unwrap();
+        let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
+        let _ = app.gateway_update(remote::Update::Snapshot(json!({"messages":[],"info":{},"running":false})));
+        let pending = app.chat.pending.as_ref().expect("new chat capture is sent");
+        assert_ne!(pending.id, edited);
+        assert_eq!(pending.params["session_id"], new.id);
     });
 }
 
