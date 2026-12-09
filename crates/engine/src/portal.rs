@@ -77,6 +77,13 @@ pub fn is_available() -> bool {
     }
 }
 
+/// The inference endpoint of a usable cached Portal session, without refreshing credentials.
+pub fn current_inference_endpoint() -> Option<String> {
+    let path = store_path().ok()?;
+    let token = read_own(&path).ok()?.or_else(cli_session)?;
+    token.usable().then_some(token.inference_base_url)
+}
+
 pub(crate) async fn lock(path: &Path) -> Result<File> {
     let parent = path.parent().context("Missing OAuth store directory")?;
     std::fs::create_dir_all(parent)?;
@@ -315,6 +322,36 @@ mod tests {
         let rotated=decode(&json!({"access_token":"new","expires_in":3600}),Some(&original)).unwrap();
         assert_eq!(rotated.refresh_token.as_deref(),Some("refresh"));
         assert_eq!(rotated.inference_base_url,WELCOME);
+    }
+
+    #[test]
+    fn cached_inference_endpoint_requires_a_usable_session() {
+        if let Some(path) = std::env::var_os("MERCURY_PORTAL_ENDPOINT_FIXTURE") {
+            let path = PathBuf::from(path).join("portal-oauth.json");
+            let mut token = decode(&json!({"access_token":"fixture","expires_in":3600,
+                "scope":SCOPE,"inference_base_url":INFERENCE}), None).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
+            assert_eq!(current_inference_endpoint().as_deref(), Some(INFERENCE));
+
+            token.inference_base_url = WELCOME.into();
+            std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
+            assert_eq!(current_inference_endpoint().as_deref(), Some(WELCOME));
+
+            token.expires_at = 0;
+            std::fs::write(path, serde_json::to_vec(&token).unwrap()).unwrap();
+            assert_eq!(current_inference_endpoint(), None);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "portal::tests::cached_inference_endpoint_requires_a_usable_session"])
+            .env("MERCURY_PORTAL_ENDPOINT_FIXTURE", dir.path())
+            .env("HERMES_RUST_DATA_DIR", dir.path())
+            .env("HERMES_HOME", dir.path())
+            .output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}", String::from_utf8_lossy(&result.stdout));
     }
 
     #[tokio::test]
