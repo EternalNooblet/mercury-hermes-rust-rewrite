@@ -877,6 +877,143 @@ fn another_agents_settings_are_edited_in_place_and_saved_to_its_own_folder() {
     });
 }
 
+/// A profile as the desktop's list describes it, for the lifecycle decision.
+fn stated(name: &str, is_default: bool, is_bot: bool, delete_incomplete: bool) -> hermes_library::profiles::Profile {
+    hermes_library::profiles::Profile { name: name.into(), path: std::path::PathBuf::new(), is_default, is_bot, delete_incomplete, model: String::new(), skill_count: 0, sessions: 0 }
+}
+
+#[test]
+fn the_lifecycle_actions_leave_an_unfinished_deletion_its_one_recovery() {
+    use profiles::Lifecycle;
+    let all = Lifecycle { export: true, rename: true, delete: true };
+    let none = Lifecycle { export: false, rename: false, delete: false };
+    let finish = Lifecycle { export: false, rename: false, delete: true };
+    let export_only = Lifecycle { export: true, rename: false, delete: false };
+    assert_eq!(profiles::lifecycle(&stated("default", true, false, false)), none, "the default profile manages nothing from here");
+    assert_eq!(profiles::lifecycle(&stated("work", false, false, false)), all, "a named profile exports, renames and deletes");
+    assert_eq!(profiles::lifecycle(&stated("helper", false, true, false)), export_only, "bots are renamed and deleted from the Bots page");
+    assert_eq!(profiles::lifecycle(&stated("work", false, false, true)), finish, "an unfinished deletion offers only the finish, never export or rename of what remains");
+    assert_eq!(profiles::lifecycle(&stated("helper", false, true, true)), finish, "a bot profile's leftovers still offer the finish");
+    assert_eq!(profiles::damaged_red(), iced::Color::from_rgb8(0xd1, 0x43, 0x43), "the warning is drawn in the danger red");
+    // The agents page header draws these icons; their labels are tooltips, so the plan is asserted.
+    let labels = |profile: &hermes_library::profiles::Profile| profiles::stage_actions(profile).into_iter().map(|(_, label, _)| label).collect::<Vec<_>>();
+    assert_eq!(labels(&stated("work", false, false, false)), ["Export", "Rename", "Delete"], "a named profile draws all three icons");
+    assert_eq!(labels(&stated("work", false, false, true)), ["Finish delete"], "an unfinished deletion draws only the finish icon");
+    assert_eq!(labels(&stated("helper", false, true, false)), ["Export"], "a bot's rename and delete belong to the Bots page");
+    assert_eq!(labels(&stated("helper", false, true, true)), ["Finish delete"], "a bot profile's leftovers still draw the finish icon");
+    assert!(labels(&stated("default", true, false, false)).is_empty(), "the default profile draws no lifecycle icon");
+}
+
+#[test]
+fn the_classic_shell_offers_the_finish_action_for_an_unfinished_deletion() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        // No artwork: the classic profile page draws (ui.rs `Screen::Profiles`), not the agents page.
+        app.artwork = None;
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let _ = app.update(Message::Navigate(Screen::Profiles));
+        for step in [profiles::Action::New, profiles::Action::NewName("work".into()), profiles::Action::Create] { let _ = app.update(Message::Profile(step)); }
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        let normal = texts(&app);
+        assert!(normal.iter().any(|t| t == "Export…") && normal.iter().any(|t| t == "Rename…") && normal.iter().any(|t| t == "Delete…"), "{normal:?}");
+        assert!(!normal.iter().any(|t| t == "Finish delete…"), "a normal profile offers no finish: {normal:?}");
+        assert!(normal.iter().any(|t| t == "Switch to work"), "another complete profile offers switching to it: {normal:?}");
+        let registry = app.library.as_ref().unwrap().registry().unwrap().root().to_owned();
+        std::fs::write(registry.join("profile-delete-work"), b"incomplete\n").unwrap();
+        let _ = app.update(Message::Profile(profiles::Action::Refresh));
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t == "Delete incomplete"), "the classic shell marks the profile: {shown:?}");
+        assert!(shown.iter().any(|t| t == "Finish delete…"), "the classic shell keeps the retry action: {shown:?}");
+        assert!(!shown.iter().any(|t| t == "Export…" || t == "Rename…" || t == "Delete…"), "export, rename and the ordinary delete are not offered over the leftovers: {shown:?}");
+        assert!(!shown.iter().any(|t| t.starts_with("Switch to ")), "no switching into the remnants: {shown:?}");
+        // The retry runs from the same row: its confirm step asks to finish, and it clears the record.
+        let _ = app.update(Message::Profile(profiles::Action::Delete));
+        let confirm = texts(&app);
+        assert!(confirm.iter().any(|t| t.contains("Finish deleting work and everything left in it?")), "{confirm:?}");
+        let _ = app.update(Message::Profile(profiles::Action::ConfirmDelete));
+        assert!(!registry.join("profiles/work").exists() && !registry.join("profile-delete-work").exists(), "the finish removes the leftovers and their record");
+        // The default profile has no lifecycle actions in the classic shell either.
+        let _ = app.update(Message::Profile(profiles::Action::Select("default".into())));
+        let default = texts(&app);
+        assert!(!default.iter().any(|t| t == "Export…" || t == "Rename…" || t == "Delete…" || t == "Finish delete…"), "{default:?}");
+    });
+}
+
+#[test]
+fn a_profile_whose_deletion_did_not_finish_is_marked_and_finished_from_the_list() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let _ = app.update(Message::Navigate(Screen::Profiles));
+        for step in [profiles::Action::New, profiles::Action::NewName("work".into()), profiles::Action::Create] { let _ = app.update(Message::Profile(step)); }
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        assert!(!texts(&app).iter().any(|t| t.contains("Delete incomplete")), "a normal profile carries no incomplete mark: {:?}", texts(&app));
+        assert!(texts(&app).iter().any(|t| t == "Open in its window"), "the stage is showing the new profile: {:?}", texts(&app));
+        let named = |delete_incomplete: bool| hermes_library::profiles::Profile { name: "work".into(), path: std::path::PathBuf::new(), is_default: false, is_bot: false, delete_incomplete, model: String::new(), skill_count: 0, sessions: 0 };
+        assert_eq!(profiles::delete_copy(&named(false)), ("Delete work and everything in it?".to_string(), "Delete", "Delete\u{2026}"));
+        assert_eq!(profiles::delete_copy(&named(true)), ("Finish deleting work and everything left in it?".to_string(), "Finish delete", "Finish delete\u{2026}"));
+        // A normal profile's Manage card carries all three lifecycle buttons.
+        let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::General))));
+        let normal = texts(&app);
+        assert!(normal.iter().any(|t| t == "Export") && normal.iter().any(|t| t == "Rename") && normal.iter().any(|t| t == "Delete"), "a normal profile manages all three: {normal:?}");
+        assert!(!normal.iter().any(|t| t == "Finish delete"), "a normal profile offers no finish: {normal:?}");
+        // A complete bot manages its export here; renaming and deleting it belong to the Bots page.
+        app.library.as_ref().unwrap().registry().unwrap().create_bot("Helper", "", "", "").unwrap();
+        let _ = app.update(Message::Profile(profiles::Action::Refresh));
+        let _ = app.update(Message::Profile(profiles::Action::Select("helper".into())));
+        let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::General))));
+        let bot = texts(&app);
+        assert!(bot.iter().any(|t| t == "Export"), "a bot still exports: {bot:?}");
+        assert!(!bot.iter().any(|t| t == "Rename" || t == "Delete" || t == "Finish delete"), "a bot is renamed and deleted from the Bots page: {bot:?}");
+        let _ = app.update(Message::Profile(profiles::Action::Settings(None)));
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        let registry = app.library.as_ref().unwrap().registry().unwrap().root().to_owned();
+        std::fs::write(registry.join("profile-delete-work"), b"incomplete\n").unwrap();
+        let _ = app.update(Message::Profile(profiles::Action::Refresh));
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t.contains("Delete incomplete")), "the list marks the profile: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("did not finish")), "the stage names the unfinished deletion: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("Finish delete")), "the finish operation is offered: {shown:?}");
+        assert!(!shown.iter().any(|t| t == "Export" || t == "Rename"), "export and rename are not offered over the leftovers: {shown:?}");
+        // The same decision drives the settings page's Manage card, not just the stage's header row.
+        let _ = app.update(Message::Profile(profiles::Action::Settings(Some(profiles::Section::General))));
+        let manage = texts(&app);
+        assert!(manage.iter().any(|t| t == "Finish delete"), "the Manage card offers the finish: {manage:?}");
+        assert!(!manage.iter().any(|t| t == "Export" || t == "Rename" || t == "Delete"), "and no export, rename or ordinary delete: {manage:?}");
+        let _ = app.update(Message::Profile(profiles::Action::Settings(None)));
+        let _ = app.update(Message::Profile(profiles::Action::Delete));
+        let _ = app.update(Message::Profile(profiles::Action::ConfirmDelete));
+        assert!(!texts(&app).iter().any(|t| t == "work"), "finishing the deletion removes the profile from the list: {:?}", texts(&app));
+        assert!(!registry.join("profiles/work").exists());
+    });
+}
+
+#[test]
+fn a_profile_whose_deletion_finished_removing_but_not_recording_is_listed_until_finished() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let _ = app.update(Message::Navigate(Screen::Profiles));
+        for step in [profiles::Action::New, profiles::Action::NewName("work".into()), profiles::Action::Create] { let _ = app.update(Message::Profile(step)); }
+        let registry = app.library.as_ref().unwrap().registry().unwrap().root().to_owned();
+        std::fs::write(registry.join("profile-delete-work"), b"incomplete\n").unwrap();
+        std::fs::remove_dir_all(registry.join("profiles/work")).unwrap();
+        let _ = app.update(Message::Profile(profiles::Action::Refresh));
+        let _ = app.update(Message::Profile(profiles::Action::Select("work".into())));
+        let shown = texts(&app);
+        assert!(shown.iter().any(|t| t.contains("Delete incomplete")), "the directory-less profile is still listed and marked: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("did not finish")), "the stage offers recovery: {shown:?}");
+        let _ = app.update(Message::Profile(profiles::Action::Delete));
+        let _ = app.update(Message::Profile(profiles::Action::ConfirmDelete));
+        assert!(!registry.join("profile-delete-work").exists(), "finishing clears the pending record");
+        assert!(!texts(&app).iter().any(|t| t == "work"), "the finished profile leaves the list: {:?}", texts(&app));
+    });
+}
+
 #[test]
 fn a_message_typed_before_portal_sign_in_is_held_not_lost_and_sign_up_starts_the_sign_in() {
     isolated_ui_test(|| {
