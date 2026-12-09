@@ -10,6 +10,8 @@ use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Task,
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::LazyLock};
 
+mod review;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page { #[default] Skills, Plugins, Connectors, Toolsets }
 
@@ -34,6 +36,7 @@ pub(super) enum Action {
     PluginOpen(String), PluginClose, PluginField(String, String), PluginClearSecret(String), PluginSaveConfig, PluginSignIn(String), PluginSignedIn(String, Result<usize, String>),
     DiscoverSkills, SkillsReady(u64, Result<Value, String>), RuntimePlugins(Result<Value,String>),
     Url(String), Token(String), Save(bool), DiscoverTools, ToolsReady(u64, Result<Vec<String>, String>),
+    Review(review::Action),
 }
 
 /// A filter value shown in a pick list; `None` is the "All …" row.
@@ -54,6 +57,7 @@ pub(super) struct State {
     sources: Vec<Facet>, categories: Vec<Facet>, plugin_category: Option<String>,
     plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: hermes_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>, plugin_form: std::collections::BTreeMap<String, String>, plugin_clear_secrets: BTreeSet<String>, gateway_plugins: Vec<Value>,
+    review: review::State,
     local: Vec<Value>, url: String, saved_url: String, token: String, has_token: bool, environment: bool, tools: Vec<String>, busy: bool, revision: u64,
 }
 
@@ -109,6 +113,11 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     Task::batch(tasks)
 }
 
+pub(super) fn open_skills(app: &mut Hermes) -> Task<Message> {
+    app.capabilities.page = Page::Skills;
+    app.update(Message::Navigate(super::Screen::Tools))
+}
+
 impl State {
     /// Plugin pages of the enabled plugins: each adds a destination to the global rail.
     pub(super) fn plugin_pages(&self) -> &[super::plugin_pages::Page] { &self.plugin_pages }
@@ -130,7 +139,7 @@ pub(super) fn at_launch(app: &Hermes) -> Task<Message> {
         |result| pressed(Action::LaunchPluginsChecked(result)))
 }
 
-fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; }
+fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; state.review.close(); }
 
 fn refresh_runtime_plugins(app:&mut Hermes)->Task<Message>{
     let Ok(conn)=app.chat_connection() else{return Task::none()};
@@ -140,13 +149,14 @@ fn refresh_runtime_plugins(app:&mut Hermes)->Task<Message>{
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let status_conn = if matches!(&action,Action::Show(Page::Plugins)){app.chat_connection().ok()}else{None};
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
+    let review_root = root.as_deref().filter(|_| review::local_root(app).is_some());
     let workspace = matches!(action, Action::DiscoverSkills).then(|| app.workspace()).flatten();
     let state = &mut app.capabilities;
     match action {
         Action::Show(page) => {
             state.revision = state.revision.wrapping_add(1); state.busy = false; state.page = page; state.error = None; state.notice = None;
             reset_paging(state);
-            if page == Page::Skills { return update(app, Action::DiscoverSkills); }
+            if page == Page::Skills { review::refresh(state, review_root); return update(app, Action::DiscoverSkills); }
             if page == Page::Plugins {
                 if let Some(root) = &root { load_plugins(state, root); }
                 if let Some(conn)=status_conn {return Task::perform(async move{conn.request("commands.catalog",json!({})).await},|r|Message::Capability(Action::RuntimePlugins(r)));}
@@ -368,6 +378,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.revision = state.revision.wrapping_add(1); let rev = state.revision; state.busy = true; state.error = None;
             return Task::perform(async move { connector::discover(&root).await.map_err(|e| e.to_string()) }, move |r| Message::Capability(Action::ToolsReady(rev, r)));
         }
+        Action::Review(action) if app.screen == super::Screen::Tools && state.page == Page::Skills && state.detail.is_none() =>
+            return review::update(state, review_root, action),
         Action::ToolsReady(rev, r) if rev == state.revision => { state.busy = false; match r { Ok(tools) => state.tools = tools, Err(e) => state.error = Some(e) } }
         _ => {}
     }
@@ -456,9 +468,11 @@ fn search_bar<'a>(placeholder: &'a str, value: &'a str, p: ui::Palette, trailing
 fn skills(app: &Hermes) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     if let Some(id) = &state.detail { return detail(app, id); }
+    if review::is_open(app) { return review::detail(app); }
     let all_on = !state.status.installed.is_empty() && state.status.disabled.is_empty();
     let bulk = row![text("All").size(12).color(p.muted), toggler(all_on).size(15).on_toggle(|on| pressed(Action::EnableAll(on)))].spacing(6).align_y(Alignment::Center);
     let mut col = column![search_bar("Search skills…", &state.search, p, bulk.into())].spacing(14);
+    if let Some(shelf) = review::shelf(app) { col = col.push(shelf); }
     if !state.loaded {
         return col.push(container(text(if state.loading { "Loading the skills catalog…" } else { "The skills catalog is unavailable." }).size(13).color(p.muted)).padding(30).center_x(Fill)).into();
     }

@@ -1,0 +1,150 @@
+//! Skills Hermes proposed for the profile, waiting for the user's review.
+//!
+//! `/learn` and `skill_manage` stage managed-skill changes in the profile database; none is
+//! active until approved. The store settles an exact review revision in one transaction, so a
+//! proposal that changed after it was opened is refused rather than approved unseen.
+use super::{Action as Capability, Hermes, Message, State as Capabilities, pressed, ui};
+use crate::appearance::text;
+use hermes_engine::managed_skills::{Review, ReviewChange, ReviewStatus, ReviewSummary, Store};
+use iced::{Alignment, Border, Color, Element, Fill, Task, widget::{Space, button, column, container, row, rule}};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct State { root: Option<PathBuf>, pending: Vec<ReviewSummary>, open: Option<Review> }
+
+impl State {
+    pub(super) fn close(&mut self) { self.open = None; }
+}
+
+pub(super) fn local_root(app: &Hermes) -> Option<&Path> {
+    if app.connections.config.mode != super::super::connections::Mode::Local || app.chat.is_remote() { return None; }
+    app.library.as_ref().map(|library| library.root())
+}
+
+fn current(app: &Hermes) -> Option<&State> {
+    let root = local_root(app)?;
+    let state = &app.capabilities.review;
+    (state.root.as_deref() == Some(root)).then_some(state)
+}
+
+pub(super) fn is_open(app: &Hermes) -> bool { current(app).is_some_and(|state| state.open.is_some()) }
+
+#[derive(Clone, Debug)]
+pub(crate) enum Action { Open(String), Close, Resolve { id: String, revision: String, approve: bool } }
+
+fn review(action: Action) -> Message { pressed(Capability::Review(action)) }
+
+/// Re-read the pending proposals: the agent may have staged one since the page was last open.
+pub(super) fn refresh(state: &mut Capabilities, root: Option<&Path>) {
+    let Some(root) = root else { state.review = State::default(); return };
+    if state.review.root.as_deref() != Some(root) {
+        state.review = State { root: Some(root.to_owned()), ..State::default() };
+    }
+    match Store::new(root).reviews() {
+        Ok(pending) => state.review.pending = pending,
+        Err(e) => { state.review.pending.clear(); state.error = Some(format!("Could not read skills waiting for review: {e:#}")); }
+    }
+    if let Some(open) = &state.review.open && !state.review.pending.iter().any(|p| p.id == open.id && p.revision == open.revision) { state.review.open = None; }
+}
+
+pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Action) -> Task<Message> {
+    let Some(root) = root.filter(|root| state.review.root.as_deref() == Some(*root)) else { return Task::none() };
+    match action {
+        Action::Open(id) => {
+            state.error = None;
+            state.notice = None;
+            match Store::new(root).review(&id) {
+                Ok(review) if review.status == ReviewStatus::Pending => state.review.open = Some(review),
+                Ok(_) => {
+                    state.error = Some("This proposal was already settled.".into());
+                    refresh(state, Some(root));
+                }
+                Err(e) => { state.error = Some(format!("Could not open the proposal: {e:#}")); refresh(state, Some(root)); }
+            }
+        }
+        Action::Close => state.review.close(),
+        Action::Resolve { id, revision, approve } => {
+            let Some(open) = state.review.open.as_ref().filter(|open| open.id == id && open.revision == revision) else { return Task::none() };
+            let names = open.skills.join(", ");
+            match Store::new(root).resolve(&id, &revision, approve) {
+                Ok(_) => {
+                    state.error = None;
+                    state.notice = Some(if approve { format!("Approved {names}. Hermes can use it from your next message.") }
+                        else { format!("Rejected {names}. Nothing was changed.") });
+                    state.review.open = None;
+                }
+                Err(e) => state.error = Some(format!("Could not {} {names}: {e:#}", if approve { "approve" } else { "reject" })),
+            }
+            refresh(state, Some(root));
+        }
+    }
+    Task::none()
+}
+
+/// "Waiting for your review": one row per pending proposal, above the catalog.
+pub(super) fn shelf(app: &Hermes) -> Option<Element<'_, Message>> {
+    let pending = &current(app)?.pending;
+    if pending.is_empty() { return None; }
+    let p = ui::palette(app.dark);
+    let mut list = column![column![text("Waiting for your review").size(16).font(ui::medium()),
+        text("Skills proposed for this local profile. None is active until you approve it.").size(12).color(p.muted)].spacing(2)].spacing(8);
+    for proposal in pending {
+        let open = button(text("Review").size(12).color(Color::WHITE)).padding([4, 12]).on_press(review(Action::Open(proposal.id.clone())))
+            .style(move |_, status| button::Style { background: Some(Color { a: if status == button::Status::Hovered { 0.85 } else { 1.0 }, ..p.accent }.into()),
+                text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() });
+        list = list.push(container(row![ui::icon("sparkle", 14, p.accent), text(proposal.skills.join(", ")).size(14).font(ui::medium()),
+            Space::new().width(Fill), open].spacing(10).align_y(Alignment::Center)).padding([10, 12]).width(Fill)
+            .style(move |_| ui::panel(Color { a: 0.06, ..p.accent }, 10.0, Some(Color { a: 0.3, ..p.accent }))));
+    }
+    Some(list.into())
+}
+
+fn verb(change: &ReviewChange) -> &'static str {
+    match (change.base_revision, change.before_archived, change.archived) {
+        (None, _, _) => "New skill",
+        (_, Some(false), true) => "Archive",
+        (_, Some(true), false) => "Restore",
+        _ => "Update",
+    }
+}
+
+fn block<'a>(label: &'a str, body: &'a str, p: ui::Palette) -> Element<'a, Message> {
+    column![text(label).size(11).color(p.muted),
+        container(text(body).size(12).font(iced::Font::MONOSPACE)).padding(14).width(Fill).style(move |_| ui::panel(p.secondary, 8.0, Some(p.border)))]
+        .spacing(4).into()
+}
+
+/// The whole proposal, file by file, with the exact revision the buttons settle.
+pub(super) fn detail(app: &Hermes) -> Element<'_, Message> {
+    let p = ui::palette(app.dark);
+    let Some(open) = current(app).and_then(|state| state.open.as_ref()) else { return Space::new().into() };
+    let back = button(row![ui::icon("chevron-left", 12, p.muted), text("Skills").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
+        .on_press(review(Action::Close)).style(ui::quiet_button);
+    let settle = |approve: bool| Action::Resolve { id: open.id.clone(), revision: open.revision.clone(), approve };
+    let actions = row![
+        button(text("Approve").size(12).color(Color::WHITE)).padding([5, 14]).on_press(review(settle(true)))
+            .style(move |_, status| button::Style { background: Some(Color { a: if status == button::Status::Hovered { 0.85 } else { 1.0 }, ..p.accent }.into()),
+                text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }),
+        button(text("Reject").size(12)).padding([5, 14]).on_press(review(settle(false))).style(ui::quiet_button),
+    ].spacing(8).align_y(Alignment::Center);
+    let mut col = column![back, text(open.skills.join(", ")).size(24).font(ui::medium()),
+        text("Read what Hermes wants to save. Approving makes it available in new messages; rejecting discards it.").size(13).color(p.muted),
+        actions, rule::horizontal(1)].spacing(14);
+    for change in &open.changes {
+        col = col.push(row![text(verb(change)).size(11).font(ui::medium()).color(p.accent), text(change.name.as_str()).size(15).font(ui::medium())]
+            .spacing(8).align_y(Alignment::Center));
+        for file in &change.changed_files {
+            col = col.push(text(file.path.as_str()).size(12).color(p.muted));
+            match (&file.before, &file.after) {
+                (None, Some(after)) => col = col.push(block("Added", after, p)),
+                (Some(before), None) => col = col.push(block("Removed", before, p)),
+                (Some(before), Some(after)) => col = col.push(block("Before", before, p)).push(block("After", after, p)),
+                (None, None) => {}
+            }
+        }
+    }
+    col.into()
+}
+
+#[cfg(test)]
+mod tests;
