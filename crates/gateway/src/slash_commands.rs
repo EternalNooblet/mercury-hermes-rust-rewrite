@@ -738,6 +738,7 @@ def register(host):
         let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config = Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{model_address}/v1"),
             model: "fixture-model".into(),

@@ -157,6 +157,7 @@ mod bot_deletion_tests {
         let home = tempfile::tempdir().unwrap();
         let config = hermes_engine::Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
@@ -191,7 +192,7 @@ mod bot_deletion_tests {
     #[tokio::test]
     async fn deleting_a_bot_detaches_its_viewers_without_closing_their_connections() {
         let home = tempfile::tempdir().unwrap();
-        let config = hermes_engine::Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = hermes_engine::Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
         let bot = gateway.shared.library.create_bot("Ada", "", "", "").unwrap();
         let chat = gateway.shared.library.bot_chat(&bot.name).unwrap();
@@ -211,6 +212,7 @@ mod bot_deletion_tests {
         let home = tempfile::tempdir().unwrap();
         let config = hermes_engine::Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
@@ -230,6 +232,7 @@ mod bot_deletion_tests {
         let home = tempfile::tempdir().unwrap();
         let config = hermes_engine::Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
