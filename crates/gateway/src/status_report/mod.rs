@@ -63,29 +63,27 @@ pub(super) fn start(shared: &Arc<Shared>, root: &Path) {
 /// XDG directories, so neither launch gets to choose its own election folder.
 #[cfg(target_os = "linux")]
 fn lease_dir() -> Option<PathBuf> {
-    use std::{ffi::{CStr, OsStr}, mem::MaybeUninit, os::unix::ffi::OsStrExt, ptr};
+    use std::{ffi::{CStr, OsStr}, os::unix::ffi::OsStrExt, ptr};
 
     // SAFETY: reading the process identity takes no arguments.
     let uid = unsafe { libc::geteuid() };
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
-        let mut record = MaybeUninit::<libc::passwd>::uninit();
+        // SAFETY: passwd contains only integer and raw pointer fields, all valid when zeroed.
+        let mut record: libc::passwd = unsafe { std::mem::zeroed() };
         let mut result = ptr::null_mut();
-        // SAFETY: the output record and buffer are valid for this call. A successful
-        // non-null result points to the initialized record and borrows the live buffer.
+        // SAFETY: the output record, result slot and buffer are valid for the call.
         let code = unsafe {
-            libc::getpwuid_r(uid, record.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result)
+            libc::getpwuid_r(uid, &mut record, buffer.as_mut_ptr().cast(), buffer.len(), &mut result)
         };
         if code == libc::ERANGE && buffer.len() < 1024 * 1024 {
             buffer.resize(buffer.len() * 2, 0);
             continue;
         }
-        if code != 0 || result.is_null() { return None; }
-        // SAFETY: a non-null successful result identifies the initialized passwd record.
-        let home = unsafe { (*result).pw_dir };
-        if home.is_null() { return None; }
-        // SAFETY: pw_dir is a NUL-terminated string in the still-live buffer.
-        let home = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(home) }.to_bytes()));
+        if code != 0 || !ptr::eq(result, &record) { return None; }
+        let offset = record.pw_dir.addr().checked_sub(buffer.as_ptr().addr())?;
+        let home = CStr::from_bytes_until_nul(buffer.get(offset..)?).ok()?;
+        let home = Path::new(OsStr::from_bytes(home.to_bytes()));
         return home.is_absolute().then(|| home.join(".local/share/hermesrustdesktop/status-report-leases"));
     }
 }
