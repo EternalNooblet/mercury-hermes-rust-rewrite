@@ -53,7 +53,7 @@ impl Hermes {
 
     /// Apply what was held once the turn that was running has ended.
     pub(super) fn apply_held_settings(&mut self) -> Task<Message> {
-        if self.running || self.chat.submitting || self.chat.held.applying || self.chat.held.is_empty() {
+        if self.running || self.chat.submitting || self.chat.held.applying {
             return Task::none();
         }
         let Held { changes, provider, .. } = std::mem::take(&mut self.chat.held);

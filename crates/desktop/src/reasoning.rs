@@ -246,6 +246,13 @@ mod tests {
             }];
             assert_eq!(effective(&app), "medium");
             assert_eq!(levels(&app), [("high", "High")]);
+            app.screen = Screen::Provider;
+            assert!(iced_runtime::task::into_stream(update(&mut app, Action::Open)).is_none());
+            app.screen = Screen::Chat;
+            assert!(iced_runtime::task::into_stream(update(&mut app, Action::Open)).is_some());
+            app.models.catalog[0].supported_parameters.clear();
+            assert!(iced_runtime::task::into_stream(update(&mut app, Action::Open)).is_none());
+            app.models.catalog[0].supported_parameters.push("reasoning".into());
             assert!(!allows_off(&app));
             assert!(!fast(&app));
             let key_before_group = key(&app);
