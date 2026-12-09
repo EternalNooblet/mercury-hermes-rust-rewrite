@@ -564,6 +564,9 @@ mod ground_tests {
         assert!((contrast(white, white) - 1.0).abs() < 1e-6, "a colour against itself is 1:1");
         let grey = Color::from_rgb8(0x80, 0x80, 0x80);
         assert!(contrast(white, grey) < 21.0 && contrast(white, grey) > 1.0);
+        // Adjacent 8-bit colors on either side of the sRGB transfer threshold.
+        assert!((contrast(rgb(10, 10, 10), black) - 1.0607).abs() < 1e-4);
+        assert!((contrast(rgb(11, 11, 11), black) - 1.0669).abs() < 1e-4);
     }
 
     #[test]
