@@ -254,10 +254,10 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 state.plugin_form.insert(key, String::new());
             }
         }
-        Action::PluginSaveConfig => if let (Some(root), Some(name)) = (&root, &state.plugin_detail) {
-            match hermes_engine::plugins::save_config_form(root, name, &state.plugin_form, &state.plugin_clear_secrets) {
+        Action::PluginSaveConfig => if let (Some(library), Some(name)) = (app.library.as_ref(), &state.plugin_detail) {
+            match library.save_plugin_config_form(name, &state.plugin_form, &state.plugin_clear_secrets) {
                 Ok(()) => {
-                    for field in hermes_engine::plugins::config_schema(root, name).into_iter().filter(|f| f.secret) {
+                    for field in hermes_engine::plugins::config_schema(library.root(), name).into_iter().filter(|f| f.secret) {
                         state.plugin_form.insert(field.key, String::new());
                     }
                     state.plugin_clear_secrets.clear();
@@ -976,6 +976,8 @@ mod catalog_tests {
 
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = Hermes::new();
+            let profile = app.library.as_ref().unwrap().create_profile("work").unwrap();
+            app.library = Some(hermes_library::Library::open(&profile.path).unwrap());
             let root = app.library.as_ref().unwrap().root().to_owned();
             std::fs::write(root.join(".sealed-in-tests"), "").unwrap();
             let package = root.join("plugins").join("kit");
@@ -995,6 +997,7 @@ mod catalog_tests {
             let _ = update(&mut app, Action::PluginField("tags".into(), "[broken".into()));
             let _ = update(&mut app, Action::PluginSaveConfig);
             assert!(app.capabilities.error.as_deref().is_some_and(|e| e.contains("tags")));
+            assert!(!root.join("plugin-data/kit/config.json").exists());
 
             // Valid typed values + secret save cleanly, clearing secret input buffer.
             let _ = update(&mut app, Action::PluginField("tags".into(), r#"["a"]"#.into()));

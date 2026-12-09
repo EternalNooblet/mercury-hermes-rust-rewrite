@@ -98,7 +98,10 @@ impl Section {
 #[derive(Default)]
 pub(super) struct State {
     list: Vec<Profile>, selected: Option<String>, creating: Option<String>, renaming: Option<String>, deleting: bool,
-    soul: text_editor::Content, soul_saved: String, error: Option<String>, notice: Option<String>, search: String,
+    soul: text_editor::Content, soul_saved: Option<String>, error: Option<String>, notice: Option<String>, search: String,
+    /// The id the selected profile's folder recorded when it was loaded. Saving hands it back, so a
+    /// profile deleted and created again while this page was open is refused instead of overwritten.
+    selected_identity: Option<String>,
     settings: Option<Section>,
     /// Another agent whose settings pages are open here: its library and its settings.
     owner: Option<Owner>,
@@ -268,14 +271,26 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     } else { None };
     let state = &mut app.profiles;
     let select = |state: &mut State, name: String| {
-        let soul = library.profile_soul(&name).unwrap_or_default();
-        state.soul = text_editor::Content::with_text(&soul); state.soul_saved = soul;
+        state.error = None;
+        match library.profile_soul_snapshot(&name) {
+            Ok((soul, identity)) => {
+                state.soul = text_editor::Content::with_text(&soul);
+                state.soul_saved = Some(soul);
+                state.selected_identity = identity;
+            }
+            Err(error) => {
+                state.soul = text_editor::Content::new();
+                state.soul_saved = None;
+                state.selected_identity = None;
+                state.error = Some(format!("{error:#}"));
+            }
+        }
         state.selected = Some(name); state.renaming = None; state.deleting = false;
     };
     match action {
         Action::Refresh | Action::Settings(_) | Action::Elsewhere(_) | Action::Prefs(_) => {}
         Action::Search(v) => state.search = v,
-        Action::Select(name) => { select(state, name); state.error = None; state.notice = None; state.settings = None; }
+        Action::Select(name) => { select(state, name); state.notice = None; state.settings = None; }
         Action::New => state.creating = Some(String::new()),
         Action::NewName(v) => state.creating = Some(v.to_lowercase()),
         Action::Cancel => { state.creating = None; state.renaming = None; state.deleting = false; }
@@ -288,7 +303,6 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             match hermes_gateway::stock_plugins::rename_profile(&library, &from, to.trim()) {
                 Ok(warning) => {
                     select(state, to.trim().to_owned());
-                    state.error = None;
                     state.notice = Some(warning.unwrap_or_else(|| "Renamed.".into()));
                 }
                 Err(e) => state.error = Some(format!("{e:#}")),
@@ -306,12 +320,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
                 Err(error) => state.error = Some(format!("{error:#}")),
             }
         },
-        Action::Soul(edit) => state.soul.perform(edit),
-        Action::SaveSoul | Action::SaveSoulAndRefresh => if let Some(name) = &state.selected {
+        Action::Soul(edit) => if state.soul_saved.is_some() { state.soul.perform(edit); },
+        Action::SaveSoul | Action::SaveSoulAndRefresh => if state.soul_saved.is_some() && let Some(name) = &state.selected {
             let text = state.soul.text();
-            match library.set_profile_soul(name, &text) {
+            match library.set_profile_soul(name, &text, state.selected_identity.as_deref()) {
                 Ok(()) => {
-                    state.soul_saved = text; state.error = None; state.notice = Some(INSTRUCTION_SAVE_NOTICE.into());
+                    state.soul_saved = Some(text); state.error = None; state.notice = Some(INSTRUCTION_SAVE_NOTICE.into());
                     if let Some(profile) = refresh_profile { return refresh_instructions(app, profile); }
                 }
                 Err(e) => state.error = Some(format!("{e:#}")),
@@ -383,15 +397,15 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 row![text("Sessions").size(12).color(p.muted).width(120), text(profile.sessions.to_string()).size(12)],
                 row![text("Folder").size(12).color(p.muted).width(120), text(profile.path.display().to_string()).size(11).font(iced::Font::MONOSPACE)],
             ].spacing(6);
-            let dirty = state.soul.text() != state.soul_saved;
+            let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
             let soul = column![
-                row![column![text("SOUL.md").size(13).font(ui::medium()), text(if state.soul_saved.is_empty() { "No SOUL.md yet — write the persona this profile always uses." } else { "The persona this profile always uses." }).size(11).color(p.muted)].spacing(2).width(Fill),
+                row![column![text("SOUL.md").size(13).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet — write the persona this profile always uses.", Some(_) => "The persona this profile always uses." }).size(11).color(p.muted)].spacing(2).width(Fill),
                     text(if dirty { "Unsaved changes" } else { "" }).size(11).color(p.muted),
                     button(text("Save SOUL.md").size(12)).padding([5, 12]).on_press_maybe(dirty.then(|| act(Action::SaveSoul)))].spacing(10).align_y(Alignment::Center),
                 text_editor(&state.soul).on_action(move |a| act(Action::Soul(a))).height(220).size(13).padding(10),
                 text(INSTRUCTION_SAVE_HINT).size(12).color(p.muted),
                 button(text("Save and refresh current chat").size(12)).padding([5, 12])
-                    .on_press_maybe(can_refresh_instructions(app, &profile.path).then(|| act(Action::SaveSoulAndRefresh))),
+                    .on_press_maybe((state.soul_saved.is_some() && can_refresh_instructions(app, &profile.path)).then(|| act(Action::SaveSoulAndRefresh))),
             ].spacing(8);
             let (delete_prompt, delete_label, finish_label) = delete_copy(profile);
             let offered = lifecycle(profile);
@@ -602,15 +616,19 @@ pub(super) fn delete_copy(profile: &Profile) -> (String, &'static str, &'static 
     }
 }
 
+/// Whether the editor holds text its profile does not have yet. A profile whose SOUL could not be
+/// loaded offers no save, so `None` is never dirty.
+fn soul_is_dirty(saved: Option<&str>, text: &str) -> bool { saved.is_some_and(|saved| text != saved) }
+
 /// SOUL.md, with Save while it has unsaved changes.
 fn soul_editor(app: &Hermes, dark: bool) -> Element<'_, Message> {
     use super::portal_shell::roles;
     let state = &app.profiles;
     let act = Message::Profile;
-    let dirty = state.soul.text() != state.soul_saved;
+    let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
     let profile = state.selected_profile();
     column![
-        row![column![text("SOUL.md").size(15).font(ui::medium()), text(if state.soul_saved.is_empty() { "No SOUL.md yet: write the persona this agent always uses." } else { "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
+        row![column![text("SOUL.md").size(15).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet: write the persona this agent always uses.", Some(_) => "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
             text(if dirty { "Unsaved changes" } else { "" }).size(12).color(roles::ink(dark, 0.5)),
             button(container(text("Save").size(13).font(ui::medium())).center_y(Fill)).height(32).padding([0, 14]).on_press_maybe(dirty.then(|| act(Action::SaveSoul)))
                 .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.06 }).into()),
@@ -621,7 +639,7 @@ fn soul_editor(app: &Hermes, dark: bool) -> Element<'_, Message> {
                 style.border = iced::Border { radius: 9.0.into(), color: roles::ink(dark, 0.08), width: 1.0 }; style }),
         text(INSTRUCTION_SAVE_HINT).size(12).color(roles::ink(dark, 0.55)),
         button(text("Save and refresh current chat").size(13)).padding([6, 12]).style(ui::quiet_button)
-            .on_press_maybe(profile.filter(|profile| can_refresh_instructions(app, &profile.path)).map(|_| act(Action::SaveSoulAndRefresh))),
+            .on_press_maybe(profile.filter(|profile| state.soul_saved.is_some() && can_refresh_instructions(app, &profile.path)).map(|_| act(Action::SaveSoulAndRefresh))),
     ].spacing(12).into()
 }
 
@@ -731,5 +749,28 @@ fn icon_button<'a>(glyph: &'static str, label: &'a str, message: Option<Message>
         text(label).size(11), iced::widget::tooltip::Position::Bottom).into()
 }
 
+#[test]
+fn the_soul_editor_loads_and_saves_a_named_profile() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Hermes::new();
+        let library = app.library.as_ref().unwrap().registry().unwrap();
+        let profile = library.create_profile("writing").unwrap();
+        let act = Message::Profile;
+        let _ = app.update(act(Action::Select(profile.name.clone())));
+        let identity = hermes_library::Library::open(&profile.path).unwrap().identity().unwrap().to_owned();
+        assert_eq!(app.profiles.selected_identity.as_deref(), Some(identity.as_str()));
+        let save = |app: &Hermes| crate::interaction_tests::click_label(soul_editor(app, false), "Save")
+            .into_iter().find(|message| matches!(message, Message::Profile(Action::SaveSoul)));
+        assert!(save(&app).is_none(), "a clean editor does not offer Save");
+        let edit = text_editor::Edit::Paste(std::sync::Arc::new("Write concise summaries.".into()));
+        let _ = app.update(act(Action::Soul(text_editor::Action::Edit(edit))));
+        let _ = app.update(save(&app).expect("an edited persona can be saved"));
+        assert!(save(&app).is_none(), "saving returns the editor to its clean state");
+        let (soul, saved_identity) = library.profile_soul_snapshot(&profile.name).unwrap();
+        assert_eq!(soul.trim(), "Write concise summaries.");
+        assert_eq!(saved_identity, Some(identity));
+        assert!(app.profiles.error.is_none());
+    });
+}
 #[cfg(test)]
 pub(crate) mod tests;

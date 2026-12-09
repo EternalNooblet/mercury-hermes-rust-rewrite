@@ -38,7 +38,7 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
         ("label".into(), "hello".into()),
     ]);
     let empty_clears = std::collections::BTreeSet::new();
-    save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &empty_clears, None).unwrap();
     let saved = config(root.path(), "kit");
     assert!(!saved.contains_key("api_key"), "blank secret must not be persisted");
     assert_eq!(saved["enabled"], Value::Bool(true));
@@ -62,7 +62,7 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
     ] {
         let mut broken = form.clone();
         broken.insert(field.into(), bad.into());
-        let err = save_config_form(root.path(), "kit", &broken, &empty_clears)
+        let err = save_config_form(root.path(), "kit", &broken, &empty_clears, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains(field), "error should name {field}: {err}");
@@ -76,7 +76,7 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
     )
     .unwrap();
     let legacy = config(root.path(), "kit");
-    set_config(root.path(), "kit", &legacy).unwrap();
+    set_config(root.path(), "kit", &legacy, None).unwrap();
     let migrated = config(root.path(), "kit");
     assert_eq!(migrated["enabled"], Value::Bool(false));
     assert_eq!(migrated["retries"], serde_json::json!(7));
@@ -86,40 +86,40 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
     // 4. Saving a secret seals it; leaving it blank in a later form save preserves it;
     //    explicitly clearing removes it (even if unreadable).
     form.insert("api_key".into(), "super-secret".into());
-    save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &empty_clears, None).unwrap();
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Saved);
     assert_eq!(config(root.path(), "kit")["api_key"], serde_json::json!("super-secret"));
 
     // Blank input without clear preserves the saved secret.
     form.insert("api_key".into(), String::new());
     form.insert("label".into(), "updated".into());
-    save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &empty_clears, None).unwrap();
     assert_eq!(config(root.path(), "kit")["api_key"], serde_json::json!("super-secret"));
     assert_eq!(config(root.path(), "kit")["label"], serde_json::json!("updated"));
 
     // Deliberate clear removes the saved secret.
     let clears = std::collections::BTreeSet::from(["api_key".to_owned()]);
-    save_config_form(root.path(), "kit", &form, &clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &clears, None).unwrap();
     assert!(!saved_config(root.path(), "kit").contains_key("api_key"));
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
 
     // Unreadable secret is reported as Unreadable, preserved on normal save, and removed on deliberate clear.
     form.insert("api_key".into(), "another-secret".into());
-    save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &empty_clears, None).unwrap();
     let raw = fs::read_to_string(config_path(root.path(), "kit")).unwrap();
     let damaged = raw.replace("hermes-sealed:1:", "hermes-sealed:1:AAAA");
     fs::write(config_path(root.path(), "kit"), &damaged).unwrap();
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unreadable);
     form.insert("api_key".into(), String::new());
-    save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &empty_clears, None).unwrap();
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unreadable);
-    save_config_form(root.path(), "kit", &form, &clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &clears, None).unwrap();
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
 
     // 5. Legacy plaintext secrets are sealed when left blank in the form.
     fs::write(config_path(root.path(), "kit"), r#"{"api_key":"legacy-plaintext"}"#).unwrap();
     form.insert("api_key".into(), String::new());
-    save_config_form(root.path(), "kit", &form, &empty_clears).unwrap();
+    save_config_form(root.path(), "kit", &form, &empty_clears, None).unwrap();
     let upgraded = saved_config(root.path(), "kit");
     assert!(crate::secret::is_sealed(upgraded["api_key"].as_str().unwrap()));
     assert_eq!(config(root.path(), "kit")["api_key"], Value::String("legacy-plaintext".into()));
@@ -132,7 +132,7 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
 
     // 6. Direct set_config accepts Null for secrets, rejects wrong non-string JSON types,
     //    and removes a readable secret when omitted (unlike unreadable secrets).
-    set_config(root.path(), "kit", serde_json::json!({"api_key": null, "label": "ok"}).as_object().unwrap()).unwrap();
+    set_config(root.path(), "kit", serde_json::json!({"api_key": null, "label": "ok"}).as_object().unwrap(), None).unwrap();
     assert!(!saved_config(root.path(), "kit").contains_key("api_key"));
 
     for (field, wrong) in [
@@ -146,15 +146,15 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
         let mut map = serde_json::Map::new();
         map.insert(field.into(), wrong);
         let before_wrong = fs::read(config_path(root.path(), "kit")).unwrap();
-        let err = set_config(root.path(), "kit", &map).unwrap_err().to_string();
+        let err = set_config(root.path(), "kit", &map, None).unwrap_err().to_string();
         assert!(err.contains(field), "expected {field} in type error: {err}");
         assert_eq!(fs::read(config_path(root.path(), "kit")).unwrap(), before_wrong);
     }
 
     // Readable sealed secret is removed by set_config when omitted (only unreadable ones are preserved).
-    set_config(root.path(), "kit", serde_json::json!({"api_key": "readable-secret", "label": "a"}).as_object().unwrap()).unwrap();
+    set_config(root.path(), "kit", serde_json::json!({"api_key": "readable-secret", "label": "a"}).as_object().unwrap(), None).unwrap();
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Saved);
-    set_config(root.path(), "kit", serde_json::json!({"label": "b"}).as_object().unwrap()).unwrap();
+    set_config(root.path(), "kit", serde_json::json!({"label": "b"}).as_object().unwrap(), None).unwrap();
     assert_eq!(secret_states(root.path(), "kit")["api_key"], SecretState::Unset);
 
     // 7. Changing config bumps memory_provider_revision; saving identical config (including
@@ -163,16 +163,16 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
     patch.insert("memory_provider".into(), Value::String("plugin:kit".into()));
     let initial = crate::settings::ProfileSettings::update(root.path(), &patch).unwrap();
     assert_eq!(initial.memory_provider, crate::settings::MemoryProvider::Plugin("kit".into()));
-    set_config(root.path(), "kit", serde_json::json!({"api_key": "same-secret", "label": "b"}).as_object().unwrap()).unwrap();
+    set_config(root.path(), "kit", serde_json::json!({"api_key": "same-secret", "label": "b"}).as_object().unwrap(), None).unwrap();
     let rev_after_first = crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision;
     assert_eq!(rev_after_first, initial.memory_provider_revision + 1);
     let sealed_before = saved_config(root.path(), "kit")["api_key"].clone();
     // Re-submitting the identical secret keeps the ciphertext and revision unchanged.
-    set_config(root.path(), "kit", serde_json::json!({"api_key": "same-secret", "label": "b"}).as_object().unwrap()).unwrap();
+    set_config(root.path(), "kit", serde_json::json!({"api_key": "same-secret", "label": "b"}).as_object().unwrap(), None).unwrap();
     assert_eq!(saved_config(root.path(), "kit")["api_key"], sealed_before);
     assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, rev_after_first);
     // Changing the secret reseals with a new ciphertext and bumps memory_provider_revision.
-    set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap()).unwrap();
+    set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap(), None).unwrap();
     assert_ne!(saved_config(root.path(), "kit")["api_key"], sealed_before);
     assert_eq!(crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision, rev_after_first + 1);
     // Legacy plaintext migration changes storage representation, not the effective
@@ -180,7 +180,7 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
     let before_migration_revision =
         crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision;
     fs::write(config_path(root.path(), "kit"), r#"{"api_key":"rotated-secret","label":"b"}"#).unwrap();
-    set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap()).unwrap();
+    set_config(root.path(), "kit", serde_json::json!({"api_key": "rotated-secret", "label": "b"}).as_object().unwrap(), None).unwrap();
     let upgraded = saved_config(root.path(), "kit");
     assert!(crate::secret::is_sealed(upgraded["api_key"].as_str().unwrap()));
     assert_eq!(
@@ -196,7 +196,7 @@ fn plugin_config_validates_schema_types_rejects_malformed_and_handles_secrets() 
         ("api_key".to_owned(), String::new()),
         ("label".to_owned(), "b".to_owned()),
     ]);
-    save_config_form(root.path(), "kit", &migration_form, &empty_clears).unwrap();
+    save_config_form(root.path(), "kit", &migration_form, &empty_clears, None).unwrap();
     assert!(crate::secret::is_sealed(saved_config(root.path(), "kit")["api_key"].as_str().unwrap()));
     assert_eq!(
         crate::settings::ProfileSettings::load(root.path()).unwrap().memory_provider_revision,
@@ -256,7 +256,7 @@ fn clearing_legacy_blank_secret_invalidates_memory_when_default_exists() {
             ("label".to_owned(), "a".to_owned()),
         ]);
         let clears = std::collections::BTreeSet::from(["api_key".to_owned()]);
-        save_config_form(root.path(), "kit", &form, &clears).unwrap();
+        save_config_form(root.path(), "kit", &form, &clears, None).unwrap();
 
         assert!(
             !saved_config(root.path(), "kit").contains_key("api_key"),

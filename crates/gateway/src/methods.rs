@@ -439,8 +439,7 @@ impl Shared {
                 let soul = optional_string(params, "soul")?.map(str::to_owned);
                 let (profile, wrote) = blocking(move || {
                     let library = library.registry()?;
-                    let profile = library.create_profile(&name)?;
-                    if let Some(soul) = &soul { library.set_profile_soul(&name, soul)?; }
+                    let profile = library.create_profile_with_soul(&name, soul.as_deref())?;
                     Ok((profile, soul.is_some()))
                 }).await?;
                 Ok(json!({"ok":true,"name":profile.name,"path":profile.path,"soul_written":wrote,"model_set":false,"mirrored":{},"warnings":[]}))

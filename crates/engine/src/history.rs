@@ -211,6 +211,17 @@ pub fn conversation_turns(dir: &Path) -> Result<usize> {
     Ok(read_conversation(dir)?.0.turns.len())
 }
 
+/// Whether a catalog entry with no activity needs its conversation checked under the mutation lock.
+pub fn conversation_may_have_turns(db: &rusqlite::Connection, dir: &Path) -> Result<bool> {
+    let (_, id) = db::place(dir);
+    let has_turns = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE conversation = ?1)",
+        [&id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(has_turns || dir.join(LEGACY).try_exists()?)
+}
+
 /// Save a chat that does not exist yet.
 pub fn create_conversation(dir: &Path, history: &History) -> Result<()> {
     let (root, id) = db::place(dir);
@@ -619,6 +630,24 @@ mod storage_tests {
         saved["revision"] = json!(revision);
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join(LEGACY), serde_json::to_vec(&saved).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_turn_probe_finds_database_and_legacy_conversations_but_skips_empty_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let empty = sessions.join("empty");
+        let native = sessions.join("native");
+        let old = sessions.join("legacy");
+        let history = History { turns: vec![running("A saved reply")], ..Default::default() };
+        create_conversation(&empty, &History::default()).unwrap();
+        create_conversation(&native, &history).unwrap();
+        legacy(&old, &history, None, 1);
+
+        let db = db::open(root.path()).unwrap();
+        assert!(!conversation_may_have_turns(&db, &empty).unwrap());
+        assert!(conversation_may_have_turns(&db, &native).unwrap());
+        assert!(conversation_may_have_turns(&db, &old).unwrap());
     }
 
     fn rows_written(store: &Store, save: impl FnOnce()) -> u64 {

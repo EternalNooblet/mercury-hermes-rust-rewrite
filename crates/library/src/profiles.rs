@@ -8,6 +8,8 @@ use fs2::FileExt;
 use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 
 mod archive;
+#[cfg(test)]
+mod delete_tests;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub delete_incomplete: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
@@ -87,6 +89,12 @@ impl Library {
         Library::open(root)
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
+    /// The registry lock a profile mutation or a save takes, whichever folder this library is rooted
+    /// at: one lock covers create, rename, delete, import and a save into a profile, so none of them
+    /// can land between another's check and its write.
+    pub(crate) fn lock_profile_mutations(&self) -> Result<fs::File> {
+        lock_registry(registry_root(self.root())?)
+    }
     pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
         let path = self.root().join("profiles.lock");
         if let Ok(metadata) = fs::symlink_metadata(&path) {
@@ -137,6 +145,9 @@ impl Library {
         Ok(self.profiles_dir().join(name))
     }
     pub fn create_profile(&self, name: &str) -> Result<Profile> {
+        self.create_profile_with_soul(name, None)
+    }
+    pub fn create_profile_with_soul(&self, name: &str, soul: Option<&str>) -> Result<Profile> {
         let _lock = self.lock_profiles()?;
         // A rename stopped before it bound its projection is finished before its old name is handed
         // to a new profile, or nothing would identify the profile that moved away.
@@ -165,6 +176,15 @@ impl Library {
         ensure!(name != "default", "A profile with that name already exists");
         self.ensure_profiles_dir()?;
         fs::create_dir(&path).map_err(map_profile_create_error)?;
+        // A profile created under a name a deleted one used is a new profile: its id is what tells a
+        // stale editor's save apart from this one's.
+        let initialized = hermes_engine::profile_home::write_identity(&path)
+            .and_then(|_| soul.map_or(Ok(()), |text| write_soul(&path, text)));
+        if let Err(error) = initialized {
+            let _ = fs::remove_file(path.join(hermes_engine::profile_home::IDENTITY_FILE));
+            let _ = fs::remove_dir(&path);
+            return Err(error);
+        }
         Ok(describe(name, &path, false, false))
     }
     pub fn rename_profile(&self, from: &str, to: &str) -> Result<()> {
@@ -246,7 +266,7 @@ impl Library {
 
     /// Whether opening this profile has anything to decide at all: a rename record this store holds,
     /// or a projection that names a folder other than this one.
-    fn repair_pending(&self, registry: &Path) -> bool {
+    pub(crate) fn repair_pending(&self, registry: &Path) -> bool {
         if fs::symlink_metadata(rename_record_path(registry)).is_ok() { return true }
         // A file this app cannot read names no folder it may bind, so it is not a reason to take the
         // lock: the pass under it reports the file, and the open goes on either way.
@@ -331,15 +351,51 @@ impl Library {
             .with_context(|| format!("Deleting {name} finished, but its record could not be removed. Delete {name} again to clear it"))?;
         Ok(())
     }
-    pub fn profile_soul(&self, name: &str) -> Result<String> { Ok(fs::read_to_string(self.profile_path(name)?.join("SOUL.md")).unwrap_or_default()) }
-    pub fn set_profile_soul(&self, name: &str, text: &str) -> Result<()> {
-        ensure!(!self.profile_delete_incomplete(name), "Deleting {name} did not finish; its remaining files are preserved. Finish the deletion before editing this profile");
+    /// Read the editor's contents and identity together under the same lock as profile mutations.
+    pub fn profile_soul_snapshot(&self, name: &str) -> Result<(String, Option<String>)> {
+        let _lock = self.lock_profile_mutations()?;
         let path = self.profile_path(name)?;
-        fs::create_dir_all(&path)?;
-        let file = tempfile::NamedTempFile::new_in(&path)?;
-        fs::write(file.path(), text)?;
-        file.persist(path.join("SOUL.md"))?;
-        Ok(())
+        Library::refuse_incomplete_deletion(&path)?;
+        let identity = named_home_identity(&path)?;
+        let file = path.join("SOUL.md");
+        let soul = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error).with_context(|| format!("Could not read {}", file.display())),
+        };
+        Ok((soul, identity))
+    }
+    pub fn profile_soul(&self, name: &str) -> Result<String> {
+        self.profile_soul_snapshot(name).map(|(text, _)| text)
+    }
+    /// Save a profile's SOUL.md. `expected` is the id the editor read when it opened the profile, or
+    /// `None` for a caller that read nothing; either way a home that no longer exists is refused,
+    /// and the whole decision runs under the profile mutation lock so a delete cannot land between
+    /// the check and the write.
+    pub fn set_profile_soul(&self, name: &str, text: &str, expected: Option<&str>) -> Result<()> {
+        let path = self.profile_path(name)?;
+        let _lock = self.lock_profile_mutations()?;
+        Library::refuse_incomplete_deletion(&path)?;
+        hermes_engine::profile_home::ensure_live(&path, expected)?;
+        write_soul(&path, text)
+    }
+    /// Save plugin settings in this library's profile. The profile mutation lock covers the check and
+    /// the write, and the home has to still be the profile this library opened.
+    pub fn set_plugin_config(&self, name: &str, values: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+        let _lock = self.lock_profile_mutations()?;
+        Library::refuse_incomplete_deletion(self.root())?;
+        hermes_engine::plugins::set_config(self.root(), name, values, self.identity())
+    }
+    /// Save a validated desktop form for the profile this library opened.
+    pub fn save_plugin_config_form(
+        &self,
+        name: &str,
+        inputs: &std::collections::BTreeMap<String, String>,
+        cleared_secrets: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let _lock = self.lock_profile_mutations()?;
+        Library::refuse_incomplete_deletion(self.root())?;
+        hermes_engine::plugins::save_config_form(self.root(), name, inputs, cleared_secrets, self.identity())
     }
     /// A `.tar.gz` of one named profile (its sessions, memory, settings, keys).
     pub fn export_profile(&self, name: &str, dest: &Path) -> Result<()> {
@@ -443,6 +499,9 @@ impl Library {
         }
         separate_hard_links(&unpacked)?;
         ensure!(only_folders_and_files(&unpacked)?, "The archive holds links, which a profile archive never does");
+        // A restored profile is a new profile: the archive carries the identity of the folder it was
+        // exported from, which may still exist under its own name.
+        hermes_engine::profile_home::write_identity(&unpacked)?;
         // The profile is finished in staging, so a failure leaves no half-imported profile blocking
         // a retry under the same name.
         let copy = unpacked.join(EXPORTED_DATABASE);
@@ -480,7 +539,7 @@ fn projection_owner(profile: &Path) -> Result<Option<String>> {
     let path = profile.join("state.db");
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) { return Ok(None) }
     // A damaged file is not a projection this app can bind; the host refuses it either way.
-    let Ok(db) = rusqlite::Connection::open(&path) else { return Ok(None) };
+    let Ok(db) = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Ok(None) };
     let owned = db.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0)).is_ok_and(|id| id == PROJECTION_APPLICATION_ID)
         && db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).is_ok_and(|version| version == PROJECTION_VERSION);
     if !owned { return Ok(None) }
@@ -515,7 +574,41 @@ struct RenameRecord { from: String, to: String }
 /// The registry's mutation lock, reached from the registry path: every change to the profile folders
 /// and to the rename record takes it, and so does an open that has something to repair, so a record is
 /// read, applied and cleared without another mutation replacing it in between.
-fn lock_registry(registry: &Path) -> Result<fs::File> { Library { root: registry.to_owned() }.lock_profiles() }
+fn lock_registry(registry: &Path) -> Result<fs::File> { Library { root: registry.to_owned(), identity: None }.lock_profiles() }
+
+fn write_soul(home: &Path, text: &str) -> Result<()> {
+    let file = tempfile::NamedTempFile::new_in(home)?;
+    fs::write(file.path(), text)?;
+    file.persist(home.join("SOUL.md"))?;
+    Ok(())
+}
+
+/// Hold the registry through named-home initialization and recovery. Export already owns it.
+pub(crate) fn lock_named_open(home: &Path, held: Option<&fs::File>) -> Result<Option<fs::File>> {
+    if !hermes_engine::profile_home::is_named_home(home) { return Ok(None) }
+    let registry = registry_root(home)?;
+    let managed = registry.join("profiles.lock").is_file();
+    let lock = if held.is_some() { None } else {
+        fs::create_dir_all(registry)?;
+        Some(lock_registry(registry)?)
+    };
+    Library::refuse_incomplete_deletion(home)?;
+    // A first run may point directly at a standalone named home. Once its registry manages
+    // profiles, only creation and import can bring a missing name back.
+    ensure!(
+        home.is_dir() || (!managed && held.is_none() && !registry.join("profiles").exists()),
+        "Profile '{}' no longer exists; create it again or open another profile",
+        name_for_home(home)
+    );
+    Ok(lock)
+}
+
+/// The id a profile's home records, minting the first one for a profile that predates identity
+/// records. The default profile records none: its home is the registry root, which nothing retires.
+pub(crate) fn named_home_identity(home: &Path) -> Result<Option<String>> {
+    if !hermes_engine::profile_home::is_named_home(home) { return Ok(None) }
+    hermes_engine::profile_home::ensure_identity(home).map(Some)
+}
 
 fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
 
@@ -721,7 +814,7 @@ fn only_folders_and_files(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn listed(library: &Library) -> Vec<String> {
+    pub(super) fn listed(library: &Library) -> Vec<String> {
         library.profiles().unwrap().into_iter().map(|profile| profile.name).collect()
     }
     #[test]
@@ -903,12 +996,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
         assert_eq!(library.profiles().unwrap().len(), 1, "just the default");
-        library.create_profile("work").unwrap();
+        let work = library.create_profile_with_soul("work", Some("Initial persona.")).unwrap();
         assert!(library.create_profile("work").is_err() && library.create_profile("Bad Name").is_err() && library.create_profile("default").is_err());
-        library.set_profile_soul("work", "You are focused.").unwrap();
+        let existing_metadata = br#"{"display_name":"Work","id":"user-metadata"}"#;
+        fs::write(work.path.join("profile.json"), existing_metadata).unwrap();
+        let (soul, identity) = library.profile_soul_snapshot("work").unwrap();
+        assert_eq!(soul, "Initial persona.");
+        assert!(identity.is_some());
+        library.set_profile_soul("work", "You are focused.", identity.as_deref()).unwrap();
         library.rename_profile("work", "office").unwrap();
-        assert_eq!(library.profile_soul("office").unwrap(), "You are focused.");
-        let chat = Library::open(library.profile_path("office").unwrap()).unwrap().create_session(None, Some("Exported chat")).unwrap();
+        assert_eq!(library.profile_soul_snapshot("office").unwrap(), ("You are focused.".into(), identity.clone()));
+        let office = Library::open(library.profile_path("office").unwrap()).unwrap();
+        assert_eq!(office.identity(), identity.as_deref());
+        let chat = office.create_session(None, Some("Exported chat")).unwrap();
         let (_open, _) = hermes_engine::ConversationWriter::open(&chat.directory).unwrap();
         let archive = dir.path().join("office.tar.gz");
         library.export_profile("office", &archive).unwrap();
@@ -916,6 +1016,8 @@ mod tests {
         library.delete_profile("office").unwrap();
         assert_eq!(library.import_profile(&archive).unwrap(), "office");
         let imported = Library::open(library.profile_path("office").unwrap()).unwrap();
+        assert_ne!(imported.identity(), identity.as_deref());
+        assert_eq!(fs::read(imported.root().join("profile.json")).unwrap().as_slice(), existing_metadata);
         assert_eq!(imported.session(&chat.id).unwrap().title, "Exported chat");
         assert!(!imported.root().join(EXPORTED_DATABASE).exists());
         assert!(library.import_profile(&archive).is_err(), "no overwrite");
@@ -1450,15 +1552,46 @@ mod tests {
     }
 
     #[test]
-    fn an_open_locks_only_when_it_has_something_to_repair() {
+    fn a_soul_that_cannot_be_read_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::create_dir(work.path.join("SOUL.md")).unwrap();
+        let error = library.profile_soul_snapshot("work").unwrap_err();
+        assert!(format!("{error:#}").contains("Could not read"), "an unreadable SOUL is reported, not shown empty: {error:#}");
+    }
+
+    #[test]
+    fn healthy_opens_skip_the_lock_but_initialization_and_repair_take_it() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
         let work = library.create_profile("work").unwrap();
         owned_projection(&work.path, ordinary(&work.path));
+        let opened = Library::open(&work.path).unwrap();
+        let chat = opened.create_session(None, Some("Completed chat")).unwrap();
+        let mut history = hermes_engine::History::default();
+        history.turns.push(hermes_engine::Turn {
+            message_times: vec![],
+            prompt: "Summarize these notes".into(), model: "fixture".into(), context: String::new(),
+            attachments: vec![], entries: vec![], status: hermes_engine::Status::Complete,
+        });
+        crate::tests::save_history(&chat.directory, &history);
+        assert!(opened.touch_session(&chat.id).unwrap().last_active.is_some());
+        let idle = opened.create_session(None, Some("Idle chat")).unwrap();
+        let first = opened.create_bot("First", "", "", "").unwrap();
+        let second = opened.create_bot("Second", "", "", "").unwrap();
+        let group = opened.create_group("Team", &[first.name, second.name]).unwrap();
+        let group_chat = opened.group_chat(&group.id).unwrap();
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
-        // A healthy profile opens without the registry lock, so no lock file appears.
-        Library::open(&work.path).unwrap();
+        fs::remove_file(work.path.join("library.lock")).unwrap();
+        // Recorded activity, an idle chat and a registered group do not need repairs.
+        let reopened = Library::open(&work.path).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
+        assert!(!work.path.join("library.lock").exists(), "a healthy open does not enter the catalog writer");
+        assert_eq!(reopened.identity(), opened.identity());
+        assert_eq!(reopened.session(&chat.id).unwrap().title, "Completed chat");
+        assert_eq!(reopened.session(&idle.id).unwrap().title, "Idle chat");
+        assert_eq!(reopened.session(&group_chat.id).unwrap().bot, group_chat.bot);
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
         // A record to finish makes the same open take it.
         library.record_rename("work", "office").unwrap();
@@ -1472,7 +1605,49 @@ mod tests {
         let bare = library.create_profile("bare").unwrap().path;
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         Library::open(&bare).unwrap();
+        assert!(dir.path().join("profiles.lock").exists(), "initializing a bare profile takes the lock");
+        fs::remove_file(dir.path().join("profiles.lock")).unwrap();
+        Library::open(&bare).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a profile with no projection takes no lock");
+    }
+
+    #[test]
+    fn named_open_repairs_activity_and_session_deletion_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let opened = Library::open(&work.path).unwrap();
+        let lock = dir.path().join("profiles.lock");
+
+        opened.with_catalog(true, |catalog| {
+            catalog.activity_migrated = false;
+            assert!(catalog.pending_deletion.is_empty());
+            Ok(())
+        }).unwrap();
+        fs::remove_file(&lock).unwrap();
+        let reopened = Library::open(&work.path).unwrap();
+        assert!(lock.is_file(), "an unfinished activity migration takes the registry lock");
+        assert!(reopened.with_catalog(false, |catalog| Ok(catalog.activity_migrated)).unwrap());
+
+        let chat = reopened.create_session(None, Some("Archived chat")).unwrap();
+        // The catalog commit finished before the process could remove the session files.
+        reopened.with_catalog(true, |catalog| {
+            assert!(catalog.activity_migrated);
+            catalog.active_session = None;
+            catalog.sessions.retain(|record| record.id != chat.id);
+            catalog.pending_deletion.push(chat.id.clone());
+            Ok(())
+        }).unwrap();
+        assert!(chat.directory.is_dir());
+        fs::remove_file(&lock).unwrap();
+        let recovered = Library::open(&work.path).unwrap();
+        assert!(lock.is_file(), "a pending session deletion takes the registry lock");
+        assert!(!chat.directory.exists());
+        assert!(recovered.with_catalog(false, |catalog| Ok(catalog.pending_deletion.is_empty())).unwrap());
+    }
+
+    #[test]
+    fn a_registry_lock_must_be_a_regular_file() {
         // A lock that is not a regular file is refused, not opened.
         let hostile = tempfile::tempdir().unwrap();
         fs::create_dir(hostile.path().join("profiles.lock")).unwrap();
@@ -1518,421 +1693,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_delete_is_shown_as_delete_incomplete_until_retried() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
-        fs::write(work.path.join("gone.txt"), "going").unwrap();
-        // Destructive cleanup is refused partway: one file goes, the note stays.
-        let refused = library.delete_profile_with_cleanup("work", |home| {
-            fs::remove_file(home.join("gone.txt")).unwrap();
-            anyhow::bail!("cleanup refused")
-        });
-        let error = refused.unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "the refusal names the unfinished deletion: {error:#}");
-        assert_eq!(fs::read(delete_record_path(dir.path(), "work")).unwrap(), b"incomplete\n", "the record went down before the destructive step and stays incomplete");
-        assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me", "remaining files are preserved");
-        let all = library.profiles().unwrap();
-        assert!(all[0].name == "default" && !all[0].delete_incomplete, "the default profile is untouched");
-        let shown = all.iter().find(|profile| profile.name == "work").unwrap();
-        assert!(shown.delete_incomplete, "the registry shows the profile as delete incomplete, not normal");
-        assert!(Library { root: work.path.clone() }.profile_delete_incomplete("work"), "a named library answers from its registry");
-        let open = Library::open(&work.path).unwrap_err();
-        assert!(open.to_string().contains("did not finish"), "ordinary startup refuses the remnants: {open:#}");
-        let create = library.create_profile("work").unwrap_err();
-        assert!(create.to_string().contains("did not finish"), "same-name creation names the unfinished deletion: {create:#}");
-        let rename = library.rename_profile("work", "office").unwrap_err();
-        assert!(rename.to_string().contains("did not finish"), "renaming the remnants is refused: {rename:#}");
-        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete), "the refused rename leaves the record as it is");
-        assert!(!library.profile_path("office").unwrap().exists());
-        let soul = library.set_profile_soul("work", "edited").unwrap_err();
-        assert!(soul.to_string().contains("did not finish"), "editing the remnants is refused: {soul:#}");
-        // The explicit finish operation is deleting again, under the same registry lock.
-        library.delete_profile("work").unwrap();
-        assert!(!work.path.exists() && !delete_record_path(dir.path(), "work").exists(), "the retry removes the leftovers and their record");
-        assert_eq!(listed(&library), ["default"]);
-        library.create_profile("work").unwrap();
-        assert!(!library.profiles().unwrap()[1].delete_incomplete, "deliberate reuse of the name starts a normal profile");
-    }
-
-    #[test]
-    fn only_a_finished_delete_record_lets_create_replace_the_leftovers() {
-        // (record bytes, directory starts empty, expected): a retry rewrites the record in place, so
-        // a stop in between leaves an empty or torn record that must keep the leftovers refused; and
-        // even a finished record proves nothing about a nonempty directory, which may be a
-        // replacement profile that claimed the freed name while the record lingered.
-        let cases: &[(&[u8], bool, &str)] = &[
-            (b"", false, "incomplete"), (b"incom", false, "incomplete"), (b"incomplete\n", false, "incomplete"),
-            (b"deleted\n", false, "exists"), (b"deleted\r\n", false, "exists"), (b"deleted\n", true, "replaced"),
-        ];
-        for (record, empty, expected) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let library = Library::open(dir.path()).unwrap();
-            let work = library.create_profile("work").unwrap();
-            if !empty { fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap(); }
-            fs::write(delete_record_path(dir.path(), "work"), record).unwrap();
-            let created = library.create_profile("work");
-            match *expected {
-                "replaced" => {
-                    created.unwrap();
-                    assert!(!delete_record_path(dir.path(), "work").exists(), "creating under a finished record clears it");
-                    assert_eq!(listed(&library), ["default", "work"]);
-                }
-                "exists" => {
-                    let error = created.unwrap_err();
-                    assert_eq!(error.to_string(), "A profile with that name already exists", "a nonempty directory is refused intact, record {record:?}: {error:#}");
-                    assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me", "the directory may be a replacement profile; nothing is removed");
-                    assert!(!delete_record_path(dir.path(), "work").exists(), "the finished record is retired by the refusal");
-                }
-                _ => {
-                    let error = created.unwrap_err();
-                    assert!(error.to_string().contains("did not finish"), "record {record:?} keeps the leftovers refused: {error:#}");
-                    assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me");
-                }
-            }
-        }
-        // A record that cannot be read at all keeps them too.
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
-        fs::create_dir(delete_record_path(dir.path(), "work")).unwrap();
-        let error = library.create_profile("work").unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "an unreadable record is not a finished delete: {error:#}");
-        assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me");
-    }
-
-    #[test]
-    fn a_finished_record_retired_by_rename_and_import_protects_the_replacement_profile() {
-        // Rename claims the freed name first: the finished record is retired with the publish, so a
-        // later duplicate create refuses instead of removing the renamed profile as the old shell.
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        fs::write(work.path.join("marker.txt"), "the renamed profile").unwrap();
-        write_delete_state(dir.path(), "office", DeleteState::Finished).unwrap();
-        library.rename_profile("work", "office").unwrap();
-        assert!(!delete_record_path(dir.path(), "office").exists(), "the rename retires the finished record it publishes over");
-        let error = library.create_profile("office").unwrap_err();
-        assert_eq!(error.to_string(), "A profile with that name already exists");
-        assert_eq!(fs::read_to_string(library.profile_path("office").unwrap().join("marker.txt")).unwrap(), "the renamed profile", "the replacement profile is untouched");
-
-        // Import claims the freed name the same way.
-        let source_dir = tempfile::tempdir().unwrap();
-        let source = Library::open(source_dir.path()).unwrap();
-        source.create_profile("imported").unwrap();
-        let archive = source_dir.path().join("imported.tar.gz");
-        source.export_profile("imported", &archive).unwrap();
-        let target_dir = tempfile::tempdir().unwrap();
-        let target = Library::open(target_dir.path()).unwrap();
-        write_delete_state(target_dir.path(), "imported", DeleteState::Finished).unwrap();
-        assert_eq!(target.import_profile(&archive).unwrap(), "imported");
-        assert!(!delete_record_path(target_dir.path(), "imported").exists(), "the import retires the finished record it publishes over");
-        assert!(target.create_profile("imported").is_err(), "a duplicate create refuses instead of replacing the imported profile");
-        assert!(target.profile_path("imported").unwrap().is_dir());
-    }
-
-    #[test]
-    fn an_incomplete_deletion_without_a_directory_is_listed_until_finished() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
-        assert_eq!(listed(&library), ["default", "work"], "a directory and its record list the profile once");
-        // The removal lands and the record never finishes: no directory remains to list.
-        fs::remove_dir_all(&work.path).unwrap();
-        // A finished record with no directory lists nothing: only the incomplete one is pending.
-        write_delete_state(dir.path(), "office", DeleteState::Finished).unwrap();
-        assert_eq!(listed(&library), ["default", "work"], "the pending deletion stays listed for recovery");
-        let shown = library.profiles().unwrap().into_iter().find(|profile| profile.name == "work").unwrap();
-        assert!(shown.delete_incomplete && !shown.path.exists());
-        assert!(library.create_profile("work").unwrap_err().to_string().contains("did not finish"));
-        assert!(Library::open(&work.path).is_err(), "opening the absent remnant refuses");
-        assert!(!work.path.exists(), "the refused open creates nothing inside the remnant");
-        library.delete_profile("work").unwrap();
-        assert_eq!(listed(&library), ["default"], "finishing clears the listing");
-        library.create_profile("work").unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_missing_incomplete_profile_is_refused_before_its_folder_is_recreated() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
-        fs::remove_dir_all(&work.path).unwrap();
-        // Equivalent spellings of the existing parent (and of the missing folder itself): only a
-        // check that resolves the existing parent can refuse before recreating the folder.
-        for spelling in [dir.path().join("PROFILES").join("work"), library.profiles_dir().join("WORK")] {
-            assert!(!spelling.exists(), "{spelling:?} starts missing");
-            let error = Library::open(&spelling).unwrap_err();
-            assert!(error.to_string().contains("did not finish"), "refused before creation: {error:#}");
-            assert!(!work.path.exists(), "the refused open recreates no folder");
-        }
-        library.delete_profile("work").unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_missing_incomplete_profile_is_refused_before_its_folder_is_recreated() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
-        fs::remove_dir_all(&work.path).unwrap();
-        // The parent reached through a link: lexically not this store's profiles folder, the same
-        // folder once the existing parent is resolved.
-        let link_root = dir.path().join("linkroot");
-        symlink(dir.path(), &link_root).unwrap();
-        let spelling = link_root.join("profiles/work");
-        assert!(!spelling.exists());
-        let error = Library::open(&spelling).unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "refused before creation: {error:#}");
-        assert!(!work.path.exists(), "the refused open recreates no folder");
-        library.delete_profile("work").unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_equivalent_spelling_of_an_incomplete_profile_still_refuses_to_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
-        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
-        assert!(Library::open(&work.path).is_err(), "the direct path refuses");
-        // The same folder under a different-case spelling: lexically a default-shaped path, the
-        // same folder once resolved. The resolved check refuses it too.
-        let spelling = dir.path().join("PROFILES").join("WORK");
-        let error = Library::open(&spelling).unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "the resolved profile is refused under any spelling: {error:#}");
-        assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_spelling_of_an_incomplete_profile_still_refuses_to_open() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
-        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
-        assert!(Library::open(&work.path).is_err(), "the direct path refuses");
-        // The same folder reached through a link under another name: lexically a different profile
-        // with no record, the same folder once resolved.
-        let link = library.profiles_dir().join("linked");
-        symlink(&work.path, &link).unwrap();
-        let error = Library::open(&link).unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "the resolved profile is refused through a link: {error:#}");
-        assert!(work.path.join("preserved-note.txt").is_file());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_record_path_is_never_followed() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
-        let outside = dir.path().join("outside.txt");
-        fs::write(&outside, b"deleted\n").unwrap();
-        let record = delete_record_path(dir.path(), "work");
-        symlink(&outside, &record).unwrap();
-        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete), "a link at the record path is not read as a finished record");
-        assert!(library.create_profile("work").unwrap_err().to_string().contains("did not finish"));
-        assert_eq!(fs::read_to_string(work.path.join("preserved-note.txt")).unwrap(), "keep me");
-        // Finishing the deletion publishes a regular record over the link, never through it.
-        library.delete_profile("work").unwrap();
-        assert_eq!(fs::read(&outside).unwrap(), b"deleted\n", "the linked file outside the registry is untouched");
-        assert!(!record.exists(), "the finished delete cleared its record, link and all");
-        assert!(!work.path.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_unreadable_record_file_counts_as_incomplete() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let record = delete_record_path(dir.path(), "work");
-        fs::write(&record, b"deleted
-").unwrap();
-        fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete), "a record that cannot be read is not a finished delete");
-        fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
-    }
-
-    #[test]
-    fn a_record_failure_is_absent_only_when_the_record_is_gone() {
-        let absent = std::io::Error::from(std::io::ErrorKind::NotFound);
-        assert!(delete_record_absent(&absent), "NotFound is the one error that says the record is gone");
-        assert_eq!(delete_read_failure(&absent), None, "a record that is not there reports no recorded deletion");
-        // Both lookups share the rule, so a lookup that succeeds and a read that then fails with
-        // NotFound also reports no record instead of an incomplete deletion.
-        for kind in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::UnexpectedEof, std::io::ErrorKind::Other] {
-            let error = std::io::Error::from(kind);
-            assert!(!delete_record_absent(&error), "only NotFound means the record is gone: {kind:?}");
-            assert_eq!(delete_read_failure(&error), Some(DeleteState::Incomplete), "an unreadable record preserves the incomplete state: {kind:?}");
-        }
-    }
-
-    #[test]
-    fn a_record_that_cannot_be_removed_reports_the_cleanup_as_unfinished() {
-        let dir = tempfile::tempdir().unwrap();
-        // A directory at the record path fails `remove_file` deterministically on every platform,
-        // without relying on permission bits or a race.
-        let record = delete_record_path(dir.path(), "work");
-        fs::create_dir(&record).unwrap();
-        let error = clear_delete_record(dir.path(), "work").expect_err("a record that stays behind is not a finished cleanup");
-        assert!(!error.to_string().is_empty(), "the removal failure is reported, not swallowed");
-        assert!(record.is_dir(), "the record that could not be removed is still there");
-        // A record another pass already cleared is a finished cleanup, not a failure.
-        clear_delete_record(dir.path(), "office").expect("a record that is already gone needs no removal");
-        assert!(!delete_record_path(dir.path(), "office").exists());
-    }
-
-    #[test]
-    fn delete_record_bytes_name_their_state() {
-        let dir = tempfile::tempdir().unwrap();
-        write_delete_state(dir.path(), "work", DeleteState::Incomplete).unwrap();
-        assert_eq!(fs::read(delete_record_path(dir.path(), "work")).unwrap(), b"incomplete\n");
-        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete));
-        write_delete_state(dir.path(), "work", DeleteState::Finished).unwrap();
-        assert_eq!(fs::read(delete_record_path(dir.path(), "work")).unwrap(), b"deleted\n");
-        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Finished));
-        assert_eq!(read_delete_state(dir.path(), "office"), None, "no record, no recorded deletion");
-        clear_delete_record(dir.path(), "office").unwrap();
-        for (bytes, expected) in [
-            (b"deleted".as_slice(), DeleteState::Finished),
-            (b"deleted\n".as_slice(), DeleteState::Finished),
-            (b"deleted\r\n".as_slice(), DeleteState::Finished),
-            (b" deleted ".as_slice(), DeleteState::Finished),
-            (b"".as_slice(), DeleteState::Incomplete),
-            (b"incom".as_slice(), DeleteState::Incomplete),
-            (b"incomplete\n".as_slice(), DeleteState::Incomplete),
-            (b"deletedx".as_slice(), DeleteState::Incomplete),
-            (b"DELETED".as_slice(), DeleteState::Incomplete),
-            (b"deleted\nx".as_slice(), DeleteState::Incomplete),
-            (&[0xff, 0xfe][..], DeleteState::Incomplete),
-        ] {
-            assert_eq!(delete_state_of(bytes), expected, "{bytes:?}");
-        }
-        // A record that is a directory cannot be read: incomplete, so its files are preserved.
-        fs::create_dir(delete_record_path(dir.path(), "office")).unwrap();
-        assert_eq!(read_delete_state(dir.path(), "office"), Some(DeleteState::Incomplete));
-    }
-
-    #[test]
-    fn a_finished_removal_whose_record_cannot_be_rewritten_says_how_to_finish() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        let record = delete_record_path(dir.path(), "work");
-        // The removal lands, but rewriting the record as finished fails (a reader holds it, here a
-        // directory stands in its place): the record stays incomplete and the error names the finish.
-        let error = library.delete_profile_with_cleanup("work", |_home| {
-            fs::remove_file(&record).unwrap();
-            fs::create_dir(&record).unwrap();
-            Ok(())
-        }).unwrap_err();
-        assert!(error.to_string().contains("could not be recorded as finished"), "the failure is named: {error:#}");
-        assert!(error.to_string().contains("finish it by deleting work again"), "the error says how to finish: {error:#}");
-        assert!(!work.path.exists(), "the removal itself landed");
-        assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete));
-        assert!(library.create_profile("work").unwrap_err().to_string().contains("did not finish"), "the name stays refused until finished");
-        fs::remove_dir(&record).unwrap();
-        fs::write(&record, b"incomplete
-").unwrap();
-        library.delete_profile("work").unwrap();
-        assert!(!record.exists(), "deleting again finishes it");
-        library.create_profile("work").unwrap();
-    }
-
-    #[test]
-    fn an_interrupted_delete_of_an_already_removed_profile_finishes_by_deleting_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        let _ = library.delete_profile_with_cleanup("work", |_home| anyhow::bail!("cleanup refused"));
-        // The removal lands and the process stops before the record is finished.
-        fs::remove_dir_all(&work.path).unwrap();
-        library.delete_profile("work").unwrap();
-        assert!(!delete_record_path(dir.path(), "work").exists(), "deleting again clears the record of the landed removal");
-        assert!(library.delete_profile("ghost").is_err(), "a missing profile with no record keeps its refusal");
-        library.create_profile("work").unwrap();
-    }
-
-    #[test]
-    fn a_rename_refuses_a_name_whose_deletion_did_not_finish() {
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        write_delete_state(dir.path(), "office", DeleteState::Incomplete).unwrap();
-        let error = library.rename_profile("work", "office").unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "the destination name's unfinished deletion is named: {error:#}");
-        assert!(work.path.is_dir() && !library.profile_path("office").unwrap().exists(), "nothing moved");
-        assert_eq!(read_delete_state(dir.path(), "office"), Some(DeleteState::Incomplete), "the refused rename leaves the record as it is");
-        library.delete_profile("office").unwrap();
-        library.rename_profile("work", "office").unwrap();
-        assert!(library.profile_path("office").unwrap().is_dir(), "once finished, the name takes the rename");
-    }
-
-    #[test]
-    fn an_import_under_a_name_whose_deletion_did_not_finish_is_refused() {
-        let source_dir = tempfile::tempdir().unwrap();
-        let source = Library::open(source_dir.path()).unwrap();
-        source.create_profile("work").unwrap();
-        let archive = source_dir.path().join("work.tar.gz");
-        source.export_profile("work", &archive).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        write_delete_state(dir.path(), "work", DeleteState::Incomplete).unwrap();
-        let error = library.import_profile(&archive).unwrap_err();
-        assert!(error.to_string().contains("did not finish"), "the import names the unfinished deletion: {error:#}");
-        assert!(!library.profile_path("work").unwrap().exists(), "nothing is published over the leftovers");
-        library.delete_profile("work").unwrap();
-        assert_eq!(library.import_profile(&archive).unwrap(), "work", "once finished, the same archive imports");
-    }
-
-    #[test]
-    fn a_stray_record_does_not_stop_the_default_profile_opening() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("outer").join("home");
-        let library = Library::open(&home).unwrap();
-        // A record naming default at either candidate registry location: the default profile has no
-        // deletion to finish, so it opens and lists as itself.
-        fs::write(dir.path().join("profile-delete-default"), b"incomplete\n").unwrap();
-        fs::write(dir.path().join("outer").join("profile-delete-default"), b"incomplete\n").unwrap();
-        Library::open(&home).unwrap();
-        assert!(!library.profiles().unwrap()[0].delete_incomplete);
-        assert!(library.delete_profile("default").is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_held_file_refuses_the_removal_and_keeps_the_profile_delete_incomplete() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let library = Library::open(dir.path()).unwrap();
-        let work = library.create_profile("work").unwrap();
-        fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap();
-        let _held = fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(work.path.join("held.txt")).unwrap();
-        assert!(library.delete_profile("work").is_err(), "the removal is refused while a file inside is held open");
-        assert!(work.path.is_dir(), "the folder is still there");
-        let shown = library.profiles().unwrap().into_iter().find(|profile| profile.name == "work").unwrap();
-        assert!(shown.delete_incomplete, "the registry shows the refused removal as delete incomplete");
-        assert!(Library::open(&work.path).is_err(), "ordinary startup refuses the remnants");
-        assert!(library.create_profile("work").unwrap_err().to_string().contains("did not finish"));
-        drop(_held);
-        library.delete_profile("work").unwrap();
-        assert!(!work.path.exists(), "once released, deleting again finishes it");
-    }
-
-    #[test]
     fn an_open_clears_a_record_left_after_its_bind() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
@@ -1948,5 +1708,118 @@ mod tests {
         // Nothing is left to bind, but the record still has to go: a later rename must not inherit it.
         Library::open(&office).unwrap();
         assert!(!dir.path().join(RENAME_RECORD).exists(), "an open clears the record of a bind that already ran");
+    }
+
+    #[test]
+    fn a_stale_plugin_save_after_deletion_does_not_recreate_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        assert!(work.join(hermes_engine::profile_home::IDENTITY_FILE).is_file(), "creation records the profile's identity");
+        // The window that opened the profile before it was deleted elsewhere.
+        let window = Library::open(&work).unwrap();
+        library.delete_profile("work").unwrap();
+        let empty = serde_json::Map::new();
+        let error = window.set_plugin_config("kit", &empty).expect_err("a deleted profile refuses a stale save");
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!work.exists(), "a stale plugin save must not recreate a deleted profile");
+    }
+
+    #[test]
+    fn a_stale_soul_edit_after_a_rename_does_not_recreate_the_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let (_, identity) = library.profile_soul_snapshot("work").unwrap();
+        library.rename_profile("work", "office").unwrap();
+        let error = library.set_profile_soul("work", "stale persona", identity.as_deref()).expect_err("a renamed profile refuses a stale SOUL edit");
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!work.exists(), "a stale SOUL edit must not recreate the old folder");
+        assert!(!library.profile_soul("office").unwrap().contains("stale"), "the renamed profile keeps its own SOUL");
+    }
+
+    #[test]
+    fn a_recreated_name_is_not_the_profile_a_stale_editor_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let (_, identity) = library.profile_soul_snapshot("work").unwrap();
+        let window = Library::open(&work).unwrap();
+        library.set_profile_soul("work", "the first profile", window.identity()).unwrap();
+        library.delete_profile("work").unwrap();
+        library.create_profile("work").unwrap();
+        assert_ne!(library.profile_soul_snapshot("work").unwrap().1, identity, "a created profile is a new profile");
+        let error = library.set_profile_soul("work", "stale persona", identity.as_deref()).expect_err("a recreated name refuses a stale SOUL edit");
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert_eq!(library.profile_soul("work").unwrap(), "", "the replacement keeps its own SOUL");
+        let error = window.set_plugin_config("kit", &serde_json::Map::new()).expect_err("a recreated name refuses a stale plugin save");
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert!(!work.join("plugin-data").exists(), "the replacement's plugin data is untouched");
+    }
+
+    #[test]
+    fn an_imported_profile_is_not_the_one_an_archive_was_exported_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        library.create_profile("work").unwrap();
+        let (_, identity) = library.profile_soul_snapshot("work").unwrap();
+        library.set_profile_soul("work", "the exported profile", None).unwrap();
+        let archive = dir.path().join("work.tar.gz");
+        library.export_profile("work", &archive).unwrap();
+        library.delete_profile("work").unwrap();
+        library.import_profile(&archive).unwrap();
+        let error = library.set_profile_soul("work", "stale persona", identity.as_deref()).expect_err("the restored profile is a new profile");
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert_eq!(library.profile_soul("work").unwrap(), "the exported profile");
+    }
+
+    #[test]
+    fn a_soul_read_error_is_not_treated_as_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let soul = work.join("SOUL.md");
+        assert!(library.profile_soul_snapshot("work").unwrap().0.is_empty());
+        fs::create_dir(&soul).unwrap();
+
+        let error = library.profile_soul_snapshot("work").unwrap_err();
+        assert_eq!(error.to_string(), format!("Could not read {}", soul.display()));
+        assert_ne!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_current_profile_saves_its_soul_and_plugin_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let window = Library::open(&work).unwrap();
+        library.set_profile_soul("work", "You are focused.", window.identity()).unwrap();
+        assert_eq!(library.profile_soul("work").unwrap(), "You are focused.");
+        let values = serde_json::json!({"volume":"quiet"}).as_object().unwrap().clone();
+        window.set_plugin_config("kit", &values).unwrap();
+        assert_eq!(hermes_engine::plugins::config(&work, "kit"), values);
+        let form = std::collections::BTreeMap::from([("volume".into(), "loud".into())]);
+        window.save_plugin_config_form("kit", &form, &Default::default()).unwrap();
+        assert_eq!(hermes_engine::plugins::config(&work, "kit")["volume"], "loud");
+        // The default profile's home is the library root: nothing retires it, and a first run creates it.
+        let default = Library::open(dir.path()).unwrap();
+        default.set_profile_soul("default", "root persona", None).unwrap();
+        assert_eq!(default.profile_soul("default").unwrap(), "root persona");
+        assert!(default.identity().is_none() && window.identity().is_some());
+    }
+
+    #[test]
+    fn opening_a_retired_profile_does_not_create_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        library.delete_profile("work").unwrap();
+        let error = Library::open(&work).expect_err("a retired profile is not recreated by an open");
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!work.exists(), "an open must not put a retired profile back in the registry");
+        // A named folder no registry manages (a first run pointed straight at one) still opens.
+        let loose = dir.path().join("elsewhere/profiles/agent");
+        Library::open(&loose).unwrap();
+        assert!(loose.is_dir());
     }
 }
