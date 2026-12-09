@@ -1620,7 +1620,11 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
     if name == "skill_view" && args["name"].as_str().is_some_and(|id| id.starts_with("managed:")) {
         return managed_skill_tool::read(profile, args);
     }
-    let value = skill_catalog::merge(profile, name, args, local)?;
+    let value = match skill_catalog::merge(profile, name, args, local) {
+        // Models often name an approved skill without its `managed:` prefix.
+        Err(error) if name == "skill_view" => return managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error)),
+        value => value?,
+    };
     let mut value = managed_skill_tool::merge(profile, name, args, value)?;
     if name == "skills_list" && let Some(rows) = value["skills"].as_array_mut() {
         let limit = managed_skills::description_limit(profile);
@@ -1745,6 +1749,29 @@ mod skill_usage_tests {
         let failure: Value = serde_json::from_str(&page).unwrap();
         assert!(failure["error"].as_str().is_some_and(|error| !error.is_empty()));
         assert!(failure.get("content").is_none());
+    }
+
+    #[test]
+    fn an_approved_skill_is_read_by_its_plain_name() {
+        use managed_skills::{FileEdit, Operation, SkillAction, Store};
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        let propose = |name: &str| store.propose(vec![Operation {
+            name: name.into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: format!("---\nname: {name}\ndescription: Example\n---\nInstructions\n") }],
+        }]).unwrap();
+        let approved = propose("meeting-notes");
+        store.resolve(&approved.id, &approved.revision, true).unwrap();
+        propose("pending-notes");
+        let view = |name: &str, local: Result<Value>| merge_skills(profile.path(), "skill_view", &json!({"name":name}), local);
+
+        let page = view("meeting-notes", Err(anyhow::anyhow!("no local skill"))).unwrap();
+        assert_eq!(page["id"], "managed:meeting-notes", "{page}");
+        assert!(page["content"].as_str().is_some_and(|content| content.contains("Instructions")), "{page}");
+
+        assert!(view("pending-notes", Err(anyhow::anyhow!("no local skill"))).is_err(), "a skill waiting for review stays unreadable");
+        let workspace = view("meeting-notes", Ok(json!({"id":"meeting-notes","content":"workspace copy"}))).unwrap();
+        assert_eq!(workspace["content"], "workspace copy", "a workspace skill of the same name still wins");
     }
 
     #[test]
