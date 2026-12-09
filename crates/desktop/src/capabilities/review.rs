@@ -81,6 +81,15 @@ pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Acti
     Task::none()
 }
 
+fn review_button(accent: Color, status: button::Status) -> button::Style {
+    button::Style { background: Some(Color { a: if status == button::Status::Hovered { 0.85 } else { 1.0 }, ..accent }.into()),
+        text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }
+}
+
+fn shelf_panel(accent: Color) -> container::Style {
+    ui::panel(Color { a: 0.06, ..accent }, 10.0, Some(Color { a: 0.3, ..accent }))
+}
+
 /// "Waiting for your review": one row per pending proposal, above the catalog.
 pub(super) fn shelf(app: &Hermes) -> Option<Element<'_, Message>> {
     let pending = &current(app)?.pending;
@@ -89,12 +98,11 @@ pub(super) fn shelf(app: &Hermes) -> Option<Element<'_, Message>> {
     let mut list = column![column![text("Waiting for your review").size(16).font(ui::medium()),
         text("Skills proposed for this local profile. None is active until you approve it.").size(12).color(p.muted)].spacing(2)].spacing(8);
     for proposal in pending {
-        let open = button(text("Review").size(12).color(Color::WHITE)).padding([4, 12]).on_press(review(Action::Open(proposal.id.clone())))
-            .style(move |_, status| button::Style { background: Some(Color { a: if status == button::Status::Hovered { 0.85 } else { 1.0 }, ..p.accent }.into()),
-                text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() });
+        let open = button(text("Review").size(12)).padding([4, 12]).on_press(review(Action::Open(proposal.id.clone())))
+            .style(move |_, status| review_button(p.accent, status));
         list = list.push(container(row![ui::icon("sparkle", 14, p.accent), text(proposal.skills.join(", ")).size(14).font(ui::medium()),
             Space::new().width(Fill), open].spacing(10).align_y(Alignment::Center)).padding([10, 12]).width(Fill)
-            .style(move |_| ui::panel(Color { a: 0.06, ..p.accent }, 10.0, Some(Color { a: 0.3, ..p.accent }))));
+            .style(move |_| shelf_panel(p.accent)));
     }
     Some(list.into())
 }
@@ -122,9 +130,8 @@ pub(super) fn detail(app: &Hermes) -> Element<'_, Message> {
         .on_press(review(Action::Close)).style(ui::quiet_button);
     let settle = |approve: bool| Action::Resolve { id: open.id.clone(), revision: open.revision.clone(), approve };
     let actions = row![
-        button(text("Approve").size(12).color(Color::WHITE)).padding([5, 14]).on_press(review(settle(true)))
-            .style(move |_, status| button::Style { background: Some(Color { a: if status == button::Status::Hovered { 0.85 } else { 1.0 }, ..p.accent }.into()),
-                text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }),
+        button(text("Approve").size(12)).padding([5, 14]).on_press(review(settle(true)))
+            .style(move |_, status| review_button(p.accent, status)),
         button(text("Reject").size(12)).padding([5, 14]).on_press(review(settle(false))).style(ui::quiet_button),
     ].spacing(8).align_y(Alignment::Center);
     let mut col = column![back, text(open.skills.join(", ")).size(24).font(ui::medium()),
