@@ -324,14 +324,18 @@ mod tests {
         assert_eq!(rotated.inference_base_url,WELCOME);
     }
 
-    #[test]
-    fn cached_inference_endpoint_requires_a_usable_session() {
+    #[tokio::test]
+    async fn cached_inference_endpoint_requires_a_usable_session() {
         if let Some(path) = std::env::var_os("MERCURY_PORTAL_ENDPOINT_FIXTURE") {
             let path = PathBuf::from(path).join("portal-oauth.json");
             let mut token = decode(&json!({"access_token":"fixture","expires_in":3600,
                 "scope":SCOPE,"inference_base_url":INFERENCE}), None).unwrap();
             std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();
             assert_eq!(current_inference_endpoint().as_deref(), Some(INFERENCE));
+            let image_config = crate::petgen::portal_config().await.unwrap();
+            assert_eq!(image_config.base_url, INFERENCE);
+            assert_eq!(image_config.model, crate::petgen::DEFAULT_MODEL);
+            assert_eq!(image_config.api_key, "fixture");
 
             token.inference_base_url = WELCOME.into();
             std::fs::write(&path, serde_json::to_vec(&token).unwrap()).unwrap();

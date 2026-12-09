@@ -66,6 +66,7 @@ async fn fixture() -> (Arc<Model>, Config, tokio::task::JoinHandle<()>) {
         model,
         Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url,
             model: "fixture".into(),

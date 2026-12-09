@@ -434,7 +434,7 @@ fn api_keys(app: &Hermes) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key","API keys",app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::OpenCodeGo] {
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::OpenCodeGo,Preset::CommandCode] {
         content=content.push(button(row![text(preset.name()).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
     content=content.push(super::models::endpoint_rows(app));
@@ -459,6 +459,8 @@ fn endpoint_heading(kind: hermes_engine::ProviderKind) -> &'static str {
         "CLIProxyAPI endpoint"
     } else if kind == hermes_engine::ProviderKind::OpenCodeGo {
         "OpenCode Go endpoint"
+    } else if kind.is_commandcode() {
+        "Command Code endpoint"
     } else {
         "Local / custom endpoint"
     }
@@ -469,6 +471,8 @@ fn endpoint_description(kind: hermes_engine::ProviderKind) -> &'static str {
         "Enter the proxy URL and its client API key, then discover its models."
     } else if kind == hermes_engine::ProviderKind::OpenCodeGo {
         "OpenCode Go uses Bearer auth and a stable session header. Paste your key, then discover models."
+    } else if kind.is_commandcode() {
+        "Paste your Command Code API key, then discover models. Zero Data Retention is on by default; billing is in Command Code Studio."
     } else {
         "Point Hermes at an OpenAI-compatible endpoint (vLLM, llama.cpp, Ollama) or a native Anthropic Messages endpoint."
     }
@@ -771,9 +775,11 @@ mod endpoint_text_tests {
         use hermes_engine::ProviderKind;
         assert_eq!(endpoint_heading(ProviderKind::CliProxyApi), "CLIProxyAPI endpoint");
         assert_eq!(endpoint_heading(ProviderKind::OpenCodeGo), "OpenCode Go endpoint");
+        assert_eq!(endpoint_heading(ProviderKind::CommandCode), "Command Code endpoint");
         assert_eq!(endpoint_heading(ProviderKind::Auto), "Local / custom endpoint");
         assert_eq!(endpoint_description(ProviderKind::CliProxyApi), "Enter the proxy URL and its client API key, then discover its models.");
         assert!(endpoint_description(ProviderKind::OpenCodeGo).contains("Bearer auth"));
+        assert!(endpoint_description(ProviderKind::CommandCode).contains("Zero Data Retention"));
         assert!(endpoint_description(ProviderKind::Auto).contains("OpenAI-compatible endpoint"));
     }
 }
