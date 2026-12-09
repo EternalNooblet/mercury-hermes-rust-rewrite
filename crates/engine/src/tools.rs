@@ -1438,6 +1438,17 @@ fn discover_skills(context: &Context) -> Result<(Vec<Skill>, Walk)> {
     Ok((skills, walked))
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkspaceSkillNotFound;
+
+impl std::fmt::Display for WorkspaceSkillNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Skill not found in the workspace. Use skills_list to discover available skill IDs")
+    }
+}
+
+impl std::error::Error for WorkspaceSkillNotFound {}
+
 fn skill_view(
     context: &Context,
     name: &str,
@@ -1453,9 +1464,7 @@ fn skill_view(
         skill
     } else {
         let mut matches = skills.iter().filter(|skill| skill.name == name);
-        let skill = matches.next().context(
-            "Skill not found in the workspace. Use skills_list to discover available skill IDs",
-        )?;
+        let skill = matches.next().ok_or(WorkspaceSkillNotFound)?;
         ensure!(
             matches.next().is_none(),
             "Several skills have this name. Use a unique ID from skills_list"

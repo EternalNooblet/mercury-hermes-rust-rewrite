@@ -1622,7 +1622,9 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
     }
     let value = match skill_catalog::merge(profile, name, args, local) {
         // Models often name an approved skill without its `managed:` prefix.
-        Err(error) if name == "skill_view" => return managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error)),
+        Err(error) if name == "skill_view" && error.is::<tools::WorkspaceSkillNotFound>() => {
+            return managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error));
+        }
         value => value?,
     };
     let mut value = managed_skill_tool::merge(profile, name, args, value)?;
@@ -1763,15 +1765,43 @@ mod skill_usage_tests {
         let approved = propose("meeting-notes");
         store.resolve(&approved.id, &approved.revision, true).unwrap();
         propose("pending-notes");
-        let view = |name: &str, local: Result<Value>| merge_skills(profile.path(), "skill_view", &json!({"name":name}), local);
+        let workspace = tempfile::tempdir().unwrap();
+        let context = tools::Context::new(workspace.path()).unwrap();
+        let view = |args: Value| merge_skills(profile.path(), "skill_view", &args, tools::invoke("skill_view", &args, &context));
+        let plain = || json!({"name":"meeting-notes"});
 
-        let page = view("meeting-notes", Err(anyhow::anyhow!("no local skill"))).unwrap();
+        let mut page = view(plain()).unwrap();
         assert_eq!(page["id"], "managed:meeting-notes", "{page}");
-        assert!(page["content"].as_str().is_some_and(|content| content.contains("Instructions")), "{page}");
+        assert!(page["content"].as_str().unwrap().contains("Instructions"), "{page}");
+        let revision = page["revision"].as_u64().unwrap().to_string();
+        record_skill_read(profile.path(), &mut page).unwrap();
+        let graph = store.learning_graph(&[], Some("meeting-notes"), 0, 100, 0, 8).unwrap();
+        assert_eq!(graph["skills"][0]["usage"][0]["revision"], revision);
+        assert_eq!(graph["skills"][0]["usage"][0]["read_count"], 1);
+        assert!(view(json!({"name":"pending-notes"})).unwrap_err().is::<tools::WorkspaceSkillNotFound>());
+        assert!(view(json!({"name":"catalog:fixture/meeting-notes"})).is_err());
 
-        assert!(view("pending-notes", Err(anyhow::anyhow!("no local skill"))).is_err(), "a skill waiting for review stays unreadable");
-        let workspace = view("meeting-notes", Ok(json!({"id":"meeting-notes","content":"workspace copy"}))).unwrap();
-        assert_eq!(workspace["content"], "workspace copy", "a workspace skill of the same name still wins");
+        let write_workspace = |folder: &str| {
+            let path = workspace.path().join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("SKILL.md"), "---\nname: meeting-notes\n---\nworkspace copy\n").unwrap();
+        };
+        write_workspace("skills/first");
+        assert!(view(plain()).unwrap()["content"].as_str().unwrap().contains("workspace copy"));
+        assert_eq!(view(json!({"name":"managed:meeting-notes"})).unwrap()["id"], "managed:meeting-notes");
+        write_workspace("skills/second");
+        assert!(view(plain()).unwrap_err().to_string().contains("Several skills have this name"));
+        std::fs::remove_dir_all(workspace.path().join("skills")).unwrap();
+
+        skill_catalog::put_documents(profile.path(), "fixture/", vec![
+            ("fixture/meeting-notes".into(), "installed copy".into()),
+        ]).unwrap();
+        assert_eq!(view(plain()).unwrap()["content"], "installed copy");
+        assert_eq!(view(json!({"name":"catalog:fixture/meeting-notes"})).unwrap()["content"], "installed copy");
+        let error = view(json!({"name":"meeting-notes","file_path":"notes.md"})).unwrap_err();
+        assert!(error.to_string().contains("supporting file"));
+        skill_catalog::enable(profile.path(), "fixture/meeting-notes", false).unwrap();
+        assert!(view(plain()).unwrap_err().to_string().contains("disabled or missing"));
     }
 
     #[test]
