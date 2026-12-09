@@ -15,13 +15,6 @@ pub(super) fn starts_run(entries: &[Entry], index: usize) -> bool {
         && (index == 0 || !matches!(entries[index - 1], Entry::Tool { .. }))
 }
 
-/// Whether a tool result reports a failure: an `error` field (built-in tools) or `isError: true`
-/// (MCP results, see the engine's `tool_media`). The summary and the per-call rows both use this.
-pub(super) fn failed(result: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(result).ok()
-        .is_some_and(|value| value.get("error").is_some() || value.get("isError").and_then(serde_json::Value::as_bool) == Some(true))
-}
-
 /// What a run says about itself: its calls, how many failed or were refused, and the call the
 /// turn is still waiting on, if any.
 pub(super) struct Run<'a> {
@@ -41,7 +34,7 @@ impl<'a> Run<'a> {
             if let Entry::Tool { id, name, approved, result, .. } = entry {
                 names.push(name.as_str());
                 ids.push(id.as_str());
-                if !approved { refused += 1 } else if failed(result) { failed_calls += 1 }
+                if !approved { refused += 1 } else if ui::tool_failed(name, result) { failed_calls += 1 }
             }
         }
         // A finished call has its row. The run is live only while the assistant message that asked
@@ -76,16 +69,23 @@ impl<'a> Run<'a> {
 
 /// The summary pill for a run; pressing it opens or folds the run's rows.
 pub(super) fn pill<'a>(run: &Run<'_>, label: String, open: bool, toggle: Message, p: ui::Palette) -> Element<'a, Message> {
-    let tone = if run.failed > 0 { p.accent } else { p.muted };
-    button(row![icon(run.glyph(), 12, tone), text(label).size(12).color(p.muted).width(Fill),
+    button(row![icon(run.glyph(), 12, tone(run, p)), text(label).size(12).color(p.muted).width(Fill),
         icon(if open { "chevron-up" } else { "chevron-down" }, 11, p.muted)].spacing(8).align_y(Alignment::Center))
         .on_press(toggle).padding([7, 12]).width(Fill)
-        .style(move |_, status| button::Style {
-            background: Some(Color { a: if matches!(status, button::Status::Hovered) { 0.06 } else { 0.03 }, ..p.foreground }.into()),
-            text_color: p.muted,
-            border: Border { radius: 8.0.into(), width: 1.0, color: Color { a: 0.08, ..p.foreground } },
-            ..Default::default()
-        }).into()
+        .style(move |_, status| pill_style(p, status)).into()
+}
+
+fn tone(run: &Run<'_>, palette: ui::Palette) -> Color {
+    if run.failed > 0 { palette.accent } else { palette.muted }
+}
+
+fn pill_style(palette: ui::Palette, status: button::Status) -> button::Style {
+    let fill = if matches!(status, button::Status::Hovered) { 0.06 } else { 0.03 };
+    button::Style {
+        background: Some(Color { a: fill, ..palette.foreground }.into()),
+        border: Border { radius: 8.0.into(), width: 1.0, color: Color { a: 0.08, ..palette.foreground } },
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -127,11 +127,11 @@ mod tests {
     #[test]
     fn a_failed_mcp_result_or_refused_call_is_named_and_starts_open() {
         let mcp_failure = r#"{"content":[{"type":"text","text":"denied by server"}],"isError":true}"#;
-        assert!(failed(mcp_failure) && failed(r#"{"error":"missing"}"#));
-        assert!(!failed(r#"{"content":[],"isError":false}"#) && !failed("plain text"));
-        let done = turn(vec![tool("read_file", true, mcp_failure), tool("write_file", false, "")], Status::Complete);
+        assert!(ui::tool_failed("mcp_fixture__read", mcp_failure) && ui::tool_failed("read_file", r#"{"error":"missing"}"#));
+        assert!(!ui::tool_failed("mcp_fixture__read", r#"{"content":[],"isError":false}"#) && !ui::tool_failed("read_file", mcp_failure));
+        let done = turn(vec![tool("mcp_fixture__read", true, mcp_failure), tool("write_file", false, "")], Status::Complete);
         let run = Run::of(&done, 0);
-        assert_eq!(run.label(label), "read_file and 1 more step · 1 failed · 1 not run");
+        assert_eq!(run.label(label), "mcp_fixture__read and 1 more step · 1 failed · 1 not run");
         assert!(run.starts_open());
     }
 
@@ -145,5 +145,41 @@ mod tests {
         assert_eq!(Run::of(&waiting, 1).label(label), "Read system clock");
         let done = turn(vec![asks(&["get_current_time"]), tool("get_current_time", true, "{}")], Status::Complete);
         assert_eq!(Run::of(&done, 1).label(label), "Read system clock");
+    }
+
+    #[test]
+    fn a_tail_only_waits_during_an_active_turn() {
+        let entries = vec![asks(&["get_current_time", "read_file"]), tool("get_current_time", true, "{}")];
+        let stopped = turn(entries.clone(), Status::Interrupted);
+        assert_eq!(Run::of(&stopped, 1).label(label), "Read system clock");
+        let mut redirected = turn(entries, Status::Running);
+        redirected.entries.push(Entry::User { text: "Change course".into() });
+        assert_eq!(Run::of(&redirected, 1).label(label), "Read system clock");
+    }
+
+    #[test]
+    fn glyph_and_tone_distinguish_waiting_success_failure_and_refusal() {
+        let p = ui::palette(true);
+        let make = |approved, result| turn(vec![tool("read_file", approved, result)], Status::Complete);
+        for (turn, glyph, color, open) in [
+            (make(true, "result"), "check", p.muted, false),
+            (make(true, r#"{"error":"not readable"}"#), "warning", p.accent, true),
+            (make(false, "not run"), "close", p.muted, true),
+        ] {
+            let run = Run::of(&turn, 0);
+            assert_eq!((run.glyph(), tone(&run, p), run.starts_open()), (glyph, color, open));
+        }
+        let live = turn(vec![asks(&["get_current_time", "read_file"]), tool("get_current_time", true, "{}")], Status::Running);
+        assert_eq!(Run::of(&live, 1).glyph(), "loading");
+    }
+
+    #[test]
+    fn the_summary_pill_has_a_visible_boundary_and_hover_feedback() {
+        let p = ui::palette(false);
+        let idle = pill_style(p, button::Status::Active);
+        let hover = pill_style(p, button::Status::Hovered);
+        assert_eq!(idle.background, Some(Color { a: 0.03, ..p.foreground }.into()));
+        assert_eq!(hover.background, Some(Color { a: 0.06, ..p.foreground }.into()));
+        assert_eq!(idle.border, Border { radius: 8.0.into(), width: 1.0, color: Color { a: 0.08, ..p.foreground } });
     }
 }

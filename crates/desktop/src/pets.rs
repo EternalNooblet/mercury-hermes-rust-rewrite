@@ -40,6 +40,7 @@ pub(super) struct State {
     installed: Vec<String>, thumbs: std::collections::BTreeMap<String, image::Handle>,
     /// The active pet's decoded sheet: (slug, rgba, row names).
     sheet: Option<(String, ::image::RgbaImage, Vec<&'static str>)>,
+    generated: bool,
     frames: std::collections::BTreeMap<&'static str, Vec<image::Handle>>,
     hatchery: Gen,
 }
@@ -75,12 +76,21 @@ fn crop(sheet: &::image::RgbaImage, row: u32, col: u32, scale: f32) -> image::Ha
     image::Handle::from_rgba(w, h, small.into_raw())
 }
 
+fn populated_columns(sheet: &::image::RgbaImage, row: u32, cols: u32) -> u32 {
+    (0..cols).rev().find(|&col| {
+        (0..FRAME_H).any(|y| (0..FRAME_W).any(|x| sheet.get_pixel(col * FRAME_W + x, row * FRAME_H + y)[3] != 0))
+    }).map_or(0, |col| col + 1)
+}
+
 impl State {
     /// Load the active pet (call when the library opens or the choice changes).
     pub fn load_active(&mut self, root: &Path) {
         self.installed = installed(root);
         self.frames.clear();
         self.sheet = active(root).and_then(|slug| { let (img, rows) = decode(&sheet_path(root, &slug)?)?; Some((slug, img, rows)) });
+        self.generated = self.sheet.as_ref().and_then(|(slug, _, _)| std::fs::read(dir(root).join(slug).join("pet.json")).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|meta| meta["generated"].as_bool() == Some(true));
     }
     pub fn has_pet(&self) -> bool { self.sheet.is_some() }
     /// Frames already prepared for `state` (the pet window's tick prepares them).
@@ -91,9 +101,16 @@ impl State {
         if !self.frames.contains_key(state) {
             let aliases: &[&str] = match state { "wave" => &["waving", "wave"], "jump" => &["jumping", "jump"], "run" => &["running", "run"],
                 "failed" => &["failed"], "review" => &["review"], "waiting" => &["waiting"], _ => &["idle"] };
-            let row = aliases.iter().find_map(|a| rows.iter().position(|r| r == a)).unwrap_or(0) as u32;
-            let cols = (sheet.width() / FRAME_W).min(FRAMES).max(1);
-            let frames = (0..cols).map(|c| crop(sheet, row.min(sheet.height() / FRAME_H - 1), c, 0.5)).collect();
+            let mut row = (aliases.iter().find_map(|a| rows.iter().position(|r| r == a)).unwrap_or(0) as u32).min(sheet.height() / FRAME_H - 1);
+            let limit = |row: u32| if rows.len() == hermes_engine::petgen::ROWS.len() { hermes_engine::petgen::ROWS[row as usize].2 } else { FRAMES };
+            let mut cols = (sheet.width() / FRAME_W).min(limit(row));
+            if self.generated {
+                // The generator can retain fewer poses, or omit an optional row.
+                // Only its own padding is inferred; imported blank frames stay in the loop.
+                cols = populated_columns(sheet, row, cols);
+                if cols == 0 && row != 0 { row = 0; cols = populated_columns(sheet, row, (sheet.width() / FRAME_W).min(limit(row))); }
+            }
+            let frames = (0..cols).map(|c| crop(sheet, row, c, 0.5)).collect();
             self.frames.insert(state, frames);
         }
         self.frames.get(state).map(Vec::as_slice).unwrap_or(&[])
@@ -298,6 +315,120 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn rgba(handle: &image::Handle) -> &[u8] {
+        match handle {
+            image::Handle::Rgba { pixels, .. } => pixels.as_ref(),
+            _ => panic!("expected decoded animation pixels"),
+        }
+    }
+
+    fn visible(handle: &image::Handle) -> bool {
+        let (pixels, _) = rgba(handle).as_chunks::<4>();
+        pixels.iter().any(|pixel| pixel[3] != 0)
+    }
+
+    fn row_names() -> Vec<&'static str> {
+        hermes_engine::petgen::ROWS.iter().map(|&(name, _, _)| name).collect()
+    }
+
+    #[test]
+    fn generated_atlas_plays_valid_frames_without_transparent_padding() {
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        let rows = hermes_engine::petgen::ROWS.iter().map(|&(_, row, count)| (row, vec![pose.clone(); count as usize])).collect::<Vec<_>>();
+        let sheet = hermes_engine::petgen::compose(&rows);
+        assert_eq!(sheet.dimensions(), (FRAME_W * 8, FRAME_H * 9));
+        assert_eq!(sheet.get_pixel(FRAME_W * 4 + 96, FRAME_H * 3 + 100)[3], 0, "the waving row has padding after four poses");
+        let mut state = State { sheet: Some(("fixture".into(), sheet, row_names())), ..Default::default() };
+        for (mood, expected) in [("idle", 6), ("wave", 4), ("jump", 5), ("failed", 8), ("waiting", 6), ("run", 6), ("review", 6)] {
+            let frames = state.frames_for(mood);
+            assert_eq!(frames.len(), expected, "{mood}");
+            assert!(frames.iter().all(visible), "{mood} must not play unused transparent cells");
+        }
+        assert_eq!(state.cached("wave").len(), 4);
+    }
+
+    #[test]
+    fn standard_imports_preserve_blank_frames_inside_the_animation() {
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        let blank = ::image::RgbaImage::new(80, 100);
+        let sheet = hermes_engine::petgen::compose(&[(3, vec![pose.clone(), blank.clone(), pose, blank])]);
+        let mut state = State { sheet: Some(("import".into(), sheet, row_names())), ..Default::default() };
+        assert_eq!(state.frames_for("wave").iter().map(visible).collect::<Vec<_>>(), [true, false, true, false]);
+    }
+
+    #[test]
+    fn legacy_imports_keep_six_frames_and_their_original_rows() {
+        let mut sheet = ::image::RgbaImage::new(FRAME_W * 9, FRAME_H * 8);
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        for col in [0, 1, 2, 3, 5] {
+            ::image::imageops::overlay(&mut sheet, &pose, (col * FRAME_W) as i64, FRAME_H as i64);
+        }
+        let mut state = State { sheet: Some(("legacy".into(), sheet, LEGACY_ROWS.to_vec())), ..Default::default() };
+        assert_eq!(state.frames_for("wave").iter().map(visible).collect::<Vec<_>>(), [true, true, true, true, false, true]);
+        assert_eq!(state.frames_for("failed").len(), 6);
+    }
+
+    #[test]
+    fn review_and_waiting_play_their_own_rows() {
+        let pose = |shade| ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([shade, 40, 200, 255]));
+        let sheet = hermes_engine::petgen::compose(&[(0, vec![pose(10)]), (6, vec![pose(120)]), (8, vec![pose(240)])]);
+        let mut state = State { sheet: Some(("rows".into(), sheet, row_names())), ..Default::default() };
+        let idle = rgba(&state.frames_for("idle")[0]).to_vec();
+        let waiting = rgba(&state.frames_for("waiting")[0]).to_vec();
+        let review = rgba(&state.frames_for("review")[0]).to_vec();
+        assert_ne!(waiting, idle);
+        assert_ne!(review, idle);
+        assert_ne!(review, waiting);
+    }
+
+    #[test]
+    fn a_short_legacy_sheet_plays_its_last_row_for_missing_moods() {
+        let mut sheet = ::image::RgbaImage::new(FRAME_W, FRAME_H * 2);
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        ::image::imageops::overlay(&mut sheet, &pose, 0, FRAME_H as i64);
+        let mut state = State { sheet: Some(("short".into(), sheet, LEGACY_ROWS.to_vec())), ..Default::default() };
+        let review = state.frames_for("review");
+        assert_eq!(review.len(), 1);
+        assert!(visible(&review[0]), "review clamps to the sheet's last row");
+    }
+
+    #[test]
+    fn a_narrow_generated_sheet_reads_only_the_columns_it_has() {
+        let mut sheet = ::image::RgbaImage::new(FRAME_W * 2, FRAME_H * 9);
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        for (col, row) in [(0, 0), (1, 0), (0, 3), (1, 3)] {
+            ::image::imageops::overlay(&mut sheet, &pose, (col * FRAME_W) as i64, (row * FRAME_H) as i64);
+        }
+        let mut state = State { sheet: Some(("narrow".into(), sheet, row_names())), generated: true, ..Default::default() };
+        assert_eq!(state.frames_for("wave").len(), 2);
+        assert_eq!(state.frames_for("review").len(), 2, "an empty row falls back to the two idle poses");
+    }
+
+    #[test]
+    fn generated_padding_and_missing_rows_recover_after_loading() {
+        let root = tempfile::tempdir().unwrap();
+        let target = dir(root.path()).join("fixture");
+        std::fs::create_dir_all(&target).unwrap();
+        let pose = ::image::RgbaImage::from_pixel(80, 100, ::image::Rgba([20, 40, 200, 255]));
+        let sheet = hermes_engine::petgen::compose(&[(0, vec![pose.clone()]), (3, vec![pose; 3])]);
+        sheet.save(target.join("sprite.png")).unwrap();
+        std::fs::write(target.join("pet.json"), r#"{"generated":true}"#).unwrap();
+        std::fs::write(dir(root.path()).join("active"), "fixture").unwrap();
+        let mut state = State::default();
+        state.load_active(root.path());
+        assert_eq!(state.frames_for("wave").len(), 3, "a retained three-pose row must not gain an empty fourth pose");
+        let idle = state.frames_for("idle").to_vec();
+        assert_eq!(idle.len(), 1, "the generator's single-pose idle fallback stays visible");
+        let waiting = state.frames_for("waiting");
+        assert_eq!(waiting.len(), 1, "an omitted optional row falls back to idle");
+        assert_eq!(rgba(&waiting[0]), rgba(&idle[0]));
+
+        std::fs::write(target.join("pet.json"), r#"{"displayName":"Imported"}"#).unwrap();
+        state.load_active(root.path());
+        assert_eq!(state.frames_for("wave").iter().map(visible).collect::<Vec<_>>(), [true, true, true, false]);
+        assert_eq!(state.frames_for("idle").len(), 6, "imported animation lengths are not inferred from pixels");
+    }
+
     /// Network: fetch the gallery, adopt one pet's sheet, cut its frames.
     #[tokio::test] #[ignore = "downloads the live pet gallery"]
     async fn live_adopt_a_petdex_pet() {
