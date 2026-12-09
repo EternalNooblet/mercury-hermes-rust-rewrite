@@ -1,6 +1,30 @@
 # Mercury
 
-**Mercury is a native Hermes desktop app that learns workflows you approve.**
+**Mercury is a native Rust desktop app and agent engine for Hermes. No Electron and no separate Python backend to install.**
+
+## Mercury vs. stock Hermes Desktop
+
+| Metric | Stock Hermes 1.0.0 | Mercury build 1050 | Difference |
+| --- | ---: | ---: | --- |
+| Windows x64 download | 2.61 GB | **114 MB** | **96% smaller** |
+| Windows x64 app files, unpacked | 6.50 GB | **275 MB** | **96% smaller** |
+| Windows idle memory, including backend | 753 MiB | **172 MiB** | **77% less** |
+| Windows idle processes, including backend | 8 | **2** | **75% fewer** |
+| Windows time to first visible window | **0.54 s** | 1.30 s | Stock opens first |
+| macOS Apple Silicon ZIP download | 931 MB | **99 MB** | **89% smaller** |
+
+Windows runtime figures are medians from three runs per app on the same Windows 11 PC (Intel Core i9-11900H), using separate test profiles. Idle memory is the combined private working set of the UI, gateway and helper processes, sampled about 35 seconds after launch. First visible window is not time to first chat.
+
+Windows package sizes compare the [Mercury build 1050 ZIP](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050) and the [stock x64 MSIX bundle](https://hermes-assets.nousresearch.com/releases/tag/rc.3-v1.0.0/HermesBundled-1.0.0-win-x64.msixbundle). Unpacked sizes count the bundled app files, not user data or disk allocation. The macOS row compares Apple Silicon ZIPs using the [stock stable update feed](https://hermes-assets.nousresearch.com/releases/darwin/stable/stable-mac.yml); macOS runtime was not retested.
+
+## Why Mercury?
+
+- **Find the conversation behind a decision.** With Reliquary built in, ask why you dropped an approach three weeks ago and trace the answer back to the original exchange. Project and personal memory are stored separately, with no memory server to run.
+- **Close the window without stopping the work.** The local profile's gateway keeps chats running in the background, so you can reopen Mercury and pick up where you left off.
+- **See what `/learn` changed before you approve it.** Teach Mercury how you write release notes, review the proposed skill changes file by file, and approve the exact revision you saw.
+- **Talk instead of typing.** Dictate or start a voice conversation. On Windows and Linux, the built-in recognizer runs locally and can listen for a wake phrase you choose.
+
+[Download the benchmark build](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050) · [Start your first chat](docs/first-chat.md)
 
 ![Mercury drafts a meeting-notes skill with /learn, you review and approve it on the Skills page, then it follows it in a fresh chat](assets/docs/mercury-learn-demo.gif)
 
@@ -43,7 +67,8 @@ When native Reliquary is active, general memory questions use Context retrieval 
 
 In an eligible native Reliquary chat, ask the assistant to remember something and it can call `create_memory`. It reports pending while Gateway commits the chat. Clients can read `memory_retention` on `prompt.receipt` with `include_result` enabled. Only `saved` confirms the Memory. Personal requests require an active writable private PHY.
 
-## Rust vs Electron benchmark (v0.1.0)
+<details>
+<summary>Historical macOS benchmark (v0.1.0)</summary>
 
 The same machine, the same source baseline, and a returning user in both cases (each app's data folder was isolated and already set up).
 
@@ -71,8 +96,8 @@ The Electron app starts its Python gateway as a detached background process, out
 Caveats:
 
 - One Rust run took 21.5 s to show its window. It is excluded by the median but still listed in the raw results; it looks like the window opened on another macOS Space.
-- **These figures are v0.1.0's and have not been measured again.** Since then the app bundles CPython, Herdr and Reliquary, and each profile's chats run in a gateway process of the same program that stays up after the window closes. Downloads are larger now (about 59 MB on macOS, 70 MB on Windows and Linux), and the process count and memory rows no longer describe the current app.
-- These are macOS numbers only. The Windows and Linux builds are tested in CI and have not been benchmarked.
+- **These figures describe v0.1.0, not the current app.** Mercury now bundles CPython, Herdr and Reliquary, and each local profile can run a gateway process that stays up after the window closes.
+- These historical runtime figures are macOS only. See the current table above for the Windows benchmark.
 
 To reproduce:
 
@@ -81,6 +106,8 @@ swift benchmarks/bench.swift rust 6 /path/to/Hermes.app/Contents/MacOS/hermes-de
 swift benchmarks/bench.swift electron 6 /path/to/Electron/Hermes.app/Contents/MacOS/Hermes > benchmarks/results/electron-macos.jsonl
 python3 benchmarks/summarize.py
 ```
+
+</details>
 
 ## What's in it
 
