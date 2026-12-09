@@ -702,7 +702,7 @@ fn same_effective_config(
             let effective = |value: Option<&Value>| -> Option<(u8, String)> {
                 match value {
                     None => None,
-                    Some(Value::String(text)) if crate::secret::is_sealed(text) => {
+                    Some(Value::String(text)) => {
                         Some(match crate::secret::unseal(text) {
                             Ok(plaintext) => (0, plaintext),
                             // Preserve unreadable ciphertext, and treat a different
@@ -710,7 +710,6 @@ fn same_effective_config(
                             Err(_) => (1, text.clone()),
                         })
                     }
-                    Some(Value::String(text)) => Some((0, text.clone())),
                     Some(value) => Some((2, value.to_string())),
                 }
             };
