@@ -386,6 +386,17 @@ impl Library {
         Library::refuse_incomplete_deletion(self.root())?;
         hermes_engine::plugins::set_config(self.root(), name, values, self.identity())
     }
+    /// Save a validated desktop form for the profile this library opened.
+    pub fn save_plugin_config_form(
+        &self,
+        name: &str,
+        inputs: &std::collections::BTreeMap<String, String>,
+        cleared_secrets: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let _lock = self.lock_profile_mutations()?;
+        Library::refuse_incomplete_deletion(self.root())?;
+        hermes_engine::plugins::save_config_form(self.root(), name, inputs, cleared_secrets, self.identity())
+    }
     /// A `.tar.gz` of one named profile (its sessions, memory, settings, keys).
     pub fn export_profile(&self, name: &str, dest: &Path) -> Result<()> {
         ensure!(name != "default", "Back up the default profile from Settings › Backup");
@@ -1686,6 +1697,9 @@ mod tests {
         let values = serde_json::json!({"volume":"quiet"}).as_object().unwrap().clone();
         window.set_plugin_config("kit", &values).unwrap();
         assert_eq!(hermes_engine::plugins::config(&work, "kit"), values);
+        let form = std::collections::BTreeMap::from([("volume".into(), "loud".into())]);
+        window.save_plugin_config_form("kit", &form, &Default::default()).unwrap();
+        assert_eq!(hermes_engine::plugins::config(&work, "kit")["volume"], "loud");
         // The default profile's home is the library root: nothing retires it, and a first run creates it.
         let default = Library::open(dir.path()).unwrap();
         default.set_profile_soul("default", "root persona", None).unwrap();

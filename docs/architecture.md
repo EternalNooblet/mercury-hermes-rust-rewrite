@@ -42,6 +42,8 @@ The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, m
 
 The engine reads `skills.index_desc_limit` from the active profile’s `config.yaml` when listing skills or checking a new description. The default is 60 characters and the maximum is 1024. Full skill reads preserve the original description. Existing descriptions remain usable after the setting changes.
 
+The gateway and desktop launchers consume deployment reporting credentials before registering plugins or starting workers. Only the standalone default-profile gateway starts the sender. It reports the owner’s cached readiness to the configured receiver. [Deployment status reports](../crates/gateway/README.md#deployment-status-reports)
+
 ## Dependency direction
 
 - The desktop and the gateway bundler assemble features. The bundler registers the stock adapters in [bundled.rs](../crates/gateway/src/bundled.rs). The core target starts at [lib.rs](../crates/gateway/src/lib.rs), although its manifest lives in [gateway/core](../crates/gateway/core/Cargo.toml).
