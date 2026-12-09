@@ -1278,13 +1278,14 @@ fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
         };
         let (bounds, opened) = click(&app, &mut renderer);
         assert!(opened);
+        // The menu also opens during a reply; the choice applies to the next turn.
         app.running = true;
-        assert!(!click(&app, &mut renderer).1);
+        assert!(click(&app, &mut renderer).1);
         app.running = false;
         app.artwork = Some(shell_art::Artwork::Ascend);
         assert!(click(&app, &mut renderer).1);
         app.running = true;
-        assert!(!click(&app, &mut renderer).1);
+        assert!(click(&app, &mut renderer).1);
         app.running = false;
         app.artwork = None;
         let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), Some(bounds))));

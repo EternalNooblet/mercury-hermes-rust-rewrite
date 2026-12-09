@@ -519,7 +519,7 @@ impl Hermes {
     }
     /// Saving or selecting a provider while connected remotely also applies it
     /// to the gateway that is actually running the chats.
-    fn push_provider_to_remote(&mut self) -> Task<Message> {
+    pub(super) fn push_provider_to_remote(&mut self) -> Task<Message> {
         match self.connections.config.mode {
             connections::Mode::Local | connections::Mode::Cloud => return Task::none(),
             connections::Mode::Remote | connections::Mode::Ssh => {}
@@ -706,7 +706,7 @@ impl Hermes {
                     }
                 }
             }
-            Action::Select(id, group) if !self.running => {
+            Action::Select(id, group) => {
                 let listed = self.models.catalog.iter().any(|model| model.id == id
                     && group.as_ref().map_or(!model.group_only, |group| model.provider_groups.contains(group)));
                 if listed || (self.is_portal() && id == portal::AUTO_MODEL && group.is_none()) {
@@ -722,6 +722,9 @@ impl Hermes {
                     });
                     let push = if let Err(error) = result {
                         self.models.error = Some(error);
+                        Task::none()
+                    } else if self.running {
+                        self.hold_provider_push();
                         Task::none()
                     } else {
                         self.note("Model selected");
@@ -1583,7 +1586,7 @@ fn model_button<'a>(
         })
         .unwrap_or_else(|| id.to_owned());
     button(column![title, text(details).size(10).color(p.muted)].spacing(4))
-        .on_press_maybe((!app.running).then_some(Message::Models(Action::Select(id.to_owned(), group.map(str::to_owned)))))
+        .on_press(Message::Models(Action::Select(id.to_owned(), group.map(str::to_owned))))
         .padding([9, 10])
         .width(Fill)
         .style(move |_, status| button::Style {

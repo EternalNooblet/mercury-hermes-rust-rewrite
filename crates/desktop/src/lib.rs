@@ -65,6 +65,7 @@ mod updates;
 mod remote;
 mod stream_pacing;
 mod reply_pause;
+mod settings_hold;
 mod chat_view;
 mod tool_summary;
 mod ssh_tunnel;
@@ -1201,6 +1202,10 @@ impl Hermes {
                 | models::Action::SaveEndpoint | models::Action::ApplyProvider(_) | models::Action::SaveOptions | models::Action::ResetOptions)
             | Message::Reasoning(reasoning::Action::Pick(_) | reasoning::Action::Fast | reasoning::Action::Toggle)
             | Message::Account(accounts::Action::Use(_)) | Message::SaveProvider);
+        if self.chat.held.applying && edits_settings {
+            self.note("Wait for your new chat settings to apply before changing them again.");
+            return Task::none();
+        }
         if self.chat.submitting && edits_settings {
             self.note("Wait for the message to be acknowledged before changing chat settings.");
             return Task::none();
@@ -1238,12 +1243,13 @@ impl Hermes {
                 Task::none()
             }
         } else if (changed && !draft_edit) || commit {
-            self.sync_selected_settings(None)
+            if self.running { self.hold_local_settings() } else { self.sync_selected_settings(None) }
         } else {
             Task::none()
         };
+        let held = self.apply_held_settings();
         let queued = std::mem::take(&mut self.chat.tasks);
-        Task::batch([alert, work, settings, Task::batch(queued)])
+        Task::batch([alert, work, settings, held, Task::batch(queued)])
     }
     fn chat_mounted(&self) -> bool {
         matches!(

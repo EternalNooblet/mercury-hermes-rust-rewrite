@@ -28,6 +28,7 @@ pub(super) struct View {
     pending: Option<PendingSubmission>,
     pub submitting: bool,
     pub settings_explicit: bool,
+    pub(super) held: super::settings_hold::Held,
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
     pub remote_model: Option<String>,
     pub remote_provider_kind: Option<hermes_engine::ProviderKind>,
@@ -120,6 +121,7 @@ impl Hermes {
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
         self.bots.roster = false;
+        self.chat.held = Default::default();
         self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
         self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
@@ -243,6 +245,7 @@ impl Hermes {
         }
         self.run_id = self.run_id.wrapping_add(1);
         self.chat.ready = false;
+        self.chat.held.applying = false;
         let detach = CancellationToken::new();
         self.chat.detach = Some(detach.clone());
         self.chat.tasks.push(conn.watch(sid, self.run_id, detach, self.stream_mode.subscribe()));
@@ -478,6 +481,7 @@ impl Hermes {
         self.chat.ready = false;
         self.chat.draft_loaded = false;
         self.chat.generation = 0;
+        self.chat.held = Default::default();
         self.chat.terminal_status = None;
         self.chat.pause = Default::default();
         self.chat.submitting = false;
@@ -548,6 +552,7 @@ impl Hermes {
         if let Err(error) = self.save_draft() { self.error(error); return; }
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
+        self.chat.held = Default::default();
         self.chat.scope = None; self.chat.roster_audience = summary.roster_audience.clone();
         self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
@@ -561,6 +566,7 @@ impl Hermes {
         let directory=self.current.as_ref().map(|current|current.directory.clone());
         if let Some(detach)=self.chat.detach.take(){detach.cancel();}
         self.run_id=self.run_id.wrapping_add(1); self.bots.roster=false;
+        self.chat.held = Default::default();
         self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.ready=false; self.chat.draft_loaded=false;
         self.chat.pending=None; self.chat.pending_plugin=None; self.chat.creating=false; self.chat.create_params=None;
         self.chat.pending_queue.clear();self.chat.submitting=false;self.chat.generation=0;self.chat.terminal_status=None; self.chat.pause=Default::default();self.chat.quick_prompt=None;self.fresh_draft=false;
@@ -764,6 +770,14 @@ impl Hermes {
             params["attachments"] = json!(files);
         }
         let local = conn.route == remote::Route::Local;
+        if self.chat.held.applying {
+            self.note("Wait for your new chat settings to apply before sending.");
+            return Task::none();
+        }
+        if self.running && self.chat.held.blocks_queue() {
+            self.note("This reply keeps its model. Send when it finishes to use your new choice.");
+            return Task::none();
+        }
         let text_only_endpoint = if local && files.iter().any(|file| file.media_type.starts_with("image/")) {
             self.models.selected_image_support(&self.config)
                 .and_then(|(endpoint, supported)| (!supported).then_some(endpoint))
@@ -882,6 +896,7 @@ impl Hermes {
                 }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.run_id = self.run_id.wrapping_add(1);
+                self.chat.held = Default::default();
                 self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
                 self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
                 self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
@@ -902,6 +917,14 @@ impl Hermes {
                     }
                     self.list_gateway_chats();
                 }
+            }
+            Update::HeldProviderPushed(result) => match result {
+                Ok(_) => self.note("Provider applied to the remote gateway"),
+                Err(error) => self.models.error = Some(error),
+            },
+            Update::HeldSettingsApplied(refresh) => {
+                self.chat.held.applying = false;
+                if refresh { return self.refresh_gateway_chat(); }
             }
             Update::Configured(revision, result) => {
                 if revision != self.chat.settings_revision { return Task::none(); }
