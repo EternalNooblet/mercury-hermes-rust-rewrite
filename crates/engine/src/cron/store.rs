@@ -318,15 +318,14 @@ impl Store {
     pub fn live_runs(&self) -> Result<Vec<Run>> {
         Ok(self.read()?.runs.into_iter().filter(|run| run.status.live()).collect())
     }
-    pub fn runs(&self, job_id: &str) -> Result<Vec<Run>> {
-        let mut runs: Vec<_> = self
-            .read()?
-            .runs
-            .into_iter()
-            .filter(|run| run.job_id == job_id)
-            .collect();
+    /// Saved run history for every routine, newest first.
+    pub fn all_runs(&self) -> Result<Vec<Run>> {
+        let mut runs = self.read()?.runs;
         runs.reverse();
         Ok(runs)
+    }
+    pub fn runs(&self, job_id: &str) -> Result<Vec<Run>> {
+        Ok(self.all_runs()?.into_iter().filter(|run| run.job_id == job_id).collect())
     }
     pub fn create(&self, draft: Draft, now: DateTime<Utc>) -> Result<Job> {
         let job = build(draft, now, None)?;

@@ -1,0 +1,156 @@
+use super::*;
+
+#[test]
+fn read_aloud_waits_for_stopped_dictation_to_reach_its_draft() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let chat = app
+            .library
+            .as_ref()
+            .unwrap()
+            .create_session(None, Some("Dictation"))
+            .unwrap();
+        app.current = Some(chat.clone());
+        app.voice.voices = vec![Voice {
+            id: "v".into(),
+            name: "Fixture".into(),
+        }];
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::StopRecord);
+        // Empty text exercises speech validation without playing audio.
+        let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
+        assert!(app.voice.finishing);
+        assert_eq!(
+            app.voice.epoch, epoch,
+            "read-aloud must keep the pending transcript valid"
+        );
+        assert!(
+            app.voice.error.is_none(),
+            "speech output must wait for the dictated words"
+        );
+        assert!(app.composer.text().trim().is_empty());
+
+        let _ = app.voice_update(Action::Signal(
+            epoch,
+            Signal::Transcript("words that arrived later".into(), true),
+        ));
+        assert_eq!(app.composer.text().trim(), "words that arrived later");
+        assert_eq!(
+            std::fs::read_to_string(chat.directory.join("draft.txt"))
+                .unwrap()
+                .trim(),
+            "words that arrived later"
+        );
+        assert!(!app.voice.finishing && !app.voice.recording);
+        assert_eq!(
+            app.voice.error.as_deref(),
+            Some("This message has no text to read."),
+            "read-aloud resumes after the draft is saved"
+        );
+    });
+}
+#[test]
+fn changing_chat_or_cancelling_dictation_drops_the_deferred_read_aloud() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let library = app.library.as_ref().unwrap();
+        let first = library.create_session(None, Some("First")).unwrap();
+        let second = library.create_session(None, Some("Second")).unwrap();
+        app.current = Some(first);
+        app.voice.voices = vec![Voice {
+            id: "v".into(),
+            name: "Fixture".into(),
+        }];
+        for switch_chat in [true, false] {
+            app.voice.recording = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::StopRecord);
+            let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
+            if switch_chat {
+                app.open_chat(second.clone());
+                assert_eq!(app.current.as_ref().unwrap().id, second.id);
+            } else {
+                let _ = app.voice_update(Action::CancelRecord);
+            }
+            let _ = app.voice_update(Action::Signal(
+                epoch,
+                Signal::Transcript("discarded words".into(), true),
+            ));
+            assert!(app.composer.text().trim().is_empty());
+            assert!(app.voice.error.is_none());
+
+            // A later recording must not replay the cancelled read-aloud request.
+            app.voice.recording = true;
+            let epoch = app.voice.epoch;
+            let _ = app.voice_update(Action::Signal(
+                epoch,
+                Signal::Transcript("new words".into(), true),
+            ));
+            assert_eq!(app.composer.text().trim(), "new words");
+            assert!(app.voice.error.is_none());
+            app.composer = iced::widget::text_editor::Content::new();
+        }
+    });
+}
+#[test]
+fn a_gateway_scope_change_cannot_receive_a_deferred_dictation_transcript() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let chat = app
+            .library
+            .as_ref()
+            .unwrap()
+            .create_session(None, Some("Previous scope"))
+            .unwrap();
+        app.current = Some(chat);
+        app.voice.voices = vec![Voice {
+            id: "v".into(),
+            name: "Fixture".into(),
+        }];
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::StopRecord);
+        let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
+        app.chat.scopes_available = true;
+        app.chat.scope = Some("previous-project".into());
+        let _ = app.select_gateway_scope(None);
+        assert!(app.current.is_none());
+        let _ = app.voice_update(Action::Signal(
+            epoch,
+            Signal::Transcript("previous scope's words".into(), true),
+        ));
+        assert!(app.composer.text().trim().is_empty());
+        assert!(app.voice.error.is_none());
+        assert!(!app.voice.finishing && !app.voice.recording);
+    });
+}
+#[test]
+fn failed_dictation_keeps_its_error_and_drops_the_deferred_read_aloud() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.voice.voices = vec![Voice {
+            id: "v".into(),
+            name: "Fixture".into(),
+        }];
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::StopRecord);
+        let _ = app.voice_update(Action::Speak("0:0".into(), String::new()));
+        let _ = app.voice_update(Action::Signal(
+            epoch,
+            Signal::Failure("Recognition failed".into()),
+        ));
+        assert_eq!(app.voice.error.as_deref(), Some("Recognition failed"));
+        assert!(!app.voice.finishing && !app.voice.recording);
+        app.voice.error = None;
+        app.voice.recording = true;
+        let epoch = app.voice.epoch;
+        let _ = app.voice_update(Action::Signal(
+            epoch,
+            Signal::Transcript("try again".into(), true),
+        ));
+        assert_eq!(app.composer.text().trim(), "try again");
+        assert!(app.voice.error.is_none());
+    });
+}
