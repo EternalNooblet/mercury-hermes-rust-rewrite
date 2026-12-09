@@ -116,7 +116,8 @@ jobs:
           if (( jobs > 8 )); then jobs=8; fi
           shards=$(jq -cn --argjson n "$jobs" '[range($n) | "\(.)/\($n)"]')
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          printf 'Mutations selected = %s, jobs requested = %s\n' "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Mutations selected = %s, jobs requested = %s
+' "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
   # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
   bot-screen:
     needs: [lint]
@@ -452,7 +453,9 @@ jobs:
           # The mutants profile keeps incremental builds on: each mutant rebuilds one crate, and the
           # dev profile's from-scratch crate builds made that most of a shard's time. Round-robin
           # spreads the mutants evenly, so no shard is the long pole.
-          # This Linux runner cannot compile cfg(windows) branches. The Windows build matrix runs\n          # targeted regression tests for backup_identity.rs, so exclude that mixed-platform file here.\n          cargo mutants --workspace --exclude crates/library/src/profiles/backup_identity.rs --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle \
+          # This Linux runner cannot compile cfg(windows) branches. The Windows build matrix runs
+          # targeted regression tests for backup_identity.rs, so exclude that mixed-platform file here.
+          cargo mutants --workspace --exclude crates/library/src/profiles/backup_identity.rs --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
             --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
