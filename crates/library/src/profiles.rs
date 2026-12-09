@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
+mod archive;
 mod backup_archive;
 mod backup_identity;
 
@@ -281,12 +282,8 @@ impl Library {
         // folder: a chat deleted in between would leave a catalog entry with no folder, which the
         // restored profile refuses to open.
         let archive = Library::open_holding(&profile, Some(&_lock))?.holding_catalog(|| {
-            let _ = fs::remove_file(&copy);
-            let archive = hermes_engine::db::snapshot(&profile, &copy).and_then(|_| {
-                backup_archive::write(&profile, name, dest, &LIVE_DATABASE_FILES, omit_profile_archive_member)
-            });
-            let _ = fs::remove_file(&copy);
-            archive
+            let _copy = archive::snapshot(&profile, &copy)?;
+            backup_archive::write(&profile, name, dest, &LIVE_DATABASE_FILES, omit_profile_archive_member)
         })?;
         archive.persist(dest).context("Could not write the profile archive")?;
         Ok(())
@@ -364,6 +361,7 @@ impl Library {
                 fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
             }
         }
+        archive::restore_workspaces(&unpacked, &self.profiles_dir().join(name))?;
         // The staged copy is bound to the folder it will occupy before that folder is published, so a
         // stop after the move can no longer leave the import naming the registry it came from.
         self.bind_staged_import(&unpacked, name)?;

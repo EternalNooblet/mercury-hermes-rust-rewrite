@@ -80,7 +80,7 @@ jobs:
           shared-key: lint
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
       - run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
@@ -133,7 +133,7 @@ jobs:
           shared-key: bot-screen
           lookup-only: ${{ startsWith(github.ref, 'refs/tags/') }}
       - run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           tigervnc-standalone-server xfce4-panel xfwm4 xfdesktop4 xfce4-settings xfce4-terminal
           dbus-x11 x11-xserver-utils x11-utils x11-xkb-utils xauth fonts-dejavu-core
@@ -179,7 +179,7 @@ jobs:
       # Iced (winit, wgpu), the OS webview (wry → WebKitGTK), global-hotkey (X11) and audio.
       - if: runner.os == 'Linux'
         run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       # The pinned standalone CPython hermes-python-host embeds (and the packages ship), for every
@@ -273,27 +273,36 @@ jobs:
           cd "$ghostty_dir"
 
           # Zig reuses the verified non-lazy dependencies in this checkout's zig-pkg directory.
-          python - "$RUNNER_TEMP/zig-prefetch" <<'PY'
+          python - "$RUNNER_TEMP/zig-prefetch" "$GITHUB_WORKSPACE/vendor/herdr-translate-c" <<'PY'
           from pathlib import Path
           import re
           import subprocess
           import sys
           import time
 
-          # Codeberg's archives can stall while the same Git commit is reachable.
-          # Zig still uses the package hash from the unchanged Ghostty manifest.
           translate_c = Path("pkg/translate-c/build.zig.zon")
           manifest = translate_c.read_text(encoding="utf-8") if translate_c.is_file() else ""
           pin = re.search(
-              r'\.url\s*=\s*"https://codeberg\.org/vancluever/translate-c/archive/([0-9a-f]{40})\.tar\.gz"',
+              r'\.url\s*=\s*"https://codeberg\.org/vancluever/translate-c/archive/([0-9a-f]{40})\.tar\.gz",'
+              r'\s*\.hash\s*=\s*"([^"]+)"',
               manifest,
           )
           if pin:
-              git_url = f"git+https://codeberg.org/vancluever/translate-c.git#{pin[1]}"
-              try:
-                  subprocess.run(["zig", "fetch", git_url], check=False, timeout=30)
-              except subprocess.TimeoutExpired:
-                  print("Herdr translate-c Git fetch timed out. Continuing with the archive fetch.", flush=True)
+              snapshot = Path(sys.argv[2]) / f"{pin[1]}.tar.gz"
+              if snapshot.is_file():
+                  result = subprocess.run(
+                      ["zig", "fetch", str(snapshot)], check=True, timeout=30, text=True, stdout=subprocess.PIPE,
+                  )
+                  if result.stdout.strip() != pin[2]:
+                      sys.exit("Bundled translate-c source does not match the pinned Zig package hash.")
+                  print(f"Verified bundled translate-c source at {pin[1]}.", flush=True)
+              else:
+                  # A new upstream pin can still use the original Git and archive sources.
+                  git_url = f"git+https://codeberg.org/vancluever/translate-c.git#{pin[1]}"
+                  try:
+                      subprocess.run(["zig", "fetch", git_url], check=False, timeout=30)
+                  except subprocess.TimeoutExpired:
+                      print("Herdr translate-c Git fetch timed out. Continuing with the archive fetch.", flush=True)
 
           fetch = ["zig", "build", "--fetch=needed", "--cache-dir", sys.argv[1]]
           # Five attempts and 150 seconds of backoff must fit inside the step timeout.
@@ -365,7 +374,7 @@ jobs:
       # Start the packaged app on a real desktop of each kind and require its window.
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y ./dist/Hermes-linux-*.deb xvfb xdotool imagemagick mesa-vulkan-drivers
+          scripts/ci-apt-install.sh ./dist/Hermes-linux-*.deb xvfb xdotool imagemagick mesa-vulkan-drivers
           xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Hermes-linux-x86_64.tar.gz dist/smoke-linux.png
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/smoke-windows.ps1 dist/Hermes-windows-AMD64.zip dist/smoke-windows.png
@@ -416,7 +425,7 @@ jobs:
           bun-version: 1.4.5
           no-cache: true # a cache written by a pull request must not reach a release build
       - run: >
-          sudo apt-get update && sudo apt-get install -y
+          scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
