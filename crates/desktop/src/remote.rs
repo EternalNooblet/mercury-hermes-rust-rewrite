@@ -472,7 +472,7 @@ impl Connection {
     }
     pub async fn submit_selected(
         &self, sid: &str, mut params: Value, provider: &Config, options: &hermes_engine::models::GenerationOptions, selection: u64,
-        explicit: bool,
+        explicit: bool, text_only_endpoint: Option<&str>,
     ) -> Result<Value, String> {
         let _configuration = self.configuration.lock().await;
         let _connecting = self.connecting.lock().await;
@@ -488,6 +488,13 @@ impl Connection {
             self.selection_is_current(selection)?;
             self.resume(sid, false).await?;
             return self.client.request("prompt.submit", params).await.map_err(|e| format!("prompt.submit: {e}"));
+        }
+        if text_only_endpoint.is_some_and(|endpoint| super::models::image_endpoint(provider).as_deref() == Some(endpoint))
+            && let Ok(settings) = hermes_engine::settings::ProfileSettings::load(&self.root)
+            && !hermes_engine::fallback::has_primary_fallbacks(&self.root, &settings)
+        {
+            self.selection_is_current(selection)?;
+            return Err("This model does not support image attachments. Choose an image-capable model or remove the image before sending.".into());
         }
         let snapshot = self.selected_settings(sid, provider, options, selection).await?;
         params["expected_instance_id"] = snapshot["expected_instance_id"].clone();

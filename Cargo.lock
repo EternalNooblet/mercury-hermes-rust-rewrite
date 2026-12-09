@@ -3710,6 +3710,7 @@ dependencies = [
  "dispatch",
  "fs2",
  "global-hotkey",
+ "hermes-cliproxyapi-plugin",
  "hermes-engine",
  "hermes-gateway",
  "hermes-library",

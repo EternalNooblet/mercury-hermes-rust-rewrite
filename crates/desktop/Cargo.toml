@@ -48,6 +48,7 @@ wry = { version = "0.57.3", default-features = false, features = ["os-webview"] 
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+hermes-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"
 iced_tiny_skia = "0.14"
