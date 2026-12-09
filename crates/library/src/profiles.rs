@@ -264,9 +264,8 @@ impl Library {
         let path = self.profile_path(name)?;
         let _lock = self.lock_profile_mutations()?;
         hermes_engine::profile_home::ensure_live(&path, expected)?;
-        // The default profile's home is the library root, which a first run creates; a named home
-        // was proven to exist above and is never created by a save.
-        if !hermes_engine::profile_home::is_named_home(&path) { fs::create_dir_all(&path)?; }
+        // The home is never created here: the lock above lives in the library root, and a named home
+        // was proven to exist.
         let file = tempfile::NamedTempFile::new_in(&path)?;
         fs::write(file.path(), text)?;
         file.persist(path.join("SOUL.md"))?;

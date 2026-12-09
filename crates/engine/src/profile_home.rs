@@ -138,6 +138,8 @@ mod tests {
         std::fs::write(home.join(IDENTITY_FILE), "{\"name\":\"work\"}").unwrap();
         let error = identity(&home).unwrap_err();
         assert!(format!("{error:#}").contains("holds no profile id"), "{error:#}");
+        std::fs::write(home.join(IDENTITY_FILE), "{\"id\":\"\"}").unwrap();
+        assert!(identity(&home).is_err(), "an empty id is not an identity");
         std::fs::write(home.join(IDENTITY_FILE), "not json").unwrap();
         assert!(identity(&home).is_err());
     }
