@@ -192,12 +192,13 @@ fn sv_at(relative: Point, size: iced::Size) -> (f32, f32) {
 
 /// The band count across each axis of the square.
 const STEPS: u32 = 24;
+const LAST_BAND: f32 = (STEPS - 1) as f32;
 
 /// The value a row stands for: it falls from 1 at the top to 0 at the bottom.
-fn band_value(row: u32) -> f32 { 1.0 - row as f32 / (STEPS - 1) as f32 }
+fn band_value(row: u32) -> f32 { 1.0 - row as f32 / LAST_BAND }
 
 /// The saturation a column stands for: it sweeps from 0 at the left to 1 at the right.
-fn band_saturation(col: u32) -> f32 { col as f32 / (STEPS - 1) as f32 }
+fn band_saturation(col: u32) -> f32 { col as f32 / LAST_BAND }
 
 /// The top-left corner of a band in a square of `size`: each band starts one step along.
 fn band_origin(size: iced::Size, row: u32, col: u32) -> Point {
