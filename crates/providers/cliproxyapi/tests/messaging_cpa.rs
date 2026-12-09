@@ -82,6 +82,7 @@ impl Proxy {
                     model: "devin/test".into(),
                     api_key: "fixture-client-key".into(),
                     kind: ProviderKind::CliProxyApi,
+                    commandcode_env_zdr: None,
                     cliproxyapi: Some(Arc::new(options)),
                 },
             )

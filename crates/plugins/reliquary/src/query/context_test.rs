@@ -183,6 +183,7 @@ async fn native_context_packages_followups_and_drops_an_unsafe_projection() {
     .unwrap();
     let config = Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: format!("http://{address}/v1"),
         model: "fixture".into(),

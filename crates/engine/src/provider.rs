@@ -19,7 +19,10 @@ pub const OPENAI: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC: &str = "https://api.anthropic.com/v1";
 pub const CLIPROXYAPI: &str = "http://127.0.0.1:8317/v1";
 pub const OPENCODE_GO: &str = "https://opencode.ai/inference/go";
+pub const COMMANDCODE: &str = "https://api.commandcode.ai/provider/v1";
 pub const DEFAULT_MODEL: &str = "openrouter/free";
+/// The model Command Code documents for headless use when none is selected.
+const COMMANDCODE_DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
 
 const MAX_REPLY_BYTES: usize = 1_048_576;
 const MAX_TOOL_CALLS: usize = 8;
@@ -41,6 +44,8 @@ pub struct Config {
     pub api_key: String,
     pub kind: ProviderKind,
     pub cliproxyapi: Option<std::sync::Arc<cliproxyapi::CliproxyApiOptions>>,
+    /// Headless Command Code retention choice captured with the environment provider.
+    pub commandcode_env_zdr: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -52,6 +57,8 @@ pub enum ProviderKind {
     CliProxyApi,
     #[serde(rename = "opencode_go")]
     OpenCodeGo,
+    #[serde(rename = "commandcode")]
+    CommandCode,
 }
 
 impl ProviderKind {
@@ -60,6 +67,7 @@ impl ProviderKind {
             Self::Auto => "auto",
             Self::CliProxyApi => "cliproxyapi",
             Self::OpenCodeGo => "opencode_go",
+            Self::CommandCode => "commandcode",
         }
     }
 
@@ -69,6 +77,15 @@ impl ProviderKind {
 
     pub fn is_opencode_go(&self) -> bool {
         *self == Self::OpenCodeGo
+    }
+
+    pub fn is_commandcode(&self) -> bool {
+        *self == Self::CommandCode
+    }
+
+    /// Kinds that select a native protocol per model from a provider catalog.
+    pub fn uses_catalog_route(&self) -> bool {
+        matches!(self, Self::OpenCodeGo | Self::CommandCode)
     }
 }
 
@@ -110,21 +127,35 @@ impl Config {
         let kind = match std::env::var("HERMES_RUST_PROVIDER_KIND").as_deref() {
             Ok("cliproxyapi") => ProviderKind::CliProxyApi,
             Ok("opencode_go") => ProviderKind::OpenCodeGo,
+            Ok("commandcode") => ProviderKind::CommandCode,
             _ => ProviderKind::Auto,
         };
         let base_url = std::env::var("HERMES_RUST_BASE_URL").unwrap_or_else(|_| match kind {
             ProviderKind::Auto => crate::portal::INFERENCE.into(),
             ProviderKind::CliProxyApi => CLIPROXYAPI.into(),
             ProviderKind::OpenCodeGo => OPENCODE_GO.into(),
+            ProviderKind::CommandCode => COMMANDCODE.into(),
         });
         // A custom endpoint must explicitly opt into its own credential. In
         // particular, never forward an official service's key to a local proxy.
         let mut key = std::env::var("HERMES_RUST_API_KEY").ok();
-        if key.is_none() && (kind.is_auto() || kind.is_opencode_go()) {
-            key = official_key_env(&base_url).and_then(|name| std::env::var(name).ok());
+        if key.is_none() && (kind.is_auto() || kind.is_opencode_go() || kind.is_commandcode()) {
+            key = official_key_env(&base_url)
+                .and_then(|name| std::env::var(name).ok())
+                .or_else(|| {
+                    // Command Code's CLI also reads these names.
+                    if kind.is_commandcode() {
+                        ["COMMAND_CODE_API_KEY", "CMD_API_KEY", "COMMANDCODE_API_KEY"]
+                            .into_iter()
+                            .find_map(|name| std::env::var(name).ok())
+                    } else {
+                        None
+                    }
+                });
         }
         let default_model = match kind {
             ProviderKind::CliProxyApi | ProviderKind::OpenCodeGo => "",
+            ProviderKind::CommandCode => COMMANDCODE_DEFAULT_MODEL,
             ProviderKind::Auto if base_url.trim_end_matches('/') == OPENROUTER => DEFAULT_MODEL,
             ProviderKind::Auto => crate::portal::AUTO_MODEL,
         };
@@ -133,6 +164,7 @@ impl Config {
             model: std::env::var("HERMES_RUST_MODEL").unwrap_or_else(|_| default_model.into()),
             api_key: key.unwrap_or_default(),
             kind,
+            commandcode_env_zdr: kind.is_commandcode().then(commandcode_zdr_env).flatten(),
             cliproxyapi: (kind == ProviderKind::CliProxyApi).then(cliproxyapi::CliproxyApiOptions::from_env)
                 .flatten().map(std::sync::Arc::new),
         }
@@ -171,7 +203,51 @@ impl Config {
             ProviderKind::Auto => validate_url(&self.base_url),
             ProviderKind::CliProxyApi => cliproxyapi::validate_url(&self.base_url),
             ProviderKind::OpenCodeGo => self.opencode_go_base(),
+            ProviderKind::CommandCode => self.commandcode_base(),
         }
+    }
+
+    /// Command Code's base URL. The documented gateway is `…/provider/v1`; the bare host and a
+    /// trailing slash are accepted as compatibility spellings. A compatible proxy keeps the path
+    /// it was given.
+    pub fn commandcode_base(&self) -> Result<Url> {
+        let mut url = validate_url(&self.base_url)?;
+        let path = url.path().trim_end_matches('/').to_owned();
+        if url.host_str() == Some("api.commandcode.ai") {
+            let canonical = match path.as_str() {
+                "" | "/provider/v1" | "/provider" => "/provider/v1",
+                _ => bail!("Use the Command Code base URL {COMMANDCODE}"),
+            };
+            url.set_path(canonical);
+        } else {
+            // A compatible proxy keeps the path it was given; a bare host is the root.
+            url.set_path(if path.is_empty() { "/" } else { &path });
+        }
+        Ok(url)
+    }
+
+    fn commandcode_url(&self, suffix: &str) -> Result<Url> {
+        let mut url = self.commandcode_base()?;
+        let base = url.path().trim_end_matches('/');
+        url.set_path(&format!("{base}{suffix}"));
+        Ok(url)
+    }
+
+    pub fn commandcode_catalog_url(&self) -> Result<Url> {
+        self.commandcode_url("/models")
+    }
+
+    /// The native endpoint for a Command Code model protocol. All three wires live directly
+    /// under the provider base, so the endpoint is `{base}{Protocol::path()}`.
+    fn commandcode_native_endpoint(&self, protocol: Option<&str>) -> Result<(Protocol, Url)> {
+        let protocol = match protocol {
+            Some("responses") => Protocol::Responses,
+            Some("messages") => Protocol::Anthropic,
+            // chat-completions and unknown protocols use Chat Completions.
+            _ => Protocol::OpenAi,
+        };
+        let url = self.commandcode_url(protocol.path())?;
+        Ok((protocol, url))
     }
 
     /// OpenCode Go's base URL. The documented gateway is `…/inference/go`; the older
@@ -319,6 +395,10 @@ impl Config {
             // Native protocol routing is chosen per selected model in `Provider::build`.
             return self.opencode_go_native_endpoint(None, None);
         }
+        if self.kind.is_commandcode() {
+            // Native protocol routing is chosen per selected model in `Provider::build`.
+            return self.commandcode_native_endpoint(None);
+        }
         if is_codex_subscription_url(&url) {
             let path = if path.ends_with("/responses") { path } else { format!("{path}/responses") };
             url.set_path(&path);
@@ -401,6 +481,7 @@ fn official_key_env(base_url: &str) -> Option<&'static str> {
         ("api.openai.com", "" | "/v1" | "/v1/chat/completions") => Some("OPENAI_API_KEY"),
         ("api.anthropic.com", "" | "/v1" | "/v1/messages") => Some("ANTHROPIC_API_KEY"),
         ("opencode.ai", "/inference/go" | "/zen/go" | "/zen/go/v1") => Some("OPENCODE_GO_API_KEY"),
+        ("api.commandcode.ai", "/provider/v1" | "/provider") => Some("COMMAND_CODE_API_KEY"),
         _ => None,
     }
 }
@@ -740,6 +821,10 @@ impl OpenAiStream {
             Some("content_filter") => {
                 bail!("Provider stopped the response because of its content filter")
             }
+            // Command Code answers HTTP 200 with `finish_reason: "error"` when an upstream
+            // fails mid-stream. Treat it as retryable (partial text is already kept), not as a
+            // permanent failure that would disable fallback.
+            Some("error") => Err(transient("The provider failed mid-response; retrying is safe")),
             Some(reason) => bail!(
                 "Provider ended with {} before returning a usable answer",
                 safe_label(reason)
@@ -1112,9 +1197,10 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
             .any(|code| codes.iter().any(|known| code.eq_ignore_ascii_case(known)))
     };
     if status == Some(401) { return Authentication; }
+    // Command Code/OpenAI-style quota and entitlement codes.
     if status == Some(402) || has_code(&[
         "insufficient_quota", "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached",
-        "payment_required", "insufficient_credits",
+        "payment_required", "insufficient_credits", "upgrade_required",
     ]) {
         return Quota;
     }
@@ -1131,16 +1217,29 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
                 "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
         return Authentication;
     }
+    // A body larger than the provider accepts is an overflow, so compaction can trigger.
+    if status == Some(413)
+        || has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
+        return Overflow;
+    }
     if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
         || crate::context::is_overflow(&anyhow!("{message}"))
     {
         return Overflow;
     }
-    if has_code(&["invalid_request_error", "unsupported_parameter", "unknown_parameter", "permission_error", "not_found_error"]) {
+    if has_code(&[
+        "invalid_request_error", "unsupported_parameter", "unknown_parameter", "permission_error", "not_found_error",
+        // Command Code routing/refusal codes: the endpoint or model cannot serve this request.
+        "unsupported_model", "model_region_unavailable", "content_policy_refused", "upstream_refused",
+        "cmd_zdr_no_providers",
+    ]) {
         return Rejection;
     }
     if matches!(status, Some(408 | 500..=599))
-        || has_code(&["overloaded_error", "server_error", "internal_server_error", "service_unavailable"]) {
+        || has_code(&[
+            "overloaded_error", "server_error", "internal_server_error", "service_unavailable",
+            "model_temporarily_unavailable", "upstream_unavailable", "api_error",
+        ]) {
         return Transient;
     }
     if matches!(status, Some(400..=499)) {
@@ -1322,6 +1421,100 @@ fn apply_opencode_go_anthropic_reasoning(body: &mut Value, effort: &str, efforts
     }
 }
 
+/// The catalog id for a native protocol, matching `GenerationOptions::api_protocol`.
+fn commandcode_protocol_id(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::OpenAi => "chat-completions",
+        Protocol::Responses => "responses",
+        Protocol::Anthropic => "messages",
+    }
+}
+
+/// Headless ZDR parity: `HERMES_RUST_COMMANDCODE_ZDR` wins over the CLI's `CMD_ZDR`. Returns
+/// `None` when neither is set, so the endpoint default (on) applies.
+fn commandcode_zdr_env() -> Option<bool> {
+    let parse = |name: &str| match std::env::var(name).ok()?.trim() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
+    };
+    parse("HERMES_RUST_COMMANDCODE_ZDR").or_else(|| parse("CMD_ZDR"))
+}
+
+/// Command Code's disable value is `"off"`, not `"none"`. The strongest level is `max`.
+fn commandcode_effort(effort: &str) -> &str {
+    match effort {
+        "none" => "off",
+        "ultra" => "max",
+        other => other,
+    }
+}
+
+/// Prefer an effort the catalog lists, but only clamp down; never invent a value. Without an
+/// advertised list the requested value is kept (Command Code carries no effort metadata).
+fn commandcode_clamp_effort<'a>(effort: &'a str, efforts: &'a [String]) -> &'a str {
+    if efforts.is_empty() {
+        return effort;
+    }
+    if efforts.iter().any(|listed| listed == effort) {
+        return effort;
+    }
+    const ORDER: [&str; 8] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    let rank = ORDER.iter().position(|candidate| *candidate == effort).unwrap_or(3);
+    ORDER[..=rank].iter().rev()
+        .find(|candidate| efforts.iter().any(|listed| listed == **candidate))
+        .copied()
+        .or_else(|| efforts.first().map(String::as_str))
+        .unwrap_or(effort)
+}
+
+/// Chat Completions takes `reasoning_effort`. A model that cannot disable thinking gets no
+/// disable value instead of a value that 400s; Mercury never sends `"none"`.
+fn apply_commandcode_chat_reasoning(body: &mut Value, effort: &str, efforts: &[String]) {
+    let effort = commandcode_effort(effort);
+    if effort == "off" && efforts.is_empty() {
+        // Unknown capability: omit rather than risk a 400 from a model that always thinks.
+        return;
+    }
+    body["reasoning_effort"] = json!(commandcode_clamp_effort(effort, efforts));
+}
+
+/// Messages follows Anthropic's rules: an effort budget on older models, adaptive thinking with
+/// `output_config.effort` when the catalog advertises efforts.
+fn apply_commandcode_anthropic_reasoning(body: &mut Value, effort: &str, efforts: &[String]) {
+    let effort = commandcode_effort(effort);
+    if effort == "off" {
+        if efforts.is_empty() {
+            // Only disable where the catalog confirms the model lists an off value.
+            return;
+        }
+        body["thinking"] = json!({"type": "disabled"});
+        return;
+    }
+    let effort = commandcode_clamp_effort(effort, efforts);
+    if !efforts.is_empty() {
+        body["thinking"] = json!({"type": "adaptive"});
+        body["output_config"]["effort"] = json!(effort);
+        if let Some(body) = body.as_object_mut() {
+            body.remove("temperature");
+        }
+        return;
+    }
+    let budget = match effort {
+        "minimal" | "low" => 1_024,
+        "medium" => 4_096,
+        "high" => 10_240,
+        _ => 24_576,
+    };
+    let budget = budget.min(body["max_tokens"].as_u64().unwrap_or(8_192).saturating_sub(1));
+    if budget >= 1_024 {
+        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+        if let Some(body) = body.as_object_mut() {
+            body.remove("temperature");
+        }
+    }
+}
+
 /// A route-stable `x-opencode-session` for inference that belongs to no conversation
 /// (plugin structured calls, embeddings). Conversation turns use `Session`'s ID instead.
 fn opencode_go_route_session(config: &Config) -> String {
@@ -1415,7 +1608,7 @@ pub(crate) struct Provider {
 }
 
 fn skips_provider_resolution(kind: ProviderKind) -> bool {
-    kind == ProviderKind::CliProxyApi || kind.is_opencode_go()
+    kind == ProviderKind::CliProxyApi || kind.is_opencode_go() || kind.is_commandcode()
 }
 
 impl Provider {
@@ -1450,6 +1643,16 @@ impl Provider {
                 options.session_id = opencode_go_route_session(&config);
             }
         }
+        if config.kind.is_commandcode() && inference {
+            // Discovery works without a key; inference does not.
+            ensure!(
+                !config.api_key.trim().is_empty(),
+                "Enter your Command Code API key in Provider settings"
+            );
+            if let Some(zdr) = config.commandcode_env_zdr {
+                options.zdr = zdr;
+            }
+        }
         let group = options.provider_group.as_deref();
         let route_key = if inference {
             if config.kind == ProviderKind::CliProxyApi && options.reasoning_effort.is_none() {
@@ -1467,6 +1670,8 @@ impl Provider {
                 options.api_protocol.as_deref(),
                 options.api_base_url.as_deref(),
             )?
+        } else if config.kind.is_commandcode() {
+            config.commandcode_native_endpoint(options.api_protocol.as_deref())?
         } else {
             config.endpoint_for_group(group, inference)?
         };
@@ -1478,7 +1683,7 @@ impl Provider {
             .connect_timeout(Duration::from_secs(15))
             // Silence, not length: a long reply may stream for many minutes.
             .read_timeout(Duration::from_secs(180))
-            .user_agent(if config.kind.is_opencode_go() {
+            .user_agent(if config.kind.uses_catalog_route() {
                 concat!("Mercury/", env!("CARGO_PKG_VERSION"))
             } else {
                 concat!("HermesRust/", env!("CARGO_PKG_VERSION"))
@@ -1690,7 +1895,8 @@ impl Provider {
     pub(crate) fn config(&self) -> &Config { &self.config }
 
     fn keeps_response_reasoning(&self) -> bool {
-        self.config.kind == ProviderKind::CliProxyApi && self.protocol == Protocol::Responses
+        self.protocol == Protocol::Responses
+            && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode())
     }
 
     pub(crate) fn options(&self) -> &crate::models::GenerationOptions { &self.options }
@@ -1742,13 +1948,67 @@ impl Provider {
         mut messages: Vec<Value>,
         tools: &[Value],
         replay: Option<&str>,
-        emit: impl FnMut(&str) -> Result<()>,
+        mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
         if self.fallback_credentials.is_some() {
             let protected = self.failed_credentials();
             let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
             crate::privacy::redact_known_credentials(&mut messages, &keys);
         }
+        let mut body = self.stream_body(&messages, tools)?;
+        self.apply_generation_options(&mut body)?;
+        let keep_items = self.protocol == Protocol::Responses;
+        if self.keeps_response_reasoning() {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        let (mut output, scope) = match self
+            .request_stream(&mut body, replay, keep_items, None, &mut emit)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(error) if self.unsupported_model(&error) => {
+                // The saved route can drift: a model may move from one wire to another. Re-resolve
+                // once from the catalog and retry on the corrected path. If the route does not
+                // change, report the original error rather than retrying blindly.
+                let Some(protocol) = self.commandcode_reresolved_protocol().await else {
+                    return Err(error);
+                };
+                let mut retry_options = self.options.clone();
+                retry_options.api_protocol = Some(commandcode_protocol_id(protocol).to_owned());
+                let retry = Provider::build(self.config.clone(), retry_options, true)?;
+                let keep_items = retry.protocol == Protocol::Responses;
+                let mut retry_body = retry.stream_body(&messages, tools)?;
+                retry.apply_generation_options(&mut retry_body)?;
+                if retry.keeps_response_reasoning() {
+                    retry_body["include"] = json!(["reasoning.encrypted_content"]);
+                }
+                let (output, scope) = retry
+                    .request_stream(&mut retry_body, replay, keep_items, None, &mut emit)
+                    .await?;
+                let mut output = output;
+                if keep_items {
+                    output.continuation =
+                        responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
+                }
+                if retry.protocol == Protocol::OpenAi || keep_items {
+                    output.replay_route = Some(scope);
+                }
+                return Ok(output);
+            }
+            Err(error) => return Err(error),
+        };
+        if keep_items {
+            output.continuation = responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
+        }
+        if self.protocol == Protocol::OpenAi || keep_items {
+            output.replay_route = Some(scope);
+        }
+        Ok(output)
+    }
+
+    /// Assemble the request body for the provider's selected protocol.
+    fn stream_body(&self, messages: &[Value], tools: &[Value]) -> Result<Value> {
+        let mut messages = messages.to_vec();
         if self.protocol != Protocol::Responses {
             responses_reasoning::clear_for_other_protocols(&mut messages);
         }
@@ -1774,24 +2034,49 @@ impl Provider {
             Protocol::OpenAi => cache_openrouter_prefix(&self.endpoint, &mut body),
             Protocol::Responses => {}
         }
-        self.apply_generation_options(&mut body)?;
-        let keep_items = self.protocol == Protocol::Responses;
-        if self.keeps_response_reasoning() {
-            body["include"] = json!(["reasoning.encrypted_content"]);
+        Ok(body)
+    }
+
+    /// Whether this error is Command Code's `400 unsupported_model` (or `invalid_request_error`
+    /// naming an unsupported model), meaning the saved wire is wrong for the selected model.
+    fn unsupported_model(&self, error: &anyhow::Error) -> bool {
+        if !self.config.kind.is_commandcode() {
+            return false;
         }
-        let (mut output, scope) = self.request_stream(&mut body, replay, keep_items, None, emit).await?;
-        if keep_items {
-            output.continuation = responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
-        }
-        if self.protocol == Protocol::OpenAi || keep_items {
-            output.replay_route = Some(scope);
-        }
-        Ok(output)
+        let Some(failure) = error.downcast_ref::<ProviderFailure>() else {
+            return false;
+        };
+        failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
+            && failure.kind == FailureKind::Rejection
+    }
+
+    /// Re-read the public catalog for the selected model and derive its native protocol. A `400
+    /// unsupported_model` from Command Code means the saved protocol no longer matches; this
+    /// resolves the correct wire once so a drifted route does not hard-fail until rediscovery.
+    /// Returns `None` when the model is gone or the derived protocol is unchanged.
+    async fn commandcode_reresolved_protocol(&self) -> Option<Protocol> {
+        let config = self.config.clone();
+        let models = tokio::time::timeout(Duration::from_secs(10), crate::models::discover(config))
+            .await
+            .ok()
+            .and_then(Result::ok)?;
+        let model = models.into_iter().find(|model| model.id == self.config.model.trim())?;
+        let recommended = model.recommended_api.as_deref().or_else(|| model.derived_api())?;
+        let protocol = match recommended {
+            "responses" => Protocol::Responses,
+            "messages" => Protocol::Anthropic,
+            _ => Protocol::OpenAi,
+        };
+        (protocol != self.protocol).then_some(protocol)
     }
 
     fn apply_generation_options(&self, body: &mut Value) -> Result<()> {
         if self.config.kind.is_opencode_go() {
             return self.apply_opencode_go_options(body);
+        }
+        if self.config.kind.is_commandcode() {
+            self.assert_zdr_tools(body)?;
+            return self.apply_commandcode_options(body);
         }
         if self.config.kind != ProviderKind::CliProxyApi {
             return match self.protocol {
@@ -1867,6 +2152,60 @@ impl Provider {
         self.config.kind.is_opencode_go() && self.protocol == Protocol::Responses
     }
 
+    /// Command Code rejects `"none"`; the disable value is `"off"`, and only models that can
+    /// disable thinking accept it. Per-route translation mirrors the documented controls.
+    fn apply_commandcode_options(&self, body: &mut Value) -> Result<()> {
+        let mut options = self.options.clone();
+        let effort = options.reasoning_effort.take();
+        match self.protocol {
+            Protocol::Responses => {
+                options.apply_responses(body)?;
+                if let Some(effort) = effort.as_deref() {
+                    let effort = commandcode_effort(effort);
+                    let mut reasoning = json!({"effort": effort});
+                    if effort != "off" {
+                        // Keep the chain of thought across tool loops.
+                        reasoning["summary"] = json!("auto");
+                    }
+                    body["reasoning"] = reasoning;
+                }
+            }
+            Protocol::Anthropic => {
+                options.apply(body, true)?;
+                if let Some(effort) = effort.as_deref() {
+                    apply_commandcode_anthropic_reasoning(body, effort, &self.options.reasoning_efforts);
+                }
+            }
+            Protocol::OpenAi => {
+                options.apply(body, false)?;
+                if let Some(effort) = effort.as_deref() {
+                    apply_commandcode_chat_reasoning(body, effort, &self.options.reasoning_efforts);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Under ZDR only client-executed tools are accepted (`function`, `custom`, `local_shell`).
+    /// Mercury only ever sends `function` tools, so this is satisfied by construction; assert it
+    /// so a future built-in declaration fails here with a clear message instead of upstream.
+    fn assert_zdr_tools(&self, body: &Value) -> Result<()> {
+        if !self.options.zdr {
+            return Ok(());
+        }
+        if let Some(tools) = body["tools"].as_array() {
+            ensure!(
+                tools.iter().all(|tool| tool["type"] == "function"
+                    || (self.protocol == Protocol::Anthropic
+                        && tool.get("type").is_none()
+                        && tool["name"].is_string()
+                        && tool["input_schema"].is_object())),
+                "Zero Data Retention only accepts client-executed function tools; disable ZDR to use a built-in tool"
+            );
+        }
+        Ok(())
+    }
+
     fn post(&self, endpoint: &Url, body: &Value, accept: &str, key: &str) -> RequestBuilder {
         let mut request = self
             .client
@@ -1880,6 +2219,11 @@ impl Provider {
             }
             request = request.header("x-title", "Mercury");
         }
+        if self.config.kind.is_commandcode() && self.options.zdr {
+            // ZDR is a per-request header, never a body field. Omitting it silently would hand
+            // the user the weaker default retention posture.
+            request = request.header("x-cmd-zdr", "1");
+        }
         self.authenticate(request, endpoint, key)
     }
 
@@ -1889,6 +2233,9 @@ impl Provider {
         }
         if self.config.kind.is_opencode_go() {
             return self.config.opencode_go_catalog_url();
+        }
+        if self.config.kind.is_commandcode() {
+            return self.config.commandcode_catalog_url();
         }
         let base = self.endpoint.path().strip_suffix(self.protocol.path())
             .ok_or_else(|| anyhow!("Invalid model catalog endpoint"))?;
@@ -1971,6 +2318,17 @@ impl Provider {
 
     fn authenticate(&self, mut request: RequestBuilder, endpoint: &Url, key: &str) -> RequestBuilder {
         let key = key.trim();
+        if self.config.kind.is_commandcode() {
+            // Command Code takes a Bearer token on every route, including Messages. It rejects
+            // `x-api-key` even on the Anthropic wire.
+            if !key.is_empty() {
+                request = request.bearer_auth(key);
+            }
+            if self.protocol == Protocol::Anthropic {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            return request;
+        }
         if self.config.kind.is_opencode_go() {
             if !key.is_empty() {
                 request = request.bearer_auth(key);
@@ -2544,6 +2902,11 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         failure.set_retry_after(retry_after);
         return failure.into();
     }
+    if kind.is_commandcode()
+        && let Some(error) = commandcode_error(status, reason, value.as_ref())
+    {
+        return error;
+    }
     let kind = if invalid_bearer {
         FailureKind::Authentication
     } else {
@@ -2575,6 +2938,50 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         "non-JSON error"
     };
     failure(format!("Provider HTTP {status} — {hint} ({format}; content type: {content_type})"))
+}
+
+/// Command Code error codes that need more than a generic class: `upgrade_required` is quota
+/// with an actionable message, and `cmd_zdr_no_providers` is a fail-closed ZDR refusal that must
+/// name the model and never silently downgrade.
+fn commandcode_error(
+    status: reqwest::StatusCode,
+    reason: Option<&str>,
+    value: Option<&Value>,
+) -> Option<anyhow::Error> {
+    let code = value.and_then(|value| {
+        value
+            .pointer("/error/code")
+            .or_else(|| value.pointer("/error/type"))
+            .or_else(|| value.get("code"))
+            .or_else(|| value.get("type"))
+            .and_then(Value::as_str)
+    });
+    let is = |name: &str| code.is_some_and(|code| code.eq_ignore_ascii_case(name));
+    let failure = |kind: FailureKind, message: String| {
+        let mut failure = ProviderFailure::new(kind, message);
+        failure.status = Some(status);
+        Some(failure.into())
+    };
+    if is("upgrade_required") {
+        return failure(
+            FailureKind::Quota,
+            "Command Code uses Provider API credits on Go plans. Add credits to your plan at \
+             https://commandcode.ai/studio — https://commandcode.ai/docs/provider"
+                .into(),
+        );
+    }
+    if is("cmd_zdr_no_providers") {
+        let detail = reason.unwrap_or("this model has no zero-data-retention upstream today");
+        return failure(
+            FailureKind::Rejection,
+            format!(
+                "Zero Data Retention was requested, but the selected model has no ZDR-capable \
+                 upstream: {detail}. Turn off ZDR for this model or pick another model. \
+                 See https://commandcode.ai/docs/resources/zdr"
+            ),
+        );
+    }
+    None
 }
 
 /// A Go-window 429 is different from a per-model throttle: it means the rolling,
