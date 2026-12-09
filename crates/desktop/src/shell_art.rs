@@ -776,4 +776,3 @@ mod ground_tests {
         assert_eq!(hex(Color::from_rgb8(0x0d, 0x0d, 0x23)), "#0d0d23");
     }
 }
-
