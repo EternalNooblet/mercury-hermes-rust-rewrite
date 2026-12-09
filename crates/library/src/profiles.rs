@@ -8,6 +8,8 @@ use fs2::FileExt;
 use std::{fs, io::Write, path::{Path, PathBuf}, process::Command};
 
 mod archive;
+mod backup_archive;
+mod backup_identity;
 #[cfg(test)]
 mod delete_tests;
 
@@ -35,6 +37,24 @@ pub(crate) fn named_registry(home: &Path) -> Option<PathBuf> {
 
 fn is_migration_store(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
+}
+
+const LIVE_DATABASE_FILES: [&str; 5] = [
+    hermes_engine::db::FILE,
+    "mercury.db-wal",
+    "mercury.db-shm",
+    "mercury.db-journal",
+    "mercury.db.setup",
+];
+
+fn omit_profile_archive_member(member: &Path) -> bool {
+    // Managed enrollment is installation-local, as is the top-level migration store.
+    member == Path::new("plugin-data/reliquary-storage.json")
+        || (member.parent() == Some(Path::new("")) && member.file_name().is_some_and(|leaf| {
+            // Leave out exact installed names even if an optional companion appeared
+            // after capturing the protected identities. Do not fold user filenames.
+            is_migration_store(leaf) || LIVE_DATABASE_FILES.iter().any(|name| leaf == *name)
+        }))
 }
 
 fn map_profile_create_error(error: std::io::Error) -> anyhow::Error {
@@ -412,25 +432,7 @@ impl Library {
         // restored profile refuses to open.
         let archive = Library::open_holding(&profile, Some(&_lock))?.holding_catalog(|| {
             let _copy = archive::snapshot(&profile, &copy)?;
-            // The archive holds the profile's chats and settings: tar fills a private file, which
-            // then takes the chosen name.
-            let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            let archive = tempfile::NamedTempFile::new_in(parent).context("Could not write the profile archive")?.into_temp_path();
-            // The live database and its companions sit at the profile's top level only: they are
-            // left out by naming everything else, so a user's file with a similar name anywhere in
-            // the profile is still exported. tar's exclusion patterns match at every depth.
-            let mut members = Vec::new();
-            for entry in fs::read_dir(&profile)? {
-                let entry = entry?.file_name();
-                if !is_migration_store(&entry) && !entry.to_string_lossy().starts_with(hermes_engine::db::FILE) {
-                    members.push(Path::new(name).join(entry));
-                }
-            }
-            // The catalog lock makes the member list nonempty even for a new profile.
-            // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
-            let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
-            ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
-            Ok(archive)
+            backup_archive::write(&profile, name, dest, &LIVE_DATABASE_FILES, omit_profile_archive_member)
         })?;
         archive.persist(dest).context("Could not write the profile archive")?;
         Ok(())
@@ -1207,6 +1209,150 @@ mod tests {
     }
     fn claimed(home: &Path) -> String {
         rusqlite::Connection::open(home.join("state.db")).unwrap().query_row("SELECT home FROM projection_owner", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn an_export_preserves_database_like_filenames_and_excludes_live_database_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        let named = source.create_profile("work").unwrap();
+        let profile = Library::open(&named.path).unwrap();
+        let chat = profile.create_session(None, Some("Saved chat")).unwrap();
+        let (_writer, _) = hermes_engine::ConversationWriter::open(&chat.directory).unwrap();
+
+        fs::write(named.path.join("mercury.db.setup"), b"live setup").unwrap();
+        fs::write(named.path.join("mercury.db.notes"), b"root db notes\x00\xff").unwrap();
+        fs::write(named.path.join("mercury.db-wal.notes"), b"root wal notes").unwrap();
+        let project = named.path.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("mercury.db.notes"), b"project db notes").unwrap();
+        fs::write(project.join("mercury.db-wal.notes"), b"project wal notes").unwrap();
+
+        let archive = dir.path().join("work.tar.gz");
+        source.export_profile("work", &archive).unwrap();
+        drop(_writer);
+
+        let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8(output.stdout).unwrap();
+        let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
+        for excluded in LIVE_DATABASE_FILES {
+            assert!(!entries.contains(&format!("work/{excluded}").as_str()), "live db file leaked: {excluded}");
+        }
+        assert!(entries.contains(&format!("work/{EXPORTED_DATABASE}").as_str()));
+        assert!(entries.contains(&"work/mercury.db.notes"));
+        assert!(entries.contains(&"work/mercury.db-wal.notes"));
+        assert!(entries.contains(&"work/project/mercury.db.notes"));
+        assert!(entries.contains(&"work/project/mercury.db-wal.notes"));
+
+        let target = Library::open(dir.path().join("target")).unwrap();
+        target.import_profile(&archive).unwrap();
+        let restored = target.profile_path("work").unwrap();
+        assert_eq!(fs::read(restored.join("mercury.db.notes")).unwrap(), b"root db notes\x00\xff");
+        assert_eq!(fs::read(restored.join("mercury.db-wal.notes")).unwrap(), b"root wal notes");
+        assert_eq!(fs::read(restored.join("project/mercury.db.notes")).unwrap(), b"project db notes");
+        assert_eq!(fs::read(restored.join("project/mercury.db-wal.notes")).unwrap(), b"project wal notes");
+        assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Saved chat");
+    }
+
+    #[test]
+    fn an_export_excludes_hard_links_to_the_live_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Library::open(dir.path().join("source")).unwrap();
+        let profile = source.create_profile("hardlink").unwrap().path;
+        let chat = Library::open(&profile).unwrap().create_session(None, Some("Hard-linked database")).unwrap();
+        // Use a distinct name so this exercises a true hard-link alias on both
+        // case-sensitive and case-insensitive filesystems.
+        let alias = "db-hardlink-alias.bin";
+        fs::hard_link(
+            profile.join(hermes_engine::db::FILE),
+            profile.join(alias),
+        ).unwrap();
+
+        let archive = dir.path().join("hardlink.tar.gz");
+        source.export_profile("hardlink", &archive).unwrap();
+        let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8(output.stdout).unwrap();
+        assert!(!listing.lines().any(|entry| entry == format!("hardlink/{alias}")),
+            "a hard link to the live database must not be copied into the archive");
+
+        let target = Library::open(dir.path().join("target")).unwrap();
+        target.import_profile(&archive).unwrap();
+        let restored = target.profile_path("hardlink").unwrap();
+        assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Hard-linked database");
+    }
+
+    #[test]
+    fn an_export_distinguishes_case_aliases_from_separate_user_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe_lower = dir.path().join("case-probe.txt");
+        let probe_upper = dir.path().join("CASE-PROBE.TXT");
+        fs::write(&probe_lower, b"probe").unwrap();
+        let case_insensitive = probe_upper.try_exists().unwrap();
+
+        if case_insensitive {
+            let source = Library::open(dir.path().join("source")).unwrap();
+            let named = source.create_profile("alias").unwrap();
+            let chat = Library::open(&named.path).unwrap().create_session(None, Some("Alias chat")).unwrap();
+            fs::rename(named.path.join(hermes_engine::db::FILE), named.path.join("MERCURY.DB")).unwrap();
+            fs::write(named.path.join("Mercury.db.setup"), b"setup alias").unwrap();
+            let archive = dir.path().join("alias.tar.gz");
+            source.export_profile("alias", &archive).unwrap();
+
+            let output = Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+            assert!(output.status.success());
+            let listing = String::from_utf8(output.stdout).unwrap();
+            let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
+            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db")));
+            assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db.setup")));
+            assert!(entries.contains(&format!("alias/{EXPORTED_DATABASE}").as_str()));
+
+            let target = Library::open(dir.path().join("target")).unwrap();
+            target.import_profile(&archive).unwrap();
+            let restored = target.profile_path("alias").unwrap();
+            assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Alias chat");
+        } else {
+            // Case-sensitive filesystem: distinct differently-cased user files must be preserved.
+            let source = Library::open(dir.path().join("source")).unwrap();
+            let named = source.create_profile("work").unwrap();
+            let chat = Library::open(&named.path).unwrap().create_session(None, Some("Distinct chat")).unwrap();
+            fs::write(named.path.join("MERCURY.DB"), b"separate user db").unwrap();
+            fs::write(named.path.join("Mercury.db-wal"), b"separate user wal").unwrap();
+            let archive = dir.path().join("work.tar.gz");
+            source.export_profile("work", &archive).unwrap();
+
+            let target = Library::open(dir.path().join("target")).unwrap();
+            target.import_profile(&archive).unwrap();
+            let restored = target.profile_path("work").unwrap();
+            assert_eq!(fs::read(restored.join("MERCURY.DB")).unwrap(), b"separate user db");
+            assert_eq!(fs::read(restored.join("Mercury.db-wal")).unwrap(), b"separate user wal");
+            assert_eq!(Library::open(&restored).unwrap().session(&chat.id).unwrap().title, "Distinct chat");
+
+            // A symlink resolving to the same underlying file simulates a case alias and must be excluded.
+            #[cfg(unix)]
+            {
+                let alias = source.create_profile("alias").unwrap();
+                let alias_chat = Library::open(&alias.path).unwrap().create_session(None, Some("Aliased chat")).unwrap();
+                fs::write(alias.path.join("mercury.db.setup"), b"setup").unwrap();
+                std::os::unix::fs::symlink(alias.path.join(hermes_engine::db::FILE), alias.path.join("MERCURY.DB")).unwrap();
+                std::os::unix::fs::symlink(alias.path.join("mercury.db.setup"), alias.path.join("Mercury.db.setup")).unwrap();
+                let alias_archive = dir.path().join("alias.tar.gz");
+                source.export_profile("alias", &alias_archive).unwrap();
+
+                let output = Command::new("tar").arg("-tzf").arg(&alias_archive).output().unwrap();
+                assert!(output.status.success());
+                let listing = String::from_utf8(output.stdout).unwrap();
+                let entries: Vec<&str> = listing.lines().map(|line| line.trim_start_matches("./")).collect();
+                assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db")));
+                assert!(!entries.iter().any(|entry| entry.eq_ignore_ascii_case("alias/mercury.db.setup")));
+                assert!(entries.contains(&format!("alias/{EXPORTED_DATABASE}").as_str()));
+
+                target.import_profile(&alias_archive).unwrap();
+                let restored_alias = target.profile_path("alias").unwrap();
+                assert_eq!(Library::open(&restored_alias).unwrap().session(&alias_chat.id).unwrap().title, "Aliased chat");
+            }
+        }
     }
 
     #[test]
