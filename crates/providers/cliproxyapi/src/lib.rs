@@ -633,7 +633,6 @@ fn restore_source(key: &CatalogKey, config: &Config) -> Result<Option<Snapshot>>
         group.billing_api_key.clear();
     }
     let direct = Config {
-        commandcode_env_zdr: None,
         cliproxyapi: Some(Arc::new(direct)),
         ..config.clone()
     };
