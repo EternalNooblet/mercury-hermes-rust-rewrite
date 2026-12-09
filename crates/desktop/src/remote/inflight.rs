@@ -114,6 +114,7 @@ pub(super) fn restore(
             model: model.into(),
             context: String::new(),
             attachments: vec![],
+            message_times: vec![],
             entries: vec![],
             status: Status::Running,
         });

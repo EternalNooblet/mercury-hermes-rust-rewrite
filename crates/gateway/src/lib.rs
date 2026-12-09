@@ -3859,8 +3859,10 @@ fn turn_transcript(
         message["turn_id"] = json!(turn_id);
         message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
         message["model"] = json!(turn.model);
-        if let Some(ns) = sent {
-            message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
+        if let Some(ns) = turn.message_times.get(ordinal).copied().flatten().filter(|ns| *ns > 0).or(sent) {
+            let seconds = ns / 1_000_000_000;
+            let nanos = ns % 1_000_000_000;
+            message["timestamp"] = json!(seconds as f64 + nanos as f64 / 1_000_000_000.0);
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);
@@ -4451,6 +4453,7 @@ mod scoped_projection_tests {
             model: "test".into(),
             entries: Vec::new(),
             status: hermes_engine::Status::Complete,
+            message_times: Vec::new(),
         });
         assert_eq!(message_count(&single_prompt), 1);
         assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
@@ -4472,6 +4475,7 @@ mod scoped_projection_tests {
                 },
             ],
             status: hermes_engine::Status::Complete,
+            message_times: Vec::new(),
         });
         assert_eq!(message_count(&multi), 4);
         assert_eq!(message_count(&multi), transcript("sid", &multi, None).len());

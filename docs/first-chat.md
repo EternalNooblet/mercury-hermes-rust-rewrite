@@ -69,6 +69,10 @@ When a turn reaches a tool requiring approval, Hermes shows **Approval required*
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 
+When the terminal pane is open beside chat, click the pane you want to type in. A focused terminal also accepts text committed by an input method.
+
+To send a separate prompt while keeping an unfinished draft, open **Quick Entry**, choose **Current chat**, and send. The draft text and its attachments stay in the main composer.
+
 Open **Settings → Keyboard Shortcuts** to view or customize the available bindings. A keyboard layout or an existing custom binding can change what the app displays.
 
 ![The Keyboard Shortcuts settings page with bindings grouped by task](../assets/docs/keyboard-shortcuts.png)

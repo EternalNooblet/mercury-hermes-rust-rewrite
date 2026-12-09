@@ -5,7 +5,7 @@
 //! classic name beside its new one, what it is for and their own count of it.
 use super::{Hermes, Message, ui};
 use crate::appearance::{DISPLAY_FONT, text};
-use iced::{Alignment, Color, Element, Fill, Padding, widget::{Space, button, column, container, row}};
+use iced::{Alignment, Color, Element, Fill, Padding, widget::{Space, button, column, container, opaque, row}};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +145,105 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let panel = container(super::settings::quiet_scroll(container(body).padding(Padding { top: 40.0, right: 40.0, bottom: 40.0, left: 40.0 }).max_width(640)))
         .max_width(640).max_height(720)
         .style(move |_| ui::panel(p.background, 8.0, Some(p.ink(0.08))));
-    container(panel).center_x(Fill).center_y(Fill).width(Fill).height(Fill)
-        .style(|_| iced::widget::container::Style { background: Some(Color { a: 0.45, ..Color::BLACK }.into()), ..Default::default() }).into()
+    opaque(container(panel).center_x(Fill).center_y(Fill).width(Fill).height(Fill)
+        .style(|_| iced::widget::container::Style { background: Some(Color { a: 0.45, ..Color::BLACK }.into()), ..Default::default() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::widget::stack;
+    use iced_core::{Event, Point, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
+
+    struct LabelBounds<'a> { label: &'a str, bounds: Option<Rectangle> }
+    impl Operation for LabelBounds<'_> {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
+        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, value: &str) {
+            if value == self.label { self.bounds = Some(bounds); }
+        }
+    }
+
+    fn click(app: &Hermes, renderer: &mut iced::Renderer, label: Option<&str>) -> Vec<Message> {
+        let background = button(Space::new()).width(Fill).height(Fill)
+            .on_press(Message::Navigate(super::super::Screen::Provider));
+        let mut layers = stack![background].width(Fill).height(Fill);
+        if app.onboarding.open { layers = layers.push(view(app)); }
+        let mut ui = iced_runtime::UserInterface::build(layers, iced::Size::new(1220.0, 800.0),
+            iced_runtime::user_interface::Cache::new(), renderer);
+        let point = if let Some(label) = label {
+            let mut found = LabelBounds { label, bounds: None };
+            ui.operate(renderer, &mut found);
+            found.bounds.expect("the splash action is visible").center()
+        } else { Point::new(12.0, 12.0) };
+        let mut messages = Vec::new();
+        let _ = ui.update(&[
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ], mouse::Cursor::Available(point), renderer, &mut clipboard::Null, &mut messages);
+        messages
+    }
+
+    #[test]
+    fn splash_dims_the_background_without_hiding_it() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (app, _boot) = Hermes::new();
+            let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                super::super::appearance::UI_FONT,
+                16.into(),
+                None,
+            ))
+            .unwrap();
+            let mut tree = iced_runtime::UserInterface::build(
+                view(&app),
+                iced::Size::new(1220.0, 800.0),
+                Default::default(),
+                &mut renderer,
+            );
+            tree.draw(
+                &mut renderer,
+                &ui::theme_for(false),
+                &Default::default(),
+                mouse::Cursor::Unavailable,
+            );
+            let pixels =
+                Headless::screenshot(&mut renderer, iced::Size::new(1220, 800), 1.0, Color::WHITE);
+            let corner = &pixels[..4];
+            assert_eq!(corner[0], corner[1]);
+            assert_eq!(corner[1], corner[2]);
+            assert!(
+                (1..255).contains(&corner[0]),
+                "expected a translucent black backdrop over white, got {corner:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn splash_blocks_background_clicks_and_keeps_its_own_actions() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+                super::super::appearance::UI_FONT, 16.into(), None)).unwrap();
+            app.onboarding.open = false;
+            assert!(matches!(click(&app, &mut renderer, None).as_slice(),
+                [Message::Navigate(super::super::Screen::Provider)]));
+            app.onboarding.open = true;
+            for kind in [Kind::Welcome, Kind::Rename] {
+                app.onboarding.kind = kind;
+                assert!(click(&app, &mut renderer, None).is_empty(), "the backdrop consumes the click");
+                let action = if kind == Kind::Welcome { "Make it yours" } else { "Let’s get to work" };
+                let messages = click(&app, &mut renderer, Some(action));
+                assert!(matches!(messages.as_slice(), [Message::Onboarding(_)]));
+            }
+            app.onboarding.kind = Kind::Welcome;
+            let _ = update(&mut app, Action::Next);
+            assert!(click(&app, &mut renderer, None).is_empty());
+            assert!(matches!(click(&app, &mut renderer, Some("Back")).as_slice(),
+                [Message::Onboarding(Action::Back)]));
+            assert!(matches!(click(&app, &mut renderer, Some("Let’s get to work")).as_slice(),
+                [Message::Onboarding(Action::Close)]));
+            let _ = update(&mut app, Action::Close);
+            assert!(matches!(click(&app, &mut renderer, None).as_slice(),
+                [Message::Navigate(super::super::Screen::Provider)]));
+        });
+    }
 }

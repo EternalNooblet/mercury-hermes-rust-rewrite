@@ -15,6 +15,7 @@ pub(super) fn subscription() -> iced::Subscription<super::Message> {
 
 pub(super) fn tick(app: &mut Hermes) {
     let Some(library) = app.library.clone() else { return };
+    super::notifications::refresh(app);
     let catalog = library.catalog_revision();
     if catalog == app.sync.catalog { return }
     let first = app.sync.catalog.is_none();
@@ -41,7 +42,7 @@ mod tests {
         let other = hermes_library::Library::open(&root).unwrap();
         let made = other.create_session(None, None).unwrap();
         other.rename_session(&made.id, "Made elsewhere").unwrap();
-        hermes_engine::Session::open(&made.directory).unwrap().record_turn(hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "Hi".into(),
+        hermes_engine::Session::open(&made.directory).unwrap().record_turn(hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Hi".into(),
             model: "m".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "Hello".into(), calls: vec![] }], status: hermes_engine::Status::Complete }).unwrap();
         other.touch_session(&made.id).unwrap();
         assert!(!app.sessions.iter().any(|s| s.id == made.id));

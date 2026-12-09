@@ -101,7 +101,7 @@ fn title_comes_from_first_prompt_and_user_rename_is_retained() {
     let library = Library::open(temporary.path()).unwrap();
     let session = library.create_session(None, None).unwrap();
     let mut history = History::default();
-    history.turns.push(Turn { context: String::new(),
+    history.turns.push(Turn { message_times: vec![], context: String::new(),
         attachments: vec![],
         prompt: "  Help\n with   release notes  ".to_owned(),
         model: "test".to_owned(),
@@ -136,7 +136,7 @@ fn title_comes_from_first_prompt_and_user_rename_is_retained() {
 fn legacy_rust_history_is_copied_once_and_original_is_untouched() {
     let temporary = tempfile::tempdir().unwrap();
     let mut history = History::default();
-    history.turns.push(Turn { context: String::new(),
+    history.turns.push(Turn { message_times: vec![], context: String::new(),
         attachments: vec![],
         prompt: "Legacy synthetic prompt".to_owned(),
         model: "test".to_owned(),
@@ -445,6 +445,110 @@ fn older_optional_columns_and_literal_content_remain_compatible() {
 }
 
 #[test]
+fn stock_import_hides_model_only_rows_with_legacy_metadata() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_path = temporary.path().join("source.db");
+    let connection = synthetic_database(&source_path);
+    add_session(&connection, "original", "Conversation", None, None, None);
+    let hidden = serde_json::to_string(&json!({"model_only": true})).unwrap();
+    let legacy_hidden = serde_json::to_string(&hidden).unwrap();
+    for (role, content, metadata, timestamp) in [
+        ("user", "First question", None, 1.0),
+        ("user", "Merged current context", Some(hidden), 2.0),
+        ("user", "Merged legacy context", Some(legacy_hidden.clone()), 3.0),
+        ("assistant", "First answer", None, 4.0),
+        ("user", "Second question", Some(r#"{"model_only":false}"#.to_owned()), 5.0),
+        ("assistant", "Second answer", Some("invalid metadata".to_owned()), 6.0),
+    ] {
+        connection.execute(
+            "INSERT INTO messages(session_id,role,content,display_metadata,timestamp,display_identity) VALUES ('original',?1,?2,?3,?4,CAST(?2 AS BLOB))",
+            params![role, content, metadata, timestamp],
+        ).unwrap();
+    }
+    drop(connection);
+    let source = HermesHistory::open(&source_path).unwrap();
+    let archive = source.read_session("original").unwrap();
+    assert_eq!(archive.messages[2].display_metadata, json!({"model_only": true}));
+    assert_eq!(archive.messages[2].raw["display_metadata"], legacy_hidden);
+    let library = Library::open(temporary.path().join("native")).unwrap();
+    let imported = library.import_hermes(&source, "original", None).unwrap();
+    assert_eq!(imported.imported_messages, 4);
+    let native = hermes_engine::read_history(&imported.session.directory).unwrap();
+    assert_eq!(native.turns.len(), 2);
+    assert_eq!(native.turns[0].prompt, "First question");
+    assert_eq!(native.turns[1].prompt, "Second question");
+    assert!(matches!(&native.turns[0].entries[..], [Entry::Assistant { text, .. }] if text == "First answer"));
+    assert!(matches!(&native.turns[1].entries[..], [Entry::Assistant { text, .. }] if text == "Second answer"));
+    let stored: HermesArchive = serde_json::from_reader(File::open(imported.archive_path).unwrap()).unwrap();
+    assert_eq!(stored.messages.len(), 6);
+    assert_eq!(stored.messages[2].raw["display_metadata"], legacy_hidden);
+}
+
+#[test]
+fn stock_import_keeps_each_original_message_time_in_native_storage() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_path = temporary.path().join("source.db");
+    let connection = synthetic_database(&source_path);
+    add_session(&connection, "original", "Conversation", None, None, None);
+    add_message(&connection, "original", "user", "Check the time", 1_700_000_000.25);
+    connection.execute(
+        "INSERT INTO messages(session_id,role,content,tool_calls,timestamp) VALUES ('original','assistant','Checking',?1,1700000001.5)",
+        [json!([{"id":"time-call","type":"function","function":{"name":"clock","arguments":"{}"}}]).to_string()],
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO messages(session_id,role,content,tool_call_id,timestamp) VALUES ('original','tool','Recorded time','time-call',1700000002.75)", [],
+    ).unwrap();
+    add_message(&connection, "original", "assistant", "Time checked", 1_700_000_003.0);
+    add_message(&connection, "original", "user", "Check again", 1_700_100_000.125);
+    add_message(&connection, "original", "assistant", "Checked again", 1_700_100_001.875);
+    drop(connection);
+    let source = HermesHistory::open(&source_path).unwrap();
+    let library = Library::open(temporary.path().join("native")).unwrap();
+    let imported = library.import_hermes(&source, "original", None).unwrap();
+    let native = hermes_engine::read_history(&imported.session.directory).unwrap();
+    assert_eq!(native.turns[0].message_times, vec![
+        Some(1_700_000_000_250_000_000), Some(1_700_000_001_500_000_000),
+        Some(1_700_000_002_750_000_000), Some(1_700_000_003_000_000_000),
+    ]);
+    assert_eq!(native.turns[1].message_times, vec![Some(1_700_100_000_125_000_000), Some(1_700_100_001_875_000_000)]);
+    let saved = hermes_engine::conversation_json(&imported.session.directory).unwrap().unwrap();
+    hermes_engine::restore_conversation(&imported.session.directory, saved).unwrap();
+    assert_eq!(hermes_engine::read_history(&imported.session.directory).unwrap(), native);
+}
+
+#[test]
+fn stock_import_keeps_messages_when_original_times_are_missing_or_invalid() {
+    let temporary = tempfile::tempdir().unwrap();
+    for (name, timestamp_column) in [("absent", ""), ("invalid", ", timestamp") ] {
+        let source_path = temporary.path().join(format!("{name}.db"));
+        let connection = Connection::open(&source_path).unwrap();
+        connection.execute_batch(&format!(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL); INSERT INTO sessions VALUES ('original','cli',1); CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT{timestamp_column});"
+        )).unwrap();
+        for (index, role) in ["user", "assistant", "user", "assistant"].into_iter().enumerate() {
+            connection.execute(
+                "INSERT INTO messages(id,session_id,role,content) VALUES (?1,'original',?2,'Repeated text')",
+                params![index as i64 + 1, role],
+            ).unwrap();
+        }
+        if name == "invalid" {
+            connection.execute_batch("UPDATE messages SET timestamp = CASE id WHEN 1 THEN NULL WHEN 2 THEN -1 WHEN 3 THEN 1e100 ELSE 'unknown' END;").unwrap();
+            connection.execute("INSERT INTO messages VALUES (5,'original','user','Infinite time',?1)", [f64::INFINITY]).unwrap();
+            connection.execute("INSERT INTO messages VALUES (6,'original','assistant','Zero time',0)", []).unwrap();
+        }
+        drop(connection);
+        let source = HermesHistory::open(&source_path).unwrap();
+        let library = Library::open(temporary.path().join(format!("native-{name}"))).unwrap();
+        let imported = library.import_hermes(&source, "original", None).unwrap();
+        assert_eq!(imported.imported_messages, if name == "invalid" { 6 } else { 4 });
+        let native = hermes_engine::read_history(&imported.session.directory).unwrap();
+        assert_eq!(native.turns.len(), if name == "invalid" { 3 } else { 2 });
+        assert!(native.turns.iter().all(|turn| turn.message_times.iter().all(Option::is_none)));
+        assert!(imported.warnings.iter().any(|warning| warning.contains("message dates")));
+    }
+}
+
+#[test]
 fn active_rollback_journal_is_rejected_without_recovery_or_source_writes() {
     let temporary = tempfile::tempdir().unwrap();
     let path = temporary.path().join("state.db");
@@ -532,7 +636,7 @@ fn deleting_a_chat_removes_it_from_the_database() {
 
 fn send_turn(library: &Library, session: &SessionSummary, prompt: &str) {
     let mut history = History::default();
-    history.turns.push(Turn { context: String::new(), attachments: vec![], prompt: prompt.to_owned(), model: "test".to_owned(), entries: vec![], status: Status::Complete });
+    history.turns.push(Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.to_owned(), model: "test".to_owned(), entries: vec![], status: Status::Complete });
     save_history(&session.directory, &history);
     library.touch_session(&session.id).unwrap();
 }
@@ -611,7 +715,7 @@ fn choosing_no_project_never_opens_a_bot_chat() {
 fn the_original_conversation_moves_with_its_attachments_and_running_turn() {
     let temporary = tempfile::tempdir().unwrap();
     let file = hermes_engine::Attachment::capture_bytes(temporary.path(), "notes.txt".into(), b"saved notes").unwrap();
-    let turn = |entries: Vec<Entry>| Turn { context: String::new(), attachments: vec![file.clone()], prompt: "Read it".into(),
+    let turn = |entries: Vec<Entry>| Turn { message_times: vec![], context: String::new(), attachments: vec![file.clone()], prompt: "Read it".into(),
         model: "test".into(), entries, status: Status::Interrupted };
     let mut history = History::default();
     history.turns.push(turn(vec![Entry::Assistant { continuation: None, text: "First".into(), calls: vec![] }]));
@@ -656,7 +760,7 @@ fn a_chat_saved_without_its_activity_is_listed_and_never_reused() {
         let library = Library::open(home).unwrap();
         let chat = library.create_session(None, None).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { context: String::new(), attachments: vec![], prompt: "Saved before a crash".into(),
+        history.turns.push(Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Saved before a crash".into(),
             model: "test".into(), entries: vec![], status: Status::Complete });
         // The turn is saved, and the process stops before the catalog records it.
         save_history(&chat.directory, &history);

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 pub(super) enum Action {
     Roster(bool), Open(String), New, Edit(String), Cancel,
     Name(String), Description(String), Emoji(String), Soul(text_editor::Action),
-    Save, Delete(String), ConfirmDelete, DeleteDone(String, std::path::PathBuf, Result<serde_json::Value, String>), Menu, Toasts,
+    Save, SaveAndRefresh, Delete(String), ConfirmDelete, DeleteDone(String, std::path::PathBuf, Result<serde_json::Value, String>), Menu, Toasts,
     // Roster sections (user-sections.ts)
     NewSection(Option<String>), RenameSection(String), SectionName(String), SaveSection, DeleteSection(String),
     MoveSection(String, i32), RowMenu(String), MoveTo(String, Option<String>), SectionMenu(String),
@@ -66,6 +66,20 @@ pub(super) struct State {
 
 struct Form { editing: Option<String>, name: String, description: String, emoji: String, soul: text_editor::Content }
 
+impl Form {
+    fn refresh_profile(&self, app: &Hermes) -> Option<std::path::PathBuf> {
+        if self.name.trim().is_empty() {
+            return None;
+        }
+        let profile = app
+            .library
+            .as_ref()?
+            .bot_profile(self.editing.as_deref()?)
+            .ok()?;
+        super::profiles::can_refresh_instructions(app, &profile).then_some(profile)
+    }
+}
+
 impl State {
     pub fn clear_remote(&mut self) {
         self.remote_key.clear(); self.remote_revision=self.remote_revision.wrapping_add(1); self.remote_open=self.remote_open.wrapping_add(1); self.remote_write=self.remote_write.wrapping_add(1);
@@ -94,6 +108,10 @@ impl State {
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let library = app.library.clone();
+    let refresh_profile = if matches!(action, Action::SaveAndRefresh) {
+        let Some(profile) = app.bots.form.as_ref().and_then(|form| form.refresh_profile(app)) else { return Task::none() };
+        Some(profile)
+    } else { None };
     let state = &mut app.bots;
     match action {
         Action::Roster(on) => {
@@ -194,7 +212,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Description(v) => if let Some(f) = &mut state.form { f.description = v },
         Action::Emoji(v) => if let Some(f) = &mut state.form { f.emoji = v.chars().take(4).collect() },
         Action::Soul(a) => if let Some(f) = &mut state.form { f.soul.perform(a) },
-        Action::Save => {
+        Action::Save | Action::SaveAndRefresh => {
             let (Some(library), Some(form)) = (library, &state.form) else { return Task::none() };
             let soul = form.soul.text();
             let result = match &form.editing {
@@ -204,7 +222,10 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             };
             match result {
                 Ok(bot) => { let created = form.editing.is_none(); state.form = None; state.error = None; state.refresh(Some(&library));
-                    if created { return update(app, Action::Open(bot.name)); } app.screen = Screen::Chat; }
+                    if created { return update(app, Action::Open(bot.name)); } app.screen = Screen::Chat;
+                    app.note(super::profiles::INSTRUCTION_SAVE_NOTICE);
+                    if let Some(profile) = refresh_profile { return super::profiles::refresh_instructions(app, profile); }
+                }
                 Err(e) => state.error = Some(format!("{e:#}")),
             }
         }
@@ -475,7 +496,7 @@ pub(super) fn sidebar(app: &Hermes) -> Element<'_, Message> {
             item("new-folder", "New section", Some(Message::Bot(Action::NewSection(None)))),
         ].spacing(1)).padding(4).width(Fill).style(move |_| ui::panel(p.card, 6.0, Some(p.border))));
     }
-    if state.bots.is_empty() {
+    if state.bots.is_empty() && state.groups.is_empty() {
         col = col.push(container(column![ui::icon("hubot", 22, p.ink(0.4)), text("No bots yet").size(13).font(ui::medium()),
             text("Create your first bot.").size(12).color(p.muted)].spacing(6).align_x(Alignment::Center)).center_x(Fill).center_y(Fill).height(Fill));
         return col.into();
@@ -573,6 +594,12 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
         let title = if form.editing.is_some() { "Edit bot" } else { "New bot" };
         let field = |label: &'static str, hint: &'static str| column![text(label).size(12).font(ui::medium()), text(hint).size(11).color(p.muted)].spacing(2);
         let can_save = !form.name.trim().is_empty();
+        let mut actions = row![Space::new().width(Fill), button(text("Cancel").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel))].spacing(8);
+        if form.editing.is_some() {
+            actions = actions.push(button(text("Save and refresh current chat").size(13)).padding([7, 14]).style(ui::quiet_button)
+                .on_press_maybe(form.refresh_profile(app).map(|_| Message::Bot(Action::SaveAndRefresh))));
+        }
+        actions = actions.push(button(text(if form.editing.is_some() { "Save" } else { "Create bot" }).size(13)).padding([7, 14]).on_press_maybe(can_save.then_some(Message::Bot(Action::Save))));
         body = body.push(text(title).size(22).font(ui::medium()))
             .push(row![
                 column![field("Icon", "An emoji."), text_input("🤖", &form.emoji).on_input(|v| Message::Bot(Action::Emoji(v))).size(16).padding(8).width(70)].spacing(6),
@@ -581,8 +608,8 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             .push(column![field("Description", "One line shown in the roster."), text_input("Finds and summarizes papers", &form.description).on_input(|v| Message::Bot(Action::Description(v))).size(13).padding(8)].spacing(6))
             .push(column![field(if form.editing.is_some() { "SOUL.md" } else { "Instructions" }, "Its personality and how it should work. Saved to the bot's SOUL.md."),
                 text_editor(&form.soul).on_action(|a| Message::Bot(Action::Soul(a))).height(200).size(13).padding(10)].spacing(6))
-            .push(row![Space::new().width(Fill), button(text("Cancel").size(13)).padding([7, 14]).style(ui::quiet_button).on_press(Message::Bot(Action::Cancel)),
-                button(text(if form.editing.is_some() { "Save" } else { "Create bot" }).size(13)).padding([7, 14]).on_press_maybe(can_save.then_some(Message::Bot(Action::Save)))].spacing(8));
+            .push(text(super::profiles::INSTRUCTION_SAVE_HINT).size(12).color(p.muted))
+            .push(actions);
         return scrollable(container(body).padding([28, 40]).center_x(Fill)).height(Fill).into();
     }
     if let Some(name) = &state.deleting {
@@ -626,3 +653,6 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     }
     scrollable(container(body).padding([28, 40]).center_x(Fill)).height(Fill).into()
 }
+
+#[cfg(test)]
+mod lifecycle_tests;

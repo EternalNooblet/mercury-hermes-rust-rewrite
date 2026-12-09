@@ -1561,6 +1561,7 @@ mod tests {
         let chat = opened.create_session(None, Some("Completed chat")).unwrap();
         let mut history = hermes_engine::History::default();
         history.turns.push(hermes_engine::Turn {
+            message_times: vec![],
             prompt: "Summarize these notes".into(), model: "fixture".into(), context: String::new(),
             attachments: vec![], entries: vec![], status: hermes_engine::Status::Complete,
         });

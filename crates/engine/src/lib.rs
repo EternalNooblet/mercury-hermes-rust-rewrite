@@ -543,7 +543,7 @@ impl Session {
             }
         };
         let stopped = context.is_none();
-        self.history.turns.push(Turn { context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
+        self.history.turns.push(Turn { message_times: vec![], context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
         self.publish(&events, controls.defer_history())?;
         if stopped {
             self.history.turns[index].status = Status::Interrupted;
@@ -1142,7 +1142,7 @@ impl Session {
                     if let Entry::Assistant { continuation, .. } = entry
                         && continuation.as_ref().is_some_and(|saved| saved.route == route)
                     {
-                        *continuation = None;
+                        history::ProviderContinuation::clear_reasoning(continuation);
                     }
                 }
             }

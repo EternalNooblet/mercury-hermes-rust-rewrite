@@ -1,6 +1,8 @@
 //! The Iced terminal is a viewer. The authenticated profile gateway owns terminal access.
 #[cfg(all(test, windows))]
 pub(crate) mod acceptance;
+#[cfg(test)]
+mod input_tests;
 mod wire;
 
 use crate::appearance::text;
@@ -497,6 +499,10 @@ impl TerminalPane {
                 }
             }
             Action::AddToChat(_) => {}
+            Action::Display(text_editor::Action::Edit(text_editor::Edit::Paste(data))) => {
+                // IME commits use editor pastes; clipboard input uses Action::Pasted.
+                return self.update(Action::Input(data.as_bytes().to_vec()));
+            }
             Action::Display(text_editor::Action::Scroll { lines }) => {
                 if let Some(tab) = self.current_mut() {
                     let offset = tab
@@ -654,7 +660,10 @@ impl TerminalPane {
 
 fn terminal_key(key: text_editor::KeyPress, application_cursor: bool) -> Option<text_editor::Binding<Action>> {
     use text_editor::Binding;
-    if matches!(key.status, text_editor::Status::Focused { .. }) && key.key == Key::Named(Named::Insert) {
+    if !matches!(key.status, text_editor::Status::Focused { .. }) {
+        return None;
+    }
+    if key.key == Key::Named(Named::Insert) {
         if key.modifiers == iced::keyboard::Modifiers::SHIFT {
             return Some(Binding::Custom(Action::Paste));
         }
