@@ -54,6 +54,7 @@ impl LocalModel {
             model: "profile-host-fixture".into(),
             api_key: String::new(),
             kind: hermes_engine::ProviderKind::Auto,
+            commandcode_env_zdr: None,
             cliproxyapi: None,
         }
     }

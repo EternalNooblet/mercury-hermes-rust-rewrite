@@ -623,6 +623,7 @@ mod listing_tests {
         }
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), hermes_engine::Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();

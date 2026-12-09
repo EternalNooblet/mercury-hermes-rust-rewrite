@@ -240,6 +240,7 @@ async fn cliproxyapi_responses_preserves_reasoning_through_tools_and_reopen() {
         model: "grok-fixture".into(),
         api_key: "fixture-proxy-key".into(),
         kind: ProviderKind::CliProxyApi,
+        commandcode_env_zdr: None,
         cliproxyapi: None,
     };
     let open = || Session::open_for_profile(chat.path(), Some(workspace.path()), profile.path()).unwrap();
@@ -475,6 +476,7 @@ async fn first_turn_uses_the_public_wire_while_picker_waits_on_management() {
         model: "claude/cold".into(),
         kind: ProviderKind::CliProxyApi,
         api_key: "cold-fixture-client".into(),
+        commandcode_env_zdr: None,
         cliproxyapi: Some(Arc::new(options)),
     };
     let picker_config = config.clone();
