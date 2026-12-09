@@ -49,7 +49,7 @@ fn append_members(
             let kind = entry.file_type()?;
             let path = entry.path();
             if kind.is_dir() {
-                let mut header = member_header(&entry.metadata()?);
+                let mut header = member_header(&entry.metadata()?)?;
                 tar.append_data(&mut header, member.as_path(), std::io::empty())?;
                 append_members(tar, &path, member, protected, hardlinks, omit)?;
             } else if kind.is_file() {
@@ -59,7 +59,7 @@ fn append_members(
                     let metadata = candidate.as_file_mut().metadata()?;
                     let first_member = candidate.hardlink_key(&metadata)?
                         .map(|key| hardlinks.entry(key));
-                    let mut header = member_header(&metadata);
+                    let mut header = member_header(&metadata)?;
                     match first_member {
                         Some(Entry::Occupied(first)) => {
                             header.set_entry_type(tar::EntryType::Link);
@@ -79,7 +79,7 @@ fn append_members(
                 }
             } else if kind.is_symlink() && !protected.matches_symlink_target(&path) {
                 // Keep the link itself for compatibility, never the contents of its target.
-                let mut header = member_header(&fs::symlink_metadata(&path)?);
+                let mut header = member_header(&fs::symlink_metadata(&path)?)?;
                 tar.append_link(&mut header, member.as_path(), fs::read_link(&path)?)?;
             }
             // Special files cannot be restored as ordinary profile contents.
@@ -104,41 +104,31 @@ fn append_file_payload(
     Ok(())
 }
 
-fn member_header(metadata: &fs::Metadata) -> tar::Header {
+fn member_header(metadata: &fs::Metadata) -> std::io::Result<tar::Header> {
+    let modified = metadata.modified()?;
     let mut header = tar::Header::new_gnu();
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-
-        const TICKS_PER_SECOND: u64 = 10_000_000;
-        const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
-        let filetime = metadata.last_write_time();
-        if filetime < UNIX_EPOCH_SECONDS * TICKS_PER_SECOND {
-            // tar 0.4.46 subtracts the epoch as u64 in Complete mode. Skip that
-            // conversion but retain the same ownership, type, size and permissions.
-            header.set_metadata_in_mode(metadata, tar::HeaderMode::Deterministic);
-            if metadata.permissions().readonly() {
-                header.set_mode(if metadata.is_dir() { 0o555 } else { 0o444 });
-            }
-            let seconds = i128::from(filetime / TICKS_PER_SECOND) - i128::from(UNIX_EPOCH_SECONDS);
-            // GNU tar's signed base-256 timestamp needs sign extension through
-            // all 12 bytes, which the unsigned Header::set_mtime cannot encode.
-            header.as_old_mut().mtime.copy_from_slice(&seconds.to_be_bytes()[4..]);
-            return header;
+        // tar 0.4.46 subtracts the epoch as u64 in Complete mode. Populate the
+        // other metadata without that subtraction, including Complete's read-only modes.
+        header.set_metadata_in_mode(metadata, tar::HeaderMode::Deterministic);
+        if metadata.permissions().readonly() {
+            header.set_mode(if metadata.is_dir() { 0o555 } else { 0o444 });
         }
     }
-    header.set_metadata(metadata);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let seconds = metadata.mtime();
-        if seconds < 0 {
-            // tar 0.4.46 casts signed Unix mtime to u64 in Header::set_metadata.
-            // Re-encode negative timestamps with GNU tar signed base-256 (all 12 bytes sign-extended).
-            header.as_old_mut().mtime.copy_from_slice(&i128::from(seconds).to_be_bytes()[4..]);
+    header.set_metadata(metadata);
+
+    match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => header.set_mtime(elapsed.as_secs()),
+        Err(before_epoch) => {
+            let elapsed = before_epoch.duration();
+            // Floor fractional seconds, then sign-extend GNU tar's 12-byte binary field.
+            let seconds = -i128::from(elapsed.as_secs()) - i128::from(elapsed.subsec_nanos() != 0);
+            header.as_old_mut().mtime.copy_from_slice(&seconds.to_be_bytes()[4..]);
         }
     }
-    header
+    Ok(header)
 }
 
 #[cfg(test)]
@@ -341,15 +331,45 @@ mod tests {
     }
 
     #[test]
-    fn the_epoch_uses_the_standard_tar_timestamp_field() {
+    fn tar_timestamps_floor_fractions_and_encode_the_epoch_in_octal() {
+        use std::time::{Duration, UNIX_EPOCH};
+
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("epoch.txt");
-        let file = fs::File::create(&path).unwrap();
-        file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH)).unwrap();
-        let header = member_header(&file.metadata().unwrap());
-        let mut expected = tar::Header::new_gnu();
-        expected.set_mtime(0);
-        assert_eq!(header.as_gnu().unwrap().mtime, expected.as_gnu().unwrap().mtime);
+        let file = fs::File::create(root.path().join("notes.txt")).unwrap();
+        let cases = [
+            (UNIX_EPOCH - Duration::from_millis(1250), -2),
+            (UNIX_EPOCH - Duration::from_secs(1), -1),
+            (UNIX_EPOCH - Duration::from_millis(250), -1),
+            (UNIX_EPOCH, 0),
+            (UNIX_EPOCH + Duration::from_millis(1250), 1),
+        ];
+        for (modified, seconds) in cases {
+            file.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+            let header = member_header(&file.metadata().unwrap()).unwrap();
+            assert_eq!(header.mtime().unwrap() as i64, seconds);
+            let bytes = header.as_gnu().unwrap().mtime;
+            if seconds < 0 {
+                assert_eq!(bytes[..4], [0xff; 4]);
+            } else {
+                let mut expected = tar::Header::new_gnu();
+                expected.set_mtime(seconds as u64);
+                assert_eq!(bytes, expected.as_gnu().unwrap().mtime);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tar_header_preserves_the_windows_read_only_file_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let file = fs::File::create(root.path().join("notes.txt")).unwrap();
+        let original = file.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        file.set_permissions(readonly).unwrap();
+        let header = member_header(&file.metadata().unwrap()).unwrap();
+        file.set_permissions(original).unwrap();
+        assert_eq!(header.mode().unwrap(), 0o444);
     }
 
     #[cfg(unix)]
