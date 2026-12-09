@@ -231,7 +231,7 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
             assert!(!app.offers_queue(true), "a continuing reply cannot queue during settings apply");
             app.chat.pause = Default::default();
             app.composer = text_editor::Content::with_text("keep this draft");
-            let send = app.update(Message::Send);
+            let send = app.send();
             assert!(iced_runtime::task::into_stream(send).is_none());
             assert!(!app.chat.submitting);
             assert_eq!(app.composer.text().trim(), "keep this draft");

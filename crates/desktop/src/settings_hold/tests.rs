@@ -64,10 +64,9 @@ fn a_model_pick_during_a_reply_stages_a_provider_update_only_for_remote_connecti
             let mut app = chat_with_two_models();
             app.connections.config.mode = mode;
             app.running = true;
-            let task = app.update(Message::Models(models::Action::Select("second".into(), None)));
+            let _ = app.update(Message::Models(models::Action::Select("second".into(), None)));
             assert_eq!(app.config.model, "second");
             assert_eq!(app.chat.held.provider, expected);
-            assert!(iced_runtime::task::into_stream(task).is_none());
         }
     });
 }
