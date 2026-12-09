@@ -145,6 +145,7 @@ impl EndpointStore {
             model: record.model.clone(),
             api_key: crate::secret::unseal(&record.api_key)?,
             kind: record.kind,
+            commandcode_env_zdr: None,
             cliproxyapi: if record.cliproxyapi.is_empty() {
                 None
             } else {
@@ -443,6 +444,7 @@ mod tests {
             model: "sample".into(),
             api_key: "proxy-client-fixture".into(),
             kind: ProviderKind::CliProxyApi,
+            commandcode_env_zdr: None,
             cliproxyapi: Some(std::sync::Arc::new(settings)),
         };
         let public = store.save(Some("proxy"), "CLIProxyAPI", &config).unwrap();

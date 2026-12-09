@@ -78,6 +78,8 @@ fn endpoints(root: &Path, current: Config) -> Result<Vec<Endpoint>> {
         id: "current".into(),
         label: if current.kind == ProviderKind::CliProxyApi {
             "CLIProxyAPI".into()
+        } else if current.kind.is_commandcode() {
+            "Command Code".into()
         } else {
             "Current provider".into()
         },

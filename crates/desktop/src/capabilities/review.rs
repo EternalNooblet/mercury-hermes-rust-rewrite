@@ -44,7 +44,7 @@ pub(super) fn refresh(state: &mut Capabilities, root: Option<&Path>) {
         Ok(pending) => state.review.pending = pending,
         Err(e) => { state.review.pending.clear(); state.error = Some(format!("Could not read skills waiting for review: {e:#}")); }
     }
-    if let Some(open) = &state.review.open && !state.review.pending.iter().any(|p| p.id == open.id && p.revision == open.revision) { state.review.open = None; }
+    if let Some(open) = &state.review.open && !state.review.pending.iter().any(|p| (&p.id, &p.revision) == (&open.id, &open.revision)) { state.review.open = None; }
 }
 
 pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Action) -> Task<Message> {
@@ -64,7 +64,7 @@ pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Acti
         }
         Action::Close => state.review.close(),
         Action::Resolve { id, revision, approve } => {
-            let Some(open) = state.review.open.as_ref().filter(|open| open.id == id && open.revision == revision) else { return Task::none() };
+            let Some(open) = state.review.open.as_ref().filter(|open| (&open.id, &open.revision) == (&id, &revision)) else { return Task::none() };
             let names = open.skills.join(", ");
             match Store::new(root).resolve(&id, &revision, approve) {
                 Ok(_) => {

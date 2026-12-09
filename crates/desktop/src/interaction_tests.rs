@@ -110,7 +110,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert!(std::env::var_os("HERMES_RUST_BASE_URL").is_none());
     assert!(std::env::var_os("HERMES_RUST_API_KEY").is_none());
     assert!(std::env::var_os("HERMES_RUST_MODEL").is_none());
-    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
     let vault = hermes_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
     vault.save(None, "Saved provider", &config).unwrap();
     Preferences::save(&config, None).unwrap();
@@ -212,6 +212,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     hermes_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
     let config = Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: format!("http://{addr}/v1"),
         model: "fixture-model".into(),
@@ -400,6 +401,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
     let _ = test_root();
     Preferences::save(&Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: portal::INFERENCE.into(),
         model: "qwen/qwen4-max:free".into(),
@@ -1073,6 +1075,23 @@ fn usage_stats_are_asked_from_the_tray_shared_only_on_a_yes_and_switched_off_in_
 }
 
 #[test]
+fn the_make_it_yours_choices_are_saved_when_their_swatch_is_picked() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let _ = app.update(Message::PortalAccent(shell_art::Accent::Green));
+        assert_eq!(shell_art::load_choices(&root).accent, "green", "the accent choice is written");
+        assert_eq!(shell_art::accent(), shell_art::Accent::Green, "and applies at once");
+        let _ = app.update(Message::PortalBackground(shell_art::Ground::Plum));
+        assert_eq!(shell_art::load_choices(&root).background, "plum", "the background choice is written");
+        assert_eq!(shell_art::chosen_ground(), shell_art::Ground::Plum);
+        let _ = app.update(Message::PortalArtwork(shell_art::Artwork::Forest));
+        assert_eq!(shell_art::load_choices(&root).artwork.as_deref(), Some("forest"), "the artwork choice is written");
+        assert_eq!(app.artwork, Some(shell_art::Artwork::Forest), "and the window paints it");
+    });
+}
+
+#[test]
 fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboard() {
     fn press(app: &mut Hermes, named: keyboard::key::Named) {
         let key = keyboard::Key::Named(named);
@@ -1201,6 +1220,7 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
             base_url: "http://127.0.0.1:8317/v1".into(),
             model: "initial-proxy-model".into(),
             kind: ProviderKind::CliProxyApi,
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             api_key: "proxy-fixture-key".into(),
         }).unwrap();

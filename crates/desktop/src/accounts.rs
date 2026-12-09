@@ -52,7 +52,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Cancel => { if let Some(c) = state.cancel.take() { c.cancel(); } state.login = None; state.starting = None; state.run += 1; }
         Action::Use(id) if !app.running => {
             let Some(provider) = accounts::provider(id) else { return Task::none() };
-            app.config = Config { kind: Default::default(), cliproxyapi: None, base_url: provider.base_url.into(), model: provider.default_model.into(), api_key: String::new() };
+            app.config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: provider.base_url.into(), model: provider.default_model.into(), api_key: String::new() };
             app.models.selected_endpoint = None; app.models.endpoint_name = provider.name.into();
             app.models.invalidate(); app.models.load_options(&app.config);
             // Remembered as the account, so a saved key sharing its URL is not used after a restart.
@@ -121,6 +121,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             ("Fireworks", "Fast open models with one API key", Message::SettingsView(settings::View::ApiKeys)),
             ("OpenRouter", "One key, hundreds of models — a solid default", Message::SettingsView(settings::View::ApiKeys)),
             ("OpenCode Go", "An OpenCode Go subscription — paste its API key", Message::Models(super::models::Action::Preset(super::models::Preset::OpenCodeGo))),
+            ("Command Code", "Paste your Command Code API key", Message::Models(super::models::Action::Preset(super::models::Preset::CommandCode))),
         ] {
             col = col.push(provider_row(name, hint.into(), None, Some(press), app.dark));
         }
