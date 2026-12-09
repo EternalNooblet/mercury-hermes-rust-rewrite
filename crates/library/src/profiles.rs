@@ -559,20 +559,31 @@ pub(crate) fn delete_state_of(bytes: &[u8]) -> DeleteState {
 
 fn delete_record_path(registry: &Path, name: &str) -> PathBuf { registry.join(format!("{DELETE_RECORD_PREFIX}{name}")) }
 
+/// A failure to reach a deletion record is either "there is no record" or a record this app could
+/// not touch. Reading and clearing share the rule: `NotFound` is the only error that says the
+/// record is gone, so a read that sees it reports no recorded deletion and a cleanup may count
+/// itself finished; every other error means a record may still be there, so a read preserves the
+/// incomplete state and a cleanup fails instead of reporting success over a stale record.
+fn delete_record_absent(error: &std::io::Error) -> bool { matches!(error.kind(), std::io::ErrorKind::NotFound) }
+
+/// What a failed read of the record means, in either place it can fail: the lookup and the read
+/// itself. A record that disappeared between the two is a record none - a reader must not report an
+/// incomplete deletion, or refuse to open the profile, for a cleanup that already cleared it.
+fn delete_read_failure(error: &std::io::Error) -> Option<DeleteState> {
+    if delete_record_absent(error) { None } else { Some(DeleteState::Incomplete) }
+}
+
 /// The recorded deletion state for `name`, or none when no deletion was recorded. A record that
 /// cannot be read still counts as incomplete: preserving the files it may guard costs a retry.
 pub(crate) fn read_delete_state(registry: &Path, name: &str) -> Option<DeleteState> {
+    let path = delete_record_path(registry, name);
     // A record is a regular file this app wrote. A link or special file at its path is not ours to
     // follow: it counts as incomplete, so the files it may guard stay preserved.
-    match fs::symlink_metadata(delete_record_path(registry, name)) {
-        Ok(metadata) if !metadata.file_type().is_file() => Some(DeleteState::Incomplete),
-        Ok(_) => match fs::read(delete_record_path(registry, name)) {
-            Ok(bytes) => Some(delete_state_of(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => Some(DeleteState::Incomplete),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(DeleteState::Incomplete),
+    let metadata = match fs::symlink_metadata(&path) { Ok(metadata) => metadata, Err(error) => return delete_read_failure(&error) };
+    if !metadata.file_type().is_file() { return Some(DeleteState::Incomplete) }
+    match fs::read(&path) {
+        Ok(bytes) => Some(delete_state_of(&bytes)),
+        Err(error) => delete_read_failure(&error),
     }
 }
 
@@ -591,8 +602,11 @@ fn write_delete_state(registry: &Path, name: &str, state: DeleteState) -> Result
 }
 
 fn clear_delete_record(registry: &Path, name: &str) -> Result<()> {
+    // A record that could not be removed is not a record that is gone: propagating that failure is
+    // what keeps a delete from reporting a finished cleanup over a stale record. Only `NotFound` -
+    // another pass already cleared it - counts as finished.
     match fs::remove_file(delete_record_path(registry, name)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        Err(error) if !delete_record_absent(&error) => Err(error.into()),
         _ => Ok(()),
     }
 }
@@ -1699,6 +1713,35 @@ mod tests {
         fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete), "a record that cannot be read is not a finished delete");
         fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn a_record_failure_is_absent_only_when_the_record_is_gone() {
+        let absent = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(delete_record_absent(&absent), "NotFound is the one error that says the record is gone");
+        assert_eq!(delete_read_failure(&absent), None, "a record that is not there reports no recorded deletion");
+        // Both lookups share the rule, so a lookup that succeeds and a read that then fails with
+        // NotFound also reports no record instead of an incomplete deletion.
+        for kind in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::UnexpectedEof, std::io::ErrorKind::Other] {
+            let error = std::io::Error::from(kind);
+            assert!(!delete_record_absent(&error), "only NotFound means the record is gone: {kind:?}");
+            assert_eq!(delete_read_failure(&error), Some(DeleteState::Incomplete), "an unreadable record preserves the incomplete state: {kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_removed_reports_the_cleanup_as_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at the record path fails `remove_file` deterministically on every platform,
+        // without relying on permission bits or a race.
+        let record = delete_record_path(dir.path(), "work");
+        fs::create_dir(&record).unwrap();
+        let error = clear_delete_record(dir.path(), "work").expect_err("a record that stays behind is not a finished cleanup");
+        assert!(!error.to_string().is_empty(), "the removal failure is reported, not swallowed");
+        assert!(record.is_dir(), "the record that could not be removed is still there");
+        // A record another pass already cleared is a finished cleanup, not a failure.
+        clear_delete_record(dir.path(), "office").expect("a record that is already gone needs no removal");
+        assert!(!delete_record_path(dir.path(), "office").exists());
     }
 
     #[test]
