@@ -651,9 +651,13 @@ fn the_soul_editor_loads_and_saves_a_named_profile() {
         let _ = app.update(act(Action::Select(profile.name.clone())));
         let identity = hermes_library::Library::open(&profile.path).unwrap().identity().unwrap().to_owned();
         assert_eq!(app.profiles.selected_identity.as_deref(), Some(identity.as_str()));
+        let save = |app: &Hermes| crate::interaction_tests::click_label(soul_editor(&app.profiles, false), "Save")
+            .into_iter().find(|message| matches!(message, Message::Profile(Action::SaveSoul)));
+        assert!(save(&app).is_none(), "a clean editor does not offer Save");
         let edit = text_editor::Edit::Paste(std::sync::Arc::new("Write concise summaries.".into()));
         let _ = app.update(act(Action::Soul(text_editor::Action::Edit(edit))));
-        let _ = app.update(act(Action::SaveSoul));
+        let _ = app.update(save(&app).expect("an edited persona can be saved"));
+        assert!(save(&app).is_none(), "saving returns the editor to its clean state");
         let (soul, saved_identity) = library.profile_soul_snapshot(&profile.name).unwrap();
         assert_eq!(soul.trim(), "Write concise summaries.");
         assert_eq!(saved_identity, Some(identity));

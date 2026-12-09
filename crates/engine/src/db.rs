@@ -131,7 +131,9 @@ fn exists(path: &Path) -> Result<bool> {
 pub fn open_current_read_only(root: &Path) -> Result<Option<Connection>> {
     let path = root.join(FILE);
     if !exists(&path)? { return Ok(None) }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
     let db = Connection::open_with_flags(path.canonicalize()?, flags)?;
     db.busy_timeout(Duration::from_secs(15))?;
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;

@@ -1542,10 +1542,15 @@ mod tests {
         });
         crate::tests::save_history(&chat.directory, &history);
         assert!(opened.touch_session(&chat.id).unwrap().last_active.is_some());
+        let first = opened.create_bot("First", "", "", "").unwrap();
+        let second = opened.create_bot("Second", "", "", "").unwrap();
+        let group = opened.create_group("Team", &[first.name, second.name]).unwrap();
+        let group_chat = opened.group_chat(&group.id).unwrap();
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         fs::remove_file(work.path.join("library.lock")).unwrap();
-        // A healthy profile with a completed chat opens without creating either application lock.
-        Library::open(&work.path).unwrap();
+        // Completed chats and registered group chats do not need repairs.
+        let reopened = Library::open(&work.path).unwrap();
+        assert_eq!(reopened.session(&group_chat.id).unwrap().bot, group_chat.bot);
         assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
         assert!(!work.path.join("library.lock").exists(), "a healthy open does not enter the catalog writer");
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
