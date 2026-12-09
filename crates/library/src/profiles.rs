@@ -1533,10 +1533,18 @@ mod tests {
         let library = Library::open(dir.path()).unwrap();
         let work = library.create_profile("work").unwrap();
         owned_projection(&work.path, ordinary(&work.path));
-        Library::open(&work.path).unwrap();
+        let opened = Library::open(&work.path).unwrap();
+        let chat = opened.create_session(None, Some("Completed chat")).unwrap();
+        let mut history = hermes_engine::History::default();
+        history.turns.push(hermes_engine::Turn {
+            prompt: "Summarize these notes".into(), model: "fixture".into(), context: String::new(),
+            attachments: vec![], entries: vec![], status: hermes_engine::Status::Complete,
+        });
+        crate::tests::save_history(&chat.directory, &history);
+        assert!(opened.touch_session(&chat.id).unwrap().last_active.is_some());
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         fs::remove_file(work.path.join("library.lock")).unwrap();
-        // A healthy profile opens without creating either application lock.
+        // A healthy profile with a completed chat opens without creating either application lock.
         Library::open(&work.path).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
         assert!(!work.path.join("library.lock").exists(), "a healthy open does not enter the catalog writer");
