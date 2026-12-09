@@ -62,6 +62,7 @@ pub(super) enum Action {
     Leased(PathBuf, String, Result<Lease, String>),
     Pointer(u16, u16),
     Button(u8, bool),
+    ReleaseButtons,
     Scroll(bool),
     Key(bool, u32),
     Hold,
@@ -404,6 +405,11 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let (buttons, (x, y)) = (live.buttons, live.at);
             return send(state, rfb::pointer(buttons, x, y).to_vec());
         },
+        Action::ReleaseButtons => if let Some(live) = &mut state.live && live.buttons != 0 {
+            live.buttons = 0;
+            let (x, y) = live.at;
+            return send(state, rfb::pointer(0, x, y).to_vec());
+        },
         Action::Scroll(up) => if let Some(live) = &state.live {
             let (x, y) = live.at;
             let bit = if up { 8 } else { 16 };
@@ -568,6 +574,9 @@ fn screen<'a>(handle: image::Handle, width: u32, height: u32, holding: bool, dar
                 Message::BotScreen(Action::Pointer(x, y))
             };
             area = area.on_move(at)
+                // MouseArea only reports releases inside its bounds. End a drag at the edge,
+                // before a release in the surrounding pane can leave a button held down.
+                .on_exit(Message::BotScreen(Action::ReleaseButtons))
                 .on_press(Message::BotScreen(Action::Button(1, true))).on_release(Message::BotScreen(Action::Button(1, false)))
                 .on_middle_press(Message::BotScreen(Action::Button(2, true))).on_middle_release(Message::BotScreen(Action::Button(2, false)))
                 .on_right_press(Message::BotScreen(Action::Button(4, true))).on_right_release(Message::BotScreen(Action::Button(4, false)))
@@ -579,3 +588,6 @@ fn screen<'a>(handle: image::Handle, width: u32, height: u32, holding: bool, dar
         container(area).center(Fill).into()
     }).into()
 }
+
+#[cfg(test)]
+mod tests;

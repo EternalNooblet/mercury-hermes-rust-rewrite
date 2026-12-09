@@ -12,19 +12,18 @@ pub(super) fn bound_tool(name: &str, result: String, settings: &ProfileSettings)
 }
 
 fn bound(result: String, settings: &ProfileSettings) -> String {
-    let bounded = settings.bound_tool_result(result.clone());
-    if bounded == result {
+    let Ok(page) = serde_json::from_str::<Value>(&result) else {
+        return settings.bound_tool_result(result);
+    };
+    if result.len() <= settings.tool_output_bytes && settings.within_limits(&page) {
         return result;
     }
-    let Ok(page) = serde_json::from_str::<Value>(&result) else {
-        return bounded;
-    };
     let (Some(content), Some(count), Some(total)) = (
         page["content"].as_str(),
         page["lines_returned"].as_u64(),
         page["total_lines"].as_u64(),
     ) else {
-        return bounded;
+        return settings.bound_tool_result(result);
     };
     let offset = page["offset"].as_u64().unwrap_or_else(|| {
         page["next_offset"]
@@ -236,11 +235,14 @@ mod tests {
             json!({"content":"","offset":4,"total_lines":3,"lines_returned":0,
             "next_offset":null,"truncated":false})
         );
-        let read = json!({"content":"1|alpha\n2|beta\n","offset":1,"next_offset":3}).to_string();
+        let read = json!({"content":format!("1|{}\n2|beta\n", "alpha".repeat(18)),
+            "offset":1,"next_offset":3}).to_string();
         assert_eq!(bound_tool("read_file", read.clone(), &settings), read);
         let other: Value = serde_json::from_str(&bound_tool("other", read, &settings)).unwrap();
-        assert_eq!(other["truncated"], true);
-        assert_eq!(other["result"]["content"], "1|alpha");
+        let text = other["content"].as_str().unwrap();
+        assert!(text.contains("omitted") && text.ends_with("2|beta\n"), "{text}");
+        assert!(!text.contains("alpha"));
+        assert_eq!(other["next_offset"], 3);
     }
 
     #[test]

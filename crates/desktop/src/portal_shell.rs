@@ -72,8 +72,11 @@ use ui::{icon, medium, panel, quiet_button};
 
 /// --portal-rail-width plus the gap to the frame: the global rail's column.
 pub(super) const RAIL: f32 = 72.0;
-/// The developer rail's column on the trailing side.
-pub(super) const DEV_RAIL: f32 = 46.0;
+/// The developer rail's column on the trailing side. Under the window's own frame it is the
+/// global rail's width and its first pane starts level with the first destination, which leaves
+/// its top to the window's controls (window_frame.rs).
+pub(super) const DEV_RAIL: f32 = if window_frame::INTEGRATED { RAIL } else { 46.0 };
+pub(super) const DEV_RAIL_TOP: f32 = if window_frame::INTEGRATED { 60.0 } else { 18.0 };
 /// --portal-rail-button / --portal-row-chrome.
 const RAIL_BUTTON: f32 = 36.0;
 /// --portal-rail-top: the first destination clears the traffic lights.
@@ -283,7 +286,7 @@ impl Hermes {
             chrome_button("settings-gear", "Settings", Some(Message::Navigate(Screen::Provider)), matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON),
         ].spacing(RAIL_GAP).align_x(Alignment::Center));
         let column = column![
-            mouse_area(container(Space::new().width(Fill).height(RAIL_TOP))).on_press(Message::DragWindow),
+            window_frame::drag_area(container(Space::new().width(Fill).height(RAIL_TOP))),
             scrollable(top).height(Fill),
             foot,
         ].align_x(Alignment::Center).padding(Padding { bottom: 22.0, ..Default::default() });
@@ -297,14 +300,14 @@ impl Hermes {
             rail_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0, tooltip::Position::Left)
         };
         let rail = column![
-            Space::new().height(18),
+            Space::new().height(DEV_RAIL_TOP),
             pane("folder", "Files", Screen::Files, RightPane::Files),
             pane("terminal", "Terminal", Screen::Terminal, RightPane::Terminal),
             pane("arrow-both", "Review changes", Screen::Git, RightPane::Review),
             rail_button("globe", "Library", Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0, tooltip::Position::Left),
             rail_button("library", "Agents", Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0, tooltip::Position::Left),
         ].spacing(10).align_x(Alignment::Center);
-        mouse_area(container(rail).width(DEV_RAIL).height(Fill).center_x(DEV_RAIL)).on_press(Message::DragWindow).into()
+        window_frame::drag_area(container(rail).width(DEV_RAIL).height(Fill).center_x(DEV_RAIL))
     }
 
     /// The status bar on the canvas under the frame: quiet at rest (--portal-status-bar-rest-opacity).
@@ -558,9 +561,8 @@ impl Hermes {
             .on_scroll(|viewport| Message::Tab(tabs::Action::PortalScroll(viewport.absolute_offset().x)))
             .width(Length::Fill);
         let bar = row![tabs, right].spacing(12).align_y(Alignment::Center);
-        let bar = mouse_area(container(bar).id(tabs::PORTAL_HEADER_ID)
-            .padding([0.0, tabs::PORTAL_HEADER_PADDING_X]).height(44).width(Fill).center_y(44))
-            .on_press(Message::DragWindow);
+        let bar = window_frame::drag_area(container(bar).id(tabs::PORTAL_HEADER_ID)
+            .padding([0.0, tabs::PORTAL_HEADER_PADDING_X]).height(44).width(Fill).center_y(44));
         let mut header = column![bar, container(Space::new().height(1).width(Fill))
             .style(move |_| panel(roles::ink(dark, 0.06), 0.0, None))];
         if let (Some(id), Some(offset)) = (&self.tabs.menu, self.tabs.portal_menu_offset)

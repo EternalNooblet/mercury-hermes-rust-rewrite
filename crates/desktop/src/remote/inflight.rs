@@ -258,6 +258,14 @@ mod tests {
     }
 
     #[test]
+    fn the_first_live_round_keeps_its_leading_paragraph_break() {
+        let history = super::super::history(&json!({"running":true, "messages":[],
+            "inflight":{"user":"hello","assistant":"\n\nFirst"}})).unwrap();
+        assert!(matches!(history.turns[0].entries.as_slice(),
+            [Entry::Assistant { text, .. }] if text == "\n\nFirst"));
+    }
+
+    #[test]
     fn a_live_suffix_extends_the_last_saved_reply_past_blank_rounds() {
         let history = super::super::history(&json!({"running":true,
             "messages":[{"role":"user","text":"hello","display_metadata":{"submission_id":"id"}},
