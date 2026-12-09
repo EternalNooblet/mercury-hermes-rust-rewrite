@@ -212,6 +212,16 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
             assert_eq!(options["temperature"], 0.25);
 
             app.running = true;
+            app.composer = text_editor::Content::with_text("follow-up while a reply is running");
+            assert!(
+                iced_runtime::task::into_stream(app.send()).is_some(),
+                "a running reply without held settings accepts a follow-up"
+            );
+            assert!(app.chat.submitting);
+            // Keep the unpolled follow-up out of the remaining settings checks.
+            app.chat.submitting = false;
+            app.chat.pending = None;
+
             let _ = app.update(Message::Reasoning(reasoning::Action::Toggle));
             assert_eq!(reasoning::label(&app), "Off");
             let _ = app.update(Message::Reasoning(reasoning::Action::Toggle));
@@ -221,6 +231,9 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
             let _ = app.update(Message::Reasoning(reasoning::Action::Fast));
             assert!(!reasoning::fast_enabled(&app));
             assert_eq!(resume().await.unwrap()["info"]["generation_options"]["reasoning_effort"], "high");
+            assert!(iced_runtime::task::into_stream(app.send()).is_none(), "held settings block another queued send");
+            assert!(!app.chat.submitting);
+            assert_eq!(app.composer.text().trim(), "follow-up while a reply is running");
             app.running = false;
             app.chat.submitting = true;
             assert!(iced_runtime::task::into_stream(app.apply_held_settings()).is_none());
