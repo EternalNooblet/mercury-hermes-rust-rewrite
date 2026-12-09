@@ -152,6 +152,16 @@ fn group_prompt(prompt: &str) -> (&str, Option<&str>) {
     match (parts.next(), parts.next()) { (Some(name), Some(_)) => (visible, Some(name)), _ => (prompt, None) }
 }
 
+/// Consume deployment-only configuration before workers can inherit it.
+///
+/// # Safety
+/// Call at binary entry, before starting threads or registering plugins.
+pub unsafe fn capture_launch_environment() {
+    let gateway = std::env::args_os().nth(1).is_some_and(|arg| arg == "gateway");
+    // SAFETY: the launcher calls this before starting any other thread.
+    unsafe { hermes_gateway::capture_report_environment(gateway) };
+}
+
 #[cfg(any(windows, test))]
 fn gateway_cli_needs_console(command: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
     matches!(command.and_then(std::ffi::OsStr::to_str), Some("status" | "drain"))

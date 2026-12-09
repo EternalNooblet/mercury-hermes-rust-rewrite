@@ -53,6 +53,8 @@ mod catalog;
 mod drain;
 mod host;
 mod readiness;
+mod status_report;
+pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
 use authority::{Authority, Receipt};
