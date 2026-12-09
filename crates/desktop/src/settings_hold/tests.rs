@@ -38,6 +38,7 @@ fn a_model_picked_during_a_reply_waits_for_the_next_message() {
         let _ = app.update(Message::Models(models::Action::Select("second".into(), None)));
         assert_eq!(app.config.model, "second", "the choice is kept");
         assert!(app.chat.held.local, "the running turn keeps its model; the next message applies the new one");
+        assert!(!app.chat.held.provider, "local selections do not push provider settings");
 
         // Nothing is released while the reply continues.
         let _ = app.apply_held_settings();
@@ -45,7 +46,7 @@ fn a_model_picked_during_a_reply_waits_for_the_next_message() {
 
         // The turn ends: the next submission applies the choice, so nothing is left waiting.
         app.running = false;
-        let _ = app.apply_held_settings();
+        assert!(iced_runtime::task::into_stream(app.apply_held_settings()).is_none(), "local selection does not refresh a remote chat");
         assert!(!app.chat.held.local);
         assert_eq!(app.config.model, "second");
     });

@@ -44,6 +44,9 @@ impl Hermes {
 
     /// Keep a remote gateway's provider push until the running turn ends.
     pub(super) fn hold_provider_push(&mut self) {
+        if !matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh) {
+            return;
+        }
         self.chat.held.provider = true;
         self.note("Model selected. It applies when this reply finishes.");
     }
