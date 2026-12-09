@@ -4,7 +4,7 @@
 
 ## Mercury vs. stock Hermes Desktop
 
-| Metric | Stock Hermes 1.0.0 | Mercury build 1050 | Difference |
+| Metric | Stock Hermes | Mercury | Difference |
 | --- | ---: | ---: | --- |
 | Windows x64 download | 2.61 GB | **114 MB** | **96% smaller** |
 | Windows x64 app files, unpacked | 6.50 GB | **275 MB** | **96% smaller** |
@@ -12,10 +12,11 @@
 | Windows idle processes, including backend | 8 | **2** | **75% fewer** |
 | Windows time to first visible window | **0.54 s** | 1.30 s | Stock opens first |
 | macOS Apple Silicon ZIP download | 931 MB | **99 MB** | **89% smaller** |
+| macOS idle CPU, including backend (historical) | 4.5% | **1.2%** | **73% lower** |
 
-Windows runtime figures are medians from three runs per app on the same Windows 11 PC (Intel Core i9-11900H), using separate test profiles. Idle memory is the combined private working set of the UI, gateway and helper processes, sampled about 35 seconds after launch. First visible window is not time to first chat.
+Except for the historical CPU row, this compares stock Hermes Desktop 1.0.0 and Mercury build 1050. Windows runtime figures are medians from three runs per app on the same Windows 11 PC (Intel Core i9-11900H), using separate test profiles. Idle memory is the combined private working set of the UI, gateway and helper processes, sampled about 35 seconds after launch. First visible window is not time to first chat.
 
-Windows package sizes compare the [Mercury build 1050 ZIP](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050) and the [stock x64 MSIX bundle](https://hermes-assets.nousresearch.com/releases/tag/rc.3-v1.0.0/HermesBundled-1.0.0-win-x64.msixbundle). Unpacked sizes count the bundled app files, not user data or disk allocation. The macOS row compares Apple Silicon ZIPs using the [stock stable update feed](https://hermes-assets.nousresearch.com/releases/darwin/stable/stable-mac.yml); macOS runtime was not retested.
+Windows package sizes compare the [Mercury build 1050 ZIP](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050) and the [stock x64 MSIX bundle](https://hermes-assets.nousresearch.com/releases/tag/rc.3-v1.0.0/HermesBundled-1.0.0-win-x64.msixbundle). Unpacked sizes count the bundled app files, not user data or disk allocation. The macOS download row compares Apple Silicon ZIPs using the [stock stable update feed](https://hermes-assets.nousresearch.com/releases/darwin/stable/stable-mac.yml). The idle CPU row comes from the original Mercury v0.1.0 comparison on an Apple M4. It includes both apps’ backends and was not rerun on current macOS builds.
 
 ## Why Mercury?
 
