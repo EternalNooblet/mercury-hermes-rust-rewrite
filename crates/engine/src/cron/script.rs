@@ -153,7 +153,7 @@ pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, ti
     let mut errors = tokio::spawn(read(child.stderr().take(), std::sync::Arc::clone(&errors_kept)));
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = processes::process_leader(child.as_mut()).try_wait()? {
             break status;
         }
         let stop = if cancelled() {
@@ -389,6 +389,17 @@ mod tests {
         let output = run(dir.path(), "leave.sh", None, Duration::from_secs(120), || false).await.unwrap();
         assert_eq!(output.text, "finished");
         assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_script_finishes_when_its_leader_exits() {
+        let dir = profile(
+            "leave.cmd",
+            "@echo off\r\nstart \"\" /b powershell.exe -NoProfile -Command \"Start-Sleep -Seconds 30\" >nul 2>&1\r\necho finished\r\n",
+        );
+        let output = run(dir.path(), "leave.cmd", None, Duration::from_secs(8), || false).await.unwrap();
+        assert_eq!(output.text, "finished");
     }
 
     #[cfg(unix)]
