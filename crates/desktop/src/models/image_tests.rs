@@ -84,6 +84,10 @@ fn image_support_uses_the_selected_groups_own_verdict() {
     assert_eq!(verdict(&state, &config), Some(true));
     state.options.provider_group = Some("text".into());
     assert_eq!(verdict(&state, &config), None, "metadata cannot substitute for group membership");
+
+    state.catalog[0].group_metadata.clear();
+    state.options.provider_group = None;
+    assert_eq!(verdict(&state, &config), None, "a grouped model needs a selected group for an image verdict");
 }
 
 #[test]
