@@ -158,6 +158,10 @@ impl Default for Catalog {
 #[derive(Debug, Clone)]
 pub struct Library {
     root: PathBuf,
+    /// The id the profile's home recorded when this library opened it, `None` for the default
+    /// profile. A save hands it back so a window opened before a delete or rename cannot write into
+    /// the folder that took the name afterwards.
+    identity: Option<String>,
 }
 
 impl Library {
@@ -170,11 +174,19 @@ impl Library {
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
+        // Opening a retired profile must not put its folder back in the registry: only creation and
+        // import bring a name back, and they record the new profile's identity first.
+        ensure!(
+            !profiles::retired_named_home(root.as_ref()),
+            "Profile '{}' no longer exists; create it again or open another profile",
+            profiles::name_for_home(root.as_ref())
+        );
         fs::create_dir_all(root.as_ref())
             .context("Could not create the native library directory")?;
         let root = fs::canonicalize(root.as_ref())
             .context("Could not resolve the native library directory")?;
-        let library = Self { root };
+        let identity = profiles::named_home_identity(&root)?;
+        let library = Self { root, identity };
         let sessions = library.root.join("sessions");
         if sessions.exists() {
             ensure!(
@@ -243,6 +255,11 @@ impl Library {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The id this library read when it opened its profile; `None` for the default profile.
+    pub fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
     }
 
     /// `None` lists every project; `Some(id)` filters to that workspace.

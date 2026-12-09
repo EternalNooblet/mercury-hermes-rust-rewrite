@@ -73,6 +73,12 @@ impl Library {
         Library::open(root)
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
+    /// The registry lock a profile mutation or a save takes, whichever folder this library is rooted
+    /// at: one lock covers create, rename, delete, import and a save into a profile, so none of them
+    /// can land between another's check and its write.
+    pub(crate) fn lock_profile_mutations(&self) -> Result<fs::File> {
+        lock_registry(registry_root(self.root())?)
+    }
     pub(crate) fn lock_profiles(&self) -> Result<fs::File> {
         let path = self.root().join("profiles.lock");
         if let Ok(metadata) = fs::symlink_metadata(&path) {
@@ -120,6 +126,9 @@ impl Library {
         ensure!(name != "default" && !path.exists(), "A profile with that name already exists");
         self.ensure_profiles_dir()?;
         fs::create_dir(&path).map_err(map_profile_create_error)?;
+        // A profile created under a name a deleted one used is a new profile: its id is what tells a
+        // stale editor's save apart from this one's.
+        hermes_engine::profile_home::write_identity(&path)?;
         Ok(describe(name, &path, false, false))
     }
     pub fn rename_profile(&self, from: &str, to: &str) -> Result<()> {
@@ -240,13 +249,34 @@ impl Library {
         hermes_engine::plugins::remove_dir(&profile)
     }
     pub fn profile_soul(&self, name: &str) -> Result<String> { Ok(fs::read_to_string(self.profile_path(name)?.join("SOUL.md")).unwrap_or_default()) }
-    pub fn set_profile_soul(&self, name: &str, text: &str) -> Result<()> {
+    /// The id the profile's home records, minting the first one for a profile that predates identity
+    /// records. An editor reads it when it opens the profile and hands it back to
+    /// `set_profile_soul`, so a profile deleted and created again in between is refused instead of
+    /// overwritten. The default profile records none.
+    pub fn profile_identity(&self, name: &str) -> Result<Option<String>> {
+        named_home_identity(&self.profile_path(name)?)
+    }
+    /// Save a profile's SOUL.md. `expected` is the id the editor read when it opened the profile, or
+    /// `None` for a caller that read nothing; either way a home that no longer exists is refused,
+    /// and the whole decision runs under the profile mutation lock so a delete cannot land between
+    /// the check and the write.
+    pub fn set_profile_soul(&self, name: &str, text: &str, expected: Option<&str>) -> Result<()> {
         let path = self.profile_path(name)?;
-        fs::create_dir_all(&path)?;
+        let _lock = self.lock_profile_mutations()?;
+        hermes_engine::profile_home::ensure_live(&path, expected)?;
+        // The default profile's home is the library root, which a first run creates; a named home
+        // was proven to exist above and is never created by a save.
+        if !hermes_engine::profile_home::is_named_home(&path) { fs::create_dir_all(&path)?; }
         let file = tempfile::NamedTempFile::new_in(&path)?;
         fs::write(file.path(), text)?;
         file.persist(path.join("SOUL.md"))?;
         Ok(())
+    }
+    /// Save plugin settings in this library's profile. The profile mutation lock covers the check and
+    /// the write, and the home has to still be the profile this library opened.
+    pub fn set_plugin_config(&self, name: &str, values: &serde_json::Map<String, serde_json::Value>) -> Result<()> {
+        let _lock = self.lock_profile_mutations()?;
+        hermes_engine::plugins::set_config(self.root(), name, values, self.identity())
     }
     /// A `.tar.gz` of one named profile (its sessions, memory, settings, keys).
     pub fn export_profile(&self, name: &str, dest: &Path) -> Result<()> {
@@ -346,6 +376,9 @@ impl Library {
         }
         separate_hard_links(&unpacked)?;
         ensure!(only_folders_and_files(&unpacked)?, "The archive holds links, which a profile archive never does");
+        // A restored profile is a new profile: the archive carries the identity of the folder it was
+        // exported from, which may still exist under its own name.
+        hermes_engine::profile_home::write_identity(&unpacked)?;
         // The profile is finished in staging, so a failure leaves no half-imported profile blocking
         // a retry under the same name.
         let copy = unpacked.join(EXPORTED_DATABASE);
@@ -418,7 +451,21 @@ struct RenameRecord { from: String, to: String }
 /// The registry's mutation lock, reached from the registry path: every change to the profile folders
 /// and to the rename record takes it, and so does an open that has something to repair, so a record is
 /// read, applied and cleared without another mutation replacing it in between.
-fn lock_registry(registry: &Path) -> Result<fs::File> { Library { root: registry.to_owned() }.lock_profiles() }
+fn lock_registry(registry: &Path) -> Result<fs::File> { Library { root: registry.to_owned(), identity: None }.lock_profiles() }
+
+/// A named profile home a registry this app manages no longer has. Opening one must not create it
+/// again: only creation and import bring a name back, each with a fresh identity of its own.
+pub(crate) fn retired_named_home(home: &Path) -> bool {
+    !home.is_dir() && hermes_engine::profile_home::is_named_home(home)
+        && home.parent().and_then(Path::parent).is_some_and(|registry| registry.join("profiles.lock").is_file())
+}
+
+/// The id a profile's home records, minting the first one for a profile that predates identity
+/// records. The default profile records none: its home is the registry root, which nothing retires.
+pub(crate) fn named_home_identity(home: &Path) -> Result<Option<String>> {
+    if !hermes_engine::profile_home::is_named_home(home) { return Ok(None) }
+    hermes_engine::profile_home::ensure_identity(home).map(Some)
+}
 
 fn rename_record_path(registry: &Path) -> PathBuf { registry.join(RENAME_RECORD) }
 
@@ -734,7 +781,7 @@ mod tests {
         assert_eq!(library.profiles().unwrap().len(), 1, "just the default");
         library.create_profile("work").unwrap();
         assert!(library.create_profile("work").is_err() && library.create_profile("Bad Name").is_err() && library.create_profile("default").is_err());
-        library.set_profile_soul("work", "You are focused.").unwrap();
+        library.set_profile_soul("work", "You are focused.", None).unwrap();
         library.rename_profile("work", "office").unwrap();
         assert_eq!(library.profile_soul("office").unwrap(), "You are focused.");
         let chat = Library::open(library.profile_path("office").unwrap()).unwrap().create_session(None, Some("Exported chat")).unwrap();
@@ -1338,5 +1385,101 @@ mod tests {
         // Nothing is left to bind, but the record still has to go: a later rename must not inherit it.
         Library::open(&office).unwrap();
         assert!(!dir.path().join(RENAME_RECORD).exists(), "an open clears the record of a bind that already ran");
+    }
+
+    #[test]
+    fn a_stale_plugin_save_after_deletion_does_not_recreate_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        assert!(work.join(hermes_engine::profile_home::IDENTITY_FILE).is_file(), "creation records the profile's identity");
+        // The window that opened the profile before it was deleted elsewhere.
+        let window = Library::open(&work).unwrap();
+        library.delete_profile("work").unwrap();
+        let empty = serde_json::Map::new();
+        let error = window.set_plugin_config("kit", &empty).expect_err("a deleted profile refuses a stale save");
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!work.exists(), "a stale plugin save must not recreate a deleted profile");
+    }
+
+    #[test]
+    fn a_stale_soul_edit_after_a_rename_does_not_recreate_the_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let identity = library.profile_identity("work").unwrap();
+        library.rename_profile("work", "office").unwrap();
+        let error = library.set_profile_soul("work", "stale persona", identity.as_deref()).expect_err("a renamed profile refuses a stale SOUL edit");
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!work.exists(), "a stale SOUL edit must not recreate the old folder");
+        assert!(!library.profile_soul("office").unwrap().contains("stale"), "the renamed profile keeps its own SOUL");
+    }
+
+    #[test]
+    fn a_recreated_name_is_not_the_profile_a_stale_editor_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let identity = library.profile_identity("work").unwrap();
+        let window = Library::open(&work).unwrap();
+        library.set_profile_soul("work", "the first profile", window.identity()).unwrap();
+        library.delete_profile("work").unwrap();
+        library.create_profile("work").unwrap();
+        assert_ne!(library.profile_identity("work").unwrap(), identity, "a created profile is a new profile");
+        let error = library.set_profile_soul("work", "stale persona", identity.as_deref()).expect_err("a recreated name refuses a stale SOUL edit");
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert_eq!(library.profile_soul("work").unwrap(), "", "the replacement keeps its own SOUL");
+        let error = window.set_plugin_config("kit", &serde_json::Map::new()).expect_err("a recreated name refuses a stale plugin save");
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert!(!work.join("plugin-data").exists(), "the replacement's plugin data is untouched");
+    }
+
+    #[test]
+    fn an_imported_profile_is_not_the_one_an_archive_was_exported_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        library.create_profile("work").unwrap();
+        let identity = library.profile_identity("work").unwrap();
+        library.set_profile_soul("work", "the exported profile", None).unwrap();
+        let archive = dir.path().join("work.tar.gz");
+        library.export_profile("work", &archive).unwrap();
+        library.delete_profile("work").unwrap();
+        library.import_profile(&archive).unwrap();
+        let error = library.set_profile_soul("work", "stale persona", identity.as_deref()).expect_err("the restored profile is a new profile");
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert_eq!(library.profile_soul("work").unwrap(), "the exported profile");
+    }
+
+    #[test]
+    fn a_current_profile_saves_its_soul_and_plugin_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let window = Library::open(&work).unwrap();
+        library.set_profile_soul("work", "You are focused.", window.identity()).unwrap();
+        assert_eq!(library.profile_soul("work").unwrap(), "You are focused.");
+        let values = serde_json::json!({"volume":"quiet"}).as_object().unwrap().clone();
+        window.set_plugin_config("kit", &values).unwrap();
+        assert_eq!(hermes_engine::plugins::config(&work, "kit"), values);
+        // The default profile's home is the library root: nothing retires it, and a first run creates it.
+        let default = Library::open(dir.path()).unwrap();
+        default.set_profile_soul("default", "root persona", None).unwrap();
+        assert_eq!(default.profile_soul("default").unwrap(), "root persona");
+        assert!(default.identity().is_none() && window.identity().is_some());
+    }
+
+    #[test]
+    fn opening_a_retired_profile_does_not_create_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        library.delete_profile("work").unwrap();
+        let error = Library::open(&work).expect_err("a retired profile is not recreated by an open");
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!work.exists(), "an open must not put a retired profile back in the registry");
+        // A named folder no registry manages (a first run pointed straight at one) still opens.
+        let loose = dir.path().join("elsewhere/profiles/agent");
+        Library::open(&loose).unwrap();
+        assert!(loose.is_dir());
     }
 }

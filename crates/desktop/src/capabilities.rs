@@ -227,9 +227,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         },
         Action::PluginClose => { state.plugin_detail = None; state.plugin_form.clear(); }
         Action::PluginField(key, value) => { state.plugin_form.insert(key, value); }
-        Action::PluginSaveConfig => if let (Some(root), Some(name)) = (&root, &state.plugin_detail) {
+        Action::PluginSaveConfig => if let Some(name) = state.plugin_detail.clone() {
             let values = state.plugin_form.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-            match hermes_engine::plugins::set_config(root, name, &values) { Ok(()) => {state.notice = Some("Plugin settings saved. They apply from the next message.".into());return refresh_runtime_plugins(app);}, Err(e) => state.error = Some(format!("{e:#}")) }
+            // Saved through the profile's own library: its mutation lock and identity fence keep a
+            // window that outlived a delete or rename of this profile from writing into the folder
+            // that took the name.
+            let Some(library) = app.library.as_ref() else { return Task::none() };
+            match library.set_plugin_config(&name, &values) { Ok(()) => {state.notice = Some("Plugin settings saved. They apply from the next message.".into());return refresh_runtime_plugins(app);}, Err(e) => state.error = Some(format!("{e:#}")) }
         },
         Action::PluginSignIn(name) => {
             let Some(root) = root else { return Task::none() };

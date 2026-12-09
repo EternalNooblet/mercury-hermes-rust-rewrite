@@ -86,6 +86,9 @@ impl Section {
 pub(super) struct State {
     list: Vec<Profile>, selected: Option<String>, creating: Option<String>, renaming: Option<String>, deleting: bool,
     soul: text_editor::Content, soul_saved: String, error: Option<String>, notice: Option<String>, search: String,
+    /// The id the selected profile's folder recorded when it was loaded. Saving hands it back, so a
+    /// profile deleted and created again while this page was open is refused instead of overwritten.
+    selected_identity: Option<String>,
     settings: Option<Section>,
     /// Another agent whose settings pages are open here: its library and its settings.
     owner: Option<Owner>,
@@ -186,6 +189,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let select = |state: &mut State, name: String| {
         let soul = library.profile_soul(&name).unwrap_or_default();
         state.soul = text_editor::Content::with_text(&soul); state.soul_saved = soul;
+        state.selected_identity = library.profile_identity(&name).ok().flatten();
         state.selected = Some(name); state.renaming = None; state.deleting = false;
     };
     match action {
@@ -225,7 +229,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Soul(edit) => state.soul.perform(edit),
         Action::SaveSoul => if let Some(name) = &state.selected {
             let text = state.soul.text();
-            match library.set_profile_soul(name, &text) { Ok(()) => { state.soul_saved = text; state.notice = Some("SOUL.md saved. It applies from the next message.".into()); } Err(e) => state.error = Some(format!("{e:#}")) }
+            match library.set_profile_soul(name, &text, state.selected_identity.as_deref()) { Ok(()) => { state.soul_saved = text; state.notice = Some("SOUL.md saved. It applies from the next message.".into()); } Err(e) => state.error = Some(format!("{e:#}")) }
         },
         Action::Export => if let Some(name) = state.selected.clone() {
             match super::picker::choose("Choose a folder for the profile archive", true) {

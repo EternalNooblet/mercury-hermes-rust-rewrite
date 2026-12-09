@@ -24,6 +24,7 @@ pub mod skill_catalog;
 pub mod managed_skills;
 mod managed_skill_tool;
 pub mod plugins;
+pub mod profile_home;
 pub mod mcp_oauth;
 pub mod memory;
 pub mod memory_capture;

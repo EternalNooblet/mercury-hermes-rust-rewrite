@@ -440,7 +440,7 @@ impl Shared {
                 let (profile, wrote) = blocking(move || {
                     let library = library.registry()?;
                     let profile = library.create_profile(&name)?;
-                    if let Some(soul) = &soul { library.set_profile_soul(&name, soul)?; }
+                    if let Some(soul) = &soul { library.set_profile_soul(&name, soul, None)?; }
                     Ok((profile, soul.is_some()))
                 }).await?;
                 Ok(json!({"ok":true,"name":profile.name,"path":profile.path,"soul_written":wrote,"model_set":false,"mirrored":{},"warnings":[]}))
