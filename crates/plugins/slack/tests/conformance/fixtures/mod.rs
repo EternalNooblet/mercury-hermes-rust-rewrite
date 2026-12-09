@@ -85,6 +85,9 @@ pub struct Service {
     /// Fails the next `conversations.replies` request that carries a cursor.
     pub cursor_failure: Option<StatusCode>,
     pub streamed: Vec<String>,
+    pub stream_text: BTreeMap<(String, String), String>,
+    pub finalized_streams: BTreeSet<(String, String)>,
+    pub finalize_after_append: bool,
     serial: usize,
 }
 
@@ -439,9 +442,29 @@ async fn api(
             state.serial += 1;
             let ts = format!("1740000000.{:06}", state.serial);
             state.streamed.push(ts.clone());
+            state
+                .stream_text
+                .insert((team.into(), ts.clone()), String::new());
             json!({"ok":true,"channel":body["channel"],"ts":ts})
         }
         "chat.appendStream" | "chat.stopStream" => {
+            let key = (team.to_owned(), body["ts"].as_str().unwrap().to_owned());
+            if state.finalized_streams.contains(&key) {
+                return response(json!({"ok":false,"error":"message_not_in_streaming_state"}));
+            }
+            if method == "chat.appendStream" {
+                state
+                    .stream_text
+                    .get_mut(&key)
+                    .unwrap()
+                    .push_str(body["markdown_text"].as_str().unwrap());
+                if state.finalize_after_append {
+                    state.finalize_after_append = false;
+                    state.finalized_streams.insert(key);
+                }
+            } else {
+                state.finalized_streams.insert(key);
+            }
             json!({"ok":true,"channel":body["channel"],"ts":body["ts"]})
         }
         "agents.sessions.setStatus" => json!({"ok":true,"agent_status":body["status"]}),

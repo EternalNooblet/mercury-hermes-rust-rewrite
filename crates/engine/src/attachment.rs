@@ -83,6 +83,11 @@ fn blob_dir(session: &Path) -> Result<PathBuf> {
 impl Attachment {
     pub(crate) fn byte_len(&self) -> usize { self.bytes }
 
+    /// Retained request size: about four bytes per text token, or a fixed image allowance.
+    pub fn estimated_tokens(&self) -> usize {
+        if self.media_type == "text/plain" { self.bytes.div_ceil(4) } else { crate::context::IMAGE_TOKENS }
+    }
+
     pub fn capture(session: &Path, selected: &Path) -> Result<Self> {
         ensure!(fs::metadata(selected)?.is_file(), "Select a regular file");
         let file = fs::File::open(selected).context("Could not read the selected file")?;

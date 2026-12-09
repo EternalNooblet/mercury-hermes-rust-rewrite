@@ -679,6 +679,78 @@ pub(super) fn element_texts(element: Element<'_, Message>) -> Vec<String> {
 }
 
 #[test]
+fn agents_overview_is_drawn_once_in_both_shells() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.current = None;
+        app.screen = Screen::Agents;
+        for artwork in [None, Some(shell_art::Artwork::Ascend)] {
+            app.artwork = artwork;
+            let labels = texts(&app);
+            assert_eq!(labels.iter().filter(|label| *label == "No session selected.").count(), 1);
+        }
+    });
+}
+
+#[test]
+fn connections_opens_webhooks_from_the_default_shell() {
+    use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
+
+    struct Target<'a> { label: &'a str, bounds: Option<Rectangle> }
+    impl Operation for Target<'_> {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
+        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+            if text == self.label && self.bounds.is_none() { self.bounds = Some(bounds); }
+        }
+    }
+
+    fn click(app: &mut Hermes, renderer: &mut iced::Renderer, label: &str) {
+        let messages = {
+            let size = iced::Size::new(1220.0, 800.0);
+            let mut ui = iced_runtime::UserInterface::build(app.view(), size, iced_runtime::user_interface::Cache::new(), renderer);
+            let mut target = Target { label, bounds: None };
+            ui.operate(renderer, &mut target);
+            let bounds = target.bounds.unwrap_or_else(|| panic!("missing control: {label}"));
+            assert!(bounds.width > 0.0 && bounds.height > 0.0 && bounds.x >= 0.0 && bounds.y >= 0.0
+                && bounds.x + bounds.width <= size.width && bounds.y + bounds.height <= size.height,
+                "control is outside the window: {label} {bounds:?}");
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))],
+                mouse::Cursor::Available(bounds.center()), renderer, &mut clipboard::Null, &mut messages,
+            );
+            assert!(!messages.is_empty(), "control did not respond to a click: {label}");
+            messages
+        };
+        for message in messages { let _ = app.update(message); }
+    }
+
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        assert!(app.artwork.is_some(), "use the default portal shell");
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.library.as_ref().unwrap().create_webhook(hermes_library::webhooks::Webhook {
+            name: "deployment-events".into(), description: "Build notifications".into(), deliver_only: true,
+            ..Default::default()
+        }).unwrap();
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
+        assert_eq!(app.screen, Screen::Chat);
+        // The Connections rail button displays the organization icon.
+        click(&mut app, &mut renderer, "\u{ea7e}");
+        assert_eq!(app.screen, Screen::Messaging);
+        click(&mut app, &mut renderer, "Webhooks");
+        assert_eq!(app.screen, Screen::Webhooks);
+        let shown = texts(&app);
+        assert!(shown.iter().any(|label| label == "deployment-events"), "navigation loads saved subscriptions");
+        click(&mut app, &mut renderer, "New webhook");
+        assert!(texts(&app).iter().any(|label| label == "Log only"), "the creation form is reachable");
+        click(&mut app, &mut renderer, "Cancel");
+        click(&mut app, &mut renderer, "Messaging");
+        assert_eq!(app.screen, Screen::Messaging, "the tabs also return to messaging");
+    });
+}
+
+#[test]
 fn portal_tabs_show_the_context_menu_for_the_current_target() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
@@ -721,6 +793,18 @@ fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_sect
         let _ = app.update(Message::Navigate(Screen::Profiles));
         let _ = app.update(Message::Profile(profiles::Action::Settings(None)));
         assert!(!texts(&app).iter().any(|t| t == "Back to agents"), "Back to agents returns the list");
+    });
+}
+
+#[test]
+fn the_capabilities_page_draws_in_place_of_the_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let titles = |app: &Hermes| texts(app).iter().filter(|t| *t == "Capabilities").count();
+        let in_chat = titles(&app);
+        let _ = app.update(Message::Navigate(Screen::Tools));
+        assert_eq!(titles(&app), in_chat + 1, "the page adds its own Capabilities title");
     });
 }
 
@@ -1154,6 +1238,38 @@ async fn message_context_menu_toggles_and_ignores_stale_actions() {
     assert_eq!(window.app.message_menu, None);
 }
 
+#[test]
+fn the_transcript_marks_failed_mcp_results_without_treating_tool_data_as_status() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        let saved_turn = json!({
+            "prompt": "Use the tool", "context": "", "model": "fixture",
+            "entries": [], "status": hermes_engine::Status::Complete
+        });
+        app.history.turns.push(serde_json::from_value(saved_turn).unwrap());
+        // This is the envelope returned by the Python host's `broken` fixture.
+        let failure = json!({"content":[{"type":"text","text":"boom"}],"isError":true});
+        let success = json!({"content":[{"type":"text","text":"{\"error\":\"example data\"}"}],"isError":false});
+        for (name, result, failed) in [
+            ("mcp_shout__broken", failure.clone(), true),
+            ("mcp__broken", failure.clone(), true),
+            ("mcp_shout__greet", success, false),
+            ("mcp_shout__data", json!({"isError":true}), false),
+            ("mcp_shout__data", json!({"content":[],"isError":"true"}), false),
+            ("read_file", failure, false),
+            ("write_file", json!({"error":"Could not write the file"}), true),
+        ] {
+            app.history.turns[0].entries = vec![Entry::Tool {
+                id: "tool-call".into(), name: name.into(), approved: true,
+                result: result.to_string(), content: None,
+            }];
+            let shown = texts(&app);
+            assert_eq!(shown.iter().any(|text| text == "Failed"), failed, "{name}: {result}");
+        }
+    });
+}
+
 /// The composer context menu toggles, Select all selects the buffer, and Cut
 /// removes the selection (the text side; the clipboard write is fire-and-forget).
 #[tokio::test]
@@ -1401,6 +1517,23 @@ fn the_context_gauge_counts_the_summary_in_place_of_compacted_turns() {
 }
 
 #[test]
+fn the_context_gauge_counts_retained_references_and_attachments() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let session = tempfile::tempdir().unwrap();
+        let text = hermes_engine::Attachment::capture_bytes(session.path(), "notes.txt".into(), &vec![b'a'; 120_000]).unwrap();
+        let image = hermes_engine::Attachment::capture_bytes(session.path(), "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        compacted_history(&mut app, &"s".repeat(400));
+        // Compacted source material is represented by the summary, not counted twice.
+        app.history.turns[0].context = "old reference".repeat(10_000);
+        app.history.turns[0].attachments = vec![text.clone(), image.clone()];
+        app.history.turns[1].context = "r".repeat(4_000);
+        app.history.turns[1].attachments = vec![text, image];
+        assert_eq!(app.context_parts(), [("Your messages", 32_850), ("Replies", 1), ("Tool results", 2), ("Summary", 100)]);
+    });
+}
+
+#[test]
 fn the_context_popup_reports_the_share_used_and_lists_a_summary_only_when_there_is_one() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
@@ -1563,4 +1696,22 @@ async fn an_open_files_pane_follows_a_switch_to_another_chat() {
     window.dispatch(Message::SelectChat(b.id.clone()));
     assert_eq!(window.app.current.as_ref().unwrap().id, b.id);
     window.until(|app| texts(app).iter().any(|text| text == "second.txt")).await;
+}
+
+/// Agents is a rail destination in the portal shell (a page, nothing floating over it) and a card
+/// over the chat in the classic shell. Either way its view is drawn once.
+#[test]
+fn the_agents_destination_is_a_page_in_the_portal_and_an_overlay_in_the_classic_shell() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let count = |app: &Hermes| element_texts(app.view()).iter().filter(|text| *text == "Provider").count();
+        for (artwork, floating) in [(Some(shell_art::Artwork::Ascend), None), (None, Some("Agents".to_owned()))] {
+            app.artwork = artwork;
+            app.screen = Screen::Chat;
+            let without = count(&app);
+            app.screen = Screen::Agents;
+            assert_eq!(count(&app), without + 1, "the agents view is drawn exactly once (portal: {})", artwork.is_some());
+            assert_eq!(app.floating_surface(), floating, "portal: {}", artwork.is_some());
+        }
+    });
 }

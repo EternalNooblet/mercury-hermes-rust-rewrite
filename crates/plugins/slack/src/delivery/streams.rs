@@ -2,6 +2,7 @@ use super::{
     Connection, DeliveryResult, controls, failure, fields, literal, mark_thread, part, post,
 };
 use crate::{
+    api::Failure,
     identity::{channel, string, ts},
     intake,
 };
@@ -284,6 +285,9 @@ pub(super) async fn finish(
         return Some(DeliveryResult::Rejected);
     };
     if append && (presentation.closed || now() >= presentation.expires) {
+        // The local deadline routes only unattempted text. Startup latency or a
+        // clock change can move it ahead of Slack's deadline, so FINISH still
+        // requires Slack's acknowledgement before recording the stream closed.
         return Some(post(connection, ingress, attempt, text, None, cancel).await);
     }
     if !append && presentation.closed {
@@ -331,6 +335,17 @@ pub(super) async fn finish(
             }
         }
         Ok(_) => DeliveryResult::Uncertain,
+        Err(Failure::StreamFinalized) => {
+            if close(ingress, &attempt.delivery_id).is_err() {
+                DeliveryResult::Uncertain
+            } else if append {
+                // This exact error proves that Slack did not append this chunk.
+                // Other errors remain uncertain and must not publish an alternative.
+                post(connection, ingress, attempt, text, None, cancel).await
+            } else {
+                confirmed(message)
+            }
+        }
         Err(error) => failure(error),
     })
 }
@@ -350,6 +365,11 @@ fn close(ingress: &Ingress, reply: &str) -> Result<(), GatewayError> {
     })))
 }
 
+/// Slack names the stream it stopped; any other reply does not prove this stream stopped.
+fn echoes_stream(reply: &Value, channel: &str, ts: &str) -> bool {
+    reply["channel"] == channel && reply["ts"] == ts
+}
+
 pub(super) async fn retire(
     connection: &Connection,
     ingress: &Ingress,
@@ -362,7 +382,7 @@ pub(super) async fn retire(
         db(ingress.storage().read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT reply,message,expires,closed FROM messaging_slack_presentations
+                    "SELECT reply,message,closed FROM messaging_slack_presentations
             WHERE connection=?1 AND room=?2 AND progress=?3",
                     params![
                         ingress.connection_name(),
@@ -373,15 +393,14 @@ pub(super) async fn retire(
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, Option<String>>(1)?,
-                            row.get::<_, i64>(2)?,
-                            row.get::<_, bool>(3)?,
+                            row.get::<_, bool>(2)?,
                         ))
                     },
                 )
                 .optional()?)
         }))
     });
-    let (reply, message, expires, closed) = match row {
+    let (reply, message, closed) = match row {
         Ok(Some(found)) => found,
         Ok(None) => return None,
         Err(_) => return Some(DeliveryResult::Rejected),
@@ -390,23 +409,25 @@ pub(super) async fn retire(
         return Some(confirmed(marker.delivery.clone()));
     }
     if let Some(ts) = &message {
-        if now() < expires {
-            let value = connection
-                .api
-                .scoped(
-                    ingress,
-                    "chat.stopStream",
-                    json!({
-                        "channel":room.chat,"ts":ts,"session_status":"active",
-                    }),
-                    cancel,
-                )
-                .await;
-            match value {
-                Ok(value) if value["channel"] == room.chat && value["ts"] == *ts => {}
-                Ok(_) => return Some(DeliveryResult::Uncertain),
-                Err(error) => return Some(failure(error)),
+        let value = connection
+            .api
+            .scoped(
+                ingress,
+                "chat.stopStream",
+                json!({
+                    "channel":room.chat,"ts":ts,"session_status":"active",
+                }),
+                cancel,
+            )
+            .await;
+        match value {
+            Ok(value) => {
+                if !echoes_stream(&value, &room.chat, ts) {
+                    return Some(DeliveryResult::Uncertain);
+                }
             }
+            Err(Failure::StreamFinalized) => {}
+            Err(error) => return Some(failure(error)),
         }
     } else if let Some(thread) = &room.thread
         && let Err(error) = status(connection, ingress, room, thread, "active", cancel).await
@@ -499,4 +520,17 @@ pub(crate) async fn stop(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_same_channel_and_stream_prove_a_stop() {
+        assert!(echoes_stream(&json!({"channel":"C1","ts":"1.2"}), "C1", "1.2"));
+        assert!(!echoes_stream(&json!({"channel":"C1","ts":"9.9"}), "C1", "1.2"));
+        assert!(!echoes_stream(&json!({"channel":"C9","ts":"1.2"}), "C1", "1.2"));
+        assert!(!echoes_stream(&json!({}), "C1", "1.2"));
+    }
 }

@@ -67,6 +67,16 @@ fn agent_pty_session_id(turn: &hermes_engine::Turn, tool_id: &str, name: &str, r
     hermes_engine::herdr::valid_id(&id).then_some(id)
 }
 
+fn tool_failed(name: &str, result: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(result).is_ok_and(|value| {
+        value.get("error").is_some()
+            // MCP names come from the client, and `isError` belongs to its result
+            // envelope. A native tool's arbitrary JSON is not an MCP status.
+            || (name.starts_with("mcp_") && name.contains("__")
+                && value["content"].is_array() && value["isError"] == true)
+    })
+}
+
 #[cfg(test)]
 mod agent_pty_tests {
     use super::*;
@@ -138,10 +148,14 @@ impl Hermes {
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
         container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }).into()
     }
+    /// In the portal shell Routines and the agents overview are rail destinations: pages, not
+    /// cards floating over the chat. The view and the reveal (`floating_surface`) both ask here.
+    fn portal_page(&self) -> bool { self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents) }
+
     /// The floating surface on screen, if any: an overlay card, a menu or the model picker. A new
     /// one starts its reveal (motion.rs).
     pub(super) fn floating_surface(&self) -> Option<String> {
-        let portal_page = self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents);
+        let portal_page = self.portal_page();
         let overlay = !portal_page && matches!(self.screen, Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
         if self.models.picker { return Some("models".into()); }
         if overlay { return Some(format!("{:?}", self.screen)); }
@@ -151,17 +165,26 @@ impl Hermes {
 
     pub(super) fn view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
-        // In the portal shell Routines and the agents overview are rail destinations: pages, not cards.
-        let portal_page = self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents);
+        let portal_page = self.portal_page();
         // Agents is a list→detail page: in the portal its roster rides the frame's leading panel.
         let portal_list_page = self.artwork.is_some() && matches!(self.screen, Screen::Profiles | Screen::Cron);
         let overlay = !portal_page && matches!(self.screen, Screen::Provider | Screen::Import | Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
         let body: Element<'_, _> = match self.screen {
             Screen::Cron if portal_page => page_stage(self.scheduled.portal_stage(self.dark).map(Message::Scheduled)),
             Screen::Agents if portal_page => container(command_center::agents(self)).padding(Padding { top: 24.0, right: 28.0, bottom: 16.0, left: 28.0 }).height(Fill).into(),
-            Screen::Tools if !overlay => self.capabilities(),
-            Screen::Messaging => column![page_title("Messaging"), self.messaging.view(self.dark).map(Message::Messaging)].height(Fill).into(),
-            Screen::Webhooks => column![page_title("Webhooks"), super::webhooks::view(self)].height(Fill).into(),
+            Screen::Tools => self.capabilities(),
+            Screen::Messaging | Screen::Webhooks => {
+                let tabs = super::portal_shell::page_tabs(vec![
+                    ("Messaging", None, Some(Message::Navigate(Screen::Messaging)), self.screen == Screen::Messaging),
+                    ("Webhooks", None, Some(Message::Navigate(Screen::Webhooks)), self.screen == Screen::Webhooks),
+                ], self.dark);
+                let content = if self.screen == Screen::Messaging {
+                    self.messaging.view(self.dark).map(Message::Messaging)
+                } else { super::webhooks::view(self) };
+                column![page_title("Connections"),
+                    container(tabs).padding(Padding { right: 40.0, bottom: 12.0, left: 40.0, ..Padding::ZERO }), content,
+                ].height(Fill).into()
+            },
             Screen::Profiles if portal_list_page => page_stage(super::profiles::portal_stage(self)),
             Screen::Profiles => column![page_title("Agents"), super::profiles::view(self)].height(Fill).into(),
             Screen::Starmap => column![page_title("Star map"), super::starmap::view(self)].height(Fill).into(),
@@ -634,17 +657,19 @@ impl Hermes {
         !self.composer.text().trim().is_empty() || !self.draft_files.files.is_empty()
     }
 
-    /// Estimate the context at four characters per token, using the summary for compacted turns.
+    /// Estimate retained context, including expanded references and attachments, after compaction.
     pub(super) fn context_parts(&self) -> [(&'static str, u64); 4] {
         let (mut yours, mut replies, mut tools) = (0usize, 0usize, 0usize);
+        let mut attachments = 0usize;
         let (through, summary) = self.history.active_summary().map_or((0, 0), |summary| (summary.through, summary.text.len()));
         for turn in &self.history.turns[through..] {
-            yours += turn.prompt.len();
+            yours += turn.prompt.len() + turn.context.len();
+            attachments += turn.attachments.iter().map(hermes_engine::Attachment::estimated_tokens).sum::<usize>();
             for entry in &turn.entries {
                 match entry { Entry::User { text } => yours += text.len(), Entry::Assistant { text, .. } => replies += text.len(), Entry::Tool { result, .. } => tools += result.len() }
             }
         }
-        [("Your messages", yours as u64 / 4), ("Replies", replies as u64 / 4), ("Tool results", tools as u64 / 4), ("Summary", summary as u64 / 4)]
+        [("Your messages", (yours / 4 + attachments) as u64), ("Replies", replies as u64 / 4), ("Tool results", tools as u64 / 4), ("Summary", summary as u64 / 4)]
     }
 
     fn statusbar_popup(&self, menu: statusbar::Menu) -> Element<'_, Message> {
@@ -927,7 +952,7 @@ impl Hermes {
                         turn_block = turn_block.push(assistant_block);
                     }
                     Entry::Tool { id, name, approved, result, .. } => {
-                        let failed = serde_json::from_str::<serde_json::Value>(result).ok().is_some_and(|value| value.get("error").is_some());
+                        let failed = tool_failed(name, result);
                         let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
                             text(tool_label(name)).size(11).color(p.muted), text(state).size(10).color(p.muted), Space::new().width(Fill),
