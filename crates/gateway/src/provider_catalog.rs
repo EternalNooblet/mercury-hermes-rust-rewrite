@@ -62,7 +62,6 @@ pub(super) fn changed_provider(model: String) -> Config {
     Config {
         kind: ProviderKind::CliProxyApi,
         model,
-        commandcode_env_zdr: None,
         cliproxyapi: Some(Arc::new(settings)),
         ..Default::default()
     }

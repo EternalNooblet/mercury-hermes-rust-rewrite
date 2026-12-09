@@ -303,7 +303,7 @@ mod route_selection_tests {
             selected: Some(ImportedSelection { model: Some("model-a".into()), group: Some("team".into()), base_url: Some("http://127.0.0.1:9001".into()), wire: Some(Wire::CodexResponses) }),
             ..Default::default()
         });
-        let mut config = Config { kind: ProviderKind::CliProxyApi, model: "model-a".into(), commandcode_env_zdr: None, cliproxyapi: Some(Arc::new(settings)), ..Default::default() };
+        let mut config = Config { kind: ProviderKind::CliProxyApi, model: "model-a".into(), cliproxyapi: Some(Arc::new(settings)), ..Default::default() };
         configure_selection(&mut config, Some("team".into()), None).unwrap();
         let settings = config.cliproxyapi.as_ref().unwrap();
         assert!(settings.selected_route("model-a", Some("team")).is_some());
