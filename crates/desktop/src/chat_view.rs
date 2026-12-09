@@ -6,6 +6,8 @@ mod plugin_command_tests;
 #[cfg(test)]
 #[path = "chat_view/quick_entry_tests.rs"]
 mod quick_entry_tests;
+#[cfg(test)]
+mod stock_transcript_tests;
 
 #[derive(Default)]
 pub(super) struct View {

@@ -449,7 +449,7 @@ mod tests {
                 .finish_tool(
                     0,
                     call,
-                    (true, output.to_string(), None),
+                    (true, output.to_string(), None, None),
                     &mut [],
                     Some(&scope),
                     &events,
