@@ -2,7 +2,7 @@
 //! grants a session this registry. Dropping it stops pipe jobs and detaches PTY readers.
 use crate::{checkpoint, settings::ProfileSettings, tools};
 use anyhow::{Context, Result, bail, ensure};
-use process_wrap::tokio::{CommandWrap, KillOnDrop};
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 mod controls;
 pub use controls::ProcessControls;
 mod pty;
@@ -347,7 +347,7 @@ impl Job {
                 // its pipes open. Publish completion after the final output.
                 let status = loop {
                     tokio::select! {
-                        status = child.wait() => break status?,
+                        status = process_leader(child.as_mut()).wait() => break status?,
                         io = &mut drains, if !drained => { io?; drained = true; },
                         _ = signal.cancelled(), if !stopped => { child.start_kill()?; stopped = true; },
                     }
@@ -961,6 +961,14 @@ fn log_page(data: &Value, a: &Manage, limits: OutputLimits) -> Value {
     page
 }
 
+// Windows JobObject waits for the whole job. These callers track the leader's
+// exit and keep the outer job for stopping descendants and cleanup.
+pub(crate) fn process_leader(child: &mut dyn ChildWrapper) -> &mut dyn ChildWrapper {
+    #[cfg(windows)]
+    let child = child.inner_mut();
+    child
+}
+
 pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
     command.wrap(KillOnDrop);
     #[cfg(unix)]
@@ -968,7 +976,7 @@ pub(crate) fn wrap_process_group(command: &mut CommandWrap) {
     #[cfg(windows)]
     command
         .wrap(process_wrap::tokio::CreationFlags(
-            windows::Win32::System::Threading::CREATE_NO_WINDOW,
+            windows::Win32::System::Threading::CREATE_NO_WINDOW.0,
         ))
         .wrap(process_wrap::tokio::JobObject);
 }
@@ -1190,6 +1198,24 @@ mod tests {
         )
         .await?;
         assert_eq!(two["stdout"], "remembered:next", "{two}");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn foreground_finishes_when_its_leader_exits_and_output_is_closed() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let mut registry = Registry::new(workspace.path(), workspace.path());
+        let result = call(
+            &mut registry,
+            "terminal",
+            json!({
+                "command": "sleep 30 </dev/null >/dev/null 2>&1 & printf finished",
+                "timeout": 8,
+            }),
+        ).await?;
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"], "finished");
         Ok(())
     }
 
