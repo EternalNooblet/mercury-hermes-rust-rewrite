@@ -106,7 +106,7 @@ jobs:
         run: |
           count=0
           if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then
-            cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" --list --json > "$RUNNER_TEMP/list.json"
+            cargo mutants --workspace --no-shuffle --exclude crates/library/src/profiles/backup_identity.rs --in-diff "$RUNNER_TEMP/pr.diff" --list --json > "$RUNNER_TEMP/list.json"
             # Version 27 exits successfully without printing JSON when the diff selects no mutants.
             if [[ -s "$RUNNER_TEMP/list.json" ]]; then
               count=$(jq -e 'arrays | length' "$RUNNER_TEMP/list.json")
@@ -452,7 +452,7 @@ jobs:
           # The mutants profile keeps incremental builds on: each mutant rebuilds one crate, and the
           # dev profile's from-scratch crate builds made that most of a shard's time. Round-robin
           # spreads the mutants evenly, so no shard is the long pole.
-          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle \
+          # This Linux runner cannot compile cfg(windows) branches. The Windows build matrix runs\n          # targeted regression tests for backup_identity.rs, so exclude that mixed-platform file here.\n          cargo mutants --workspace --exclude crates/library/src/profiles/backup_identity.rs --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
             --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
