@@ -450,6 +450,8 @@ fn source_label(source: &SessionSource) -> &'static str {
 fn provider_label(app: &Hermes) -> &'static str {
     if app.config.kind == hermes_engine::ProviderKind::CliProxyApi {
         "CLIProxyAPI"
+    } else if app.config.kind.is_commandcode() {
+        "Command Code"
     } else if app.is_portal() {
         "Nous"
     } else if app.config.base_url.contains("api.anthropic.com") {
@@ -557,6 +559,36 @@ fn spawn_tree(app: &Hermes) -> Element<'_, Message> {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_engine::ProviderKind;
+
+    #[test]
+    fn provider_label_names_every_endpoint_the_panel_can_show() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Hermes::new();
+            app.models.selected_endpoint = None;
+            app.portal_connected = false;
+
+            app.config.kind = ProviderKind::CliProxyApi;
+            assert_eq!(provider_label(&app), "CLIProxyAPI");
+            app.config.kind = ProviderKind::CommandCode;
+            assert_eq!(provider_label(&app), "Command Code");
+
+            app.config.kind = ProviderKind::Auto;
+            for (base, label) in [
+                ("https://api.anthropic.com/v1", "Anthropic"),
+                ("https://openrouter.ai/api/v1", "OpenRouter"),
+                ("https://api.openai.com/v1", "OpenAI"),
+                ("https://example.test/v1", "Custom endpoint"),
+            ] {
+                app.config.base_url = base.into();
+                assert_eq!(provider_label(&app), label, "{base}");
+            }
+        });
+    }
+}
+
 #[test]
 fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_history() {
     use crate::interaction_tests::{element_texts, isolated_ui_test};

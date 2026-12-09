@@ -106,6 +106,7 @@ mod tests {
                 base_url: "http://127.0.0.1:8317/v1".into(),
                 model: "model".into(),
                 api_key: "fixture-key".into(),
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
             },
         ).unwrap();
@@ -137,6 +138,7 @@ mod tests {
                 "Old embedding",
                 &Config {
                     kind: Default::default(),
+                    commandcode_env_zdr: None,
                     cliproxyapi: None,
                     base_url: "http://127.0.0.1:3150/v1".into(),
                     model: "old-model".into(),

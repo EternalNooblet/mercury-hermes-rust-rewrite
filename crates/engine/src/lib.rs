@@ -65,7 +65,7 @@ pub mod petgen;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI, OPENCODE_GO};
+pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;
@@ -197,7 +197,7 @@ fn append_turn_context(messages: &mut [Value], entries: usize, text: &str) -> Re
 }
 
 fn needs_saved_native_route(options: &models::GenerationOptions, config: &Config) -> bool {
-    options.api_protocol.is_none() && config.kind.is_opencode_go()
+    options.api_protocol.is_none() && config.kind.uses_catalog_route()
 }
 
 fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {

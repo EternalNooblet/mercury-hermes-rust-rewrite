@@ -1333,7 +1333,7 @@ impl Shared {
         // client) takes the complete route saved with the active endpoint: protocol, catalog
         // base URL, reasoning field and reasoning efforts. A desktop-owned selection keeps its
         // protocol and only gains metadata it did not save.
-        if config.kind.is_opencode_go() {
+        if config.kind.uses_catalog_route() {
             let route = self.provider_route();
             if settings.generation_options.api_protocol.is_none() {
                 settings.generation_options.set_native_route(&route);
@@ -3762,6 +3762,9 @@ fn reject_options(params: &Value, names: &[&str]) -> std::result::Result<(), Rpc
 fn provider_label(config: &Config) -> &'static str {
     if config.kind == hermes_engine::ProviderKind::CliProxyApi {
         return config.kind.as_str();
+    }
+    if config.kind.is_commandcode() {
+        return "commandcode";
     }
     let base = config.base_url.trim_end_matches('/');
     if hermes_engine::portal::is_portal(base) {

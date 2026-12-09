@@ -1101,7 +1101,7 @@ mod tests {
     #[tokio::test]
     async fn cron_manage_refuses_a_new_run_after_the_owner_starts_draining() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let job = gateway.shared.scheduler.create(cron::Draft {
             prompt: "report".into(), paused: true, ..Default::default()
@@ -1119,7 +1119,7 @@ mod tests {
     #[tokio::test]
     async fn a_chat_reopens_after_its_profile_folder_moves() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let (before, after) = (dir.path().join("work"), dir.path().join("office"));
         let gateway = Gateway::start(GatewayConfig::new(&before, config.clone())).await.unwrap();
         let local = peer(true);
@@ -1164,7 +1164,7 @@ mod tests {
     #[tokio::test]
     async fn the_chat_list_says_which_chats_are_pinned() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let local = peer(true);
         let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await.unwrap();
@@ -1185,7 +1185,7 @@ mod tests {
         let folder = dir.path().join("Design");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("notes.md"), "x").unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
         let shared = &gateway.shared;
         let local = peer(true);
@@ -1319,6 +1319,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),

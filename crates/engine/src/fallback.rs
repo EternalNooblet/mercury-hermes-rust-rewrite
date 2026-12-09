@@ -303,11 +303,46 @@ mod route_selection_tests {
             selected: Some(ImportedSelection { model: Some("model-a".into()), group: Some("team".into()), base_url: Some("http://127.0.0.1:9001".into()), wire: Some(Wire::CodexResponses) }),
             ..Default::default()
         });
-        let mut config = Config { kind: ProviderKind::CliProxyApi, model: "model-a".into(), cliproxyapi: Some(Arc::new(settings)), ..Default::default() };
+        let mut config = Config { kind: ProviderKind::CliProxyApi, model: "model-a".into(), commandcode_env_zdr: None, cliproxyapi: Some(Arc::new(settings)), ..Default::default() };
         configure_selection(&mut config, Some("team".into()), None).unwrap();
         let settings = config.cliproxyapi.as_ref().unwrap();
         assert!(settings.selected_route("model-a", Some("team")).is_some());
         assert!(settings.selected_route("model-b", Some("team")).is_none());
         assert!(settings.selected_route("model-a", Some("other")).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_saved_commandcode_endpoint_resolves_as_a_fallback_with_its_route_and_zdr() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("providers")).unwrap();
+        std::fs::write(dir.path().join("providers/.sealed-in-tests"), []).unwrap();
+        let store = crate::credentials::EndpointStore::open(&dir.path().join("providers")).unwrap();
+        let saved = store.save(None, "Command Code", &Config {
+            base_url: crate::COMMANDCODE.into(),
+            model: "claude-sonnet-5-5".into(),
+            api_key: "cc-fixture-key".into(),
+            kind: ProviderKind::CommandCode,
+            ..Default::default()
+        }).unwrap();
+        store.set_route(&saved.id, Some(&crate::models::NativeRoute {
+            protocol: Some("messages".into()),
+            zdr: false,
+            ..Default::default()
+        })).unwrap();
+
+        let primary = Config { base_url: "https://api.openai.com/v1".into(), model: "gpt-4o".into(), api_key: "primary-key".into(), ..Default::default() };
+        let mut chain = Chain::new(primary, GenerationOptions::default(), vec![FallbackProvider {
+            provider: format!("endpoint:{}", saved.id),
+            model: "claude-sonnet-5-5".into(),
+            provider_group: None,
+            api_mode: None,
+            base_url: None,
+        }]);
+        let mut seen = HashSet::new();
+        let provider = chain.next(dir.path(), &mut seen).await.expect("the Command Code endpoint resolves");
+        assert_eq!(provider.config().kind, ProviderKind::CommandCode);
+        assert_eq!(provider.endpoint().path(), "/provider/v1/messages");
+        assert_eq!(provider.options().api_protocol.as_deref(), Some("messages"));
+        assert!(!provider.options().zdr, "the fallback keeps the endpoint's ZDR posture");
     }
 }

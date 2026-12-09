@@ -48,6 +48,7 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
             "Different account at same scope",
             &Config {
                 kind: Default::default(),
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
                 base_url: format!("{base}/chat/v1"),
                 model: "other-saved-model".into(),
@@ -61,6 +62,7 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
             "Completion fixture",
             &Config {
                 kind: Default::default(),
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
                 base_url: format!("{base}/chat/v1"),
                 model: "saved-completion-model".into(),
@@ -74,6 +76,7 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
             "Embedding fixture",
             &Config {
                 kind: Default::default(),
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
                 base_url: format!("{base}/embed/v1"),
                 model: "saved-embedding-model".into(),
@@ -83,6 +86,7 @@ async fn independently_selected_targets_use_exact_saved_credentials_and_model_ov
         .unwrap();
     let chat = Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: format!("{base}/unexpected/v1"),
         model: "chat-fixture".into(),
@@ -198,6 +202,7 @@ async fn saved_completion_becomes_stale_after_cliproxyapi_billing_key_rotation()
         base_url: "http://127.0.0.1:8317/v1".into(),
         model: "fixture-model".into(),
         api_key: "source-client-key".into(),
+        commandcode_env_zdr: None,
         cliproxyapi: Some(std::sync::Arc::new(settings.clone())),
     };
     let saved = endpoints.save(None, "CLIProxyAPI", &config).unwrap();
@@ -234,6 +239,7 @@ async fn chat_and_managed_account_targets_use_hermes_defaults_without_auth_at_bi
     let profile = tempfile::tempdir().unwrap();
     let chat = Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: format!("{base}/v1"),
         model: "chat-default".into(),
@@ -319,6 +325,7 @@ async fn a_saved_go_endpoint_route_drives_structured_inference() {
             "OpenCode Go",
             &Config {
                 kind: crate::ProviderKind::OpenCodeGo,
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
                 base_url: base.clone(),
                 model: "claude-sonnet-5-5".into(),
@@ -334,12 +341,14 @@ async fn a_saved_go_endpoint_route_drives_structured_inference() {
                 base_url: Some(format!("{base}/anthropic/v1")),
                 reasoning_field: Some("reasoning_content".into()),
                 reasoning_efforts: vec!["low".into(), "high".into()],
+                zdr: true,
             }),
         )
         .unwrap();
 
     let chat = Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: format!("{base}/unused/v1"),
         model: "unused".into(),
@@ -374,7 +383,7 @@ async fn explicit_group_is_bound_to_completion_and_embedding_routes() {
     let mut settings = CliproxyApiOptions::default();
     settings.billing = Some(BillingGateway { base_url: "http://127.0.0.1:9001".into(), api_key: "global-key".into() });
     settings.groups.insert("team".into(), GroupOverride { billing_api_key: "team-key".into(), ..Default::default() });
-    let config = Config { kind: crate::ProviderKind::CliProxyApi, base_url: "http://127.0.0.1:9000".into(), model: "model-a".into(), api_key: "source-key".into(), cliproxyapi: Some(Arc::new(settings)) };
+    let config = Config { kind: crate::ProviderKind::CliProxyApi, base_url: "http://127.0.0.1:9000".into(), model: "model-a".into(), api_key: "source-key".into(), commandcode_env_zdr: None, cliproxyapi: Some(Arc::new(settings)) };
     EndpointStore::open(&home.path().join("providers")).unwrap().save(Some("proxy"), "Proxy", &config).unwrap();
     let target = InferenceTarget::parse("endpoint:proxy:team").unwrap();
     assert_eq!(target.key(), "endpoint:proxy:team");
@@ -397,6 +406,7 @@ fn catalog_route_can_be_resolved_before_model_selection() {
         base_url: "http://127.0.0.1:9000".into(),
         model: String::new(),
         api_key: "source-key".into(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
     }, Some("team".into()));
     let selected = InferenceTarget::Chat.resolve_catalog(home.path(), Some(&route)).unwrap();

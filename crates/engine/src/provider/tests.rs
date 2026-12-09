@@ -26,6 +26,7 @@ const OPENAI_TEXT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content
 fn config(base_url: impl Into<String>) -> Config {
     Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: base_url.into(),
         model: "fixture-model".into(),
@@ -948,11 +949,11 @@ fn openai_stream_accept_returns_true_only_for_the_done_sentinel() {
 
 #[test]
 fn codex_subscription_uses_the_responses_protocol() {
-    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://chatgpt.com/backend-api/codex".into(), model: "gpt-5.5".into(), api_key: "t".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "https://chatgpt.com/backend-api/codex".into(), model: "gpt-5.5".into(), api_key: "t".into() };
     let (protocol, url) = config.endpoint().unwrap();
     assert_eq!(protocol, Protocol::Responses);
     assert_eq!(url.as_str(), "https://chatgpt.com/backend-api/codex/responses");
-    let minimax = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://api.minimax.io/anthropic".into(), model: "MiniMax-M2".into(), api_key: "t".into() };
+    let minimax = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "https://api.minimax.io/anthropic".into(), model: "MiniMax-M2".into(), api_key: "t".into() };
     let (protocol, url) = minimax.endpoint().unwrap();
     assert_eq!((protocol, url.as_str()), (Protocol::Anthropic, "https://api.minimax.io/anthropic/v1/messages"));
     let body = responses_body_aliased("gpt-5.5", vec![
@@ -1605,7 +1606,7 @@ fn classified_rejections_do_not_retry_and_context_overflow_stays_distinct() {
 #[test]
 fn work_started_from_a_managed_turn_resolves_its_sign_in_again() {
     let account = crate::accounts::CATALOG.iter().find(|a| crate::accounts::for_base_url(a.base_url).is_some()).unwrap();
-    let original = Config { kind: Default::default(), cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
+    let original = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
     let resolved = Config { api_key: "resolved-fixture-token".into(), ..original.clone() };
     let provider = Provider::new(resolved.clone()).unwrap().renewing(&original);
     assert!(provider.turn_config().api_key.is_empty(), "a delegated child renews the sign-in, not the parent's token");
@@ -1634,7 +1635,7 @@ async fn provider_continuations_survive_a_tool_round_and_reopen_only_on_the_orig
     let (url, server) = serve(router).await;
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(scratch.path().join("agent-settings.json"),json!({"mcp_tools":false,"memory_enabled":false,"user_profile_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
-    let settings = Config { base_url:format!("{url}/v1"), model:"thinking-fixture".into(), api_key:String::new(), kind:Default::default(), cliproxyapi:None };
+    let settings = Config { base_url:format!("{url}/v1"), model:"thinking-fixture".into(), api_key:String::new(), kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
     let (events,_reader) = async_channel::unbounded();
     for model in ["thinking-fixture", "thinking-fixture", "different-model"] {
         let mut session = crate::Session::open(scratch.path()).unwrap();
@@ -2430,4 +2431,912 @@ async fn opencode_go_responses_sends_catalog_effort() {
     assert_eq!(bodies[0]["reasoning"]["effort"], "max");
     assert_eq!(bodies[1]["reasoning"]["effort"], "none");
     server.abort();
+}
+
+mod commandcode_tests {
+    use super::*;
+    use axum::routing::get;
+
+    fn cc_config(base_url: impl Into<String>) -> Config {
+        Config {
+            base_url: base_url.into(),
+            model: "claude-sonnet-5-5".into(),
+            api_key: "cc-fixture-key".into(),
+            kind: ProviderKind::CommandCode,
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+        }
+    }
+
+    #[test]
+    fn commandcode_unsupported_model_needs_both_commandcode_and_a_400_rejection() {
+        let provider = |kind: ProviderKind| Provider::new_with_options(
+            Config { kind, ..cc_config("https://api.commandcode.ai/provider/v1") },
+            crate::models::GenerationOptions::default(),
+        ).unwrap();
+        let failure = |status: Option<StatusCode>, kind: FailureKind| -> anyhow::Error {
+            ProviderFailure {
+                message: "fixture".into(),
+                kind,
+                status,
+                retry_until: None,
+                cooldown_route: None,
+                committed: false,
+            }.into()
+        };
+        let cc = provider(ProviderKind::CommandCode);
+        assert!(cc.unsupported_model(&failure(Some(StatusCode::BAD_REQUEST), FailureKind::Rejection)));
+        assert!(!cc.unsupported_model(&failure(Some(StatusCode::BAD_REQUEST), FailureKind::Transient)));
+        assert!(!cc.unsupported_model(&failure(Some(StatusCode::FORBIDDEN), FailureKind::Rejection)));
+        assert!(!cc.unsupported_model(&failure(None, FailureKind::Rejection)));
+        assert!(!cc.unsupported_model(&anyhow!("plain error")));
+        let opencode = provider(ProviderKind::OpenCodeGo);
+        assert!(!opencode.unsupported_model(&failure(Some(StatusCode::BAD_REQUEST), FailureKind::Rejection)),
+            "only Command Code re-resolves its route");
+    }
+
+    #[test]
+    fn commandcode_keeps_response_reasoning_only_for_responses_on_supported_kinds() {
+        let kind = |kind: ProviderKind| {
+            let mut provider = Provider::new_with_options(
+                Config { kind, ..cc_config("https://api.commandcode.ai/provider/v1") },
+                crate::models::GenerationOptions::default(),
+            ).unwrap();
+            provider.protocol = Protocol::Responses;
+            provider.keeps_response_reasoning()
+        };
+        assert!(kind(ProviderKind::CommandCode));
+        assert!(kind(ProviderKind::CliProxyApi));
+        assert!(!kind(ProviderKind::OpenCodeGo));
+        assert!(!kind(ProviderKind::Auto));
+
+        let mut provider = Provider::new_with_options(cc_config("https://api.commandcode.ai/provider/v1"), crate::models::GenerationOptions::default()).unwrap();
+        for (protocol, expected) in [
+            (Protocol::OpenAi, false),
+            (Protocol::Anthropic, false),
+            (Protocol::Responses, true),
+        ] {
+            provider.protocol = protocol;
+            assert_eq!(provider.keeps_response_reasoning(), expected, "{protocol:?}");
+        }
+        // Only OpenAi and response-reasoning routes carry a continuation.
+        provider.protocol = Protocol::Anthropic;
+        assert_eq!(provider.continuation_route(), None);
+        provider.protocol = Protocol::OpenAi;
+        assert!(provider.continuation_route().is_some());
+        provider.protocol = Protocol::Responses;
+        assert!(provider.continuation_route().is_some());
+    }
+
+    #[test]
+    fn commandcode_official_key_env_covers_both_provider_paths() {
+        for base in [
+            "https://api.commandcode.ai/provider",
+            "https://api.commandcode.ai/provider/",
+            "https://api.commandcode.ai/provider/v1",
+            "https://api.commandcode.ai/provider/v1/",
+        ] {
+            assert_eq!(official_key_env(base), Some("COMMAND_CODE_API_KEY"), "{base}");
+        }
+        assert_eq!(official_key_env("https://api.commandcode.ai/provider/v2"), None);
+    }
+
+    #[test]
+    fn commandcode_kind_serializes_and_reports_its_names() {
+        assert_eq!(ProviderKind::CommandCode.as_str(), "commandcode");
+        assert!(ProviderKind::CommandCode.is_commandcode());
+        assert!(ProviderKind::CommandCode.uses_catalog_route());
+        assert!(!ProviderKind::OpenCodeGo.is_commandcode());
+        let json = serde_json::to_string(&ProviderKind::CommandCode).unwrap();
+        assert_eq!(json, "\"commandcode\"");
+        assert_eq!(serde_json::from_str::<ProviderKind>("\"commandcode\"").unwrap(), ProviderKind::CommandCode);
+    }
+
+    #[test]
+    fn commandcode_urls_use_the_documented_provider_prefix() {
+        for (base, expected) in [
+            ("https://api.commandcode.ai", "https://api.commandcode.ai/provider/v1"),
+            ("https://api.commandcode.ai/", "https://api.commandcode.ai/provider/v1"),
+            ("https://api.commandcode.ai/provider/v1/", "https://api.commandcode.ai/provider/v1"),
+        ] {
+            let config = cc_config(base);
+            assert_eq!(config.commandcode_base().unwrap().as_str(), expected);
+            assert_eq!(config.commandcode_catalog_url().unwrap().as_str(), format!("{expected}/models"));
+        }
+        let config = cc_config("https://api.commandcode.ai/provider/v1");
+        for protocol in [None, Some("chat-completions")] {
+            let (wire, url) = config.commandcode_native_endpoint(protocol).unwrap();
+            assert_eq!(wire, Protocol::OpenAi);
+            assert_eq!(url.as_str(), "https://api.commandcode.ai/provider/v1/chat/completions");
+        }
+        let (wire, url) = config.commandcode_native_endpoint(Some("responses")).unwrap();
+        assert_eq!(wire, Protocol::Responses);
+        assert_eq!(url.as_str(), "https://api.commandcode.ai/provider/v1/responses");
+        let (wire, url) = config.commandcode_native_endpoint(Some("messages")).unwrap();
+        assert_eq!(wire, Protocol::Anthropic);
+        assert_eq!(url.as_str(), "https://api.commandcode.ai/provider/v1/messages");
+        // A compatible proxy keeps its own path.
+        assert_eq!(
+            cc_config("https://proxy.example/cc").commandcode_base().unwrap().path(),
+            "/cc"
+        );
+    }
+
+    #[test]
+    fn commandcode_sends_bearer_on_every_route_with_anthropic_version() {
+        for (protocol, path) in [
+            (Protocol::OpenAi, "/provider/v1/chat/completions"),
+            (Protocol::Responses, "/provider/v1/responses"),
+            (Protocol::Anthropic, "/provider/v1/messages"),
+        ] {
+            let provider = Provider::new_with_options(cc_config(COMMANDCODE), crate::models::GenerationOptions {
+                api_protocol: Some(match protocol {
+                    Protocol::OpenAi => "chat-completions",
+                    Protocol::Responses => "responses",
+                    Protocol::Anthropic => "messages",
+                }.into()),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(provider.endpoint.path(), path);
+            let request = provider.post(provider.endpoint(), &json!({"model":"claude-sonnet-5-5"}), "application/json", "cc-fixture-key");
+            let built = request.build().unwrap();
+            assert_eq!(built.headers()["authorization"], "Bearer cc-fixture-key", "{protocol:?}");
+            assert!(built.headers().get("x-api-key").is_none(), "{protocol:?}");
+            if protocol == Protocol::Anthropic {
+                assert_eq!(built.headers()["anthropic-version"], "2023-06-01");
+            }
+        }
+    }
+
+    #[test]
+    fn commandcode_route_preference_prefers_responses_for_gpt_and_messages_for_claude() {
+        let api = |id: &str, endpoints: &[&str]| {
+            crate::models::Model { id: id.into(), supported_endpoints: endpoints.iter().map(|e| (*e).to_owned()).collect(), ..Default::default() }
+        };
+        assert_eq!(api("m", &["/chat/completions"]).derived_api(), Some("chat-completions"));
+        assert_eq!(api("m", &["/responses"]).derived_api(), Some("responses"));
+        assert_eq!(api("m", &["/messages"]).derived_api(), Some("messages"));
+        assert_eq!(api("gpt-6-luna", &["/chat/completions", "/responses"]).derived_api(), Some("responses"));
+        assert_eq!(api("deepseek/x", &["/chat/completions", "/responses"]).derived_api(), Some("chat-completions"));
+        assert_eq!(api("claude-sonnet-5-5", &["/chat/completions", "/messages"]).derived_api(), Some("messages"));
+        assert_eq!(api("deepseek/x", &["/chat/completions", "/messages"]).derived_api(), Some("chat-completions"));
+        assert_eq!(api("m", &[]).derived_api(), None);
+    }
+
+    #[test]
+    fn commandcode_reasoning_translates_none_to_off_and_omits_unknown_disable() {
+        let chat = |effort: &str, efforts: &[&str]| {
+            let mut body = json!({"model":"m"});
+            apply_commandcode_chat_reasoning(&mut body, effort, &efforts.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>());
+            body
+        };
+        assert_eq!(chat("none", &[] as &[&str]).get("reasoning_effort"), None);
+        assert_eq!(chat("none", &["off", "low"]).get("reasoning_effort").unwrap(), "off");
+        assert_eq!(chat("high", &[]).get("reasoning_effort").unwrap(), "high");
+        assert_eq!(chat("ultra", &[]).get("reasoning_effort").unwrap(), "max");
+        // Clamp down to the nearest advertised level.
+        assert_eq!(chat("high", &["low", "medium"]).get("reasoning_effort").unwrap(), "medium");
+
+        let mut responses = json!({});
+        apply_generation_options_for_test(&mut responses, Protocol::Responses, "none", &[]);
+        // Responses sets reasoning.effort; never "none".
+        assert_eq!(responses["reasoning"]["effort"], "off");
+
+        let mut anthropic = json!({"max_tokens": 100_000});
+        apply_commandcode_anthropic_reasoning(&mut anthropic, "high", &[]);
+        assert_eq!(anthropic["thinking"]["budget_tokens"], 10_240);
+        let mut anthropic = json!({"max_tokens": 100_000});
+        apply_commandcode_anthropic_reasoning(&mut anthropic, "none", &["off".into(), "low".into()]);
+        assert_eq!(anthropic["thinking"]["type"], "disabled");
+        let mut anthropic = json!({"max_tokens": 100_000});
+        apply_commandcode_anthropic_reasoning(&mut anthropic, "none", &[]);
+        assert!(anthropic.get("thinking").is_none(), "unknown capability omits the disable value");
+    }
+
+    #[test]
+    fn commandcode_anthropic_budgets_scale_with_each_effort_arm() {
+        let budget = |effort: &str| {
+            let mut body = json!({"max_tokens": 100_000, "temperature": 0.5});
+            apply_commandcode_anthropic_reasoning(&mut body, effort, &[]);
+            (body["thinking"]["type"].clone(), body["thinking"]["budget_tokens"].clone(), body.get("temperature").cloned())
+        };
+        assert_eq!(budget("minimal"), (json!("enabled"), json!(1_024), None));
+        assert_eq!(budget("low"), (json!("enabled"), json!(1_024), None));
+        assert_eq!(budget("medium"), (json!("enabled"), json!(4_096), None));
+        assert_eq!(budget("high"), (json!("enabled"), json!(10_240), None));
+        assert_eq!(budget("max"), (json!("enabled"), json!(24_576), None));
+        assert_eq!(budget("ultra"), (json!("enabled"), json!(24_576), None), "unknown efforts fall to the largest budget");
+        // The budget never exceeds the response limit.
+        let mut body = json!({"max_tokens": 2_000});
+        apply_commandcode_anthropic_reasoning(&mut body, "high", &[]);
+        assert_eq!(body["thinking"]["budget_tokens"], json!(1_999));
+        // Below the minimum the thinking block is omitted entirely.
+        let mut body = json!({"max_tokens": 1_000});
+        apply_commandcode_anthropic_reasoning(&mut body, "low", &[]);
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn commandcode_effort_clamps_down_and_never_invents_a_value() {
+        let efforts = |list: &[&str]| list.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+        assert_eq!(commandcode_effort("none"), "off");
+        assert_eq!(commandcode_effort("ultra"), "max");
+        assert_eq!(commandcode_effort("medium"), "medium");
+        assert_eq!(commandcode_clamp_effort("ultra", &efforts(&["low", "medium"])), "medium");
+        assert_eq!(commandcode_clamp_effort("low", &efforts(&["low", "medium"])), "low");
+        assert_eq!(commandcode_clamp_effort("high", &efforts(&[])), "high", "an empty list keeps the request");
+        assert_eq!(commandcode_clamp_effort("max", &efforts(&["off", "low"])), "low");
+        assert_eq!(commandcode_clamp_effort("minimal", &efforts(&["high"])), "high", "falls back to the first advertised level");
+        assert_eq!(commandcode_clamp_effort("nonsense", &efforts(&["low", "high"])), "low", "unknown ranks clamp as if medium");
+
+        let mut body = json!({"model":"m"});
+        apply_commandcode_chat_reasoning(&mut body, "medium", &efforts(&["low", "medium", "high"]));
+        assert_eq!(body["reasoning_effort"], "medium");
+        let mut body = json!({"model":"m"});
+        apply_commandcode_chat_reasoning(&mut body, "high", &efforts(&["low"]));
+        assert_eq!(body["reasoning_effort"], "low", "chat clamps down too");
+    }
+
+    #[test]
+    fn commandcode_overflow_needs_either_a_413_or_a_known_too_large_code() {
+        for (status, body) in [
+            (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({})),
+            (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"request_too_large"}})),
+            (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"request_too_large"}})),
+            (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"payload_too_large"}})),
+            (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"content_too_large"}})),
+        ] {
+            assert_eq!(classify_failure(status, &body, "", true), FailureKind::Overflow, "{status:?} {body}");
+        }
+        // A 413 with no recognized code still overflows; a 400 with an unrelated code does not.
+        assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &json!({"error":{"code":"invalid_request_error"}}), "", true), FailureKind::Rejection);
+        assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &json!({}), "", true), FailureKind::Rejection);
+    }
+
+    fn apply_generation_options_for_test(body: &mut Value, protocol: Protocol, effort: &str, efforts: &[&str]) {
+        match protocol {
+            Protocol::Responses => {
+                let effort = commandcode_effort(effort);
+                let mut reasoning = json!({"effort": effort});
+                if effort != "off" { reasoning["summary"] = json!("auto"); }
+                body["reasoning"] = reasoning;
+            }
+            Protocol::Anthropic => apply_commandcode_anthropic_reasoning(body, effort, &efforts.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>()),
+            Protocol::OpenAi => apply_commandcode_chat_reasoning(body, effort, &efforts.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>()),
+        }
+    }
+
+    #[tokio::test]
+    async fn commandcode_errors_classify_by_status_and_code() {
+        for (status, body, expected) in [
+            (StatusCode::UNAUTHORIZED, json!({"error":{"message":"bad","type":"authentication_error","code":"UNAUTHORIZED"}}), FailureKind::Authentication),
+            (StatusCode::FORBIDDEN, json!({"success":false,"error":{"code":"upgrade_required","status":403,"message":"Go plan needs credits"}}), FailureKind::Quota),
+            (StatusCode::FORBIDDEN, json!({"success":false,"error":{"code":"model_region_unavailable","message":"region"}}), FailureKind::Rejection),
+            (StatusCode::FORBIDDEN, json!({"error":{"code":"content_policy_refused"}}), FailureKind::Rejection),
+            (StatusCode::BAD_REQUEST, json!({"error":{"code":"unsupported_model","message":"wrong endpoint"}}), FailureKind::Rejection),
+            (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":{"code":"request_too_large"}}), FailureKind::Overflow),
+            (StatusCode::UNPROCESSABLE_ENTITY, json!({"error":{"code":"cmd_zdr_no_providers","message":"no zdr"}}), FailureKind::Rejection),
+            (StatusCode::TOO_MANY_REQUESTS, json!({"error":{"type":"rate_limit_error"}}), FailureKind::RateLimit),
+            (StatusCode::BAD_GATEWAY, json!({"error":{"code":"model_temporarily_unavailable"}}), FailureKind::Transient),
+            (StatusCode::SERVICE_UNAVAILABLE, json!({"error":{"type":"overloaded_error"}}), FailureKind::Transient),
+        ] {
+            let kind = classify_failure(Some(status), &body, body.pointer("/error/message").and_then(Value::as_str).unwrap_or_default(), true);
+            assert_eq!(kind, expected, "{status} {body}");
+        }
+        // The actionable messages are surfaced verbatim by `commandcode_error`.
+        let quota = commandcode_error(StatusCode::FORBIDDEN, None, Some(&json!({"error":{"code":"upgrade_required"}}))).unwrap();
+        assert!(quota.to_string().contains("commandcode.ai/studio"));
+        let zdr = commandcode_error(StatusCode::UNPROCESSABLE_ENTITY, Some("no zdr for this model"), Some(&json!({"error":{"code":"cmd_zdr_no_providers"}}))).unwrap();
+        assert!(zdr.to_string().contains("no ZDR-capable upstream"));
+        assert!(zdr.to_string().contains("commandcode.ai/docs/resources/zdr"));
+    }
+
+    #[tokio::test]
+    async fn commandcode_200_with_finish_error_is_transient() {
+        let router = Router::new().route("/provider/v1/chat/completions", post(|| async {
+            sse(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ))
+        }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions::default()).unwrap();
+        let mut shown = String::new();
+        let error = provider.stream_with_tools(user_messages(), &[], |delta| { shown.push_str(delta); Ok(()) }).await.unwrap_err();
+        // A 200 with finish_reason "error" is transient (retryable), never permanent. Partial
+        // text was already emitted, so it is committed and cannot be replayed to a fallback.
+        let failure = error.downcast_ref::<ProviderFailure>().expect("classified provider failure");
+        assert_eq!(failure.kind, FailureKind::Transient);
+        assert!(!can_fallback(&error), "already-streamed text is not replayed to a fallback");
+        assert!(format!("{error:#}").contains("failed mid-response"));
+        assert_eq!(shown, "partial", "partial text is preserved");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_catalog_reads_supported_endpoints_and_derives_routes() {
+        let router = Router::new().route("/provider/v1/models", get(|| async {
+            Json(json!({"object":"list","data":[
+                {"id":"claude-sonnet-5-5","object":"model","created":1796506526,"owned_by":"command-code","name":"Claude Sonnet 5.5","context_length":1000000,"supported_endpoints":["/messages"]},
+                {"id":"gpt-6-luna","object":"model","owned_by":"command-code","name":"GPT 6 Luna","context_length":400000,"supported_endpoints":["/chat/completions","/responses"]},
+                {"id":"deepseek/deepseek-v4-flash","name":"DeepSeek V4 Flash","supported_endpoints":["/chat/completions"]},
+                {"id":"free-model:free","name":"Free","supported_endpoints":["/chat/completions"]}
+            ]}))
+        }));
+        let (base, server) = serve(router).await;
+        let models = crate::models::discover(cc_config(format!("{base}/provider/v1"))).await.unwrap();
+        let claude = models.iter().find(|m| m.id == "claude-sonnet-5-5").unwrap();
+        assert_eq!(claude.supported_endpoints, ["/messages"]);
+        assert_eq!(claude.recommended_api.as_deref(), Some("messages"));
+        assert_eq!(claude.context_length, Some(1_000_000));
+        let gpt = models.iter().find(|m| m.id == "gpt-6-luna").unwrap();
+        assert_eq!(gpt.recommended_api.as_deref(), Some("responses"));
+        assert!(models.iter().find(|m| m.id == "free-model:free").unwrap().free);
+        // No capability block, but reasoning is advertised so the effort menu appears.
+        assert_eq!(claude.supports_reasoning, Some(true));
+        assert!(claude.supports("reasoning_effort"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_catalog_is_public_but_inference_requires_a_key() {
+        let router = Router::new().route("/provider/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"m","supported_endpoints":["/chat/completions"]}]}))
+        }));
+        let (base, server) = serve(router).await;
+        let keyless = Config { api_key: String::new(), ..cc_config(format!("{base}/provider/v1")) };
+        let models = crate::models::discover(keyless.clone()).await.unwrap();
+        assert_eq!(models.len(), 1);
+        // Inference still refuses to build without a key.
+        let error = Provider::new_with_options(keyless, crate::models::GenerationOptions::default())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(error.to_string().contains("Command Code API key"), "{error}");
+        server.abort();
+    }
+
+    #[test]
+    fn commandcode_native_route_persists_with_the_endpoint_and_zdr() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = crate::credentials::EndpointStore::open(dir.path()).unwrap();
+        let saved = store.save(None, "Command Code", &cc_config(COMMANDCODE)).unwrap();
+        assert!(store.native_route(&saved.id).unwrap().is_none(), "a fresh endpoint has no route row");
+        store.set_route(&saved.id, Some(&crate::models::NativeRoute {
+            protocol: Some("messages".into()),
+            ..Default::default()
+        })).unwrap();
+        let route = store.native_route(&saved.id).unwrap().unwrap();
+        assert_eq!(route.protocol.as_deref(), Some("messages"));
+        assert!(route.zdr, "ZDR defaults on for a new endpoint");
+        let reloaded = store.config(&saved.id).unwrap();
+        assert_eq!(reloaded.kind, ProviderKind::CommandCode);
+        // `native_route_for_config` matches the Command Code kind and model exactly.
+        assert!(store.native_route_for_config(&cc_config(COMMANDCODE)).unwrap().is_some());
+        let mut other = cc_config(COMMANDCODE);
+        other.kind = ProviderKind::Auto;
+        assert!(store.native_route_for_config(&other).unwrap().is_none());
+    }
+
+    #[test]
+    fn commandcode_zdr_is_on_by_default_and_sends_the_header() {
+        let provider = |zdr: bool| Provider::new_with_options(cc_config(COMMANDCODE), crate::models::GenerationOptions {
+            zdr,
+            ..Default::default()
+        }).unwrap();
+        let on = provider(true).post(provider(true).endpoint(), &json!({"model":"m"}), "application/json", "k").build().unwrap();
+        assert_eq!(on.headers()["x-cmd-zdr"], "1");
+        let off = provider(false).post(provider(false).endpoint(), &json!({"model":"m"}), "application/json", "k").build().unwrap();
+        assert!(off.headers().get("x-cmd-zdr").is_none());
+        // A new GenerationOptions defaults ZDR on.
+        assert!(crate::models::GenerationOptions::default().zdr);
+        // No other kind ever emits the header.
+        let other = Provider::new_with_options(Config {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            api_key: "k".into(),
+            ..Default::default()
+        }, crate::models::GenerationOptions::default()).unwrap();
+        let built = other.post(other.endpoint(), &json!({"model":"gpt-4o"}), "application/json", "k").build().unwrap();
+        assert!(built.headers().get("x-cmd-zdr").is_none());
+    }
+
+    #[test]
+    fn commandcode_zdr_rejects_builtin_tools() {
+        let provider = Provider::new_with_options(cc_config(COMMANDCODE), crate::models::GenerationOptions {
+            zdr: true,
+            ..Default::default()
+        }).unwrap();
+        let mut body = json!({"tools":[{"type":"function","function":{"name":"read_file","parameters":{}}}]});
+        provider.apply_generation_options(&mut body).unwrap();
+        let mut builtin = json!({"tools":[{"type":"web_search"}]});
+        assert!(provider.apply_generation_options(&mut builtin).is_err());
+    }
+
+    #[test]
+    fn commandcode_messages_accepts_registered_tools_with_zdr() {
+        let provider = Provider::new_with_options(cc_config(COMMANDCODE), crate::models::GenerationOptions {
+            api_protocol: Some("messages".into()),
+            ..Default::default()
+        }).unwrap();
+        let tools = crate::tools::tool_specs();
+        let mut body = provider.stream_body(&user_messages(), &tools).unwrap();
+        provider.apply_generation_options(&mut body).unwrap();
+        let native = body["tools"].as_array().unwrap();
+        assert_eq!(native.len(), tools.len());
+        assert!(native.iter().any(|tool| tool["name"] == "read_file" && tool["input_schema"].is_object()));
+        assert!(native.iter().all(|tool| tool.get("type").is_none()));
+        let request = provider.post(provider.endpoint(), &body, "text/event-stream", "fixture-key").build().unwrap();
+        assert_eq!(request.headers()["x-cmd-zdr"], "1");
+
+        let mut builtin = json!({"tools":[{"type":"web_search_20250305","name":"web_search","input_schema":{}}]});
+        assert!(provider.apply_generation_options(&mut builtin).is_err());
+    }
+
+    #[tokio::test]
+    async fn commandcode_zdr_no_providers_is_actionable_and_does_not_flip_the_setting() {
+        let router = Router::new().route("/provider/v1/chat/completions", post(|| async {
+            (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error":{"code":"cmd_zdr_no_providers","message":"model has no zdr upstream"}})))
+        }));
+        let (base, server) = serve(router).await;
+        let options = crate::models::GenerationOptions { zdr: true, ..Default::default() };
+        // Building a Command Code provider consults the headless ZDR env, so serialize the build
+        // with the tests that mutate it; the lock is released before the request.
+        let provider = {
+            let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+            Provider::new_with_options(cc_config(format!("{base}/provider/v1")), options.clone()).unwrap()
+        };
+        let error = provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("no ZDR-capable upstream"), "{text}");
+        assert!(provider.options().zdr, "the setting is untouched after a refusal");
+        server.abort();
+    }
+
+    #[test]
+    fn commandcode_is_not_resolved_as_portal_or_account() {
+        assert!(skips_provider_resolution(ProviderKind::CommandCode));
+        assert!(skips_provider_resolution(ProviderKind::OpenCodeGo));
+        assert!(!skips_provider_resolution(ProviderKind::Auto));
+    }
+
+    #[tokio::test]
+    async fn commandcode_reasoning_reaches_each_wire() {
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        // Chat Completions
+        let seen = bodies.clone();
+        let router = Router::new().route("/provider/v1/chat/completions", post(move |Json(body): Json<Value>| {
+            seen.lock().unwrap().push(body);
+            async move { sse(OPENAI_TEXT) }
+        }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions {
+            api_protocol: Some("chat-completions".into()),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        }).unwrap();
+        provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+        assert_eq!(bodies.lock().unwrap()[0]["reasoning_effort"], "high");
+        server.abort();
+
+        // Responses: reasoning.effort + encrypted reasoning include
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let captured = seen.clone();
+        let router = Router::new().route("/provider/v1/responses", post(move |Json(body): Json<Value>| {
+            captured.lock().unwrap().push(body);
+            async move { sse(concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}]}}\n\n",
+            )) }
+        }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            reasoning_effort: Some("medium".into()),
+            ..Default::default()
+        }).unwrap();
+        provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+        let body = &seen.lock().unwrap()[0];
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_unsupported_model_reresolves_the_route_once() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat = calls.clone();
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"claude-sonnet-5-5","supported_endpoints":["/messages"]}]}))
+            }))
+            .route("/provider/v1/chat/completions", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async move { (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"use /messages"}}))) }
+            }))
+            .route("/provider/v1/messages", post(|| async {
+                sse(ANTHROPIC_TEXT)
+            }));
+        let (base, server) = serve(router).await;
+        // The saved route is stale: Chat Completions for a Messages-only model.
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions {
+            api_protocol: Some("chat-completions".into()),
+            ..Default::default()
+        }).unwrap();
+        provider.stream_with_tools(user_messages(), &[], |_| Ok(())).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one attempt on the stale wire");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_stream_with_replay_sets_the_route_only_on_continuation_wires() {
+        let router = Router::new()
+            .route("/provider/v1/chat/completions", post(|| async { sse(OPENAI_TEXT) }))
+            .route("/provider/v1/responses", post(|| async { sse(RESPONSES_TEXT) }))
+            .route("/provider/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }));
+        let (base, server) = serve(router).await;
+        for (protocol, expect_route) in [
+            (Protocol::OpenAi, true),
+            (Protocol::Responses, true),
+            (Protocol::Anthropic, false),
+        ] {
+            let config = Config { model: "gpt-6-luna".into(), ..cc_config(format!("{base}/provider/v1")) };
+            let provider = Provider::new_with_options(config, crate::models::GenerationOptions {
+                api_protocol: Some(commandcode_protocol_id(protocol).to_owned()),
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(provider.protocol, protocol, "{protocol:?} honoured the saved route");
+            let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+            assert_eq!(output.replay_route.is_some(), expect_route, "{protocol:?} replay route");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_retries_on_the_responses_wire() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat = calls.clone();
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"gpt-6-luna","supported_endpoints":["/chat/completions","/responses"]}]}))
+            }))
+            .route("/provider/v1/chat/completions", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async move { (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"use /responses"}}))) }
+            }))
+            .route("/provider/v1/responses", post(|| async { sse(RESPONSES_TEXT) }));
+        let (base, server) = serve(router).await;
+        // A `gpt-*` model that lists both wires derives Responses, so the saved chat route drifts.
+        let config = Config { model: "gpt-6-luna".into(), ..cc_config(format!("{base}/provider/v1")) };
+        let provider = Provider::new_with_options(config, crate::models::GenerationOptions {
+            api_protocol: Some("chat-completions".into()),
+            ..Default::default()
+        }).unwrap();
+        let mut text = String::new();
+        provider.stream_with_evidence(user_messages(), &[], |delta| { text.push_str(delta); Ok(()) }).await.unwrap();
+        assert!(!text.is_empty(), "the retry produced the streamed text");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one attempt on the stale wire");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_to_chat_completions_still_records_the_replay_route() {
+        // Responses -> Chat Completions is the case where `keep_items` is false on the retry and
+        // only the OpenAi half of the replay-route condition can be true.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat = calls.clone();
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"deepseek/deepseek-v4.1-flash","supported_endpoints":["/chat/completions"]}]}))
+            }))
+            .route("/provider/v1/responses", post(|| async {
+                (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"use chat"}})))
+            }))
+            .route("/provider/v1/chat/completions", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async { sse(OPENAI_TEXT) }
+            }));
+        let (base, server) = serve(router).await;
+        let config = Config { model: "deepseek/deepseek-v4.1-flash".into(), ..cc_config(format!("{base}/provider/v1")) };
+        let provider = Provider::new_with_options(config, crate::models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        }).unwrap();
+        let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the retry used chat completions");
+        assert!(output.replay_route.is_some(), "an OpenAi-wire retry still records its route");
+        assert!(output.continuation.is_none(), "chat completions keeps no response items");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_to_messages_records_no_replay_route() {
+        // A Messages retry keeps neither response items nor an OpenAi wire, so it must not
+        // advertise a continuation route the next turn could replay against.
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"claude-sonnet-5-5","supported_endpoints":["/messages"]}]}))
+            }))
+            .route("/provider/v1/responses", post(|| async {
+                (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"use messages"}})))
+            }))
+            .route("/provider/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions {
+            api_protocol: Some("responses".into()),
+            ..Default::default()
+        }).unwrap();
+        let mut text = String::new();
+        let output = provider.stream_with_evidence(user_messages(), &[], |delta| { text.push_str(delta); Ok(()) }).await.unwrap();
+        assert!(!text.is_empty(), "the retry streamed on the messages wire");
+        assert!(output.replay_route.is_none(), "a Messages retry records no OpenAi replay route");
+        assert!(output.continuation.is_none(), "a Messages retry captures no response items");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_unsupported_model_retry_is_limited_to_commandcode() {
+        // A custom endpoint can produce the same 400/rejection shape, but it must fail after
+        // exactly one attempt instead of re-resolving a Command Code route.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let models = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (chat, catalog) = (calls.clone(), models.clone());
+        let router = Router::new()
+            .route("/v1/models", get(move || {
+                catalog.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"data":[{"id":"custom-model","supported_endpoints":["/responses"]}]})) }
+            }))
+            .route("/v1/chat/completions", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async { (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"wrong wire"}}))) }
+            }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(Config {
+            kind: ProviderKind::Auto,
+            base_url: format!("{base}/v1"),
+            model: "custom-model".into(),
+            api_key: "fixture-key".into(),
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+        }, crate::models::GenerationOptions::default()).unwrap();
+        let error = match provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await {
+            Ok(_) => panic!("the unsupported wire must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("wrong wire"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry for a non-Command-Code provider");
+        assert_eq!(models.load(Ordering::SeqCst), 0, "the catalog is never consulted");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_reresolve_does_not_retry_when_the_protocol_is_unchanged() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chat = calls.clone();
+        let router = Router::new()
+            .route("/provider/v1/models", get(|| async {
+                Json(json!({"data":[{"id":"claude-sonnet-5-5","supported_endpoints":["/messages"]}]}))
+            }))
+            .route("/provider/v1/messages", post(move || {
+                chat.fetch_add(1, Ordering::SeqCst);
+                async move { (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"unsupported_model","message":"still unsupported"}}))) }
+            }));
+        let (base, server) = serve(router).await;
+        let provider = Provider::new_with_options(cc_config(format!("{base}/provider/v1")), crate::models::GenerationOptions {
+            api_protocol: Some("messages".into()),
+            ..Default::default()
+        }).unwrap();
+        let error = match provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await {
+            Ok(_) => panic!("the unchanged wire must report the original error"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("still unsupported"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no blind retry on the same wire");
+        server.abort();
+    }
+
+    #[test]
+    fn commandcode_zdr_env_parses_every_truthy_and_falsy_spelling() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _cmd = EnvVar::remove("CMD_ZDR");
+        for value in ["1", "true", "on", " true "] {
+            let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", value);
+            assert_eq!(commandcode_zdr_env(), Some(true), "{value}");
+        }
+        for value in ["0", "false", "off"] {
+            let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", value);
+            assert_eq!(commandcode_zdr_env(), Some(false), "{value}");
+        }
+        let _hermes = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", "junk");
+        assert_eq!(commandcode_zdr_env(), None, "unrecognized values leave the default alone");
+        let _hermes = EnvVar::remove("HERMES_RUST_COMMANDCODE_ZDR");
+        assert_eq!(commandcode_zdr_env(), None);
+        let _cmd = EnvVar::set("CMD_ZDR", "on");
+        assert_eq!(commandcode_zdr_env(), Some(true), "falls back to CMD_ZDR");
+    }
+
+    #[test]
+    fn commandcode_zdr_defaults_on_from_env() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _kind = EnvVar::set("HERMES_RUST_PROVIDER_KIND", "commandcode");
+        let _model = EnvVar::set("HERMES_RUST_MODEL", "claude-sonnet-5-5");
+        let _key = EnvVar::remove("HERMES_RUST_API_KEY");
+        let _base = EnvVar::remove("HERMES_RUST_BASE_URL");
+        let _official = EnvVar::set("COMMAND_CODE_API_KEY", "cc-env-key");
+        let _cmd = EnvVar::remove("CMD_ZDR");
+        let _hermes = EnvVar::remove("HERMES_RUST_COMMANDCODE_ZDR");
+        let config = Config::from_profile_env(None);
+        assert_eq!(config.kind, ProviderKind::CommandCode);
+        assert_eq!(config.api_key, "cc-env-key");
+        let provider = Provider::new_with_options(config, crate::models::GenerationOptions::default()).unwrap();
+        assert!(provider.options().zdr);
+
+        for env_choice in [false, true] {
+            let _choice = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", if env_choice { "1" } else { "0" });
+            let config = Config::from_profile_env(None);
+            let provider = Provider::new_with_options(config.clone(), crate::models::GenerationOptions::default()).unwrap();
+            assert_eq!(provider.options().zdr, env_choice);
+
+            // Loading the same connection from disk never inherits the environment's posture.
+            let home = tempfile::tempdir().unwrap();
+            let store = crate::credentials::EndpointStore::open(home.path()).unwrap();
+            let id = store.save(None, "Saved Command Code", &config).unwrap().id;
+            store.set_route(&id, Some(&crate::models::NativeRoute {
+                protocol: Some("messages".into()),
+                zdr: !env_choice,
+                ..Default::default()
+            })).unwrap();
+            let mut options = crate::models::GenerationOptions::default();
+            options.set_native_route(&store.native_route(&id).unwrap().unwrap());
+            let saved = Provider::new_with_options(store.config(&id).unwrap(), options).unwrap();
+            let request = saved.post(saved.endpoint(), &json!({}), "application/json", "fixture-key").build().unwrap();
+            assert_eq!(request.headers().contains_key("x-cmd-zdr"), !env_choice);
+        }
+    }
+
+    #[test]
+    fn commandcode_headless_default_model_is_documented() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _kind = EnvVar::set("HERMES_RUST_PROVIDER_KIND", "commandcode");
+        let _model = EnvVar::remove("HERMES_RUST_MODEL");
+        let _base = EnvVar::remove("HERMES_RUST_BASE_URL");
+        let config = Config::from_profile_env(None);
+        assert_eq!(config.base_url, COMMANDCODE);
+        assert_eq!(config.model, "deepseek/deepseek-v4.1-flash");
+    }
+}
+
+mod commandcode_live_tests {
+    use super::*;
+
+    fn live_key() -> String {
+        std::env::var("COMMAND_CODE_API_KEY").expect("set COMMAND_CODE_API_KEY to run the live tests")
+    }
+
+    fn live_config(model: &str, _protocol: &str) -> Config {
+        Config {
+            base_url: COMMANDCODE.into(),
+            model: model.into(),
+            api_key: live_key(),
+            kind: ProviderKind::CommandCode,
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires COMMAND_CODE_API_KEY and network access"]
+    async fn commandcode_live_discovers_the_public_catalog() {
+        let models = crate::models::discover(Config { api_key: String::new(), ..live_config("x", "chat-completions") })
+            .await
+            .unwrap();
+        assert!(!models.is_empty(), "the catalog is public and non-empty");
+        assert!(
+            models.iter().all(|model| !model.supported_endpoints.is_empty()),
+            "every row advertises a route"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires COMMAND_CODE_API_KEY and network access"]
+    async fn commandcode_live_streams_on_each_route() {
+        // One short prompt per wire the picked model supports.
+        let models = crate::models::discover(Config { api_key: String::new(), ..live_config("x", "chat-completions") })
+            .await
+            .unwrap();
+        let picked = models.iter().find(|model| model.id.starts_with("deepseek/"))
+            .or_else(|| models.first())
+            .expect("a model");
+        for protocol in &picked.supported_endpoints {
+            let api = match protocol.as_str() {
+                "/responses" => "responses",
+                "/messages" => "messages",
+                _ => "chat-completions",
+            };
+            let provider = Provider::new_with_options(live_config(&picked.id, api), crate::models::GenerationOptions {
+                api_protocol: Some(api.into()),
+                max_output_tokens: Some(64),
+                ..Default::default()
+            })
+            .unwrap();
+            let mut text = String::new();
+            provider
+                .stream_with_tools(vec![json!({"role":"user","content":"Say hello in one word."})], &[], |delta| {
+                    text.push_str(delta);
+                    Ok(())
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{protocol} failed: {error:#}"));
+            assert!(!text.trim().is_empty(), "{protocol} returned text");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires COMMAND_CODE_API_KEY and network access"]
+    async fn commandcode_live_reports_a_tool_call() {
+        let provider = Provider::new_with_options(live_config("claude-sonnet-5-5", "messages"), crate::models::GenerationOptions {
+            api_protocol: Some("messages".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let tools = vec![json!({"type":"function","function":{
+            "name":"get_weather","description":"Get the weather for a city",
+            "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+        }})];
+        let (_text, calls) = {
+            let mut text = String::new();
+            let calls = provider
+                .stream_with_tools(vec![json!({"role":"user","content":"What is the weather in Paris? Use the tool."})], &tools, |delta| {
+                    text.push_str(delta);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            (text, calls)
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap()["city"].is_string());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network access"]
+    async fn commandcode_live_auth_error_is_classified() {
+        let provider = Provider::new_with_options(Config {
+            api_key: "sk-live-invalid".into(),
+            ..live_config("claude-sonnet-5-5", "messages")
+        }, crate::models::GenerationOptions { api_protocol: Some("messages".into()), ..Default::default() })
+        .unwrap();
+        let error = provider
+            .stream_with_tools(vec![json!({"role":"user","content":"hi"})], &[], |_| Ok(()))
+            .await
+            .unwrap_err();
+        let failure = error.downcast_ref::<ProviderFailure>().expect("classified");
+        assert_eq!(failure.kind, FailureKind::Authentication);
+        assert!(format!("{error:#}").contains("HTTP 401"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires COMMAND_CODE_API_KEY and network access"]
+    async fn commandcode_live_zdr_is_accepted_or_explained() {
+        // A ZDR request either succeeds or fails closed with the documented 422; never a silent
+        // fallback.
+        let provider = Provider::new_with_options(live_config("deepseek/deepseek-v4-flash", "chat-completions"), crate::models::GenerationOptions {
+            zdr: true,
+            ..Default::default()
+        })
+        .unwrap();
+        match provider.stream_with_tools(vec![json!({"role":"user","content":"hi"})], &[], |_| Ok(())).await {
+            Ok(_) => {}
+            Err(error) => {
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("no ZDR-capable upstream") || text.contains("cmd_zdr_no_providers"),
+                    "ZDR failure must be the documented fail-closed refusal: {text}"
+                );
+            }
+        }
+    }
 }
