@@ -185,18 +185,26 @@ mod tests {
             let (mut app, _boot) = Hermes::new();
             let window = window::Id::unique();
             app.quick_entry.window = Some(window);
-            for (running, submitting, applying) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let waiting = "Hermes is replying — wait for it to finish";
+            for (running, submitting, applying, hint) in [
+                (true, false, false, waiting),
+                (false, true, false, waiting),
+                (false, false, true, "Applying chat settings — wait before sending"),
+            ] {
                 app.running = running;
                 app.chat.submitting = submitting;
                 app.chat.held.applying = applying;
                 for target in [Target::Current, Target::NewChat] {
                     app.quick_entry.target = Some(target);
                     app.quick_entry.text = "keep this draft".into();
+                    assert!(crate::interaction_tests::element_texts(view(&app)).iter().any(|text| text == hint));
                     let _task = update(&mut app, Action::Submit);
                     assert_eq!(app.quick_entry.window, Some(window));
                     assert_eq!(app.quick_entry.text, "keep this draft");
                 }
             }
+            app.chat.held.applying = false;
+            assert!(crate::interaction_tests::element_texts(view(&app)).iter().any(|text| text == "Enter to send · Esc to dismiss"));
         });
     }
 

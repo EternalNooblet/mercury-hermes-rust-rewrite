@@ -131,6 +131,9 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
             app.config = Config { model: "local-model".into(), ..config };
             app.chat.connection = Some(connection.clone());
             app.chat.sid = Some(id.clone());
+            let view_key = connection.route.view_key().unwrap();
+            app.current = remote::remote_summary(app.library.as_ref().unwrap().root(), &view_key, &json!({"id": id}));
+            assert!(app.current.is_some());
             app.chat.draft_loaded = true;
             let resume = || connection.request("session.resume", json!({"session_id": id}));
             let initial = resume().await.unwrap();
@@ -224,6 +227,18 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
             assert!(app.chat.held.blocks_queue());
             app.chat.submitting = false;
             let mut stream = iced_runtime::task::into_stream(app.apply_held_settings()).expect("held options survive pending acknowledgment");
+            app.chat.pause.completed(true, Some(1));
+            assert!(!app.offers_queue(true), "a continuing reply cannot queue during settings apply");
+            app.chat.pause = Default::default();
+            app.composer = text_editor::Content::with_text("keep this draft");
+            let send = app.send();
+            assert!(iced_runtime::task::into_stream(send).is_none());
+            assert!(!app.chat.submitting);
+            assert_eq!(app.composer.text().trim(), "keep this draft");
+            assert!(app.banner.as_ref().unwrap().text.contains("before sending"));
+            let pick = app.update(Message::Reasoning(reasoning::Action::Pick("high")));
+            assert!(iced_runtime::task::into_stream(pick).is_none());
+            assert!(app.banner.as_ref().unwrap().text.contains("before changing them again"));
             while let Some(action) = stream.next().await {
                 if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
             }
