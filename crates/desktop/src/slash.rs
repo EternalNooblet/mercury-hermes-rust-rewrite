@@ -472,7 +472,6 @@ pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool)
         }
         Some("/config") => { clear(app); app.update(Message::SettingsView(settings::View::Models)) }
         Some("/agents") => { clear(app); app.update(Message::Navigate(Screen::Agents)) }
-        Some("/cron") => { clear(app); app.update(Message::Navigate(Screen::Cron)) }
         Some("/skills") => { clear(app); super::capabilities::open_skills(app) }
         Some("/tools") => { clear(app); app.update(Message::Navigate(Screen::Tools)) }
         Some(name @ ("/learn" | "/refine")) => app.run_skill_command(name[1..].to_owned(),arg.to_owned(),from_composer),

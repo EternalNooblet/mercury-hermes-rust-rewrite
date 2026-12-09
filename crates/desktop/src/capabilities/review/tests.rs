@@ -1,6 +1,7 @@
 use crate::interaction_tests::{click_label, isolated_ui_test};
 use crate::*;
 use hermes_engine::managed_skills::{FileEdit, Operation, SkillAction, Store};
+use iced::Color;
 
 const SKILL: &str = "---\nname: release-notes\ndescription: House release notes.\n---\nStart with a one-line summary.";
 
@@ -23,6 +24,44 @@ fn click(app: &mut Hermes, label: &str) {
 }
 
 fn page_text(app: &Hermes) -> String { crate::interaction_tests::element_texts(capabilities::view(app)).join("\n") }
+
+#[test]
+fn refreshing_keeps_the_same_review_open_and_returns_a_replacement_to_the_shelf() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = propose(&app);
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        super::refresh(&mut app.capabilities, Some(&root));
+        let shown = page_text(&app);
+        assert!(shown.contains(SKILL) && shown.lines().any(|line| line == "Approve"), "{shown}");
+
+        let original = store.reviews().unwrap().remove(0);
+        store.resolve(&original.id, &original.revision, false).unwrap();
+        propose(&app);
+        assert_ne!(store.reviews().unwrap()[0].id, original.id);
+        super::refresh(&mut app.capabilities, Some(&root));
+        let shown = page_text(&app);
+        assert!(shown.contains("Waiting for your review") && !shown.lines().any(|line| line == "Approve"), "{shown}");
+    });
+}
+
+#[test]
+fn review_shelf_keeps_the_tint_subtle_and_the_action_readable() {
+    for dark in [false, true] {
+        let accent = ui::palette(dark).accent;
+        let panel = super::shelf_panel(accent);
+        assert_eq!(panel.background, Some(Color { a: 0.06, ..accent }.into()));
+        assert_eq!(panel.border.color, Color { a: 0.3, ..accent });
+        for (status, alpha) in [(iced::widget::button::Status::Active, 1.0), (iced::widget::button::Status::Hovered, 0.85)] {
+            let style = super::review_button(accent, status);
+            assert_eq!(style.background, Some(Color { a: alpha, ..accent }.into()));
+            assert_eq!(style.text_color, Color::WHITE);
+            assert_eq!(style.border.radius, 6.0.into());
+        }
+    }
+}
 
 #[test]
 fn a_proposed_skill_is_read_and_approved_on_the_skills_page() {
@@ -122,7 +161,11 @@ fn skills_command_opens_skills_while_tools_keeps_the_selected_tab() {
         propose(&app);
         for page in [capabilities::Page::Plugins, capabilities::Page::Connectors] {
             let _ = app.update(Message::Capability(capabilities::Action::Show(page)));
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert!(app.screen == Screen::Chat);
             let _ = slash::run(&mut app, "/tools").unwrap();
+            assert!(app.screen == Screen::Tools);
+            assert!(app.capabilities.page == page);
             assert!(!page_text(&app).contains("Waiting for your review"));
             let _ = slash::run(&mut app, "/skills").unwrap();
             assert!(page_text(&app).contains("Waiting for your review"));
@@ -158,6 +201,26 @@ fn an_approval_from_a_closed_review_is_ignored() {
         click(&mut app, "Skills");
         for message in actions { let _ = app.update(message); }
         assert_eq!(store.reviews().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn leaving_skills_for_chat_ignores_an_approval_from_the_previous_view() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = propose(&app);
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        let actions = click_label(capabilities::view(&app), "Approve");
+        assert_eq!(actions.len(), 1);
+
+        let _ = app.update(Message::Navigate(Screen::Chat));
+        for message in actions { let _ = app.update(message); }
+        assert!(app.screen == Screen::Chat);
+        assert_eq!(store.reviews().unwrap().len(), 1);
+        assert!(store.list(false).unwrap().is_empty());
+        let _ = app.update(Message::Navigate(Screen::Tools));
+        assert!(page_text(&app).contains("Waiting for your review"));
     });
 }
 
