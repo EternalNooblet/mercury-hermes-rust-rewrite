@@ -44,6 +44,7 @@ pub enum DiffMode {
 pub enum GitMessage {
     Refresh,
     Select(Option<usize>),
+    SelectMode(DiffMode),
     Close,
     Loaded(u64, Result<Arc<Snapshot>, String>),
     DiffLoaded(u64, u64, Result<String, String>),
@@ -146,6 +147,16 @@ impl GitPanel {
                 }
                 return self.begin_diff();
             }
+            GitMessage::SelectMode(mode) if !self.loading && mode != self.mode => {
+                if self
+                    .selected
+                    .and_then(|index| self.snapshot.as_ref()?.changes.get(index))
+                    .is_some_and(Change::has_both_diff_sources)
+                {
+                    self.mode = mode;
+                    return self.begin_diff();
+                }
+            }
             GitMessage::DiffLoaded(generation, request, result)
                 if generation == self.generation && request == self.diff_generation =>
             {
@@ -164,6 +175,18 @@ impl GitPanel {
             _ => {}
         }
         Task::none()
+    }
+
+    /// The diff-source toggles: their label, whether they are the source shown, and what pressing
+    /// them sends (nothing while a refresh is running).
+    fn source_buttons(&self) -> [(&'static str, bool, Option<GitMessage>); 2] {
+        [(DiffMode::Staged, "Staged"), (DiffMode::WorkingTree, "Unstaged")].map(|(mode, title)| {
+            (
+                title,
+                self.mode == mode,
+                (!self.loading).then_some(GitMessage::SelectMode(mode)),
+            )
+        })
     }
 
     fn begin_diff(&mut self) -> Task<GitMessage> {
@@ -347,7 +370,7 @@ impl GitPanel {
             );
         }
         if let Some(selected) = selected {
-            let diff_heading = container(
+            let mut diff_heading = column![
                 row![
                     text(label(&selected.path))
                         .size(10.5)
@@ -363,8 +386,23 @@ impl GitPanel {
                 ]
                 .spacing(4)
                 .align_y(iced::Alignment::Center),
-            )
-            .padding([4, 10]);
+            ]
+            .spacing(4);
+            if selected.has_both_diff_sources() {
+                let mut sources = row![text("Show:").size(10)]
+                    .spacing(4)
+                    .align_y(iced::Alignment::Center);
+                for (title, chosen, press) in self.source_buttons() {
+                    sources = sources.push(
+                        button(text(title).size(10))
+                            .padding([3, 6])
+                            .on_press_maybe(press)
+                            .style(move |theme, status| file_button(theme, status, chosen)),
+                    );
+                }
+                diff_heading = diff_heading.push(sources);
+            }
+            let diff_heading = container(diff_heading).padding([4, 10]);
             let preview = if self.diff_loading {
                 "Loading…"
             } else if self.diff.is_empty() {
@@ -490,6 +528,17 @@ impl Change {
             .as_bytes()
             .first()
             .is_some_and(|byte| !matches!(byte, b' ' | b'?' | b'!'))
+    }
+
+    fn has_both_diff_sources(&self) -> bool {
+        // Unmerged status pairs do not describe two complete revisions.
+        matches!(
+            self.status.as_bytes(),
+            [
+                b'A' | b'M' | b'T' | b'R' | b'C',
+                b'M' | b'T' | b'D' | b'R' | b'C'
+            ]
+        )
     }
 }
 
@@ -1089,6 +1138,7 @@ fn untracked_diff(snapshot: &Snapshot, relative: &str) -> Result<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::futures::StreamExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_REPO: AtomicU64 = AtomicU64::new(1);
@@ -1105,8 +1155,6 @@ mod tests {
             std::fs::create_dir(&directory).unwrap();
             let repo = Self { directory };
             repo.command(&["init", "-q", "-b", "main"]);
-            repo.command(&["config", "user.name", "Hermes Test"]);
-            repo.command(&["config", "user.email", "hermes-test@example.invalid"]);
             repo
         }
         fn command(&self, args: &[&str]) {
@@ -1116,6 +1164,10 @@ mod tests {
                 .args(args)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Hermes Test")
+                .env("GIT_AUTHOR_EMAIL", "hermes-test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Hermes Test")
+                .env("GIT_COMMITTER_EMAIL", "hermes-test@example.invalid")
                 .output()
                 .unwrap();
             assert!(
@@ -1139,6 +1191,136 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.directory);
         }
+    }
+
+    async fn finish_tasks(panel: &mut GitPanel, task: Task<GitMessage>) {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            if let Some(mut actions) = iced_runtime::task::into_stream(task) {
+                while let Some(action) = actions.next().await {
+                    if let iced_runtime::Action::Output(message) = action {
+                        tasks.push(panel.update(message));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partially_staged_file_reviews_both_revisions_and_ignores_late_previews() {
+        let repo = TestRepo::new();
+        repo.write("note.txt", "baseline\n");
+        repo.commit();
+        repo.write("note.txt", "staged edit\n");
+        repo.command(&["add", "--", "note.txt"]);
+        repo.write("note.txt", "latest local edit\n");
+        let index_before = std::fs::read(repo.directory.join(".git/index")).unwrap();
+
+        let mut panel = GitPanel::new(repo.directory.clone());
+        let task = panel.update(GitMessage::Refresh);
+        finish_tasks(&mut panel, task).await;
+        let snapshot = panel.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.changes.len(), 1);
+        assert_eq!(snapshot.changes[0].status, "MM");
+        assert!(snapshot.changes[0].has_both_diff_sources());
+
+        let task = panel.update(GitMessage::Select(Some(0)));
+        finish_tasks(&mut panel, task).await;
+        assert!(panel.diff.contains("+staged edit"));
+        assert!(!panel.diff.contains("latest local edit"));
+
+        let generation = panel.diff_generation;
+        let task = panel.update(GitMessage::SelectMode(DiffMode::Staged));
+        finish_tasks(&mut panel, task).await;
+        assert_eq!(panel.diff_generation, generation, "the shown source does not reload");
+        panel.loading = true;
+        let task = panel.update(GitMessage::SelectMode(DiffMode::WorkingTree));
+        finish_tasks(&mut panel, task).await;
+        assert_eq!(panel.mode, DiffMode::Staged, "a refresh holds the source");
+        panel.loading = false;
+
+        let task = panel.update(GitMessage::SelectMode(DiffMode::WorkingTree));
+        finish_tasks(&mut panel, task).await;
+        assert!(panel.diff.contains("-staged edit"));
+        assert!(panel.diff.contains("+latest local edit"));
+        assert!(!panel.diff.contains("baseline"));
+        assert_eq!(panel.selected, Some(0));
+
+        let late_staged = panel.update(GitMessage::SelectMode(DiffMode::Staged));
+        let latest_unstaged = panel.update(GitMessage::SelectMode(DiffMode::WorkingTree));
+        finish_tasks(&mut panel, latest_unstaged).await;
+        let current_preview = panel.diff.clone();
+        finish_tasks(&mut panel, late_staged).await;
+        assert_eq!(panel.diff, current_preview);
+        assert!(panel.diff.contains("+latest local edit"));
+
+        let task = panel.update(GitMessage::SelectMode(DiffMode::Staged));
+        finish_tasks(&mut panel, task).await;
+        assert!(panel.diff.contains("-baseline"));
+        assert!(panel.diff.contains("+staged edit"));
+        assert!(!panel.diff.contains("latest local edit"));
+        let late_unstaged = panel.update(GitMessage::SelectMode(DiffMode::WorkingTree));
+        let task = panel.update(GitMessage::Select(None));
+        finish_tasks(&mut panel, task).await;
+        finish_tasks(&mut panel, late_unstaged).await;
+        assert!(panel.selected.is_none());
+        assert!(panel.diff.is_empty());
+        assert_eq!(
+            std::fs::read(repo.directory.join(".git/index")).unwrap(),
+            index_before
+        );
+        assert!(!repo.directory.join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn source_toggles_mark_the_shown_source_and_wait_for_refreshes() {
+        let mut panel = GitPanel::new(PathBuf::from("."));
+        let buttons = panel.source_buttons();
+        assert_eq!(buttons.each_ref().map(|(title, chosen, _)| (*title, *chosen)), [("Staged", false), ("Unstaged", true)]);
+        assert!(matches!(buttons[0].2, Some(GitMessage::SelectMode(DiffMode::Staged))));
+        assert!(matches!(buttons[1].2, Some(GitMessage::SelectMode(DiffMode::WorkingTree))));
+        panel.loading = true;
+        assert!(panel.source_buttons().iter().all(|(_, _, press)| press.is_none()));
+    }
+
+    #[tokio::test]
+    async fn single_source_and_untracked_files_keep_their_review_previews() {
+        let repo = TestRepo::new();
+        repo.write("staged.txt", "baseline\n");
+        repo.write("working.txt", "baseline\n");
+        repo.commit();
+        repo.write("staged.txt", "staged only\n");
+        repo.command(&["add", "--", "staged.txt"]);
+        repo.write("working.txt", "unstaged only\n");
+        repo.write("new.txt", "new file\n");
+
+        let mut panel = GitPanel::new(repo.directory.clone());
+        let task = panel.update(GitMessage::Refresh);
+        finish_tasks(&mut panel, task).await;
+        for (path, expected, unsupported) in [
+            ("staged.txt", "+staged only", DiffMode::WorkingTree),
+            ("working.txt", "+unstaged only", DiffMode::Staged),
+            ("new.txt", "+new file", DiffMode::Staged),
+        ] {
+            let snapshot = panel.snapshot.as_ref().unwrap();
+            let index = snapshot
+                .changes
+                .iter()
+                .position(|change| change.path == path)
+                .unwrap();
+            assert!(!snapshot.changes[index].has_both_diff_sources());
+            let task = panel.update(GitMessage::Select(Some(index)));
+            finish_tasks(&mut panel, task).await;
+            assert!(panel.diff.contains(expected), "{path}: {}", panel.diff);
+            let preview = panel.diff.clone();
+            let task = panel.update(GitMessage::SelectMode(unsupported));
+            finish_tasks(&mut panel, task).await;
+            assert_eq!(panel.diff, preview, "{path}");
+        }
+        let task = panel.update(GitMessage::Select(None));
+        finish_tasks(&mut panel, task).await;
+        assert!(panel.selected.is_none());
+        assert!(panel.diff.is_empty());
     }
 
     #[test]

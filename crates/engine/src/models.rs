@@ -590,13 +590,22 @@ pub(crate) async fn opencode_go_output_limit(config: &Config) -> Option<u64> {
 
 /// List available models, observing the CLIProxyAPI catalog TTL unless refreshed explicitly.
 pub async fn list_catalog(config: Config, refresh: bool) -> Result<Vec<Model>> {
+    let (_, models) = list_catalog_with_endpoint(config, refresh).await?;
+    Ok(models)
+}
+
+/// List models with the provider base URL resolved before catalog discovery.
+pub async fn list_catalog_with_endpoint(config: Config, refresh: bool) -> Result<(String, Vec<Model>)> {
     let config = catalog_config(config, accounts::access_token).await?;
+    let endpoint = config.base_url.clone();
     let kind = config.kind;
     let provider = Provider::for_catalog(config)?;
-    if kind == ProviderKind::CliProxyApi {
-        return cliproxyapi::discover(&provider, refresh).await;
-    }
-    discover_catalog(kind, provider.catalog_requests()?, |_, _| None).await
+    let models = if kind == ProviderKind::CliProxyApi {
+        cliproxyapi::discover(&provider, refresh).await?
+    } else {
+        discover_catalog(kind, provider.catalog_requests()?, |_, _| None).await?
+    };
+    Ok((endpoint, models))
 }
 
 async fn catalog_config<F, Fut>(config: Config, token: F) -> Result<Config>
@@ -792,13 +801,19 @@ fn catalog_entries(
         {
             supported_parameters.push("temperature".into());
         }
-        let inputs: Vec<&str> = entry
-            .pointer("/modalities/input")
-            .and_then(Value::as_array)
+        // OpenAI-style catalogs list `modalities.input`; Nous Portal (and OpenRouter) publish
+        // `architecture.input_modalities`.
+        let inputs = ["/modalities/input", "/architecture/input_modalities"]
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+            .filter_map(|field| entry.pointer(field).and_then(Value::as_array))
+            .map(|values| {
+                values.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|kind| !kind.trim().is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .find(|values| !values.is_empty())
+            .unwrap_or_default();
         let modalities_known = !inputs.is_empty();
         // Catalogs spell these either as a bare family (`image`, `pdf`) or as a MIME type
         // (`image/png`, `application/pdf`). Accept both shapes.
@@ -1100,13 +1115,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-        let catalog = discover(Config {
+        let requested_endpoint = format!("http://{address}/v1/chat/completions");
+        let (endpoint, catalog) = list_catalog_with_endpoint(Config {
             kind: Default::default(),
             cliproxyapi: None,
-            base_url: format!("http://{address}/v1/chat/completions"),
+            base_url: requested_endpoint.clone(),
             model: String::new(),
             api_key: "catalog-fixture-token".into(),
-        }).await.unwrap();
+        }, true).await.unwrap();
+        assert_eq!(endpoint, requested_endpoint);
         assert_eq!(catalog.len(), 2);
         let native = catalog.iter().find(|model| model.id == "subscription-fixture-model").unwrap();
         assert_eq!(native.name, "Subscription fixture");
@@ -1271,6 +1288,34 @@ mod opencode_go_catalog_tests {
             assert_eq!(model.supports_vision, Some(true), "{id}");
             assert_eq!(model.supports_pdf, Some(true), "{id}");
         }
+    }
+
+    #[test]
+    fn portal_input_modalities_give_a_vision_verdict_and_keep_unknown_apart() {
+        let entries = json!([
+            {"id":"nous/vision","architecture":{"input_modalities":["text","image"]}},
+            {"id":"nous/text","architecture":{"input_modalities":["text"]}},
+            {"id":"nous/null","modalities":{"input":null},"architecture":{"input_modalities":["image"]}},
+            {"id":"nous/empty","modalities":{"input":[]},"architecture":{"input_modalities":["text"]}},
+            {"id":"nous/malformed","modalities":{"input":"text"},"architecture":{"input_modalities":["image"]}},
+            {"id":"nous/no-strings","modalities":{"input":[1,false," "]},"architecture":{"input_modalities":["image/png","application/pdf"]}},
+            {"id":"legacy/precedence","modalities":{"input":["text"]},"architecture":{"input_modalities":["image"]}},
+            {"id":"nous/unlisted","architecture":{"tokenizer":"fixture"}},
+            {"id":"nous/unusable","modalities":{"input":[" "]},"architecture":{"input_modalities":[null]}},
+            {"id":"nous/bare"}
+        ]);
+        let models = catalog_entries(entries.as_array().unwrap(), &|_, _| None, true).unwrap();
+        let model = |id: &str| models.iter().find(|model| model.id == id).unwrap();
+        for id in ["nous/vision", "nous/null", "nous/malformed", "nous/no-strings"] {
+            assert_eq!(model(id).supports_vision, Some(true), "{id}");
+        }
+        for id in ["nous/text", "nous/empty", "legacy/precedence"] {
+            assert_eq!(model(id).supports_vision, Some(false), "{id}");
+        }
+        for id in ["nous/unlisted", "nous/unusable", "nous/bare"] {
+            assert_eq!(model(id).supports_vision, None, "{id}");
+        }
+        assert_eq!(model("nous/no-strings").supports_pdf, Some(true));
     }
 
     #[tokio::test]

@@ -10,15 +10,15 @@ Start with [your first chat](docs/first-chat.md), [the contributor guide](CONTRI
 
 | Platform | Download |
 | --- | --- |
-| macOS (Apple Silicon) | [Hermes-macOS.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.1.0/Hermes-macOS.zip) |
-| Windows (x64) | [Hermes-windows-AMD64.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.1.0/Hermes-windows-AMD64.zip) |
-| Linux (x86_64) | [Hermes-linux-x86_64.tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/linux-v0.2.0/Hermes-linux-x86_64.tar.gz) |
+| macOS (Apple Silicon) | [Hermes-macOS.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-macOS.zip) |
+| Windows (x64) | [Hermes-windows-AMD64.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-windows-AMD64.zip) |
+| Linux (x86_64) | [Hermes-linux-x86_64.tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-linux-x86_64.tar.gz) |
 
-The Linux link is for the `linux-v0.2.0` prerelease, which also includes a Debian package. The macOS and Windows links are for the `v0.1.0` prerelease. Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). Future macOS and Windows releases will also include a disk image and an installer, respectively. **Settings › About** can look for a newer release, download it and check its checksum.
+The [build 783 prerelease](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.783) also provides a macOS disk image, a Windows installer and a Debian package. Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). **Settings › About** can look for a newer release, download it and check its checksum.
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
-Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/1c638ed81fa255092cbac890157a6a917a16b604).
+Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/hermes`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/e9fefc5e3d525aba4de6cf1179351962bf6a440e).
 
 The pinned Core reads fixed-pool Dream journals in a profile's REL and PHY, including unfinished work saved before Mercury reopened the profile. Once the profile contains fixed-pool Dream records, it needs this Core revision or a compatible newer reader. To return to an older Mercury build, use a separate copy of a profile backup made before those records were written.
 

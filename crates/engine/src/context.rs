@@ -26,7 +26,7 @@ const DEFAULT_WINDOW: usize = 128_000;
 const FILL: f64 = 0.75;
 /// How much of the window the turns kept in full may use after a summary.
 const KEEP: f64 = 0.30;
-const IMAGE_TOKENS: usize = 1_600;
+pub(crate) const IMAGE_TOKENS: usize = 1_600;
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(120);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Below this no known chat model is in danger, so its window is not looked up.
@@ -362,9 +362,8 @@ fn turn_tokens(turn: &Turn) -> usize {
         Entry::Assistant { text, calls, continuation } => text.len() + continuation.as_ref().map_or(0, |c| c.reasoning_content.len()) + calls.iter().map(|call| call.arguments.len() + call.name.len()).sum::<usize>(),
         Entry::Tool { result, content, .. } => content.as_ref().map_or(result.len(), |c| c.estimated_tokens() * 4),
     }).sum();
-    (turn.prompt.len() + turn.context.len() + entries).div_ceil(4) + turn.attachments.iter().map(|file| {
-        if file.media_type == "text/plain" { file.byte_len().div_ceil(4) } else { IMAGE_TOKENS }
-    }).sum::<usize>()
+    (turn.prompt.len() + turn.context.len() + entries).div_ceil(4)
+        + turn.attachments.iter().map(crate::Attachment::estimated_tokens).sum::<usize>()
 }
 
 /// The size of the conversation as it would be sent now.
@@ -488,6 +487,15 @@ mod tests {
             attachments: vec![], prompt: prompt.into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] }], status: Status::Complete,
         }
+    }
+
+    #[test]
+    fn a_turn_counts_its_prompt_context_and_entries() {
+        let mut sized = turn("12345678", "");
+        sized.context = "abcd".into();
+        sized.entries = vec![Entry::User { text: "wxyz".into() }];
+        // 8 + 4 + 4 characters at four per token.
+        assert_eq!(turn_tokens(&sized), 4);
     }
 
     async fn provider(reply: &'static str) -> (Provider, Arc<Mutex<Vec<Value>>>) {
