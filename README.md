@@ -1,20 +1,26 @@
-# Hermes Desktop — Rust rewrite
+# Mercury
 
-A native rewrite of the [Hermes Agent](https://github.com/NousResearch/hermes-agent) desktop app in Rust. The UI is [Iced](https://iced.rs) and the agent engine (turns, streaming, tools, approvals, MCP, subagents) is Rust too, so the app is one native program: no Electron, Tauri, Node or bundled Chromium, and no separate Python backend to install. The only Python is the CPython interpreter embedded to run Python plugins (see [Python plugins](#python-plugins)).
+**Mercury is a native Hermes desktop app that learns workflows you approve.**
+
+1. **Teach it once.** Type `/learn` and describe a workflow, such as the format you want for release notes. Mercury drafts it as a skill.
+2. **Review exactly what it learned.** The skill is staged, not active. Open `/skills` to read the whole change and approve or reject it.
+3. **Use it in a fresh chat.** Once approved, every new chat can follow it.
+
+| Platform | Download |
+| --- | --- |
+| Windows (x64) | [Installer](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-windows-AMD64-setup.exe) · [zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-windows-AMD64.zip) |
+| macOS (Apple Silicon) | [Disk image](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-macOS.dmg) · [zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-macOS.zip) |
+| Linux (x86_64) | [Debian package](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-linux-amd64.deb) · [tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-linux-x86_64.tar.gz) |
+
+These are the recommended [build 783 prerelease](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.783). Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases), and **Settings › About** can look for a newer release, download it and check its checksum.
+
+Mercury is a native rewrite of the [Hermes Agent](https://github.com/NousResearch/hermes-agent) desktop app in Rust. The UI is [Iced](https://iced.rs) and the agent engine (turns, streaming, tools, approvals, MCP, subagents) is Rust too, so the app is one native program: no Electron, Tauri, Node or bundled Chromium, and no separate Python backend to install. The only Python is the CPython interpreter embedded to run Python plugins (see [Python plugins](#python-plugins)).
 
 This is an independent community project, not an official Nous Research release. The upstream pull request is [NousResearch/hermes-agent#159125](https://github.com/NousResearch/hermes-agent/pull/159125).
 
 Start with [your first chat](docs/first-chat.md), [the contributor guide](CONTRIBUTING.md), or [the documentation index](docs/INDEX.md).
 
-## Download
-
-| Platform | Download |
-| --- | --- |
-| macOS (Apple Silicon) | [Hermes-macOS.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-macOS.zip) |
-| Windows (x64) | [Hermes-windows-AMD64.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-windows-AMD64.zip) |
-| Linux (x86_64) | [Hermes-linux-x86_64.tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.2.0-main.783/Hermes-linux-x86_64.tar.gz) |
-
-The [build 783 prerelease](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.783) also provides a macOS disk image, a Windows installer and a Debian package. Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). **Settings › About** can look for a newer release, download it and check its checksum.
+## About the downloads
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
