@@ -39,6 +39,7 @@ fn a_model_picked_during_a_reply_waits_for_the_next_message() {
         assert_eq!(app.config.model, "second", "the choice is kept");
         assert!(app.chat.held.local, "the running turn keeps its model; the next message applies the new one");
         assert!(!app.chat.held.provider, "local selections do not push provider settings");
+        assert!(!app.offers_queue(true), "the next prompt waits until the reply finishes");
 
         // Nothing is released while the reply continues.
         let _ = app.apply_held_settings();
@@ -49,6 +50,25 @@ fn a_model_picked_during_a_reply_waits_for_the_next_message() {
         assert!(iced_runtime::task::into_stream(app.apply_held_settings()).is_none(), "local selection does not refresh a remote chat");
         assert!(!app.chat.held.local);
         assert_eq!(app.config.model, "second");
+    });
+}
+
+#[test]
+fn a_model_pick_during_a_reply_stages_a_provider_update_only_for_remote_connections() {
+    isolated_ui_test(|| {
+        for (mode, expected) in [
+            (connections::Mode::Remote, true),
+            (connections::Mode::Ssh, true),
+            (connections::Mode::Cloud, false),
+        ] {
+            let mut app = chat_with_two_models();
+            app.connections.config.mode = mode;
+            app.running = true;
+            let task = app.update(Message::Models(models::Action::Select("second".into(), None)));
+            assert_eq!(app.config.model, "second");
+            assert_eq!(app.chat.held.provider, expected);
+            assert!(iced_runtime::task::into_stream(task).is_none());
+        }
     });
 }
 
