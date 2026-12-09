@@ -167,14 +167,53 @@ impl Library {
 
     pub fn open(root: impl AsRef<Path>) -> Result<Self> { Self::open_holding(root, None) }
 
+    /// Refuse to open a profile whose deletion was recorded and did not finish. The registry
+    /// (default) library itself always answers, so the finish operation stays reachable from the
+    /// profile list.
+    fn refuse_incomplete_deletion(home: &Path) -> Result<()> {
+        if profiles::name_for_home(home) != "default" {
+            if let Some(registry) = profiles::named_registry(home) {
+                ensure!(
+                    profiles::read_delete_state(&registry, profiles::name_for_home(home)) != Some(profiles::DeleteState::Incomplete),
+                    "Deleting {} did not finish and its remaining files are preserved; finish the deletion from the profile list before opening it",
+                    profiles::name_for_home(home)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve `path` for the pre-create check: canonicalize its deepest existing ancestor (real
+    /// casing, links resolved) and append the missing tail lexically. A missing profile folder
+    /// cannot itself be canonicalized, and creating it first would resurrect the folder before
+    /// the check can refuse it.
+    fn resolved_for_check(path: &Path) -> Result<PathBuf> {
+        let mut existing = path;
+        while !existing.exists() {
+            match existing.parent() { Some(parent) => existing = parent, None => break }
+        }
+        if existing.as_os_str().is_empty() { return Ok(path.to_owned()) }
+        let mut resolved = fs::canonicalize(existing).context("Could not resolve the native library directory")?;
+        if let Ok(tail) = path.strip_prefix(existing) { resolved.push(tail); }
+        Ok(resolved)
+    }
+
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
+        // The check runs twice: first on the existing parent resolved with the missing tail
+        // appended, before anything creates or repairs inside the folder — including creating the
+        // folder itself — so opening the remnants cannot resurrect a missing one under any
+        // equivalent spelling; then again on the canonicalized path, because a spelling of an
+        // existing folder (different case, a link, a verbatim prefix) reads as a different,
+        // default-shaped path lexically and must not bypass it.
+        Self::refuse_incomplete_deletion(&Self::resolved_for_check(root.as_ref())?)?;
         fs::create_dir_all(root.as_ref())
             .context("Could not create the native library directory")?;
         let root = fs::canonicalize(root.as_ref())
             .context("Could not resolve the native library directory")?;
         let library = Self { root };
+        Self::refuse_incomplete_deletion(&library.root)?;
         let sessions = library.root.join("sessions");
         if sessions.exists() {
             ensure!(

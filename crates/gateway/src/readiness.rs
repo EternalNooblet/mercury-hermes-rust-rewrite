@@ -49,11 +49,14 @@ impl Reason {
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Snapshot {
     pub state: State,
+    #[serde(skip)]
+    pub platforms: crate::status_report::payload::Platforms,
     pub reasons: Vec<Reason>,
 }
 #[derive(Default)]
 struct Observation {
     sampled: Option<Instant>,
+    platforms: crate::status_report::payload::Platforms,
     reasons: Vec<Reason>,
 }
 #[derive(Default)]
@@ -138,6 +141,10 @@ impl Readiness {
                 "Free disk space could not be checked in time.",
             ));
         }
+        let platforms = crate::status_report::payload::platforms(
+            messaging.as_ref().ok().and_then(|result| result.as_ref().ok()),
+            telegram.as_ref().ok().and_then(|result| result.as_ref().ok()),
+        );
         match messaging {
             Ok(Ok(status)) => adapter_reasons(&status, &mut reasons),
             _ => reasons.push(Reason::new(
@@ -163,6 +170,7 @@ impl Readiness {
         }
         *crate::lock(&shared.readiness.observation) = Observation {
             sampled: Some(Instant::now()),
+            platforms,
             reasons,
         };
     }
@@ -221,7 +229,7 @@ impl Readiness {
                 "Wait for profile release before starting a replacement.",
             ));
         }
-        Snapshot { state, reasons }
+        Snapshot { state, reasons, platforms: observation.platforms.clone() }
     }
 }
 
