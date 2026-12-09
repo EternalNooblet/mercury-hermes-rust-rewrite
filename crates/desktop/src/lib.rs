@@ -68,6 +68,8 @@ mod ssh_tunnel;
 #[cfg(test)]
 mod interaction_tests;
 #[cfg(test)]
+mod hud_navigation_tests;
+#[cfg(test)]
 mod ui_performance;
 #[cfg(test)]
 mod screens;
@@ -1514,11 +1516,17 @@ impl Hermes {
             Message::ArchiveSession(id, archived) => {
                 let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
                 if self.running && is_current { self.note("Stop the current response before archiving this session."); return Task::none(); }
+                if is_current && self.draft_files.archiving(&id, self.run_id) { self.note("This chat is still being archived."); return Task::none(); }
+                if archived && is_current && self.draft_files.pending > 0 { self.note("Wait for the attachment to finish before archiving this session."); return Task::none(); }
+                if archived && is_current && self.draft_files.picking(&id, self.run_id) { self.note("Finish choosing the attachment before archiving this session."); return Task::none(); }
                 if is_current && let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
                 let summary = self.find_chat(&id).or_else(|| (!self.chat.is_remote()).then(|| self.library.as_ref().and_then(|library| library.session(&id).ok())).flatten());
                 if summary.as_ref().is_some_and(|summary| summary.source == SessionSource::Native) {
                     match self.set_gateway_archive(id.clone(), archived) {
-                        Ok(task) => return task,
+                        Ok(task) => {
+                            if archived && is_current { self.draft_files.archive_pending = Some((id, self.run_id)); }
+                            return task;
+                        }
                         Err(error) => self.error(error),
                     }
                     return Task::none();
@@ -1530,6 +1538,7 @@ impl Hermes {
                             if archived && is_current {
                                 self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
                                 self.composer = text_editor::Content::new();
+                                self.draft_files = attachments::DraftFiles::default();
                                 self.archive_filter = ArchiveFilter::Active; self.search.clear(); self.create_chat();
                             }
                             self.refresh_sessions();
@@ -1538,20 +1547,24 @@ impl Hermes {
                     }
                 }
             }
-            Message::CatalogSessionChanged(epoch, id, archived, result) if epoch == self.run_id => match result {
-                Ok(_) => {
-                    let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
-                    self.session_menu = None;
-                    if archived && is_current {
-                        self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
-                        self.composer = text_editor::Content::new();
-                        self.archive_filter = ArchiveFilter::Active; self.search.clear(); self.create_chat();
-                    } else if !archived && is_current {
-                        if let Some(current) = &mut self.current { current.archived = false; }
+            Message::CatalogSessionChanged(epoch, id, archived, result) if epoch == self.run_id => {
+                if self.draft_files.archiving(&id, epoch) { self.draft_files.archive_pending = None; }
+                match result {
+                    Ok(_) => {
+                        let is_current = self.current.as_ref().is_some_and(|current| current.id == id);
+                        self.session_menu = None;
+                        if archived && is_current {
+                            self.current = None; self.session = None; self.history = History::default(); self.rebuild_markdown();
+                            self.composer = text_editor::Content::new();
+                            self.draft_files = attachments::DraftFiles::default();
+                            self.archive_filter = ArchiveFilter::Active; self.search.clear(); self.create_chat();
+                        } else if is_current && let Some(current) = &mut self.current {
+                            current.archived = false;
+                        }
+                        self.refresh_sessions();
                     }
-                    self.refresh_sessions();
+                    Err(error) => self.error(format!("Could not archive session: {error}")),
                 }
-                Err(error) => self.error(format!("Could not archive session: {error}")),
             },
             Message::CatalogPinned(..) | Message::CatalogSessionChanged(..) | Message::PinMoved(..) => {},
             Message::RenameFor(id) => {
@@ -2196,6 +2209,12 @@ impl Hermes {
             }
             Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
+            Message::SettingsView(view) if self.hud.on => {
+                // Settings pages belong in the app window, just like other full-page destinations.
+                // Closing the HUD does not depend on whether a turn is busy.
+                let leave = self.hud.update(self.webview.window, false, hud::Action::Toggle, Message::Hud);
+                return Task::batch([leave, self.update_message(Message::SettingsView(view))]);
+            }
             Message::SettingsView(view) => {
                 self.shortcuts.cancel_capture();
                 self.settings_navigation_open = false;

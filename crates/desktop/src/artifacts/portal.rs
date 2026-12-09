@@ -14,7 +14,12 @@ use iced::{
     widget::{Space, button, column, container, image, responsive, row, scrollable, stack, text, text_input, tooltip},
 };
 use regex::Regex;
-use std::{collections::HashMap, io::Cursor, path::PathBuf, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 /// All's strips: one row of images, a short table (1163:17585).
 const ALL_IMAGES: usize = 4;
@@ -181,7 +186,7 @@ pub(super) fn update(a: &mut Artifacts, message: Msg) -> (Task<Outer>, Option<Ef
         }
         Msg::Download(id) => {
             let Some(item) = a.artifact(&id).cloned() else { return (Task::none(), None) };
-            let save = async move { tokio::task::spawn_blocking(move || save(&item)).await.map_err(|error| error.to_string()).and_then(|result| result) };
+            let save = async move { tokio::task::spawn_blocking(move || save_with(&item, crate::picker::save)).await.map_err(|error| error.to_string()).and_then(|result| result) };
             return (Task::perform(save, |result| Outer::Portal(Msg::Saved(result))), None);
         }
         Msg::Saved(Ok(Some(path))) => return (Task::none(), Some(Effect::Notice(format!("Saved to {}", path.display()), false))),
@@ -312,20 +317,62 @@ fn decode(item: &Artifact, edge: Option<u32>) -> Result<Picture, String> {
     Ok(Picture { handle: image::Handle::from_rgba(width, height, rgba.into_raw()), width, height })
 }
 
-/// Save the item's real bytes where the user picks (upstream's Download).
-fn save(item: &Artifact) -> Result<Option<PathBuf>, String> {
-    let source = (!item.value.starts_with("data:")).then(|| model::local_path(item)).transpose()?;
+/// Save the item's real bytes where `choose` (the save dialog) puts them (upstream's Download).
+fn save_with(
+    item: &Artifact,
+    choose: impl FnOnce(&str, &str) -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    let source = (!item.value.starts_with("data:"))
+        .then(|| model::local_path(item))
+        .transpose()?;
     let name = match &source {
-        Some(path) => path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| item.label.clone()),
+        Some(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| item.label.clone()),
         None => format!("image.{}", type_tag(item)),
     };
-    let Some(destination) = crate::picker::save("Download", &name)? else { return Ok(None) };
+    let Some(destination) = choose("Download", &name)? else {
+        return Ok(None);
+    };
     match source {
-        Some(path) => std::fs::copy(path, &destination).map(|_| ()),
+        Some(path) => copy_local_download(&path, &destination),
         None => std::fs::write(&destination, image_bytes(item)?),
     }
     .map_err(|error| error.to_string())?;
     Ok(Some(destination))
+}
+
+fn copy_local_download(source: &Path, destination: &Path) -> std::io::Result<()> {
+    if !source.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Only regular files can be downloaded",
+        ));
+    }
+    match same_file::is_same_file(source, destination) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let staged = stage_download(destination)?;
+    // Finish the copy before replacing a distinct destination, so a failed
+    // read or write leaves its existing contents intact.
+    std::fs::copy(source, staged.path())?;
+    staged.persist(destination).map_err(|error| error.error)?;
+    Ok(())
+}
+
+// Stage on the destination filesystem so publishing the finished copy is an atomic rename.
+fn stage_download(destination: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::NamedTempFile::new_in(staging_dir(destination))
+}
+
+/// The folder a download is staged in: the destination's own folder, or the working directory
+/// for a bare relative filename (whose parent is empty).
+fn staging_dir(destination: &Path) -> &Path {
+    destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
 // ── Labels (library-collections.tsx, lib/external-link.tsx) ──

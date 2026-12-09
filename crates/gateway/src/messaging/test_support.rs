@@ -28,6 +28,7 @@ use tokio::{
 struct ModelState {
     requests: Arc<Mutex<Vec<Value>>>,
     steer_release: Arc<Semaphore>,
+    waiting_reply: Arc<Mutex<String>>,
 }
 
 pub fn set_telegram_transport(config: &mut GatewayConfig, transport: Arc<dyn hermes_telegram::Transport>) {
@@ -52,6 +53,7 @@ impl Model {
         let state = ModelState {
             requests: Arc::default(),
             steer_release: Arc::new(Semaphore::new(0)),
+            waiting_reply: Arc::new(Mutex::new("Working".into())),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -112,6 +114,10 @@ impl Model {
     pub fn release_waiting_turn(&self) {
         self.state.steer_release.add_permits(1);
     }
+
+    pub fn set_waiting_reply(&self, text: &str) {
+        *self.state.waiting_reply.lock().unwrap() = text.to_owned();
+    }
 }
 
 fn delta(content: Value, finish: Option<&str>) -> String {
@@ -131,8 +137,9 @@ async fn model(State(state): State<ModelState>, Json(request): Json<Value>) -> H
         _ => None,
     };
     let body = if let Some(steer) = pending {
-        let initial = stream::once(async {
-            Ok::<_, Infallible>(Bytes::from(delta(json!({"content":"Working"}), None)))
+        let output = state.waiting_reply.lock().unwrap().clone();
+        let initial = stream::once(async move {
+            Ok::<_, Infallible>(Bytes::from(delta(json!({"content":output}), None)))
         });
         let rest = stream::once(async move {
             if steer {

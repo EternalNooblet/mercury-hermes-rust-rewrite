@@ -30,6 +30,8 @@ pub(crate) enum Failure {
     Permission,
     Configuration,
     Rejected,
+    /// Slack finalized this stream; the attempted append or stop was not applied.
+    StreamFinalized,
     RateLimited(Duration),
     /// The response passed `MAX_JSON`; a narrower request may still fit.
     Oversized,
@@ -41,7 +43,7 @@ impl Failure {
     pub fn connection(self) -> ConnectionFailure {
         match self {
             Self::Credentials => ConnectionFailure::Credentials,
-            Self::Permission | Self::Rejected | Self::Configuration => {
+            Self::Permission | Self::Rejected | Self::StreamFinalized | Self::Configuration => {
                 ConnectionFailure::Configuration
             }
             Self::RateLimited(_) | Self::Oversized | Self::Unknown => ConnectionFailure::Retryable,
@@ -52,7 +54,7 @@ impl Failure {
     pub fn read(self) -> GatewayError {
         match self {
             Self::Credentials | Self::Permission => GatewayError::Forbidden,
-            Self::Rejected | Self::Configuration => GatewayError::Invalid,
+            Self::Rejected | Self::StreamFinalized | Self::Configuration => GatewayError::Invalid,
             Self::RateLimited(_) | Self::Oversized | Self::Unknown => {
                 GatewayError::TemporarilyUnavailable
             }
@@ -431,6 +433,7 @@ async fn decode(mut response: Response) -> Result<(Value, Option<BTreeSet<String
                 Failure::Permission
             }
             Some("ratelimited") => Failure::RateLimited(Duration::from_secs(30)),
+            Some("message_not_in_streaming_state") => Failure::StreamFinalized,
             Some(
                 "invalid_arguments"
                 | "bot_not_found"

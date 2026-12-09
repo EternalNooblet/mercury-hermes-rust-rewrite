@@ -3732,6 +3732,7 @@ dependencies = [
  "reqwest",
  "rfd",
  "ring",
+ "same-file",
  "secret-service 5.2.0",
  "serde",
  "serde_json",
