@@ -65,6 +65,54 @@ fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
         assert_eq!(app.connections.stock_profile(), "default");
     });
 }
+#[cfg(test)]
+#[test]
+fn portal_sidebar_keeps_new_sessions_and_routines_in_their_own_context() {
+    use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (mut app, _) = Hermes::new();
+        let can_start = |app: &Hermes| click_label(app.portal_sidebar(), "New session")
+            .iter().any(|message| matches!(message, Message::NewChat));
+        assert!(can_start(&app));
+        app.running = true;
+        assert!(!can_start(&app));
+
+        let shows_cron = |app: &Hermes| element_texts(app.portal_sidebar())
+            .iter().any(|label| label == "CRON JOBS");
+        assert!(!shows_cron(&app));
+        let job = serde_json::from_value(serde_json::json!({
+            "id": "fixture", "name": "Weekly review", "prompt": "Review", "created_at": "2026-12-08T00:00:00Z",
+            "schedule": {"kind": "interval", "minutes": 60, "display": "Hourly"}
+        })).unwrap();
+        app.scheduled.show_jobs(vec![job]);
+        assert!(shows_cron(&app));
+        app.search = "a chat".into();
+        assert!(!shows_cron(&app));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn portal_chat_rows_show_elapsed_time_since_the_latest_activity() {
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    isolated_ui_test(|| {
+        let (app, _) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root();
+        let summary = remote::remote_summary(root, "fixture", &serde_json::json!({
+            "id": "fixture", "started_at": "2026-12-01T00:00:00Z", "last_active_at": "2026-12-08T00:00:00Z"
+        })).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T00:02:03Z").unwrap().timestamp_millis();
+        assert!(element_texts(app.portal_chat_row(&summary, now)).iter().any(|label| label == "2m"));
+    });
+
+    for (seconds, expected) in [(59, "Now"), (60, "1m"), (3_599, "59m"), (3_600, "1h"),
+        (86_399, "23h"), (86_400, "1d"), (172_800, "2d")] {
+        assert_eq!(chat_age(seconds), expected, "{seconds}s");
+    }
+}
+
 use crate::appearance::text;
 use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector,
     widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
@@ -693,18 +741,23 @@ impl Hermes {
 /// An agent's round avatar (the official sidebar's orb): a two-tone sphere whose hues come from the
 /// agent's name, so each agent keeps its own colour across launches and machines.
 pub(super) fn avatar<'a, M: 'a>(name: &str, size: f32) -> Element<'a, M> {
+    let initial = name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    let style = avatar_style(name, size);
+    container(text(initial).size(size * 0.42).font(medium()).color(Color::WHITE)).width(size).height(size).center_x(size).center_y(size)
+        .style(move |_| style).into()
+}
+
+fn avatar_style(name: &str, size: f32) -> container::Style {
     let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
     let hue = (hash % 360) as f32;
     let light = hsl(hue, 0.85, 0.72);
     let deep = hsl((hue + 40.0) % 360.0, 0.80, 0.30);
-    let initial = name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    container(text(initial).size(size * 0.42).font(medium()).color(Color::WHITE)).width(size).height(size).center_x(size).center_y(size)
-        .style(move |_| container::Style {
-            background: Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(2.4))
-                .add_stop(0.0, light).add_stop(1.0, deep)))),
-            border: Border { radius: (size / 2.0).into(), width: 1.0, color: Color { a: 0.25, ..Color::WHITE } },
-            ..Default::default()
-        }).into()
+    container::Style {
+        background: Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(2.4))
+            .add_stop(0.0, light).add_stop(1.0, deep)))),
+        border: Border { radius: (size / 2.0).into(), width: 1.0, color: Color { a: 0.25, ..Color::WHITE } },
+        ..Default::default()
+    }
 }
 
 fn hsl(hue: f32, saturation: f32, lightness: f32) -> Color {
@@ -713,6 +766,34 @@ fn hsl(hue: f32, saturation: f32, lightness: f32) -> Color {
     let (r, g, b) = match hue as u32 / 60 { 0 => (chroma, x, 0.0), 1 => (x, chroma, 0.0), 2 => (0.0, chroma, x), 3 => (0.0, x, chroma), 4 => (x, 0.0, chroma), _ => (chroma, 0.0, x) };
     let m = lightness - chroma / 2.0;
     Color::from_rgb(r + m, g + m, b + m)
+}
+
+#[cfg(test)]
+#[test]
+fn portal_avatar_keeps_its_distinct_gradient_and_round_outline() {
+    use crate::interaction_tests::element_text_layout;
+
+    let avatar_text = element_text_layout(avatar("quentin", 36.0));
+    let sample = element_text_layout(text("Q").size(15.12).font(medium()).into());
+    assert_eq!(avatar_text[0].0, "Q");
+    assert!((avatar_text[0].1.width - sample[0].1.width).abs() < 0.01);
+
+    let style = avatar_style("Q", 36.0);
+    let Some(iced::Background::Gradient(iced::Gradient::Linear(gradient))) = style.background else {
+        panic!("missing avatar gradient");
+    };
+    let [Some(light), Some(deep), ..] = gradient.stops else { panic!("missing gradient stops") };
+    assert_eq!((light.offset, deep.offset), (0.0, 1.0));
+    assert_eq!(light.color.into_rgba8(), [244, 123, 131, 255]);
+    assert_eq!(deep.color.into_rgba8(), [138, 89, 15, 255]);
+    assert_ne!(avatar_style("A", 36.0).background, style.background);
+    assert_eq!(style.border, Border { radius: 18.0.into(), width: 1.0, color: Color::from_rgba(1.0, 1.0, 1.0, 0.25) });
+
+    for (hue, expected) in [(30.0, [184, 102, 20, 255]), (90.0, [102, 184, 20, 255]),
+        (150.0, [20, 184, 102, 255]), (210.0, [20, 102, 184, 255]),
+        (270.0, [102, 20, 184, 255]), (330.0, [184, 20, 102, 255])] {
+        assert_eq!(hsl(hue, 0.8, 0.4).into_rgba8(), expected, "hue {hue}");
+    }
 }
 
 /// A chat's age as the sidebar shows it: "Now" for the last minute, then minutes, hours and days.

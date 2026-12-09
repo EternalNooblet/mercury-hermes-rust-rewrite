@@ -1,9 +1,8 @@
 //! The tool summary through the real transcript: a call starting, finishing while the model's next
 //! message is still pending, and failing, each as the desktop draws it.
-use crate::interaction_tests::{element_texts, isolated_ui_test};
+use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
 use crate::{Hermes, Message};
 use hermes_engine::{Entry, Status, ToolCall, Turn};
-use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
 
 const CLOCK: &str = r#"{"local":"2026-12-09T07:58:00-07:00"}"#;
 const MCP_FAILURE: &str = r#"{"content":[{"type":"text","text":"server refused the read"}],"isError":true}"#;
@@ -23,29 +22,7 @@ fn turn(entries: Vec<Entry>, status: Status) -> Turn {
 fn texts(app: &Hermes) -> Vec<String> { element_texts(app.transcript(false)) }
 
 fn click_summary(app: &mut Hermes, label: &str) {
-    struct Target<'a> { label: &'a str, bounds: Option<Rectangle> }
-    impl Operation for Target<'_> {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
-        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
-            if text == self.label && self.bounds.is_none() { self.bounds = Some(bounds); }
-        }
-    }
-    let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
-        crate::appearance::UI_FONT, 16.into(), None,
-    )).unwrap();
-    let events = [
-        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-    ];
-    let mut messages = Vec::new();
-    {
-        let mut ui = iced_runtime::UserInterface::build(app.transcript(false), iced::Size::new(1220.0, 800.0),
-            iced_runtime::user_interface::Cache::new(), &mut renderer);
-        let mut target = Target { label, bounds: None };
-        ui.operate(&renderer, &mut target);
-        let at = target.bounds.unwrap_or_else(|| panic!("missing tool summary {label}")).center();
-        let _ = ui.update(&events, mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut messages);
-    }
+    let messages = click_label(app.transcript(false), label);
     assert!(messages.iter().any(|message| matches!(message, Message::ToggleToolRun(..))), "summary did not respond to a click: {label}");
     for message in messages { let _ = app.update(message); }
 }
