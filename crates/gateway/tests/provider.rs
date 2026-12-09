@@ -676,7 +676,10 @@ async fn commandcode_remote_turn_sends_zdr_bearer_and_route() {
     use hermes_gateway::client::ClientMessage;
     let provider = FakeProvider::start().await;
     let dir = TempDir::new().unwrap();
-    let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config()))
+    let mut config = provider_config();
+    config.kind = hermes_engine::ProviderKind::CommandCode;
+    config.commandcode_env_zdr = Some(false);
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config))
         .await
         .unwrap();
     let gateway_client = client();
@@ -684,6 +687,9 @@ async fn commandcode_remote_turn_sends_zdr_bearer_and_route() {
         .connect_native(&gateway.http_url(), gateway.token())
         .await
         .unwrap();
+    let active = gateway_client.request("provider.get", json!({})).await.unwrap();
+    assert_eq!(active["source"], "environment");
+    assert_eq!(active["zdr"], false);
     gateway_client
         .request(
             "provider.set",
@@ -698,10 +704,9 @@ async fn commandcode_remote_turn_sends_zdr_bearer_and_route() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        gateway_client.request("provider.get", json!({})).await.unwrap()["zdr"],
-        true,
-    );
+    let active = gateway_client.request("provider.get", json!({})).await.unwrap();
+    assert_eq!(active["source"], "profile");
+    assert_eq!(active["zdr"], true);
 
     let mut events = gateway_client.subscribe();
     let sid = gateway_client

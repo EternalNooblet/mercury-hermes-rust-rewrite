@@ -518,7 +518,6 @@ fn unavailable(id: &str, error: &str) -> ConfiguredEndpoint {
         config: Config {
             kind: ProviderKind::CliProxyApi,
             base_url: CLIPROXYAPI.into(),
-            commandcode_env_zdr: None,
             cliproxyapi: Some(Arc::new(options)),
             ..Default::default()
         },
