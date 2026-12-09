@@ -1550,9 +1550,9 @@ mod tests {
         fs::remove_file(work.path.join("library.lock")).unwrap();
         // Completed chats and registered group chats do not need repairs.
         let reopened = Library::open(&work.path).unwrap();
-        assert_eq!(reopened.session(&group_chat.id).unwrap().bot, group_chat.bot);
         assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
         assert!(!work.path.join("library.lock").exists(), "a healthy open does not enter the catalog writer");
+        assert_eq!(reopened.session(&group_chat.id).unwrap().bot, group_chat.bot);
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
         // A record to finish makes the same open take it.
         library.record_rename("work", "office").unwrap();
