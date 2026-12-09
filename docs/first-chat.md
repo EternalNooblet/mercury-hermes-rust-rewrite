@@ -9,6 +9,8 @@
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
 4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
 
+You can choose a different model or reasoning effort during a reply for your next message.
+
 ![Hermes Desktop welcome screen on Windows](../assets/docs/first-launch.png)
 
 ![An example prompt and reply above the desktop composer](../assets/docs/first-chat.png)
