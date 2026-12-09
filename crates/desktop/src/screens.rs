@@ -224,7 +224,7 @@ async fn capture_screens() {
     // A pinned chat in its own section, and a turn whose tool calls fold into one line.
     if let Some(chat) = app.sessions.iter_mut().find(|s| s.title == "second chat") { chat.pinned = true; }
     let tool = |name: &str, result: &str| hermes_engine::Entry::Tool { id: name.into(), name: name.into(), approved: true, result: result.into(), content: None };
-    app.history.turns = vec![hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "What time is it, and what's in my notes?".into(), model: "m".into(),
+    app.history.turns = vec![hermes_engine::Turn { context: String::new(), attachments: vec![], message_times: vec![], prompt: "What time is it, and what's in my notes?".into(), model: "m".into(),
         entries: vec![tool("get_current_time", r#"{"local":"2026-12-09T07:58:00-07:00"}"#), tool("list_directory", "notes/"), tool("read_file", "Kyoto: book the Hozu boat."),
             hermes_engine::Entry::Assistant { continuation: None, calls: vec![], text: "It's 7:58 AM. Your notes have one open item: **book the Hozu river boat** for Kyoto.".into() }],
         status: hermes_engine::Status::Complete }];
