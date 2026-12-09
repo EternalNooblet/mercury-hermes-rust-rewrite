@@ -338,7 +338,12 @@ impl Command {
         let captured = {
             let run = async {
                 let (stdout, stderr, status, ()) =
-                    tokio::try_join!(read(stdout), read(stderr), child.wait(), write_input,)?;
+                    tokio::try_join!(
+                        read(stdout),
+                        read(stderr),
+                        processes::process_leader(child.as_mut()).wait(),
+                        write_input,
+                    )?;
                 Ok::<_, io::Error>((stdout, stderr, status))
             };
             tokio::select! {
