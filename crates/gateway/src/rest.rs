@@ -577,11 +577,63 @@ mod listing_tests {
     }
 
     fn turn(prompt: &str) -> hermes_engine::Turn {
-        hermes_engine::Turn {
+        hermes_engine::Turn { message_times: vec![],
             prompt: prompt.into(), context: String::new(), attachments: vec![], model: "fixture".into(),
             entries: vec![Entry::Assistant { continuation: None, text: format!("re: {prompt}"), calls: vec![] }],
             status: hermes_engine::Status::Complete,
         }
+    }
+
+    #[tokio::test]
+    async fn stock_sqlite_import_preserves_visible_rows_and_original_message_dates() {
+        let root = tempfile::tempdir().unwrap();
+        let source_path = root.path().join("source.db");
+        let source = rusqlite::Connection::open(&source_path).unwrap();
+        source.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL); INSERT INTO sessions VALUES ('original','cli',1600000000); CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL, tool_calls TEXT, tool_call_id TEXT, display_metadata TEXT, display_identity BLOB);").unwrap();
+        for (id, role, content, timestamp) in [
+            (1, "user", "Original question", Some(1_600_000_000.25)),
+            (2, "assistant", "Checking", Some(1_600_000_001.5)),
+            (3, "tool", "Recorded result", Some(1_600_000_002.75)),
+            (4, "assistant", "Original answer", Some(1_600_000_003.0)),
+            (5, "user", "Merged model context", Some(1_600_000_004.0)),
+            (6, "user", "Next question", Some(1_700_000_000.125)),
+            (7, "assistant", "Next answer", Some(1_700_000_001.875)),
+            (8, "user", "Unknown date", None),
+            (9, "assistant", "Unknown reply", Some(-1.0)),
+        ] {
+            source.execute("INSERT INTO messages(id,session_id,role,content,timestamp,display_identity) VALUES (?1,'original',?2,?3,?4,CAST(?3 AS BLOB))",
+                rusqlite::params![id, role, content, timestamp]).unwrap();
+        }
+        let calls = json!([{"id":"call","type":"function","function":{"name":"clock","arguments":"{}"}}]).to_string();
+        source.execute("UPDATE messages SET tool_calls=?1 WHERE id=2", [calls]).unwrap();
+        source.execute("UPDATE messages SET tool_call_id='call' WHERE id=3", []).unwrap();
+        let hidden = serde_json::to_string(&json!({"model_only":true})).unwrap();
+        source.execute("UPDATE messages SET display_metadata=?1 WHERE id=5", [serde_json::to_string(&hidden).unwrap()]).unwrap();
+        drop(source);
+        let library = Library::open(root.path().join("native")).unwrap();
+        let imported = library.import_hermes(&hermes_library::HermesHistory::open(&source_path).unwrap(), "original", None).unwrap();
+        assert_eq!(imported.imported_messages, 8);
+        let fallback = epoch_time(&imported.session.created_at);
+        let gateway = Gateway::start(GatewayConfig::new(library.root(), Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+            ..Default::default()
+        })).await.unwrap();
+        let response = reqwest::Client::new()
+            .get(format!("{}/api/sessions/{}/messages", gateway.http_url(), imported.session.id))
+            .bearer_auth(gateway.token()).send().await.unwrap();
+        assert!(response.status().is_success());
+        let rows = response.json::<Value>().await.unwrap();
+        let messages = rows["messages"].as_array().unwrap();
+        let times: Vec<_> = messages.iter().map(|row| row["timestamp"].as_f64().unwrap()).collect();
+        assert_eq!(times, [
+            1_600_000_000.25, 1_600_000_001.5, 1_600_000_002.75, 1_600_000_003.0,
+            1_700_000_000.125, 1_700_000_001.875, fallback, fallback,
+        ]);
+        assert_eq!(messages.iter().map(|row| row["content"].as_str().unwrap()).collect::<Vec<_>>(), [
+            "Original question", "Checking", "Recorded result", "Original answer",
+            "Next question", "Next answer", "Unknown date", "Unknown reply",
+        ]);
+        gateway.shutdown().await.unwrap();
     }
 
     #[tokio::test]

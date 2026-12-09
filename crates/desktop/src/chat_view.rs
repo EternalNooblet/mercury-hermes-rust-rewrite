@@ -2,6 +2,11 @@ use super::*;
 use serde_json::{Value, json};
 
 #[cfg(test)]
+mod plugin_command_tests;
+#[cfg(test)]
+#[path = "chat_view/quick_entry_tests.rs"]
+mod quick_entry_tests;
+#[cfg(test)]
 mod stock_transcript_tests;
 
 #[derive(Default)]
@@ -36,7 +41,7 @@ pub(super) struct View {
     pub tasks: Vec<Task<Message>>,
     pending_plugin: Option<PendingPluginCommand>,
 }
-struct PendingPluginCommand { connection: Arc<remote::Connection>, name:String, args:String, epoch:u64, session_id:Option<String> }
+struct PendingPluginCommand { connection: Arc<remote::Connection>, name:String, args:String, epoch:u64, session_id:Option<String>, request_id:Option<String> }
 pub(super) struct Queued {
     pub id: String,
     pub status: String,
@@ -84,6 +89,12 @@ struct PendingSubmission {
 }
 
 impl Hermes {
+    /// A Quick Entry retry sends its capture under the submission it was first sent with, even
+    /// after opening the chat again cleared the pending one.
+    pub(super) fn restore_capture_submission(&mut self, id: String, params: Value) {
+        self.chat.pending = Some(PendingSubmission { id, params, from_composer: false });
+    }
+
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
         if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
             self.save_draft()?;
@@ -302,8 +313,7 @@ impl Hermes {
             self.chat.quick_prompt = Some(prompt);
             return Task::none();
         }
-        self.composer = text_editor::Content::with_text(&prompt);
-        self.send()
+        self.send_prompt(prompt, false)
     }
     pub(super) fn pooled_gateway(&mut self, root: PathBuf, route: remote::Route) -> Arc<remote::Connection> {
         if let remote::Route::Remote { origin, binding, tls_ca, tls_pin, .. } = &route {
@@ -349,11 +359,35 @@ impl Hermes {
         let connection=match self.chat_connection(){Ok(conn)=>conn,Err(error)=>{self.error(error);return Task::none()}};
         let epoch=self.run_id;
         if let Some(session_id)=self.chat.sid.clone().filter(|_|self.chat.ready){
-            return dispatch_plugin_command(connection,session_id,epoch,name,args);
+            return dispatch_plugin_command(connection,session_id,epoch,name,args,None);
         }
         let session_id=self.chat.sid.clone();
-        self.chat.pending_plugin=Some(PendingPluginCommand{connection,name,args,epoch,session_id:session_id.clone()});
+        self.chat.pending_plugin=Some(PendingPluginCommand{connection,name,args,epoch,session_id:session_id.clone(),request_id:None});
         if session_id.is_some(){Task::none()}else{self.update(Message::NewChat)}
+    }
+
+    pub(super) fn run_skill_command(&mut self, name:String, args:String, from_composer:bool)->Task<Message>{
+        let connection=match self.chat_connection(){Ok(conn)=>conn,Err(error)=>{self.error(error);return Task::none()}};
+        if connection.route != remote::Route::Local {
+            self.error("Skill drafts require a private local profile conversation.");
+            return Task::none();
+        }
+        if self.chat.sid.is_none() && !self.chat.creating {
+            self.create_chat();
+            if self.chat.sid.is_none() && !self.chat.creating { return Task::none(); }
+        }
+        let epoch=self.run_id;
+        let session_id=self.chat.sid.clone();
+        let command=format!("/{name} {args}").trim_end().to_owned();
+        let request_id=match self.slash.begin_skill_request(connection.clone(),session_id.clone(),command,from_composer){
+            Ok(id)=>id,
+            Err(error)=>{self.note(error);return Task::none()}
+        };
+        if let Some(session_id)=session_id.as_ref().filter(|_|self.chat.ready){
+            return dispatch_plugin_command(connection,session_id.clone(),epoch,name,args,Some(request_id));
+        }
+        self.chat.pending_plugin=Some(PendingPluginCommand{connection,name,args,epoch,session_id:session_id.clone(),request_id:Some(request_id)});
+        Task::none()
     }
 
     pub(super) fn plugin_target_is_current(&self,connection:&Arc<remote::Connection>,session_id:&str,epoch:u64)->bool{
@@ -365,7 +399,8 @@ impl Hermes {
         let Some(pending)=self.chat.pending_plugin.take() else{return Task::none()};
         if pending.epoch!=self.run_id || pending.session_id.as_deref()!=Some(session_id)
             || self.chat.connection.as_ref().is_none_or(|conn|!Arc::ptr_eq(conn,&pending.connection)) { return Task::none(); }
-        dispatch_plugin_command(pending.connection,session_id.to_owned(),pending.epoch,pending.name,pending.args)
+        if let Some(request_id)=pending.request_id.as_deref(){self.slash.attach_skill_request(request_id,session_id);}
+        dispatch_plugin_command(pending.connection,session_id.to_owned(),pending.epoch,pending.name,pending.args,pending.request_id)
     }
     pub fn find_chat(&self, id: &str) -> Option<SessionSummary> {
         if let Some(remote::Route::Remote { .. }) = self.chat.connection.as_ref().map(|conn| &conn.route) {
@@ -405,7 +440,11 @@ impl Hermes {
                 return;
             }
         }
-        if self.chat.pending_plugin.as_ref().is_some_and(|pending|pending.session_id.as_deref()!=Some(summary.id.as_str()) || !Arc::ptr_eq(&pending.connection,&conn)) {self.chat.pending_plugin=None;}
+        if let Some(request_id) = self.chat.pending_plugin.take_if(|pending| {
+            pending.session_id.as_deref() != Some(summary.id.as_str()) || !Arc::ptr_eq(&pending.connection, &conn)
+        }).and_then(|pending| pending.request_id) {
+            self.slash.fail_skill_request(&request_id);
+        }
         if self.current.as_ref().is_some_and(|s| s.id == summary.id) && self.chat.ready {
             self.screen = Screen::Chat;
             return;
@@ -438,6 +477,7 @@ impl Hermes {
             detach.cancel();
         }
         self.run_id = self.run_id.wrapping_add(1);
+        if let Some(pending)=self.chat.pending_plugin.as_mut(){pending.epoch=self.run_id;}
         self.chat.ready = false;
         self.chat.draft_loaded = false;
         self.chat.generation = 0;
@@ -903,7 +943,15 @@ impl Hermes {
             Update::Created(result) => {
                 self.chat.creating = false;
                 match result {
-                    Err(e) => {if self.chat.pending_plugin.as_ref().is_some_and(|pending|pending.epoch==self.run_id){self.chat.pending_plugin=None;}self.error(e)},
+                    Err(e) => {
+                        if let Some(request_id) = self.chat.pending_plugin
+                            .take_if(|pending| pending.epoch == self.run_id)
+                            .and_then(|pending| pending.request_id)
+                        {
+                            self.slash.fail_skill_request(&request_id);
+                        }
+                        self.error(e)
+                    },
                     Ok(id) => {
                         if let Some(pending)=self.chat.pending_plugin.as_mut(){
                             if pending.epoch==self.run_id && self.chat.connection.as_ref().is_some_and(|conn|Arc::ptr_eq(conn,&pending.connection)) {pending.session_id=Some(id.clone());}
@@ -1072,7 +1120,7 @@ impl Hermes {
                     && active["turn_index"].as_u64() == Some(history.turns.len() as u64)
                     && let Some(prompt) = active["text"].as_str()
                 {
-                    history.turns.push(hermes_engine::Turn {
+                    history.turns.push(hermes_engine::Turn { message_times: vec![],
                         prompt: prompt.into(),
                         model: active["model"].as_str().unwrap_or_default().into(),
                         context: String::new(),
@@ -1136,8 +1184,7 @@ impl Hermes {
                 self.fresh_draft = self.history.turns.is_empty() && !self.running;
                 self.refresh_archived_availability();
                 if let Some(prompt) = self.chat.quick_prompt.take() {
-                    self.composer = text_editor::Content::with_text(&prompt);
-                    return self.send();
+                    return self.send_prompt(prompt, false);
                 }
             }
             Update::Deltas(frames) => self.append_streamed_text(&frames),
@@ -1248,10 +1295,22 @@ impl Hermes {
             }
             Update::Submitted(id, result) => {
                 self.chat.submitting = false;
+                let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && !pending.from_composer)
+                    .and_then(|pending| Some((pending.params["text"].as_str()?.to_owned(), pending.id.clone(), pending.params.clone())));
                 if let Err(e) = result {
+                    // Quick Entry closed when it sent; offer the capture there again.
+                    if let Some((prompt, id, params)) = capture {
+                        self.quick_entry.keep_for_retry(quick_entry::Retry {
+                            prompt,
+                            route: self.chat.connection.as_ref().map(|connection| connection.route.clone()),
+                            session: self.current.as_ref().map(|current| current.id.clone()),
+                            submission: Some((id, params)),
+                        });
+                    }
                     self.error(e);
                     return Task::none();
                 }
+                if capture.is_some() { self.quick_entry.delivered(); }
                 if let Some(pending) = self.chat.pending.take()
                     && pending.id == id
                 {
@@ -1282,10 +1341,17 @@ impl Hermes {
     }
 }
 
-fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,epoch:u64,name:String,args:String)->Task<Message>{
+fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,epoch:u64,name:String,args:String,request_id:Option<String>)->Task<Message>{
     let target=connection.clone();let target_session=session_id.clone();
-    Task::perform(async move{connection.request("slash.exec",json!({"session_id":session_id,"command":format!("/{name} {args}").trim_end()})).await},
-        move |result|Message::Slash(super::slash::Action::PluginFinished(target,target_session,epoch,result)))
+    let response_id=request_id.clone();
+    Task::perform(async move{
+        let mut params=json!({"session_id":session_id,"command":format!("/{name} {args}").trim_end()});
+        if let Some(request_id)=request_id {params["request_id"]=json!(request_id);}
+        connection.request("slash.exec",params).await
+    }, move |result|Message::Slash(match response_id {
+        Some(request_id)=>super::slash::Action::SkillFinished(target,target_session,epoch,request_id,result),
+        None=>super::slash::Action::PluginFinished(target,target_session,epoch,result),
+    }))
 }
 
 fn append_stock_attachment(params: &mut Value, upload: &Value) -> Result<(), String> {
@@ -1414,6 +1480,7 @@ mod transcript_resend_tests {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = Hermes::new();
             app.history.turns.push(hermes_engine::Turn {
+                message_times: vec![],
                 prompt: "question".into(), context: String::new(), model: "fixture".into(),
                 attachments: vec![], entries: vec![], status: hermes_engine::Status::Running,
             });
@@ -1637,7 +1704,7 @@ mod transcript_resend_tests {
             let (mut app, _boot) = Hermes::new();
             app.chat.generation = 7;
             app.running = true;
-            app.history.turns.push(hermes_engine::Turn {
+            app.history.turns.push(hermes_engine::Turn { message_times: vec![],
                 prompt: "next prompt".into(),
                 context: String::new(),
                 model: "fixture".into(),
@@ -1694,7 +1761,7 @@ mod transcript_resend_tests {
                 app.chat.ready = true;
 
                 let prompt = "Repeat the prompt from the transcript";
-                app.history.turns.push(hermes_engine::Turn {
+                app.history.turns.push(hermes_engine::Turn { message_times: vec![],
                     attachments: Vec::new(), prompt: prompt.into(), context: String::new(),
                     model: "fixture".into(), entries: Vec::new(), status: hermes_engine::Status::Complete,
                 });

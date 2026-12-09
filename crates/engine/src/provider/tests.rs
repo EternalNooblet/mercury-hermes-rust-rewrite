@@ -148,6 +148,83 @@ fn terminal_calls_and_mixed_text_items_are_delivered_once() {
 }
 
 #[tokio::test]
+async fn response_phases_survive_tool_continuation_and_saved_history() {
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = requests.clone();
+    let router = Router::new().route("/responses", post(move |Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let mut requests = seen.lock().unwrap();
+            let first = requests.is_empty();
+            requests.push(body);
+            if first {
+                sse(concat!(
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking the time.\"}]}}\n\n",
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"time\",\"name\":\"get_current_time\",\"arguments\":\"{}\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+                ))
+            } else {
+                sse("data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"It is noon.\"}]}]}}\n\n")
+            }
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let mut provider = Provider::new(config(&base)).unwrap();
+    provider.protocol = Protocol::Responses;
+    provider.endpoint = format!("{base}/responses").parse().unwrap();
+    let route = provider.continuation_route().unwrap();
+    let mut text = String::new();
+    let output = provider.stream_with_replay(user_messages(), &[], Some(&route), |delta| {
+        text.push_str(delta); Ok(())
+    }).await.unwrap();
+    assert_eq!(output.replay_route.as_deref(), Some(route.as_str()));
+    assert_eq!(text, "Checking the time.");
+    let mut history: History = serde_json::from_value(json!({
+        "version":1,"turns":[{"prompt":"Hello","model":"fixture-model","status":{"state":"complete"},
+            "entries":[
+                Entry::Assistant { text, calls:output.calls, continuation:output.continuation },
+                Entry::Tool { id:"time".into(), name:"get_current_time".into(), approved:true,
+                    result:"12:00".into(), content:None }
+            ]}]
+    })).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("sessions/phase");
+    let (store, _) = crate::history::Store::open(&directory).unwrap();
+    store.save(&history).unwrap();
+    drop(store);
+    let (store, reopened) = crate::history::Store::open(&directory).unwrap();
+    assert_eq!(reopened, history);
+    let messages = conversation_messages(&reopened, &directory, Some(&route)).unwrap();
+    let mut text = String::new();
+    let output = provider.stream_with_replay(messages, &[], Some(&route), |delta| {
+        text.push_str(delta); Ok(())
+    }).await.unwrap();
+    assert!(output.calls.is_empty());
+    history.turns[0].entries.push(Entry::Assistant { text, calls:output.calls, continuation:output.continuation });
+    store.save(&history).unwrap();
+    drop(store);
+    let (_, reopened) = crate::history::Store::open(&directory).unwrap();
+    provider.stream_with_replay(conversation_messages(&reopened, &directory, Some(&route)).unwrap(), &[], Some(&route), |_| Ok(())).await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].get("include").is_none());
+    let input = requests[1]["input"].as_array().unwrap();
+    assert_eq!(input.iter().map(|item| item["type"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["message", "message", "function_call", "function_call_output"]);
+    assert_eq!(input[1]["phase"], "commentary");
+    assert_eq!(input[1]["content"][0]["text"], "Checking the time.");
+    assert_eq!(input[2]["call_id"], "time");
+    assert_eq!(input[3]["output"], "12:00");
+    assert_eq!(requests[2]["input"][1]["phase"], "commentary");
+    assert_eq!(requests[2]["input"][4]["phase"], "final_answer");
+    assert_eq!(requests[2]["input"][4]["content"][0]["text"], "It is noon.");
+    assert!(requests[2]["input"].as_array().unwrap().iter()
+        .filter(|item| item["role"] != "assistant").all(|item| item.get("phase").is_none()));
+    server.abort();
+}
+
+#[tokio::test]
 async fn structured_plugin_call_sets_the_reasoning_model_completion_limit() {
     let router = Router::new().route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
         let correct = body.get("max_tokens").is_none() && body["max_completion_tokens"] == 125;
@@ -908,7 +985,7 @@ fn codex_subscription_uses_the_responses_protocol() {
 #[test]
 fn a_stopped_reply_stays_in_the_conversation_with_every_tool_call_answered() {
     let call = |id: &str, arguments: &str| ToolCall { id: id.into(), name: "read_file".into(), arguments: arguments.into() };
-    let turn = |status: Status, entries: Vec<Entry>| crate::Turn {
+    let turn = |status: Status, entries: Vec<Entry>| crate::Turn { message_times: vec![],
         attachments: vec![], prompt: "look".into(), context: String::new(), model: "m".into(), entries, status,
     };
     let mut history = History::default();

@@ -73,6 +73,7 @@ pub(super) struct State {
     check_in_reopened: bool,
     /// A message held until sign in (held-exchange.tsx); nothing was sent anywhere.
     pub(super) held: Option<String>,
+    held_from_composer: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,16 +135,21 @@ pub(super) fn sign_up_required(app: &Hermes) -> bool {
 }
 
 /// Holds a message typed before sign in in place of sending it. True when it was held.
-pub(super) fn hold(app: &mut Hermes, prompt: &str) -> bool {
+pub(super) fn hold(app: &mut Hermes, prompt: &str, from_composer: bool) -> bool {
     if prompt.is_empty() || prompt.starts_with('/') || !sign_up_required(app) { return false; }
     app.starter.held = Some(prompt.to_owned());
-    app.composer = text_editor::Content::new();
+    app.starter.held_from_composer = from_composer;
+    if from_composer { app.composer = text_editor::Content::new(); }
     true
 }
 
 /// After sign in: the held message is sent as if typed again.
 pub(super) fn release(app: &mut Hermes) -> Task<Message> {
-    match app.starter.held.take() { Some(prompt) => send(app, &prompt), None => Task::none() }
+    match app.starter.held.take() {
+        Some(prompt) if app.starter.held_from_composer => send(app, &prompt),
+        Some(prompt) => app.send_prompt(prompt, false),
+        None => Task::none(),
+    }
 }
 
 /// Due once two chats have finished a task, until it is answered or dismissed.

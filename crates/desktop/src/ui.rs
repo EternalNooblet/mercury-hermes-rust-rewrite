@@ -82,7 +82,7 @@ mod agent_pty_tests {
     use super::*;
 
     fn turn(arguments: &str) -> hermes_engine::Turn {
-        hermes_engine::Turn {
+        hermes_engine::Turn { message_times: vec![],
             attachments: vec![],
             prompt: String::new(),
             context: String::new(),
