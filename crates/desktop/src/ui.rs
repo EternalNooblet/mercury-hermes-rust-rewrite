@@ -138,10 +138,14 @@ impl Hermes {
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
         container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }).into()
     }
+    /// In the portal shell Routines and the agents overview are rail destinations: pages, not
+    /// cards floating over the chat. The view and the reveal (`floating_surface`) both ask here.
+    fn portal_page(&self) -> bool { self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents) }
+
     /// The floating surface on screen, if any: an overlay card, a menu or the model picker. A new
     /// one starts its reveal (motion.rs).
     pub(super) fn floating_surface(&self) -> Option<String> {
-        let portal_page = self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents);
+        let portal_page = self.portal_page();
         let overlay = !portal_page && matches!(self.screen, Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
         if self.models.picker { return Some("models".into()); }
         if overlay { return Some(format!("{:?}", self.screen)); }
@@ -151,17 +155,26 @@ impl Hermes {
 
     pub(super) fn view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
-        // In the portal shell Routines and the agents overview are rail destinations: pages, not cards.
-        let portal_page = self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents);
+        let portal_page = self.portal_page();
         // Agents is a list→detail page: in the portal its roster rides the frame's leading panel.
         let portal_list_page = self.artwork.is_some() && matches!(self.screen, Screen::Profiles | Screen::Cron);
         let overlay = !portal_page && matches!(self.screen, Screen::Provider | Screen::Import | Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
         let body: Element<'_, _> = match self.screen {
             Screen::Cron if portal_page => page_stage(self.scheduled.portal_stage(self.dark).map(Message::Scheduled)),
             Screen::Agents if portal_page => container(command_center::agents(self)).padding(Padding { top: 24.0, right: 28.0, bottom: 16.0, left: 28.0 }).height(Fill).into(),
-            Screen::Tools if !overlay => self.capabilities(),
-            Screen::Messaging => column![page_title("Messaging"), self.messaging.view(self.dark).map(Message::Messaging)].height(Fill).into(),
-            Screen::Webhooks => column![page_title("Webhooks"), super::webhooks::view(self)].height(Fill).into(),
+            Screen::Tools => self.capabilities(),
+            Screen::Messaging | Screen::Webhooks => {
+                let tabs = super::portal_shell::page_tabs(vec![
+                    ("Messaging", None, Some(Message::Navigate(Screen::Messaging)), self.screen == Screen::Messaging),
+                    ("Webhooks", None, Some(Message::Navigate(Screen::Webhooks)), self.screen == Screen::Webhooks),
+                ], self.dark);
+                let content = if self.screen == Screen::Messaging {
+                    self.messaging.view(self.dark).map(Message::Messaging)
+                } else { super::webhooks::view(self) };
+                column![page_title("Connections"),
+                    container(tabs).padding(Padding { right: 40.0, bottom: 12.0, left: 40.0, ..Padding::ZERO }), content,
+                ].height(Fill).into()
+            },
             Screen::Profiles if portal_list_page => page_stage(super::profiles::portal_stage(self)),
             Screen::Profiles => column![page_title("Agents"), super::profiles::view(self)].height(Fill).into(),
             Screen::Starmap => column![page_title("Star map"), super::starmap::view(self)].height(Fill).into(),

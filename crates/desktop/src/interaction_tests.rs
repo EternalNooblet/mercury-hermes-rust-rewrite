@@ -679,6 +679,78 @@ pub(super) fn element_texts(element: Element<'_, Message>) -> Vec<String> {
 }
 
 #[test]
+fn agents_overview_is_drawn_once_in_both_shells() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.current = None;
+        app.screen = Screen::Agents;
+        for artwork in [None, Some(shell_art::Artwork::Ascend)] {
+            app.artwork = artwork;
+            let labels = texts(&app);
+            assert_eq!(labels.iter().filter(|label| *label == "No session selected.").count(), 1);
+        }
+    });
+}
+
+#[test]
+fn connections_opens_webhooks_from_the_default_shell() {
+    use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
+
+    struct Target<'a> { label: &'a str, bounds: Option<Rectangle> }
+    impl Operation for Target<'_> {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
+        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+            if text == self.label && self.bounds.is_none() { self.bounds = Some(bounds); }
+        }
+    }
+
+    fn click(app: &mut Hermes, renderer: &mut iced::Renderer, label: &str) {
+        let messages = {
+            let size = iced::Size::new(1220.0, 800.0);
+            let mut ui = iced_runtime::UserInterface::build(app.view(), size, iced_runtime::user_interface::Cache::new(), renderer);
+            let mut target = Target { label, bounds: None };
+            ui.operate(renderer, &mut target);
+            let bounds = target.bounds.unwrap_or_else(|| panic!("missing control: {label}"));
+            assert!(bounds.width > 0.0 && bounds.height > 0.0 && bounds.x >= 0.0 && bounds.y >= 0.0
+                && bounds.x + bounds.width <= size.width && bounds.y + bounds.height <= size.height,
+                "control is outside the window: {label} {bounds:?}");
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))],
+                mouse::Cursor::Available(bounds.center()), renderer, &mut clipboard::Null, &mut messages,
+            );
+            assert!(!messages.is_empty(), "control did not respond to a click: {label}");
+            messages
+        };
+        for message in messages { let _ = app.update(message); }
+    }
+
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        assert!(app.artwork.is_some(), "use the default portal shell");
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        app.library.as_ref().unwrap().create_webhook(hermes_library::webhooks::Webhook {
+            name: "deployment-events".into(), description: "Build notifications".into(), deliver_only: true,
+            ..Default::default()
+        }).unwrap();
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
+        assert_eq!(app.screen, Screen::Chat);
+        // The Connections rail button displays the organization icon.
+        click(&mut app, &mut renderer, "\u{ea7e}");
+        assert_eq!(app.screen, Screen::Messaging);
+        click(&mut app, &mut renderer, "Webhooks");
+        assert_eq!(app.screen, Screen::Webhooks);
+        let shown = texts(&app);
+        assert!(shown.iter().any(|label| label == "deployment-events"), "navigation loads saved subscriptions");
+        click(&mut app, &mut renderer, "New webhook");
+        assert!(texts(&app).iter().any(|label| label == "Log only"), "the creation form is reachable");
+        click(&mut app, &mut renderer, "Cancel");
+        click(&mut app, &mut renderer, "Messaging");
+        assert_eq!(app.screen, Screen::Messaging, "the tabs also return to messaging");
+    });
+}
+
+#[test]
 fn portal_tabs_show_the_context_menu_for_the_current_target() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
@@ -721,6 +793,18 @@ fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_sect
         let _ = app.update(Message::Navigate(Screen::Profiles));
         let _ = app.update(Message::Profile(profiles::Action::Settings(None)));
         assert!(!texts(&app).iter().any(|t| t == "Back to agents"), "Back to agents returns the list");
+    });
+}
+
+#[test]
+fn the_capabilities_page_draws_in_place_of_the_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        let titles = |app: &Hermes| texts(app).iter().filter(|t| *t == "Capabilities").count();
+        let in_chat = titles(&app);
+        let _ = app.update(Message::Navigate(Screen::Tools));
+        assert_eq!(titles(&app), in_chat + 1, "the page adds its own Capabilities title");
     });
 }
 
@@ -1563,4 +1647,22 @@ async fn an_open_files_pane_follows_a_switch_to_another_chat() {
     window.dispatch(Message::SelectChat(b.id.clone()));
     assert_eq!(window.app.current.as_ref().unwrap().id, b.id);
     window.until(|app| texts(app).iter().any(|text| text == "second.txt")).await;
+}
+
+/// Agents is a rail destination in the portal shell (a page, nothing floating over it) and a card
+/// over the chat in the classic shell. Either way its view is drawn once.
+#[test]
+fn the_agents_destination_is_a_page_in_the_portal_and_an_overlay_in_the_classic_shell() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let count = |app: &Hermes| element_texts(app.view()).iter().filter(|text| *text == "Provider").count();
+        for (artwork, floating) in [(Some(shell_art::Artwork::Ascend), None), (None, Some("Agents".to_owned()))] {
+            app.artwork = artwork;
+            app.screen = Screen::Chat;
+            let without = count(&app);
+            app.screen = Screen::Agents;
+            assert_eq!(count(&app), without + 1, "the agents view is drawn exactly once (portal: {})", artwork.is_some());
+            assert_eq!(app.floating_surface(), floating, "portal: {}", artwork.is_some());
+        }
+    });
 }

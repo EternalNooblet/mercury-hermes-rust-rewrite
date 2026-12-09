@@ -55,6 +55,16 @@ Open **Settings → Keyboard Shortcuts** to view or customize the available bind
 
 ![The Keyboard Shortcuts settings page with bindings grouped by task](../assets/docs/keyboard-shortcuts.png)
 
+## Work with project files
+
+In the composer, use the reference picker to include a file’s contents or a folder’s directory listing in your message. You can also browse into a directory to select a file. The picker quotes paths containing spaces so the complete name reaches the gateway.
+
+If a file has both staged and unstaged edits, open **Review**, select the file, and use **Staged** or **Unstaged** to inspect each change.
+
+## Find webhook subscriptions
+
+Open **Connections → Webhooks** to see the profile’s subscriptions or create a new one. Choose **Messaging** on the same page to return to the messaging connections.
+
 ## Voice
 
 On Windows and Linux, Mercury provides [local Rust dictation and a personalized wake phrase](native-voice.md).
