@@ -123,6 +123,17 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_read_error_is_not_treated_as_a_missing_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = temp.path().join(IDENTITY_FILE);
+        std::fs::create_dir(&record).unwrap();
+        let error = identity(temp.path()).unwrap_err();
+        assert_eq!(error.to_string(), format!("Could not read {}", record.display()));
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_ne!(cause.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn a_concurrent_mint_reads_the_id_that_landed() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("profiles/work");
@@ -144,6 +155,10 @@ mod tests {
         assert!(identity(&home).is_err(), "an empty id is not an identity");
         std::fs::write(home.join(IDENTITY_FILE), "not json").unwrap();
         assert!(identity(&home).is_err());
+        // A record that cannot be read at all is reported, not treated as an absent record.
+        std::fs::remove_file(home.join(IDENTITY_FILE)).unwrap();
+        std::fs::create_dir(home.join(IDENTITY_FILE)).unwrap();
+        assert!(identity(&home).is_err(), "an unreadable record is not a profile without one");
     }
 
     #[test]

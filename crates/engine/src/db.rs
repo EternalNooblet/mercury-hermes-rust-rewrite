@@ -131,7 +131,9 @@ fn exists(path: &Path) -> Result<bool> {
 pub fn open_current_read_only(root: &Path) -> Result<Option<Connection>> {
     let path = root.join(FILE);
     if !exists(&path)? { return Ok(None) }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
     let db = Connection::open_with_flags(path.canonicalize()?, flags)?;
     db.busy_timeout(Duration::from_secs(15))?;
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
@@ -427,6 +429,17 @@ mod tests {
         drop(database);
         open(unextended.path()).unwrap();
         assert!(open_current_read_only(unextended.path()).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_probe_opens_a_read_only_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()).unwrap());
+        fs::set_permissions(dir.path().join(FILE), fs::Permissions::from_mode(0o444)).unwrap();
+        let db = open_current_read_only(dir.path()).unwrap().expect("the read-only database opens");
+        assert!(db.is_readonly("main").unwrap());
     }
 
     #[test]

@@ -1552,6 +1552,16 @@ mod tests {
     }
 
     #[test]
+    fn a_soul_that_cannot_be_read_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::create_dir(work.path.join("SOUL.md")).unwrap();
+        let error = library.profile_soul_snapshot("work").unwrap_err();
+        assert!(format!("{error:#}").contains("Could not read"), "an unreadable SOUL is reported, not shown empty: {error:#}");
+    }
+
+    #[test]
     fn healthy_opens_skip_the_lock_but_initialization_and_repair_take_it() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
@@ -1567,12 +1577,21 @@ mod tests {
         });
         crate::tests::save_history(&chat.directory, &history);
         assert!(opened.touch_session(&chat.id).unwrap().last_active.is_some());
+        let idle = opened.create_session(None, Some("Idle chat")).unwrap();
+        let first = opened.create_bot("First", "", "", "").unwrap();
+        let second = opened.create_bot("Second", "", "", "").unwrap();
+        let group = opened.create_group("Team", &[first.name, second.name]).unwrap();
+        let group_chat = opened.group_chat(&group.id).unwrap();
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         fs::remove_file(work.path.join("library.lock")).unwrap();
-        // A healthy profile with a completed chat opens without creating either application lock.
-        Library::open(&work.path).unwrap();
+        // Recorded activity, an idle chat and a registered group do not need repairs.
+        let reopened = Library::open(&work.path).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
         assert!(!work.path.join("library.lock").exists(), "a healthy open does not enter the catalog writer");
+        assert_eq!(reopened.identity(), opened.identity());
+        assert_eq!(reopened.session(&chat.id).unwrap().title, "Completed chat");
+        assert_eq!(reopened.session(&idle.id).unwrap().title, "Idle chat");
+        assert_eq!(reopened.session(&group_chat.id).unwrap().bot, group_chat.bot);
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
         // A record to finish makes the same open take it.
         library.record_rename("work", "office").unwrap();
@@ -1590,6 +1609,41 @@ mod tests {
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         Library::open(&bare).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a profile with no projection takes no lock");
+    }
+
+    #[test]
+    fn named_open_repairs_activity_and_session_deletion_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let opened = Library::open(&work.path).unwrap();
+        let lock = dir.path().join("profiles.lock");
+
+        opened.with_catalog(true, |catalog| {
+            catalog.activity_migrated = false;
+            assert!(catalog.pending_deletion.is_empty());
+            Ok(())
+        }).unwrap();
+        fs::remove_file(&lock).unwrap();
+        let reopened = Library::open(&work.path).unwrap();
+        assert!(lock.is_file(), "an unfinished activity migration takes the registry lock");
+        assert!(reopened.with_catalog(false, |catalog| Ok(catalog.activity_migrated)).unwrap());
+
+        let chat = reopened.create_session(None, Some("Archived chat")).unwrap();
+        // The catalog commit finished before the process could remove the session files.
+        reopened.with_catalog(true, |catalog| {
+            assert!(catalog.activity_migrated);
+            catalog.active_session = None;
+            catalog.sessions.retain(|record| record.id != chat.id);
+            catalog.pending_deletion.push(chat.id.clone());
+            Ok(())
+        }).unwrap();
+        assert!(chat.directory.is_dir());
+        fs::remove_file(&lock).unwrap();
+        let recovered = Library::open(&work.path).unwrap();
+        assert!(lock.is_file(), "a pending session deletion takes the registry lock");
+        assert!(!chat.directory.exists());
+        assert!(recovered.with_catalog(false, |catalog| Ok(catalog.pending_deletion.is_empty())).unwrap());
     }
 
     #[test]
@@ -1717,6 +1771,20 @@ mod tests {
         let error = library.set_profile_soul("work", "stale persona", identity.as_deref()).expect_err("the restored profile is a new profile");
         assert!(format!("{error:#}").contains("created again"), "{error:#}");
         assert_eq!(library.profile_soul("work").unwrap(), "the exported profile");
+    }
+
+    #[test]
+    fn a_soul_read_error_is_not_treated_as_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let soul = work.join("SOUL.md");
+        assert!(library.profile_soul_snapshot("work").unwrap().0.is_empty());
+        fs::create_dir(&soul).unwrap();
+
+        let error = library.profile_soul_snapshot("work").unwrap_err();
+        assert_eq!(error.to_string(), format!("Could not read {}", soul.display()));
+        assert_ne!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

@@ -397,7 +397,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 row![text("Sessions").size(12).color(p.muted).width(120), text(profile.sessions.to_string()).size(12)],
                 row![text("Folder").size(12).color(p.muted).width(120), text(profile.path.display().to_string()).size(11).font(iced::Font::MONOSPACE)],
             ].spacing(6);
-            let dirty = state.soul_saved.as_ref().is_some_and(|saved| state.soul.text() != *saved);
+            let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
             let soul = column![
                 row![column![text("SOUL.md").size(13).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet — write the persona this profile always uses.", Some(_) => "The persona this profile always uses." }).size(11).color(p.muted)].spacing(2).width(Fill),
                     text(if dirty { "Unsaved changes" } else { "" }).size(11).color(p.muted),
@@ -616,12 +616,16 @@ pub(super) fn delete_copy(profile: &Profile) -> (String, &'static str, &'static 
     }
 }
 
+/// Whether the editor holds text its profile does not have yet. A profile whose SOUL could not be
+/// loaded offers no save, so `None` is never dirty.
+fn soul_is_dirty(saved: Option<&str>, text: &str) -> bool { saved.is_some_and(|saved| text != saved) }
+
 /// SOUL.md, with Save while it has unsaved changes.
 fn soul_editor(app: &Hermes, dark: bool) -> Element<'_, Message> {
     use super::portal_shell::roles;
     let state = &app.profiles;
     let act = Message::Profile;
-    let dirty = state.soul_saved.as_ref().is_some_and(|saved| state.soul.text() != *saved);
+    let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
     let profile = state.selected_profile();
     column![
         row![column![text("SOUL.md").size(15).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet: write the persona this agent always uses.", Some(_) => "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
@@ -755,9 +759,13 @@ fn the_soul_editor_loads_and_saves_a_named_profile() {
         let _ = app.update(act(Action::Select(profile.name.clone())));
         let identity = hermes_library::Library::open(&profile.path).unwrap().identity().unwrap().to_owned();
         assert_eq!(app.profiles.selected_identity.as_deref(), Some(identity.as_str()));
+        let save = |app: &Hermes| crate::interaction_tests::click_label(soul_editor(app, false), "Save")
+            .into_iter().find(|message| matches!(message, Message::Profile(Action::SaveSoul)));
+        assert!(save(&app).is_none(), "a clean editor does not offer Save");
         let edit = text_editor::Edit::Paste(std::sync::Arc::new("Write concise summaries.".into()));
         let _ = app.update(act(Action::Soul(text_editor::Action::Edit(edit))));
-        let _ = app.update(act(Action::SaveSoul));
+        let _ = app.update(save(&app).expect("an edited persona can be saved"));
+        assert!(save(&app).is_none(), "saving returns the editor to its clean state");
         let (soul, saved_identity) = library.profile_soul_snapshot(&profile.name).unwrap();
         assert_eq!(soul.trim(), "Write concise summaries.");
         assert_eq!(saved_identity, Some(identity));
