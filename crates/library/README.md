@@ -47,7 +47,7 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
-Every named profile records a random id in `profile.json`, minted the first time anything opens a profile that predates the record. Saving `SOUL.md` or a plugin's settings runs under the profile mutation lock, the same lock creation, rename, deletion and import take, and refuses a home that no longer exists or records another id: a window or plugin that outlived a delete, a rename, or a new profile created under the same name is told to reopen the profile instead of recreating the retired folder or editing its replacement. Creation and import record a fresh id, so a restored or re-created profile is a new profile, and opening a retired home is refused rather than creating it again.
+Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
 
 Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.
 

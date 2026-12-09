@@ -3,7 +3,7 @@
 //! A window, a plugin or a queued save can still hold `<registry>/profiles/<name>` after that
 //! profile was deleted or renamed elsewhere. Creating the folder again would put a retired profile
 //! back in the registry, and writing into a folder that has since taken the name would edit a
-//! different agent's data. So every named profile carries one random id in `profile.json`: a writer
+//! different agent's data. So every named profile carries one random id: a writer
 //! reads the id when it opens the profile and hands it back when it saves, and the save refuses a
 //! home that is missing or records another id. The default profile has no record -- its home is the
 //! library root, which nothing retires.
@@ -11,13 +11,13 @@ use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
 
 /// The record in a named profile's home: `{"id":"<32 hex>"}`.
-pub const IDENTITY_FILE: &str = "profile.json";
+pub const IDENTITY_FILE: &str = "mercury-profile-identity.json";
 const ID_BYTES: usize = 16;
 
 /// Whether `home` names a profile folder: `<registry>/profiles/<name>`.
 pub fn is_named_home(home: &Path) -> bool {
     home.parent().and_then(Path::file_name).is_some_and(|parent| parent == "profiles")
-        && home.file_name().and_then(|name| name.to_str()).is_some_and(|name| !name.starts_with('.'))
+        && home.file_name().and_then(|name| name.to_str()).is_some_and(|name| name != "default" && !name.starts_with('.'))
 }
 
 /// The id `home` recorded, or `None` for a profile that predates identity records.

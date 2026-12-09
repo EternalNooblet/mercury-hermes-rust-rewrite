@@ -174,17 +174,14 @@ impl Library {
     /// `held` is the registry lock when the caller already holds it: an export opens the profile it is
     /// archiving, and the open-time recovery reuses that lock instead of waiting for one it owns.
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
-        // Opening a retired profile must not put its folder back in the registry: only creation and
-        // import bring a name back, and they record the new profile's identity first.
-        ensure!(
-            !profiles::retired_named_home(root.as_ref()),
-            "Profile '{}' no longer exists; create it again or open another profile",
-            profiles::name_for_home(root.as_ref())
-        );
-        fs::create_dir_all(root.as_ref())
-            .context("Could not create the native library directory")?;
-        let root = fs::canonicalize(root.as_ref())
-            .context("Could not resolve the native library directory")?;
+        let root = match fs::canonicalize(root.as_ref()) {
+            Ok(root) => root,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::path::absolute(root.as_ref())?,
+            Err(error) => return Err(error).context("Could not resolve the native library directory"),
+        };
+        let opened = profiles::lock_named_open(&root, held)?;
+        fs::create_dir_all(&root).context("Could not create the native library directory")?;
+        let root = fs::canonicalize(&root).context("Could not resolve the native library directory")?;
         let identity = profiles::named_home_identity(&root)?;
         let library = Self { root, identity };
         let sessions = library.root.join("sessions");
@@ -249,7 +246,7 @@ impl Library {
         // A rename binds the projection after it moves the folder. One interrupted in between
         // leaves the profile named by its old folder, which the memory host refuses; the repair
         // must not stop a profile from opening when the projection is damaged.
-        let _ = library.recover_projection_binding(held);
+        let _ = library.recover_projection_binding(held.or(opened.as_ref()));
         Ok(library)
     }
 
