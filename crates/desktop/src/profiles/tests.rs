@@ -386,3 +386,10 @@ fn refresh_results_cannot_replace_a_new_chat_notice() {
         );
     });
 }
+
+#[test]
+fn the_soul_editor_is_dirty_only_when_its_text_differs() {
+    assert!(soul_is_dirty(Some("saved"), "changed"), "edited text is unsaved");
+    assert!(!soul_is_dirty(Some("same"), "same"), "text the profile already has is saved");
+    assert!(!soul_is_dirty(None, "typed"), "a profile whose SOUL could not be loaded offers no save");
+}

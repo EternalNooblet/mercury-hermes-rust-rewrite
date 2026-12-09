@@ -663,8 +663,11 @@ fn open_config(values: serde_json::Map<String, Value>) -> serde_json::Map<String
         _ => Some((key, value)),
     }).collect()
 }
-pub fn set_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>) -> Result<()> {
+/// `expected` is the profile id the caller read when it opened this profile. A save into a deleted,
+/// renamed or since-recreated profile is refused before its data folder can be created.
+pub fn set_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>, expected: Option<&str>) -> Result<()> {
     ensure!(valid_name(name), "That plugin name is not valid");
+    crate::profile_home::ensure_live(root, expected)?;
     let schema = config_schema(root, name);
     let validated = validate_config(&schema, values)?;
     write_sealed_config(root, name, &schema, &validated, None)
@@ -677,8 +680,10 @@ pub fn save_config_form(
     name: &str,
     inputs: &BTreeMap<String, String>,
     cleared_secrets: &std::collections::BTreeSet<String>,
+    expected: Option<&str>,
 ) -> Result<()> {
     ensure!(valid_name(name), "That plugin name is not valid");
+    crate::profile_home::ensure_live(root, expected)?;
     let schema = config_schema(root, name);
     let validated = parse_config_form(&schema, inputs)?;
     write_sealed_config(root, name, &schema, &validated, Some(cleared_secrets))
@@ -1577,7 +1582,7 @@ def register(ctx):
         fs::create_dir_all(&package).unwrap();
         fs::write(package.join("plugin.json"), r#"{"name":"kit","extensions":{"com.nousresearch.hermes":{"config_schema":{"api_key":{"type":"str"},"volume":{"type":"str"}}}}}"#).unwrap();
         let values = serde_json::json!({"api_key":"fixture-value","volume":"loud"});
-        set_config(root.path(), "kit", values.as_object().unwrap()).unwrap();
+        set_config(root.path(), "kit", values.as_object().unwrap(), None).unwrap();
         let text = fs::read_to_string(config_path(root.path(), "kit")).unwrap();
         assert!(!text.contains("fixture-value") && text.contains("loud"), "{text}");
         assert_eq!(Value::Object(config(root.path(), "kit")), values);
@@ -1585,8 +1590,31 @@ def register(ctx):
         let damaged = text.replace("hermes-sealed:1:", "hermes-sealed:1:AAAA");
         fs::write(config_path(root.path(), "kit"), &damaged).unwrap();
         assert!(!config(root.path(), "kit").contains_key("api_key"));
-        set_config(root.path(), "kit", serde_json::json!({"volume":"quiet"}).as_object().unwrap()).unwrap();
+        set_config(root.path(), "kit", serde_json::json!({"volume":"quiet"}).as_object().unwrap(), None).unwrap();
         assert_eq!(saved_config(root.path(), "kit")["api_key"], serde_json::from_str::<Value>(&damaged).unwrap()["api_key"]);
+    }
+
+    #[test]
+    fn a_stale_plugin_save_never_creates_a_profile_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("profiles/work");
+        fs::create_dir_all(&home).unwrap();
+        let identity = crate::profile_home::ensure_identity(&home).unwrap();
+        let values = serde_json::json!({"volume":"quiet"}).as_object().unwrap().clone();
+        set_config(&home, "kit", &values, Some(&identity)).unwrap();
+        assert!(config_path(&home, "kit").is_file());
+        fs::remove_dir_all(&home).unwrap();
+        let error = set_config(&home, "kit", &values, Some(&identity)).unwrap_err();
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!home.exists(), "a refused save creates nothing");
+        // A profile created again under the name is a different profile.
+        fs::create_dir_all(&home).unwrap();
+        crate::profile_home::write_identity(&home).unwrap();
+        let error = set_config(&home, "kit", &values, Some(&identity)).unwrap_err();
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert!(!home.join("plugin-data").exists(), "the replacement's data is untouched");
+        // A caller that recorded nothing may still save into the profile that exists.
+        set_config(&home, "kit", &values, None).unwrap();
     }
 
     fn shout_plugin(root: &Path, code: &str) {

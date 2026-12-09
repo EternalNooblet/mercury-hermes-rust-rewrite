@@ -1,0 +1,192 @@
+//! Who a named profile's folder is.
+//!
+//! A window, a plugin or a queued save can still hold `<registry>/profiles/<name>` after that
+//! profile was deleted or renamed elsewhere. Creating the folder again would put a retired profile
+//! back in the registry, and writing into a folder that has since taken the name would edit a
+//! different agent's data. So every named profile carries one random id: a writer
+//! reads the id when it opens the profile and hands it back when it saves, and the save refuses a
+//! home that is missing or records another id. The default profile has no record -- its home is the
+//! library root, which nothing retires.
+use anyhow::{Context, Result, bail, ensure};
+use std::path::Path;
+
+/// The record in a named profile's home: `{"id":"<32 hex>"}`.
+pub const IDENTITY_FILE: &str = "mercury-profile-identity.json";
+const ID_BYTES: usize = 16;
+
+/// Whether `home` names a profile folder: `<registry>/profiles/<name>`.
+pub fn is_named_home(home: &Path) -> bool {
+    home.parent().and_then(Path::file_name).is_some_and(|parent| parent == "profiles")
+        && home.file_name().and_then(|name| name.to_str()).is_some_and(|name| name != "default" && !name.starts_with('.'))
+}
+
+/// The id `home` recorded, or `None` for a profile that predates identity records.
+pub fn identity(home: &Path) -> Result<Option<String>> {
+    let path = home.join(IDENTITY_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {}", path.display())),
+    };
+    let record: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| format!("Could not read {}", path.display()))?;
+    let id = record.get("id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty())
+        .with_context(|| format!("{} holds no profile id", path.display()))?;
+    Ok(Some(id.to_owned()))
+}
+
+/// Record a fresh id for the profile at `home`, replacing one an archive carried. Creation and import
+/// use this so a profile created under a used name, or restored from an archive, is a new profile.
+pub fn write_identity(home: &Path) -> Result<String> {
+    ensure!(home.is_dir(), "Profile home does not exist: {}", home.display());
+    let id = new_id()?;
+    let file = tempfile::NamedTempFile::new_in(home)?;
+    serde_json::to_writer(file.as_file(), &serde_json::json!({ "id": id }))?;
+    file.persist(home.join(IDENTITY_FILE)).with_context(|| format!("Could not record an identity for {}", home.display()))?;
+    Ok(id)
+}
+
+/// The id `home` records, minting the first one for a profile that predates identity records.
+pub fn ensure_identity(home: &Path) -> Result<String> {
+    if let Some(id) = identity(home)? { return Ok(id) }
+    mint_identity(home)
+}
+
+/// Mint and record an id, or read the one a concurrent writer recorded first: `persist_noclobber`
+/// lets exactly one write land, so both callers agree on the id.
+fn mint_identity(home: &Path) -> Result<String> {
+    ensure!(home.is_dir(), "Profile home does not exist: {}", home.display());
+    let id = new_id()?;
+    let file = tempfile::NamedTempFile::new_in(home)?;
+    serde_json::to_writer(file.as_file(), &serde_json::json!({ "id": id }))?;
+    match file.persist_noclobber(home.join(IDENTITY_FILE)) {
+        Ok(_) => Ok(id),
+        Err(error) => match error.error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                identity(home)?.with_context(|| format!("Could not record an identity for {}", home.display()))
+            }
+            _ => Err(error.error).with_context(|| format!("Could not record an identity for {}", home.display())),
+        },
+    }
+}
+
+fn new_id() -> Result<String> {
+    use ring::rand::SecureRandom;
+    let mut bytes = [0u8; ID_BYTES];
+    ring::rand::SystemRandom::new().fill(&mut bytes).map_err(|_| anyhow::anyhow!("Could not generate a profile id"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Refuse a save into a profile that is gone, or into a folder that took a name this caller had
+/// already opened. Both answer with what the caller has to do about it: reopen the profile.
+pub fn ensure_live(home: &Path, expected: Option<&str>) -> Result<()> {
+    if !is_named_home(home) { return Ok(()) }
+    let name = home.file_name().and_then(|name| name.to_str()).unwrap_or("profile");
+    if !home.is_dir() {
+        bail!("Profile '{name}' no longer exists; reopen the profile before saving to it");
+    }
+    if let Some(expected) = expected {
+        let current = identity(home)?;
+        ensure!(
+            current.as_deref() == Some(expected),
+            "Profile '{name}' was deleted and created again; reopen the profile before saving to it"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_folder_under_profiles_names_a_profile() {
+        assert!(is_named_home(Path::new("/store/profiles/work")));
+        assert!(!is_named_home(Path::new("/store/profiles-root/work")), "the parent has to be named profiles");
+        assert!(!is_named_home(Path::new("/store/work")), "the library root is the default profile");
+        assert!(!is_named_home(Path::new("/store/profiles/.import-abc")), "a staging folder is not a profile");
+        assert!(!is_named_home(Path::new("/store/profiles/.deleted")), "the retirement folder is not a profile");
+    }
+
+    #[test]
+    fn an_identity_is_minted_once_and_read_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("profiles/work");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(identity(&home).unwrap(), None, "a folder without the record has no id");
+        let minted = ensure_identity(&home).unwrap();
+        assert_eq!(minted.len(), ID_BYTES * 2);
+        assert_eq!(identity(&home).unwrap().as_deref(), Some(minted.as_str()));
+        assert_eq!(ensure_identity(&home).unwrap(), minted, "a recorded id is kept");
+        let replaced = write_identity(&home).unwrap();
+        assert_ne!(replaced, minted, "creation records a new profile, not the archive's");
+        assert_eq!(identity(&home).unwrap().as_deref(), Some(replaced.as_str()));
+    }
+
+    #[test]
+    fn an_identity_read_error_is_not_treated_as_a_missing_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = temp.path().join(IDENTITY_FILE);
+        std::fs::create_dir(&record).unwrap();
+        let error = identity(temp.path()).unwrap_err();
+        assert_eq!(error.to_string(), format!("Could not read {}", record.display()));
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_ne!(cause.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_concurrent_mint_reads_the_id_that_landed() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("profiles/work");
+        std::fs::create_dir_all(&home).unwrap();
+        let landed = write_identity(&home).unwrap();
+        // The loser of a mint race skipped its own read and lost `persist_noclobber`.
+        assert_eq!(mint_identity(&home).unwrap(), landed);
+    }
+
+    #[test]
+    fn a_home_without_a_readable_id_is_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("profiles/work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(IDENTITY_FILE), "{\"name\":\"work\"}").unwrap();
+        let error = identity(&home).unwrap_err();
+        assert!(format!("{error:#}").contains("holds no profile id"), "{error:#}");
+        std::fs::write(home.join(IDENTITY_FILE), "{\"id\":\"\"}").unwrap();
+        assert!(identity(&home).is_err(), "an empty id is not an identity");
+        std::fs::write(home.join(IDENTITY_FILE), "not json").unwrap();
+        assert!(identity(&home).is_err());
+        // A record that cannot be read at all is reported, not treated as an absent record.
+        std::fs::remove_file(home.join(IDENTITY_FILE)).unwrap();
+        std::fs::create_dir(home.join(IDENTITY_FILE)).unwrap();
+        assert!(identity(&home).is_err(), "an unreadable record is not a profile without one");
+    }
+
+    #[test]
+    fn a_missing_named_home_records_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("profiles/work");
+        assert!(ensure_identity(&home).is_err() && !home.exists(), "minting never creates a profile");
+        assert!(write_identity(&home).is_err() && !home.exists());
+    }
+
+    #[test]
+    fn a_save_is_refused_for_a_missing_or_replaced_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("profiles/work");
+        std::fs::create_dir_all(&home).unwrap();
+        let id = ensure_identity(&home).unwrap();
+        ensure_live(&home, Some(&id)).unwrap();
+        ensure_live(&home, None).unwrap();
+        assert!(format!("{:#}", ensure_live(&home, Some("another-id")).unwrap_err()).contains("created again"));
+        // A profile that lost its record is not the profile the caller opened.
+        std::fs::remove_file(home.join(IDENTITY_FILE)).unwrap();
+        assert!(ensure_live(&home, Some(&id)).is_err(), "an unrecorded id cannot be the one that was opened");
+        ensure_live(&home, None).unwrap();
+        std::fs::remove_dir(&home).unwrap();
+        let error = ensure_live(&home, Some(&id)).unwrap_err();
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!home.exists(), "a refused save creates nothing");
+        // The library root is the default profile: nothing retires it, and a first run creates it.
+        ensure_live(temp.path(), Some("anything")).unwrap();
+    }
+}
