@@ -399,6 +399,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_current_database_can_be_read_without_initializing_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(open_current_read_only(dir.path()).unwrap().is_none());
+        assert!(!dir.path().join(FILE).exists());
+
+        let document = Document { body: "{}".into(), records: vec![] };
+        let mut writer = open(dir.path()).unwrap();
+        write_document(&mut writer, "catalog", None, &document).unwrap();
+        let mut reader = open_current_read_only(dir.path()).unwrap().expect("the catalog is current");
+        assert_eq!(read_document(&mut reader, "catalog").unwrap(), Some(document));
+        drop(reader);
+
+        let restored = tempfile::tempdir().unwrap();
+        assert!(snapshot(dir.path(), &restored.path().join(FILE)).unwrap());
+        assert!(open_current_read_only(restored.path()).unwrap().is_none(), "a restored copy still needs WAL setup");
+
+        writer.pragma_update(None, "user_version", 2).unwrap();
+        assert!(open_current_read_only(dir.path()).unwrap().is_none(), "an earlier profile still needs its upgrade");
+
+        let unextended = tempfile::tempdir().unwrap();
+        let database = Connection::open(unextended.path().join(FILE)).unwrap();
+        database.execute_batch(SCHEMA).unwrap();
+        database.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(())).unwrap();
+        database.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+        assert!(open_current_read_only(unextended.path()).unwrap().is_none(), "an older install can need an additive extension");
+        drop(database);
+        open(unextended.path()).unwrap();
+        assert!(open_current_read_only(unextended.path()).unwrap().is_some());
+    }
+
+    #[test]
     fn a_document_keeps_its_order_and_writes_only_what_changed() {
         let dir = tempfile::tempdir().unwrap();
         let row = |kind: &str, id: &str, body: &str| (kind.to_owned(), id.to_owned(), body.to_owned());

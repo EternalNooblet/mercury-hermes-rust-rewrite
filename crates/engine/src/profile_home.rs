@@ -60,10 +60,12 @@ fn mint_identity(home: &Path) -> Result<String> {
     serde_json::to_writer(file.as_file(), &serde_json::json!({ "id": id }))?;
     match file.persist_noclobber(home.join(IDENTITY_FILE)) {
         Ok(_) => Ok(id),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            identity(home)?.with_context(|| format!("Could not record an identity for {}", home.display()))
-        }
-        Err(error) => Err(error.error).with_context(|| format!("Could not record an identity for {}", home.display())),
+        Err(error) => match error.error.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                identity(home)?.with_context(|| format!("Could not record an identity for {}", home.display()))
+            }
+            _ => Err(error.error).with_context(|| format!("Could not record an identity for {}", home.display())),
+        },
     }
 }
 
