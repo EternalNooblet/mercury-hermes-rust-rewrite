@@ -5,6 +5,29 @@ fn rgb(value: u32) -> Color {
 }
 
 #[test]
+fn appearance_marks_only_the_selected_accent_and_background_swatch() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use crate::shell_art::{Accent, Ground};
+        let (mut app, _) = Hermes::new();
+        let _ = app.update(Message::PortalAccent(Accent::Green));
+        let _ = app.update(Message::PortalBackground(Ground::Espresso));
+        let palette = ui::palette(app.dark);
+
+        for choice in [Accent::Green, Accent::Blue] {
+            let style = preset_swatch_style(choice.fill(), choice, crate::shell_art::accent(), palette);
+            let expected = if choice == Accent::Green { palette.foreground } else { palette.ink(0.18) };
+            assert_eq!(style.border.color, expected, "accent swatch {choice:?}");
+        }
+        for choice in [Ground::Espresso, Ground::Slate] {
+            let fill = choice.colors(app.dark).base;
+            let style = preset_swatch_style(fill, choice, crate::shell_art::chosen_ground(), palette);
+            let expected = if choice == Ground::Espresso { palette.foreground } else { palette.ink(0.18) };
+            assert_eq!(style.border.color, expected, "background swatch {choice:?}");
+        }
+    });
+}
+
+#[test]
 fn single_palette_themes_have_the_stock_light_preview() {
     // Expected bytes from stock 0284ce17 `synthLightColors`, including its
     // rounding, rather than the dark foreground on a white native surface.
@@ -128,7 +151,7 @@ fn saved_theme_modes_and_system_changes_repaint_the_selected_brightness() {
                     assert_eq!(
                         rendered.background,
                         if dark {
-                            crate::shell_art::roles::STAGE
+                            crate::shell_art::roles::NAVY_STAGE
                         } else {
                             rgb(0xfafafa)
                         },
