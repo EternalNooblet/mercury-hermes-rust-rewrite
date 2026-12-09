@@ -1069,6 +1069,24 @@ mod tests {
     use std::{io::Write, os::windows::fs::OpenOptionsExt};
 
     #[test]
+    fn a_catalog_entry_needs_a_check_only_when_its_conversation_has_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = dir.path().join("sessions/chat");
+        fs::create_dir_all(&chat).unwrap();
+        crate::Session::open(&chat).unwrap().record_turn(crate::Turn {
+            context: String::new(), attachments: vec![], prompt: "Hi".into(), model: "m".into(),
+            entries: vec![crate::Entry::Assistant { continuation: None, text: "Hello".into(), calls: vec![] }],
+            status: crate::Status::Complete,
+        }).unwrap();
+        let idle = dir.path().join("sessions/idle");
+        fs::create_dir_all(&idle).unwrap();
+        crate::Session::open(&idle).unwrap();
+        let db = db::open(dir.path()).unwrap();
+        assert!(conversation_may_have_turns(&db, &chat).unwrap(), "a stored turn is worth checking");
+        assert!(!conversation_may_have_turns(&db, &idle).unwrap(), "an entry with no turn and no legacy transcript is settled");
+    }
+
+    #[test]
     fn atomic_conversation_replace_retries_a_reader_and_preserves_the_previous_record_on_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("conversation.json");

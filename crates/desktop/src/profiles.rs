@@ -306,7 +306,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 row![text("Sessions").size(12).color(p.muted).width(120), text(profile.sessions.to_string()).size(12)],
                 row![text("Folder").size(12).color(p.muted).width(120), text(profile.path.display().to_string()).size(11).font(iced::Font::MONOSPACE)],
             ].spacing(6);
-            let dirty = state.soul_saved.as_ref().is_some_and(|saved| state.soul.text() != *saved);
+            let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
             let soul = column![
                 row![column![text("SOUL.md").size(13).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet — write the persona this profile always uses.", Some(_) => "The persona this profile always uses." }).size(11).color(p.muted)].spacing(2).width(Fill),
                     text(if dirty { "Unsaved changes" } else { "" }).size(11).color(p.muted),
@@ -522,11 +522,15 @@ pub(super) fn delete_copy(profile: &Profile) -> (String, &'static str, &'static 
     }
 }
 
+/// Whether the editor holds text its profile does not have yet. A profile whose SOUL could not be
+/// loaded offers no save, so `None` is never dirty.
+fn soul_is_dirty(saved: Option<&str>, text: &str) -> bool { saved.is_some_and(|saved| text != saved) }
+
 /// SOUL.md, with Save while it has unsaved changes.
 fn soul_editor(state: &State, dark: bool) -> Element<'_, Message> {
     use super::portal_shell::roles;
     let act = Message::Profile;
-    let dirty = state.soul_saved.as_ref().is_some_and(|saved| state.soul.text() != *saved);
+    let dirty = soul_is_dirty(state.soul_saved.as_deref(), &state.soul.text());
     column![
         row![column![text("SOUL.md").size(15).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet: write the persona this agent always uses.", Some(_) => "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
             text(if dirty { "Unsaved changes" } else { "" }).size(12).color(roles::ink(dark, 0.5)),
@@ -538,6 +542,18 @@ fn soul_editor(state: &State, dark: bool) -> Element<'_, Message> {
             .style(move |theme, status| { let mut style = text_editor::default(theme, status); style.background = roles::ink(dark, 0.03).into();
                 style.border = iced::Border { radius: 9.0.into(), color: roles::ink(dark, 0.08), width: 1.0 }; style }),
     ].spacing(12).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::soul_is_dirty;
+
+    #[test]
+    fn the_soul_editor_is_dirty_only_when_its_text_differs() {
+        assert!(soul_is_dirty(Some("saved"), "changed"), "edited text is unsaved");
+        assert!(!soul_is_dirty(Some("same"), "same"), "text the profile already has is saved");
+        assert!(!soul_is_dirty(None, "typed"), "a profile whose SOUL could not be loaded offers no save");
+    }
 }
 
 /// A Settings section: its title and line, then its page. For another agent, every config page

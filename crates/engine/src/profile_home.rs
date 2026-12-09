@@ -144,6 +144,10 @@ mod tests {
         assert!(identity(&home).is_err(), "an empty id is not an identity");
         std::fs::write(home.join(IDENTITY_FILE), "not json").unwrap();
         assert!(identity(&home).is_err());
+        // A record that cannot be read at all is reported, not treated as an absent record.
+        std::fs::remove_file(home.join(IDENTITY_FILE)).unwrap();
+        std::fs::create_dir(home.join(IDENTITY_FILE)).unwrap();
+        assert!(identity(&home).is_err(), "an unreadable record is not a profile without one");
     }
 
     #[test]

@@ -1528,6 +1528,46 @@ mod tests {
     }
 
     #[test]
+    fn a_soul_that_cannot_be_read_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::create_dir(work.path.join("SOUL.md")).unwrap();
+        let error = library.profile_soul_snapshot("work").unwrap_err();
+        assert!(format!("{error:#}").contains("Could not read"), "an unreadable SOUL is reported, not shown empty: {error:#}");
+    }
+
+    #[test]
+    fn a_profile_with_chats_opens_without_touching_its_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        let profile = Library::open(&work.path).unwrap();
+        // A chat whose catalog row records its activity, one that never got a turn, and a group chat
+        // whose group is still in the roster.
+        let chat = profile.create_session(None, Some("A chat")).unwrap();
+        hermes_engine::Session::open(&chat.directory).unwrap().record_turn(hermes_engine::Turn {
+            context: String::new(), attachments: vec![], prompt: "Hi".into(), model: "m".into(),
+            entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "Hello".into(), calls: vec![] }],
+            status: hermes_engine::Status::Complete,
+        }).unwrap();
+        profile.touch_session(&chat.id).unwrap();
+        let idle = profile.create_session(None, Some("Idle")).unwrap();
+        let names: Vec<_> = ["Ada", "Bo"].iter().map(|name| profile.create_bot(name, "", "", "").unwrap().name).collect();
+        let group = profile.create_group("Team", &names).unwrap();
+        let grouped = profile.group_chat(&group.id).unwrap();
+        fs::remove_file(dir.path().join("profiles.lock")).unwrap();
+        fs::remove_file(work.path.join("library.lock")).unwrap();
+        let opened = Library::open(&work.path).unwrap();
+        assert_eq!(opened.identity(), profile.identity(), "the probed open reads the identity the profile records");
+        assert!(!dir.path().join("profiles.lock").exists(), "recorded chats and a live group take no registry lock");
+        assert!(!work.path.join("library.lock").exists(), "a fully recorded catalog is read without its writer");
+        assert_eq!(opened.session(&chat.id).unwrap().title, "A chat");
+        assert_eq!(opened.session(&idle.id).unwrap().title, "Idle");
+        assert_eq!(opened.session(&grouped.id).unwrap().title, "Team");
+    }
+
+    #[test]
     fn healthy_opens_skip_the_lock_but_initialization_and_repair_take_it() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();

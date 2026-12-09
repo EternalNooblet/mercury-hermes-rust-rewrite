@@ -429,6 +429,16 @@ mod tests {
         assert!(open_current_read_only(unextended.path()).unwrap().is_some());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_probe_opens_a_read_only_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()).unwrap());
+        fs::set_permissions(dir.path().join(FILE), fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(open_current_read_only(dir.path()).unwrap().is_some(), "the probe opens the database read-only");
+    }
+
     #[test]
     fn a_document_keeps_its_order_and_writes_only_what_changed() {
         let dir = tempfile::tempdir().unwrap();
