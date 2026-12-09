@@ -247,3 +247,60 @@ fn a_remote_view_and_other_profile_do_not_show_local_review_choices() {
         assert_eq!(store.reviews().unwrap().len(), 1);
     });
 }
+
+#[test]
+fn review_actions_only_work_on_the_skills_list() {
+    isolated_ui_test(|| {
+        let open = |app: &mut Hermes| {
+            let id = Store::new(app.library.as_ref().unwrap().root()).reviews().unwrap().remove(0).id;
+            let _ = app.update(Message::Capability(capabilities::Action::Review(super::Action::Open(id))));
+            super::is_open(app)
+        };
+        let mut app = skills_page();
+        propose(&app);
+        let _ = capabilities::open(&mut app);
+        for page in [capabilities::Page::Plugins, capabilities::Page::Connectors] {
+            let _ = app.update(Message::Capability(capabilities::Action::Show(page)));
+            assert!(!open(&mut app));
+        }
+        let _ = app.update(Message::Capability(capabilities::Action::Show(capabilities::Page::Skills)));
+        app.screen = Screen::Chat;
+        assert!(!open(&mut app), "the Skills page is not on screen");
+        app.screen = Screen::Tools;
+        app.capabilities.detail = Some("a catalog skill".into());
+        assert!(!open(&mut app), "a catalog skill's page is open");
+        app.capabilities.detail = None;
+        assert!(open(&mut app));
+    });
+}
+
+#[test]
+fn a_review_whose_revision_moved_on_is_closed_and_cannot_be_approved() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = propose(&app);
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        let pending = store.reviews().unwrap().remove(0);
+        let resolve = super::Action::Resolve { id: pending.id.clone(), revision: "an older revision".into(), approve: true };
+        let _ = app.update(Message::Capability(capabilities::Action::Review(resolve)));
+        assert_eq!(store.reviews().unwrap().len(), 1, "only the revision on screen can be approved");
+        assert!(store.list(false).unwrap().is_empty());
+        assert!(!page_text(&app).contains("Could not"), "a stale click is ignored, not reported as a failed approval");
+
+        app.capabilities.review.open.as_mut().unwrap().revision = "an older revision".into();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        super::refresh(&mut app.capabilities, Some(&root));
+        assert!(!super::is_open(&app), "the proposal on screen is no longer the pending one");
+    });
+}
+
+#[test]
+fn the_tools_command_opens_the_capabilities_page() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        app.screen = Screen::Chat;
+        let _ = slash::run(&mut app, "/tools").unwrap();
+        assert!(app.screen == Screen::Tools);
+    });
+}
