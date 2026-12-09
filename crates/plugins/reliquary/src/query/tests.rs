@@ -84,6 +84,7 @@ async fn native_query_returns_one_owner_qualified_ranking_and_fences_a_phy_switc
     let cases = tokio::task::spawn_blocking(move || -> Result<()> {
         let config = Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{address}/v1"),
             model: "fixture".into(),

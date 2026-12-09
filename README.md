@@ -171,7 +171,7 @@ HERMES_RUST_MODEL=claude-sonnet-5-5         # default: deepseek/deepseek-v4.1-fl
 HERMES_RUST_COMMANDCODE_ZDR=0               # or CMD_ZDR=0 to accept the default retention posture
 ```
 
-`HERMES_RUST_COMMANDCODE_ZDR` wins over `CMD_ZDR`. There is no usage or credits API; `provider.usage` reports that it is unavailable and billing lives in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
+`HERMES_RUST_COMMANDCODE_ZDR` wins over `CMD_ZDR` for an environment-configured provider. A saved endpoint keeps its own retention setting. There is no usage or credits API; `provider.usage` reports that it is unavailable and billing lives in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
 
 ### Provider fallbacks
 

@@ -52,7 +52,7 @@ fn value(shared: &Shared) -> Value {
         "api_base_url": state.route.base_url,
         "reasoning_field": state.route.reasoning_field,
         "reasoning_efforts": state.route.reasoning_efforts,
-        "zdr": state.route.zdr,
+        "zdr": state.config.commandcode_env_zdr.unwrap_or(state.route.zdr),
         "source": state.source,
     })
 }

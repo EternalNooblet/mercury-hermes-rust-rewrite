@@ -986,7 +986,7 @@ mod tests {
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(), api_key:String::new(), kind:Default::default(), cliproxyapi:None };
+        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(), api_key:String::new(), kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let rows = discover(config).await.unwrap();
         assert_eq!(rows.iter().filter(|model| model.id == "same").count(), 1);
@@ -1050,6 +1050,7 @@ mod tests {
             model: String::new(),
             api_key: String::new(),
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
         }).await.map(|_| ()).unwrap_err();
         assert!(format!("{error:#}").contains("maximum size"), "{error:#}");
@@ -1082,6 +1083,7 @@ mod tests {
         for account in accounts::CATALOG.iter().filter(|account| accounts::for_base_url(account.base_url).is_some()) {
             let config = catalog_config(Config {
                 kind: Default::default(),
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
                 base_url: account.base_url.into(), model: String::new(), api_key: String::new(),
             }, |selected| {
@@ -1118,6 +1120,7 @@ mod tests {
         let requested_endpoint = format!("http://{address}/v1/chat/completions");
         let (endpoint, catalog) = list_catalog_with_endpoint(Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: requested_endpoint.clone(),
             model: String::new(),

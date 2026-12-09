@@ -44,6 +44,8 @@ pub struct Config {
     pub api_key: String,
     pub kind: ProviderKind,
     pub cliproxyapi: Option<std::sync::Arc<cliproxyapi::CliproxyApiOptions>>,
+    /// Headless Command Code retention choice captured with the environment provider.
+    pub commandcode_env_zdr: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -162,6 +164,7 @@ impl Config {
             model: std::env::var("HERMES_RUST_MODEL").unwrap_or_else(|_| default_model.into()),
             api_key: key.unwrap_or_default(),
             kind,
+            commandcode_env_zdr: kind.is_commandcode().then(commandcode_zdr_env).flatten(),
             cliproxyapi: (kind == ProviderKind::CliProxyApi).then(cliproxyapi::CliproxyApiOptions::from_env)
                 .flatten().map(std::sync::Arc::new),
         }
@@ -1645,14 +1648,7 @@ impl Provider {
                 !config.api_key.trim().is_empty(),
                 "Enter your Command Code API key in Provider settings"
             );
-            // ZDR is on unless the environment explicitly disables it. An explicit
-            // `HERMES_RUST_COMMANDCODE_ZDR` wins over the CLI's `CMD_ZDR`. The environment only
-            // applies to a headless, environment-configured provider (`HERMES_RUST_PROVIDER_KIND`
-            // is set); a saved profile's own ZDR choice wins, so a desktop toggle is never
-            // overridden by a stray variable.
-            if std::env::var("HERMES_RUST_PROVIDER_KIND").as_deref() == Ok("commandcode")
-                && let Some(zdr) = commandcode_zdr_env()
-            {
+            if let Some(zdr) = config.commandcode_env_zdr {
                 options.zdr = zdr;
             }
         }
@@ -2195,7 +2191,11 @@ impl Provider {
         }
         if let Some(tools) = body["tools"].as_array() {
             ensure!(
-                tools.iter().all(|tool| tool["type"] == "function"),
+                tools.iter().all(|tool| tool["type"] == "function"
+                    || (self.protocol == Protocol::Anthropic
+                        && tool.get("type").is_none()
+                        && tool["name"].is_string()
+                        && tool["input_schema"].is_object())),
                 "Zero Data Retention only accepts client-executed function tools; disable ZDR to use a built-in tool"
             );
         }

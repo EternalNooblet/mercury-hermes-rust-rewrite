@@ -26,6 +26,7 @@ const OPENAI_TEXT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content
 fn config(base_url: impl Into<String>) -> Config {
     Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: base_url.into(),
         model: "fixture-model".into(),
@@ -871,11 +872,11 @@ fn openai_stream_accept_returns_true_only_for_the_done_sentinel() {
 
 #[test]
 fn codex_subscription_uses_the_responses_protocol() {
-    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://chatgpt.com/backend-api/codex".into(), model: "gpt-5.5".into(), api_key: "t".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "https://chatgpt.com/backend-api/codex".into(), model: "gpt-5.5".into(), api_key: "t".into() };
     let (protocol, url) = config.endpoint().unwrap();
     assert_eq!(protocol, Protocol::Responses);
     assert_eq!(url.as_str(), "https://chatgpt.com/backend-api/codex/responses");
-    let minimax = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://api.minimax.io/anthropic".into(), model: "MiniMax-M2".into(), api_key: "t".into() };
+    let minimax = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "https://api.minimax.io/anthropic".into(), model: "MiniMax-M2".into(), api_key: "t".into() };
     let (protocol, url) = minimax.endpoint().unwrap();
     assert_eq!((protocol, url.as_str()), (Protocol::Anthropic, "https://api.minimax.io/anthropic/v1/messages"));
     let body = responses_body_aliased("gpt-5.5", vec![
@@ -1528,7 +1529,7 @@ fn classified_rejections_do_not_retry_and_context_overflow_stays_distinct() {
 #[test]
 fn work_started_from_a_managed_turn_resolves_its_sign_in_again() {
     let account = crate::accounts::CATALOG.iter().find(|a| crate::accounts::for_base_url(a.base_url).is_some()).unwrap();
-    let original = Config { kind: Default::default(), cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
+    let original = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
     let resolved = Config { api_key: "resolved-fixture-token".into(), ..original.clone() };
     let provider = Provider::new(resolved.clone()).unwrap().renewing(&original);
     assert!(provider.turn_config().api_key.is_empty(), "a delegated child renews the sign-in, not the parent's token");
@@ -1557,7 +1558,7 @@ async fn provider_continuations_survive_a_tool_round_and_reopen_only_on_the_orig
     let (url, server) = serve(router).await;
     let scratch = tempfile::tempdir().unwrap();
     std::fs::write(scratch.path().join("agent-settings.json"),json!({"mcp_tools":false,"memory_enabled":false,"user_profile_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
-    let settings = Config { base_url:format!("{url}/v1"), model:"thinking-fixture".into(), api_key:String::new(), kind:Default::default(), cliproxyapi:None };
+    let settings = Config { base_url:format!("{url}/v1"), model:"thinking-fixture".into(), api_key:String::new(), kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
     let (events,_reader) = async_channel::unbounded();
     for model in ["thinking-fixture", "thinking-fixture", "different-model"] {
         let mut session = crate::Session::open(scratch.path()).unwrap();
@@ -2365,6 +2366,7 @@ mod commandcode_tests {
             model: "claude-sonnet-5-5".into(),
             api_key: "cc-fixture-key".into(),
             kind: ProviderKind::CommandCode,
+            commandcode_env_zdr: None,
             cliproxyapi: None,
         }
     }
@@ -2775,6 +2777,26 @@ mod commandcode_tests {
         assert!(provider.apply_generation_options(&mut builtin).is_err());
     }
 
+    #[test]
+    fn commandcode_messages_accepts_registered_tools_with_zdr() {
+        let provider = Provider::new_with_options(cc_config(COMMANDCODE), crate::models::GenerationOptions {
+            api_protocol: Some("messages".into()),
+            ..Default::default()
+        }).unwrap();
+        let tools = crate::tools::tool_specs();
+        let mut body = provider.stream_body(&user_messages(), &tools).unwrap();
+        provider.apply_generation_options(&mut body).unwrap();
+        let native = body["tools"].as_array().unwrap();
+        assert_eq!(native.len(), tools.len());
+        assert!(native.iter().any(|tool| tool["name"] == "read_file" && tool["input_schema"].is_object()));
+        assert!(native.iter().all(|tool| tool.get("type").is_none()));
+        let request = provider.post(provider.endpoint(), &body, "text/event-stream", "fixture-key").build().unwrap();
+        assert_eq!(request.headers()["x-cmd-zdr"], "1");
+
+        let mut builtin = json!({"tools":[{"type":"web_search_20250305","name":"web_search","input_schema":{}}]});
+        assert!(provider.apply_generation_options(&mut builtin).is_err());
+    }
+
     #[tokio::test]
     async fn commandcode_zdr_no_providers_is_actionable_and_does_not_flip_the_setting() {
         let router = Router::new().route("/provider/v1/chat/completions", post(|| async {
@@ -2999,6 +3021,7 @@ mod commandcode_tests {
             base_url: format!("{base}/v1"),
             model: "custom-model".into(),
             api_key: "fixture-key".into(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
         }, crate::models::GenerationOptions::default()).unwrap();
         let error = match provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await {
@@ -3070,12 +3093,30 @@ mod commandcode_tests {
         let config = Config::from_profile_env(None);
         assert_eq!(config.kind, ProviderKind::CommandCode);
         assert_eq!(config.api_key, "cc-env-key");
-        let provider = Provider::new_with_options(config.clone(), crate::models::GenerationOptions::default()).unwrap();
+        let provider = Provider::new_with_options(config, crate::models::GenerationOptions::default()).unwrap();
         assert!(provider.options().zdr);
 
-        let _off = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", "0");
-        let provider = Provider::new_with_options(config, crate::models::GenerationOptions::default()).unwrap();
-        assert!(!provider.options().zdr);
+        for env_choice in [false, true] {
+            let _choice = EnvVar::set("HERMES_RUST_COMMANDCODE_ZDR", if env_choice { "1" } else { "0" });
+            let config = Config::from_profile_env(None);
+            let provider = Provider::new_with_options(config.clone(), crate::models::GenerationOptions::default()).unwrap();
+            assert_eq!(provider.options().zdr, env_choice);
+
+            // Loading the same connection from disk never inherits the environment's posture.
+            let home = tempfile::tempdir().unwrap();
+            let store = crate::credentials::EndpointStore::open(home.path()).unwrap();
+            let id = store.save(None, "Saved Command Code", &config).unwrap().id;
+            store.set_route(&id, Some(&crate::models::NativeRoute {
+                protocol: Some("messages".into()),
+                zdr: !env_choice,
+                ..Default::default()
+            })).unwrap();
+            let mut options = crate::models::GenerationOptions::default();
+            options.set_native_route(&store.native_route(&id).unwrap().unwrap());
+            let saved = Provider::new_with_options(store.config(&id).unwrap(), options).unwrap();
+            let request = saved.post(saved.endpoint(), &json!({}), "application/json", "fixture-key").build().unwrap();
+            assert_eq!(request.headers().contains_key("x-cmd-zdr"), !env_choice);
+        }
     }
 
     #[test]
@@ -3103,6 +3144,7 @@ mod commandcode_live_tests {
             model: model.into(),
             api_key: live_key(),
             kind: ProviderKind::CommandCode,
+            commandcode_env_zdr: None,
             cliproxyapi: None,
         }
     }

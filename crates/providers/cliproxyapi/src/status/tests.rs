@@ -157,6 +157,7 @@ async fn header_only_legacy_release_skips_devin_and_checks_other_providers() {
     let config = Config {
         kind: hermes_engine::ProviderKind::CliProxyApi,
         base_url: endpoint.to_string(),
+        commandcode_env_zdr: None,
         cliproxyapi: Some(Arc::new(settings)),
         ..Default::default()
     };
@@ -331,6 +332,7 @@ async fn command_distinguishes_aliases_and_reports_no_data_without_stale_quota()
         kind: hermes_engine::ProviderKind::CliProxyApi,
         base_url: endpoint.to_string(),
         api_key: "source-fixture-key".into(),
+        commandcode_env_zdr: None,
         cliproxyapi: Some(Arc::new(cpa)),
         ..Default::default()
     };
