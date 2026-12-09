@@ -221,6 +221,19 @@ async fn capture_screens() {
         status: hermes_engine::Status::Complete }];
     app.rebuild_markdown();
     shoot(&app, &mut renderer, "26-dark-conversation").await;
+    // A pinned chat in its own section, and a turn whose tool calls fold into one line.
+    if let Some(chat) = app.sessions.iter_mut().find(|s| s.title == "second chat") { chat.pinned = true; }
+    let tool = |name: &str, result: &str| hermes_engine::Entry::Tool { id: name.into(), name: name.into(), approved: true, result: result.into(), content: None };
+    app.history.turns = vec![hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "What time is it, and what's in my notes?".into(), model: "m".into(),
+        entries: vec![tool("get_current_time", r#"{"local":"2026-12-09T07:58:00-07:00"}"#), tool("list_directory", "notes/"), tool("read_file", "Kyoto: book the Hozu boat."),
+            hermes_engine::Entry::Assistant { continuation: None, calls: vec![], text: "It's 7:58 AM. Your notes have one open item: **book the Hozu river boat** for Kyoto.".into() }],
+        status: hermes_engine::Status::Complete }];
+    app.rebuild_markdown();
+    shoot(&app, &mut renderer, "26c-dark-tool-run").await;
+    let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0, true));
+    shoot(&app, &mut renderer, "26d-dark-tool-run-open").await;
+    let _ = app.update(Message::ToggleToolRun(app.run_id, 0, 0, false));
+    if let Some(chat) = app.sessions.iter_mut().find(|s| s.title == "second chat") { chat.pinned = false; }
     let before = app.free_tier.status.clone();
     app.free_tier.status = before.clone().map(|status| hermes_engine::free_tier::Status { has_guest: true, available: true, ..status });
     shoot(&app, &mut renderer, "26b-dark-free-tier-rail").await;
