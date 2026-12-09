@@ -5,16 +5,29 @@
 //! proposal that changed after it was opened is refused rather than approved unseen.
 use super::{Action as Capability, Hermes, Message, State as Capabilities, pressed, ui};
 use crate::appearance::text;
-use hermes_engine::managed_skills::{Review, ReviewChange, ReviewSummary, Store};
+use hermes_engine::managed_skills::{Review, ReviewChange, ReviewStatus, ReviewSummary, Store};
 use iced::{Alignment, Border, Color, Element, Fill, Task, widget::{Space, button, column, container, row, rule}};
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
-pub(super) struct State { pending: Vec<ReviewSummary>, open: Option<Review> }
+pub(super) struct State { root: Option<PathBuf>, pending: Vec<ReviewSummary>, open: Option<Review> }
 
 impl State {
-    pub(super) fn is_open(&self) -> bool { self.open.is_some() }
     pub(super) fn close(&mut self) { self.open = None; }
 }
+
+pub(super) fn local_root(app: &Hermes) -> Option<&Path> {
+    if app.connections.config.mode != super::super::connections::Mode::Local || app.chat.is_remote() { return None; }
+    app.library.as_ref().map(|library| library.root())
+}
+
+fn current(app: &Hermes) -> Option<&State> {
+    let root = local_root(app)?;
+    let state = &app.capabilities.review;
+    (state.root.as_deref() == Some(root)).then_some(state)
+}
+
+pub(super) fn is_open(app: &Hermes) -> bool { current(app).is_some_and(|state| state.open.is_some()) }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action { Open(String), Close, Resolve { id: String, revision: String, approve: bool } }
@@ -22,25 +35,37 @@ pub(crate) enum Action { Open(String), Close, Resolve { id: String, revision: St
 fn review(action: Action) -> Message { pressed(Capability::Review(action)) }
 
 /// Re-read the pending proposals: the agent may have staged one since the page was last open.
-pub(super) fn refresh(state: &mut Capabilities, root: Option<&std::path::Path>) {
+pub(super) fn refresh(state: &mut Capabilities, root: Option<&Path>) {
     let Some(root) = root else { state.review = State::default(); return };
+    if state.review.root.as_deref() != Some(root) {
+        state.review = State { root: Some(root.to_owned()), ..State::default() };
+    }
     match Store::new(root).reviews() {
         Ok(pending) => state.review.pending = pending,
         Err(e) => { state.review.pending.clear(); state.error = Some(format!("Could not read skills waiting for review: {e:#}")); }
     }
-    if let Some(open) = &state.review.open && !state.review.pending.iter().any(|p| p.id == open.id) { state.review.open = None; }
+    if let Some(open) = &state.review.open && !state.review.pending.iter().any(|p| p.id == open.id && p.revision == open.revision) { state.review.open = None; }
 }
 
-pub(super) fn update(state: &mut Capabilities, root: Option<&std::path::Path>, action: Action) -> Task<Message> {
-    let Some(root) = root else { return Task::none() };
+pub(super) fn update(state: &mut Capabilities, root: Option<&Path>, action: Action) -> Task<Message> {
+    let Some(root) = root.filter(|root| state.review.root.as_deref() == Some(*root)) else { return Task::none() };
     match action {
-        Action::Open(id) => match Store::new(root).review(&id) {
-            Ok(review) => { state.error = None; state.notice = None; state.review.open = Some(review); }
-            Err(e) => { state.error = Some(format!("Could not open the proposal: {e:#}")); refresh(state, Some(root)); }
-        },
+        Action::Open(id) => {
+            state.error = None;
+            state.notice = None;
+            match Store::new(root).review(&id) {
+                Ok(review) if review.status == ReviewStatus::Pending => state.review.open = Some(review),
+                Ok(_) => {
+                    state.error = Some("This proposal was already settled.".into());
+                    refresh(state, Some(root));
+                }
+                Err(e) => { state.error = Some(format!("Could not open the proposal: {e:#}")); refresh(state, Some(root)); }
+            }
+        }
         Action::Close => state.review.close(),
         Action::Resolve { id, revision, approve } => {
-            let names = state.review.open.as_ref().map(|r| r.skills.join(", ")).unwrap_or_default();
+            let Some(open) = state.review.open.as_ref().filter(|open| open.id == id && open.revision == revision) else { return Task::none() };
+            let names = open.skills.join(", ");
             match Store::new(root).resolve(&id, &revision, approve) {
                 Ok(_) => {
                     state.error = None;
@@ -58,11 +83,11 @@ pub(super) fn update(state: &mut Capabilities, root: Option<&std::path::Path>, a
 
 /// "Waiting for your review": one row per pending proposal, above the catalog.
 pub(super) fn shelf(app: &Hermes) -> Option<Element<'_, Message>> {
-    let pending = &app.capabilities.review.pending;
+    let pending = &current(app)?.pending;
     if pending.is_empty() { return None; }
     let p = ui::palette(app.dark);
     let mut list = column![column![text("Waiting for your review").size(16).font(ui::medium()),
-        text("Skills Hermes proposed. None is active until you approve it.").size(12).color(p.muted)].spacing(2)].spacing(8);
+        text("Skills proposed for this local profile. None is active until you approve it.").size(12).color(p.muted)].spacing(2)].spacing(8);
     for proposal in pending {
         let open = button(text("Review").size(12).color(Color::WHITE)).padding([4, 12]).on_press(review(Action::Open(proposal.id.clone())))
             .style(move |_, status| button::Style { background: Some(Color { a: if status == button::Status::Hovered { 0.85 } else { 1.0 }, ..p.accent }.into()),
@@ -92,7 +117,7 @@ fn block<'a>(label: &'a str, body: &'a str, p: ui::Palette) -> Element<'a, Messa
 /// The whole proposal, file by file, with the exact revision the buttons settle.
 pub(super) fn detail(app: &Hermes) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
-    let Some(open) = &app.capabilities.review.open else { return Space::new().into() };
+    let Some(open) = current(app).and_then(|state| state.open.as_ref()) else { return Space::new().into() };
     let back = button(row![ui::icon("chevron-left", 12, p.muted), text("Skills").size(12).color(p.muted)].spacing(4).align_y(Alignment::Center))
         .on_press(review(Action::Close)).style(ui::quiet_button);
     let settle = |approve: bool| Action::Resolve { id: open.id.clone(), revision: open.revision.clone(), approve };

@@ -389,7 +389,8 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
         Some("/config") => { clear(app); app.update(Message::SettingsView(settings::View::Models)) }
         Some("/agents") => { clear(app); app.update(Message::Navigate(Screen::Agents)) }
         Some("/cron") => { clear(app); app.update(Message::Navigate(Screen::Cron)) }
-        Some("/skills") | Some("/tools") => { clear(app); app.update(Message::Navigate(Screen::Tools)) }
+        Some("/skills") => { clear(app); super::capabilities::open_skills(app) }
+        Some("/tools") => { clear(app); app.update(Message::Navigate(Screen::Tools)) }
         Some("/plan") | Some("/init") | Some("/review") | Some("/btw") | Some("/learn") | Some("/refine") | Some("/goal") | Some("/subgoal") => {
             let instruction = match canonical.unwrap() {
                 "/plan" => format!("Write a markdown implementation plan for the following and save it under .hermes/plans/. Do not execute anything else.\n\n{arg}"),

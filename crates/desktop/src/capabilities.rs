@@ -113,6 +113,11 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     Task::batch(tasks)
 }
 
+pub(super) fn open_skills(app: &mut Hermes) -> Task<Message> {
+    app.capabilities.page = Page::Skills;
+    app.update(Message::Navigate(super::Screen::Tools))
+}
+
 impl State {
     /// Plugin pages of the enabled plugins: each adds a destination to the global rail.
     pub(super) fn plugin_pages(&self) -> &[super::plugin_pages::Page] { &self.plugin_pages }
@@ -144,13 +149,14 @@ fn refresh_runtime_plugins(app:&mut Hermes)->Task<Message>{
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let status_conn = if matches!(&action,Action::Show(Page::Plugins)){app.chat_connection().ok()}else{None};
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
+    let review_root = root.as_deref().filter(|_| review::local_root(app).is_some());
     let workspace = matches!(action, Action::DiscoverSkills).then(|| app.workspace()).flatten();
     let state = &mut app.capabilities;
     match action {
         Action::Show(page) => {
             state.revision = state.revision.wrapping_add(1); state.busy = false; state.page = page; state.error = None; state.notice = None;
             reset_paging(state);
-            if page == Page::Skills { review::refresh(state, root.as_deref()); return update(app, Action::DiscoverSkills); }
+            if page == Page::Skills { review::refresh(state, review_root); return update(app, Action::DiscoverSkills); }
             if page == Page::Plugins {
                 if let Some(root) = &root { load_plugins(state, root); }
                 if let Some(conn)=status_conn {return Task::perform(async move{conn.request("commands.catalog",json!({})).await},|r|Message::Capability(Action::RuntimePlugins(r)));}
@@ -372,7 +378,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.revision = state.revision.wrapping_add(1); let rev = state.revision; state.busy = true; state.error = None;
             return Task::perform(async move { connector::discover(&root).await.map_err(|e| e.to_string()) }, move |r| Message::Capability(Action::ToolsReady(rev, r)));
         }
-        Action::Review(action) => return review::update(state, root.as_deref(), action),
+        Action::Review(action) if app.screen == super::Screen::Tools && state.page == Page::Skills && state.detail.is_none() =>
+            return review::update(state, review_root, action),
         Action::ToolsReady(rev, r) if rev == state.revision => { state.busy = false; match r { Ok(tools) => state.tools = tools, Err(e) => state.error = Some(e) } }
         _ => {}
     }
@@ -461,7 +468,7 @@ fn search_bar<'a>(placeholder: &'a str, value: &'a str, p: ui::Palette, trailing
 fn skills(app: &Hermes) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     if let Some(id) = &state.detail { return detail(app, id); }
-    if state.review.is_open() { return review::detail(app); }
+    if review::is_open(app) { return review::detail(app); }
     let all_on = !state.status.installed.is_empty() && state.status.disabled.is_empty();
     let bulk = row![text("All").size(12).color(p.muted), toggler(all_on).size(15).on_toggle(|on| pressed(Action::EnableAll(on)))].spacing(6).align_y(Alignment::Center);
     let mut col = column![search_bar("Search skills…", &state.search, p, bulk.into())].spacing(14);

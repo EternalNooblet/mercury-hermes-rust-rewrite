@@ -59,6 +59,45 @@ fn a_rejected_proposal_changes_nothing() {
 }
 
 #[test]
+fn reviews_show_edits_archiving_and_restoring_an_existing_skill() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = propose(&app);
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        click(&mut app, "Approve");
+
+        let edited = format!("{SKILL}\nEnd with a compatibility note.");
+        for (action, label, archived) in [
+            (SkillAction::Edit, "Update", false),
+            (SkillAction::Archive, "Archive", true),
+            (SkillAction::Restore, "Restore", false),
+        ] {
+            let current = store.list(true).unwrap().remove(0);
+            let files = if matches!(action, SkillAction::Edit) {
+                vec![FileEdit::Put { path: "SKILL.md".into(), content: edited.clone() }]
+            } else {
+                vec![]
+            };
+            store.propose(vec![Operation {
+                name: current.name, action, expected_revision: Some(current.revision), files,
+            }]).unwrap();
+            let _ = capabilities::open(&mut app);
+            click(&mut app, "Review");
+            let shown = page_text(&app);
+            assert!(shown.lines().any(|line| line == label), "{shown}");
+            if label == "Update" {
+                assert!(shown.contains(&format!("Before\n{SKILL}")) && shown.contains(&format!("After\n{edited}")), "{shown}");
+            }
+            click(&mut app, "Approve");
+            let settled = store.list(true).unwrap().remove(0);
+            assert_eq!(settled.archived, archived);
+            assert!(settled.revision > current.revision);
+        }
+    });
+}
+
+#[test]
 fn a_proposal_settled_elsewhere_is_not_approved_again() {
     isolated_ui_test(|| {
         let mut app = skills_page();
@@ -73,5 +112,75 @@ fn a_proposal_settled_elsewhere_is_not_approved_again() {
         assert!(store.list(false).unwrap().is_empty(), "a rejected proposal stays rejected");
         let shown = page_text(&app);
         assert!(shown.contains("Could not approve release-notes") && !shown.contains("Waiting for your review"), "{shown}");
+    });
+}
+
+#[test]
+fn skills_command_opens_skills_while_tools_keeps_the_selected_tab() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        propose(&app);
+        for page in [capabilities::Page::Plugins, capabilities::Page::Connectors] {
+            let _ = app.update(Message::Capability(capabilities::Action::Show(page)));
+            let _ = slash::run(&mut app, "/tools").unwrap();
+            assert!(!page_text(&app).contains("Waiting for your review"));
+            let _ = slash::run(&mut app, "/skills").unwrap();
+            assert!(page_text(&app).contains("Waiting for your review"));
+        }
+    });
+}
+
+#[test]
+fn a_proposal_settled_before_opening_has_no_review_actions() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = propose(&app);
+        let _ = capabilities::open(&mut app);
+        let pending = store.reviews().unwrap().remove(0);
+        store.resolve(&pending.id, &pending.revision, false).unwrap();
+
+        click(&mut app, "Review");
+        let shown = page_text(&app);
+        assert!(shown.contains("already settled") && !shown.contains("Waiting for your review"), "{shown}");
+        assert!(!shown.contains("Approve") && !shown.contains("Reject"));
+    });
+}
+
+#[test]
+fn an_approval_from_a_closed_review_is_ignored() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = propose(&app);
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        let actions = click_label(capabilities::view(&app), "Approve");
+        assert_eq!(actions.len(), 1);
+        click(&mut app, "Skills");
+        for message in actions { let _ = app.update(message); }
+        assert_eq!(store.reviews().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn a_remote_view_and_other_profile_do_not_show_local_review_choices() {
+    isolated_ui_test(|| {
+        let mut app = skills_page();
+        let store = propose(&app);
+        let _ = capabilities::open(&mut app);
+        click(&mut app, "Review");
+        let actions = click_label(capabilities::view(&app), "Approve");
+        assert_eq!(actions.len(), 1);
+
+        app.connections.config.mode = connections::Mode::Remote;
+        assert!(!page_text(&app).contains("Approve"));
+        for message in actions.clone() { let _ = app.update(message); }
+        assert_eq!(store.reviews().unwrap().len(), 1);
+
+        app.connections.config.mode = connections::Mode::Local;
+        let profile = app.library.as_ref().unwrap().create_profile("writing").unwrap();
+        app.library = Some(hermes_library::Library::open(&profile.path).unwrap());
+        assert!(!page_text(&app).contains("Approve"));
+        for message in actions { let _ = app.update(message); }
+        assert_eq!(store.reviews().unwrap().len(), 1);
     });
 }
