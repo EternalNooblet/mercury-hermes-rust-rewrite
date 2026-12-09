@@ -187,16 +187,7 @@ impl Password {
                 dk,
             )
         } else {
-            let params = scrypt::Params::new(14, 8, 1, 32).map_err(|_| invalid_password_hash())?;
-            let mut salt = vec![0; 16];
-            random()
-                .fill(&mut salt)
-                .map_err(|_| anyhow::anyhow!("System randomness unavailable"))?;
-            let mut derived = vec![0; 32];
-            let password = password.context("Missing dashboard password")?;
-            scrypt::scrypt(password.as_bytes(), &salt, &params, &mut derived)
-                .map_err(|_| invalid_password_hash())?;
-            (params, salt, derived)
+            derive_password(&password.context("Missing dashboard password")?)?
         };
         Ok(Some(Self {
             username,
@@ -215,6 +206,40 @@ impl Password {
             subtle::ConstantTimeEq::ct_eq(actual.as_slice(), self.derived.as_slice()).into();
         derived.is_ok() && username_ok && password_ok
     }
+}
+
+pub(crate) fn password_overridden() -> bool {
+    [
+        "HERMES_DASHBOARD_BASIC_AUTH_USERNAME",
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH",
+    ]
+    .iter()
+    .any(|key| setting(key, None).is_some())
+}
+
+fn derive_password(password: &str) -> Result<(scrypt::Params, Vec<u8>, Vec<u8>)> {
+    let params = scrypt::Params::new(14, 8, 1, 32).map_err(|_| invalid_password_hash())?;
+    let mut salt = vec![0; 16];
+    random()
+        .fill(&mut salt)
+        .map_err(|_| anyhow::anyhow!("System randomness unavailable"))?;
+    let mut derived = vec![0; 32];
+    scrypt::scrypt(password.as_bytes(), &salt, &params, &mut derived)
+        .map_err(|_| invalid_password_hash())?;
+    Ok((params, salt, derived))
+}
+
+pub(crate) fn encode_password(password: &str) -> Result<String> {
+    let (params, salt, derived) = derive_password(password)?;
+    Ok(format!(
+        "scrypt${}${}${}${}${}",
+        1u32 << params.log_n(),
+        params.r(),
+        params.p(),
+        STANDARD.encode(salt),
+        STANDARD.encode(derived)
+    ))
 }
 
 fn invalid_password_hash() -> anyhow::Error {

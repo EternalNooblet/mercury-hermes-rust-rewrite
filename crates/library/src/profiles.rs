@@ -162,7 +162,7 @@ impl Library {
             None => {}
         }
         ensure!(!self.bots()?.iter().any(|bot| bot.name == name), "A bot with that name already exists");
-        ensure!(name != "default" && !path.exists(), "A profile with that name already exists");
+        ensure!(name != "default", "A profile with that name already exists");
         self.ensure_profiles_dir()?;
         fs::create_dir(&path).map_err(map_profile_create_error)?;
         Ok(describe(name, &path, false, false))
@@ -922,6 +922,30 @@ mod tests {
         let names: Vec<_> = library.profiles().unwrap().into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["default", "office"]);
         assert!(library.delete_profile("default").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unwritable_registry_reports_the_filesystem_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let registry = library.ensure_profiles_dir().unwrap();
+        let original = fs::metadata(&registry).unwrap().permissions();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o555)).unwrap();
+        // Privileged test runners may still create entries in a read-only directory.
+        let can_create = fs::create_dir(registry.join("permission-probe")).is_ok();
+        let result = library.create_profile("work");
+        fs::set_permissions(&registry, original).unwrap();
+        if can_create {
+            assert!(result.is_ok());
+            return;
+        }
+        let error = result.unwrap_err();
+        let cause = error.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(&cause.to_string()));
+        assert!(!library.profile_path("work").unwrap().exists());
     }
 
     #[cfg(unix)]

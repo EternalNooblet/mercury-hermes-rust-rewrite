@@ -91,6 +91,8 @@ copied into the catalog once. Its source file is retained unchanged.
 
 ## Roster transcripts
 
+Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
+
 The catalog keeps canonical Bot Chat and Group Chat transcripts under their existing session IDs. `registered_bots` returns stable registrations. Renaming a bot's display name leaves its registration unchanged. `roster_audience(session_id)` reads the original bot registration and profile name or durable group ID from the session record. Existing active roster chats derive the binding from the current registry and persist it on their next open.
 
 A deleted bot or group leaves its transcript archived for the owner. The record keeps the original roster audience for source maintenance. Detached backups imported into another profile keep their history and receive a new local session ID. Their former scope stays outside the receiving profile's member policy until the host can establish ownership.

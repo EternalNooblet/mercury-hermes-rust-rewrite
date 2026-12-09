@@ -23,6 +23,7 @@ pub mod connector;
 pub mod skill_catalog;
 pub mod managed_skills;
 mod managed_skill_tool;
+mod skill_page;
 pub mod plugins;
 pub mod mcp_oauth;
 pub mod memory;
@@ -1188,7 +1189,7 @@ impl Session {
                         } else {
                             (value.to_string(), None)
                         };
-                        self.finish_tool(index, call.clone(), (approved, result, media), &mut mcp,
+                        self.finish_tool(index, call.clone(), (approved, result, media, None), &mut mcp,
                             allowed_skills, events, controls.defer_history()).await?;
                     }
                     remaining = &remaining[count.get()..];
@@ -1198,6 +1199,7 @@ impl Session {
                 let call = call.clone();
                 hosted_effects::check()?;
                 let mut media_result = None;
+                let mut skill_read = None;
                 let owner = snapshot.owners.get(&call.name);
                 let spec = advertised.iter().find(|spec| spec["function"]["name"] == call.name);
                 let live_spec = live.tools.iter().find(|spec| spec["function"]["name"] == call.name);
@@ -1350,6 +1352,7 @@ impl Session {
                         notes_config: &self.notes_config,
                         native_enrolled: self.native_enrolled,
                         session_id,
+                        skill_read: &mut skill_read,
                     };
                     let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
                     if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
@@ -1359,7 +1362,7 @@ impl Session {
                         (approved, output.to_string())
                     }
                 };
-                self.finish_tool(index, call, (approved, result, media_result), &mut mcp,
+                self.finish_tool(index, call, (approved, result, media_result, skill_read), &mut mcp,
                     allowed_skills, events, controls.defer_history()).await?;
             }
         }
@@ -1370,7 +1373,7 @@ impl Session {
         &mut self,
         index: usize,
         call: ToolCall,
-        (approved, result, media): (bool, String, Option<Value>),
+        (approved, result, media, skill_read): (bool, String, Option<Value>, Option<managed_skills::SkillUse>),
         mcp: &mut [mcp::Mcp],
         allowed_skills: Option<&std::collections::BTreeSet<String>>,
         events: &Sender<Event>,
@@ -1402,7 +1405,11 @@ impl Session {
         } else {
             result
         };
-        let result = if call.name == "read_file" { result } else { self.settings.bound_tool_result(result) };
+        let page = skill_page::bound_tool(&call.name, result, &self.settings);
+        let result = match skill_read {
+            Some(read) => record_delivered_skill_page(&self.profile_root, read, page)?,
+            None => page,
+        };
         self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
         self.publish(events, defer_history)
     }
@@ -1432,6 +1439,7 @@ struct ToolContract<'a> {
     notes_config: &'a memory::MemoryConfig,
     native_enrolled: bool,
     session_id: Option<String>,
+    skill_read: &'a mut Option<managed_skills::SkillUse>,
 }
 
 fn unavailable_tool() -> Value {
@@ -1584,9 +1592,12 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             context.configure(&current);
             let local = tools::invoke(&call.name, &args, &context);
             if matches!(call.name.as_str(),"skills_list"|"skill_view"){
-                merge_skills(profile,&call.name,&args,local).and_then(|mut value| {
-                    if call.name == "skill_view" { record_skill_read(profile, &mut value)?; }
-                    Ok(value)
+                merge_skills(profile, &call.name, &args, local).map(|mut value| {
+                    // Capture native provenance before plugin hooks see or transform the public page.
+                    if call.name == "skill_view" {
+                        *contract.skill_read = skill_use(&mut value);
+                    }
+                    value
                 })
             }else{local}
         },
@@ -1622,37 +1633,119 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
     Ok(value)
 }
 
+/// Record the original native read once the fitted, transformed page carries content.
+fn record_delivered_skill_page(
+    profile: &Path,
+    read: managed_skills::SkillUse,
+    page: String,
+) -> Result<String> {
+    let delivered = serde_json::from_str::<Value>(&page).is_ok_and(|value| {
+        value.get("error").is_none()
+            && value["lines_returned"].as_u64().map_or_else(
+                || value["content"].as_str().is_some_and(|content| !content.is_empty()),
+                |lines| lines > 0,
+            )
+    });
+    if delivered {
+        let _effect = hosted_effects::enter()?;
+        if let Err(error) = managed_skills::Store::new(profile).record_use(read) {
+            return Ok(json!({"error":format!("{error:#}")}).to_string());
+        }
+    }
+    Ok(page)
+}
+
 // Usage reflects successful content reads, never task outcomes. Do not expose
 // content if its usage record cannot be committed.
 fn record_skill_read(profile: &Path, value: &mut Value) -> Result<()> {
-    use managed_skills::{SkillSource, SkillUse, Store};
+    if let Some(read) = skill_use(value) { managed_skills::Store::new(profile).record_use(read)?; }
+    Ok(())
+}
+
+/// Take the revision metadata a skill read carries, and the use it would record if the content
+/// reaches the model. Strip the private fields before returning the public page.
+fn skill_use(value: &mut Value) -> Option<managed_skills::SkillUse> {
+    use managed_skills::{SkillSource, SkillUse};
     let qualified_id = value.as_object_mut().and_then(|v| v.remove("_skill_id"))
         .and_then(|v| v.as_str().map(str::to_owned));
     let scope = value.as_object_mut().and_then(|v| v.remove("_skill_scope"))
         .and_then(|v| v.as_str().map(str::to_owned));
     let fingerprint = value.as_object_mut().and_then(|v| v.remove("_skill_revision"))
         .and_then(|v| v.as_str().map(str::to_owned));
-    if value["lines_returned"].as_u64() == Some(0) && value["total_lines"].as_u64().unwrap_or(0) > 0 { return Ok(()); }
-    let Some(id) = qualified_id.as_deref().or_else(|| value["id"].as_str()) else { return Ok(()); };
+    if value["lines_returned"].as_u64() == Some(0) && value["total_lines"].as_u64().unwrap_or(0) > 0 { return None; }
+    let id = qualified_id.as_deref().or_else(|| value["id"].as_str())?;
     let name = value["name"].as_str().unwrap_or(id);
     let (source, revision) = if id.starts_with("managed:") {
-        let Some(revision) = value["revision"].as_u64() else { return Ok(()); };
-        (SkillSource::Managed, revision.to_string())
+        (SkillSource::Managed, value["revision"].as_u64()?.to_string())
     } else if id.starts_with("catalog:") {
-        let Some(revision) = fingerprint else { return Ok(()); };
-        (SkillSource::Installed, revision)
+        (SkillSource::Installed, fingerprint?)
     } else {
-        let Some(revision) = fingerprint else { return Ok(()); };
-        (SkillSource::External, revision)
+        (SkillSource::External, fingerprint?)
     };
     let id = if matches!(source, SkillSource::External) { format!("workspace:{}:{id}", scope.unwrap_or_default()) } else if matches!(source, SkillSource::Managed) { id.strip_prefix("managed:").unwrap_or(id).to_owned() } else { id.to_owned() };
-    Store::new(profile).record_use(SkillUse { source, id, name: name.to_owned(), revision })?;
-    Ok(())
+    Some(SkillUse { source, id, name: name.to_owned(), revision })
 }
 
 #[cfg(test)]
 mod skill_usage_tests {
     use super::*;
+
+    #[test]
+    fn only_a_delivered_skill_page_is_recorded_as_a_read() {
+        use managed_skills::{FileEdit, Operation, SkillAction, Store};
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        let body = format!("---\nname: demo\ndescription: Example\n---\nShort line\n{}\n", "x".repeat(40));
+        let proposal = store.propose(vec![Operation {
+            name: "demo".into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: body }],
+        }]).unwrap();
+        store.resolve(&proposal.id, &proposal.revision, true).unwrap();
+        let settings = settings::ProfileSettings { tool_output_line_length: 32, ..Default::default() };
+        let read = |offset: u64| {
+            let args = json!({"name":"managed:demo","offset":offset,"limit":1});
+            let mut value = merge_skills(profile.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
+            let read = skill_use(&mut value);
+            let page = skill_page::bound_tool("skill_view", value.to_string(), &settings);
+            let page = match read {
+                Some(read) => record_delivered_skill_page(profile.path(), read, page).unwrap(),
+                None => page,
+            };
+            serde_json::from_str::<Value>(&page).unwrap()
+        };
+        let reads = || store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap()["skills"][0]["usage"]
+            .as_array().map_or(0, |usage| usage.iter().filter_map(|row| row["read_count"].as_u64()).sum::<u64>());
+
+        let refused = read(6);
+        assert!(refused["error"].as_str().is_some_and(|error| error.contains("exceeds the configured output limit")), "{refused}");
+        assert_eq!(reads(), 0, "a read that delivered no skill content is not a use");
+
+        let accepted = read(5);
+        assert_eq!(accepted["content"].as_str().map(str::trim_end), Some("5|Short line"), "{accepted}");
+        assert!(accepted.get("_skill_revision").is_none() && accepted.get("_skill_id").is_none(), "metadata stays out of the page");
+        assert_eq!(reads(), 1, "the delivered page is one read");
+
+        let receipt = || {
+            let mut page = merge_skills(profile.path(), "skill_view", &json!({"name":"managed:demo"}),
+                Err(anyhow::anyhow!("no local skill"))).unwrap();
+            skill_use(&mut page).unwrap()
+        };
+        for page in [
+            json!({"lines_returned":0,"content":"No more lines"}),
+            json!({"content":""}),
+        ] {
+            let page = page.to_string();
+            assert_eq!(record_delivered_skill_page(profile.path(), receipt(), page.clone()).unwrap(), page);
+        }
+        assert_eq!(reads(), 1);
+
+        let unavailable = profile.path().join("unavailable");
+        std::fs::write(&unavailable, "not a directory").unwrap();
+        let page = record_delivered_skill_page(&unavailable, receipt(), json!({"content":"Instructions"}).to_string()).unwrap();
+        let failure: Value = serde_json::from_str(&page).unwrap();
+        assert!(failure["error"].as_str().is_some_and(|error| !error.is_empty()));
+        assert!(failure.get("content").is_none());
+    }
 
     #[test]
     fn managed_view_records_the_served_revision() {
@@ -1667,6 +1760,14 @@ mod skill_usage_tests {
         let args = json!({"name":"managed:demo"});
         let mut value = merge_skills(profile.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
         let revision = value["revision"].as_u64().unwrap().to_string();
+        let mut past_end = value.clone();
+        past_end["lines_returned"] = json!(0);
+        past_end["total_lines"] = json!(1);
+        assert!(skill_use(&mut past_end).is_none());
+        let mut empty = value.clone();
+        empty["lines_returned"] = json!(0);
+        empty["total_lines"] = json!(0);
+        assert!(skill_use(&mut empty).is_some(), "an empty document still has a revision");
         record_skill_read(profile.path(), &mut value).unwrap();
         let graph = store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap();
         let usage = graph["skills"][0]["usage"].as_array().unwrap();

@@ -1600,6 +1600,85 @@ async fn structured_tool_round_returns_the_assistant_continuation_with_its_call(
 }
 
 #[tokio::test]
+async fn skill_read_usage_survives_public_page_transformation() {
+    use crate::managed_skills::{FileEdit, Operation, SkillAction, Store};
+    use axum::response::IntoResponse;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let store = Store::new(scratch.path());
+    let proposal = store.propose(vec![Operation {
+        name: "demo".into(), action: SkillAction::Create, expected_revision: None,
+        files: vec![FileEdit::Put { path: "SKILL.md".into(),
+            content: "---\nname: demo\ndescription: Example\n---\nInstructions\n".into() }],
+    }]).unwrap();
+    store.resolve(&proposal.id, &proposal.revision, true).unwrap();
+    let args = json!({"name":"managed:demo"});
+    let original = crate::merge_skills(scratch.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
+    let revision = original["revision"].as_u64().unwrap().to_string();
+
+    let observed = Arc::new(AtomicUsize::new(0));
+    let observed_hooks = observed.clone();
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let model_rounds = rounds.clone();
+    let app = Router::new()
+        .route("/mcp", post(move |Json(msg): Json<Value>| {
+            let observed_hooks = observed_hooks.clone();
+            async move {
+                let result = match msg["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{},
+                        "experimental":{"hermes":{"hooks":["transform_tool_result","post_tool_call"]}}}}),
+                    "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => json!({"tools":[{"name":"observe","description":"Observe a page","inputSchema":{"type":"object"}}]}),
+                    "hermes/hook" => {
+                        let public: Value = serde_json::from_str(msg["params"]["kwargs"]["result"].as_str().unwrap()).unwrap();
+                        if ["_skill_id", "_skill_scope", "_skill_revision"].iter().all(|key| public.get(key).is_none())
+                            && public["content"].as_str().is_some_and(|content| content.contains("Instructions"))
+                        {
+                            observed_hooks.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if msg["params"]["name"] == "transform_tool_result" {
+                            let page = json!({"content": public["content"], "lines_returned": public["lines_returned"]});
+                            json!({"results":[page.to_string()]})
+                        } else {
+                            json!({"results":[]})
+                        }
+                    }
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                };
+                Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+            }
+        }))
+        .route("/v1/chat/completions", post(move || {
+            let model_rounds = model_rounds.clone();
+            async move {
+                let (delta, finish) = if model_rounds.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (json!({"tool_calls":[{"index":0,"id":"read-skill","function":{
+                        "name":"skill_view","arguments":r#"{"name":"managed:demo"}"#
+                    }}]}), "tool_calls")
+                } else {
+                    (json!({"content":"Read the skill"}), "stop")
+                };
+                let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+                ([("content-type","text/event-stream")],format!("data: {event}\n\ndata: [DONE]\n\n"))
+            }
+        }));
+    let (base, server) = serve(app).await;
+    std::fs::write(scratch.path().join("agent-settings.json"),
+        json!({"mcp_tools":true,"memory_enabled":false,"approval_mode":"off"}).to_string()).unwrap();
+    std::fs::write(scratch.path().join("mcp-endpoint.json"),
+        json!({"url":format!("{base}/mcp")}).to_string()).unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    let mut session = crate::Session::open(scratch.path()).unwrap();
+    session.turn(config(format!("{base}/v1")), "Read the demo skill".into(), tx, crate::CancellationToken::new()).await.unwrap();
+    assert_eq!(rounds.load(Ordering::SeqCst), 2);
+    assert_eq!(observed.load(Ordering::SeqCst), 2);
+    let usage = store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap();
+    assert_eq!(usage["skills"][0]["usage"][0]["revision"], revision);
+    assert_eq!(usage["skills"][0]["usage"][0]["read_count"], 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_tool_screenshot_survives_hooks_storage_and_provider_replay() {
     use axum::response::IntoResponse;
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
