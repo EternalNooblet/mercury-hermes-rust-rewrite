@@ -28,6 +28,20 @@ pub(super) struct State {
     target: Option<Target>,
     /// Focus settles for a moment after the window opens over another app.
     opened_at: Option<std::time::Instant>,
+    /// A capture the gateway rejected, offered again the next time the window opens.
+    failed: Option<Retry>,
+}
+
+/// A rejected capture, the chat it was sent to and its submission. A retry goes back to that chat
+/// on that gateway with the same submission, so a New chat capture does not create a second chat
+/// and a retry after opening the chat again does not send a second message. Session ids are
+/// scoped to their gateway, so the route is part of the chat's identity.
+#[derive(Clone)]
+pub(super) struct Retry {
+    pub prompt: String,
+    pub route: Option<super::remote::Route>,
+    pub session: Option<String>,
+    pub submission: Option<(String, serde_json::Value)>,
 }
 
 /// The hotkey arrives while another app is in front: bring Hermes forward so
@@ -41,6 +55,14 @@ pub(super) fn activate_app() {
 }
 
 impl State {
+    /// Keep a rejected capture so reopening Quick Entry can retry it without retyping, in the chat
+    /// it was sent to (which a New chat capture has already created).
+    pub fn keep_for_retry(&mut self, retry: Retry) {
+        self.failed = Some(retry);
+        self.target = Some(Target::Current);
+    }
+    /// The capture was accepted; there is nothing left to retry.
+    pub fn delivered(&mut self) { self.failed = None; }
     /// Register the global shortcut. Must run on the main thread (AppKit).
     pub fn register(&mut self) {
         let modifier = if cfg!(target_os = "macos") { Modifiers::META } else { Modifiers::CONTROL };
@@ -83,7 +105,11 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             });
             open.map(|id| Message::QuickEntry(Action::Opened(id)))
         }
-        Action::Opened(id) => { app.quick_entry.window = Some(id); Task::batch([window::gain_focus(id), iced::widget::operation::focus(INPUT)]) }
+        Action::Opened(id) => {
+            app.quick_entry.window = Some(id);
+            if app.quick_entry.text.is_empty() && let Some(failed) = &app.quick_entry.failed { app.quick_entry.text = failed.prompt.clone(); }
+            Task::batch([window::gain_focus(id), iced::widget::operation::focus(INPUT)])
+        }
         Action::Text(v) => { app.quick_entry.text = v; Task::none() }
         Action::Target(t) => { app.quick_entry.target = Some(t); Task::none() }
         Action::Dismiss => close(app),
@@ -94,7 +120,35 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             let prompt = app.quick_entry.text.trim().to_owned();
             if prompt.is_empty() { return Task::none(); }
             let target = app.quick_entry.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
-            if app.running { return Task::none(); }
+            if app.running || app.chat.submitting { return Task::none(); }
+            // Retrying a rejected capture: send it again in its own chat, keeping its submission.
+            if let Some(retry) = app.quick_entry.failed.clone().filter(|retry| retry.prompt == prompt && target == Target::Current) {
+                let route = app.chat.connection().map(|connection| connection.route.clone());
+                let session = app.current.as_ref().map(|current| current.id.clone());
+                if (retry.session.is_some() && retry.session != session) || retry.route != route {
+                    app.note("Open the chat this capture was sent to, then press Enter to retry it.");
+                    return Task::none();
+                }
+                if !app.chat.ready {
+                    app.note("Wait for this chat to connect, then press Enter to retry.");
+                    return Task::none();
+                }
+                // Opening the chat again cleared its pending submission; the retry restores it.
+                if let Some((id, params)) = retry.submission { app.restore_capture_submission(id, params); }
+                let hide = close(app);
+                app.screen = super::Screen::Chat;
+                return Task::batch([hide, app.send_prompt(prompt, false)]);
+            }
+            if target == Target::NewChat {
+                if app.chat.roster_audience.is_some() {
+                    app.note("Return to General or a project to create a new chat.");
+                    return Task::none();
+                }
+                if app.draft_files.pending > 0 {
+                    app.note("Wait for the attachment to finish before opening another tab.");
+                    return Task::none();
+                }
+            }
             let hide = close(app);
             app.screen = super::Screen::Chat;
             Task::batch([hide, app.quick_chat(prompt, target == Target::NewChat)])
@@ -108,7 +162,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     let target = state.target.unwrap_or(if app.current.is_some() { Target::Current } else { Target::NewChat });
     let input = text_input("Ask Hermes anything…", &state.text).id(INPUT).on_input(|v| Message::QuickEntry(Action::Text(v)))
         .on_submit(Message::QuickEntry(Action::Submit)).size(17).padding([10, 12]).width(Fill);
-    let hint = if app.running { "Hermes is replying — wait for it to finish" } else { "Enter to send · Esc to dismiss" };
+    let hint = if app.running || app.chat.submitting { "Hermes is replying — wait for it to finish" } else { "Enter to send · Esc to dismiss" };
     container(column![
         row![ui::icon("comment-discussion", 16, p.accent), input].spacing(10).align_y(Alignment::Center),
         row![text(hint).size(11).color(p.muted), Space::new().width(Fill),
@@ -123,16 +177,43 @@ mod tests {
     fn a_busy_submission_preserves_the_quick_entry_window_and_draft() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
-            app.running = true;
             let window = window::Id::unique();
             app.quick_entry.window = Some(window);
-            for target in [Target::Current, Target::NewChat] {
-                app.quick_entry.target = Some(target);
-                app.quick_entry.text = "keep this draft".into();
-                let _task = update(&mut app, Action::Submit);
-                assert_eq!(app.quick_entry.window, Some(window));
-                assert_eq!(app.quick_entry.text, "keep this draft");
+            for (running, submitting) in [(true, false), (false, true)] {
+                app.running = running;
+                app.chat.submitting = submitting;
+                for target in [Target::Current, Target::NewChat] {
+                    app.quick_entry.target = Some(target);
+                    app.quick_entry.text = "keep this draft".into();
+                    let _task = update(&mut app, Action::Submit);
+                    assert_eq!(app.quick_entry.window, Some(window));
+                    assert_eq!(app.quick_entry.text, "keep this draft");
+                }
             }
+        });
+    }
+
+    #[test]
+    fn a_refused_new_chat_preserves_the_capture_instead_of_using_the_current_chat() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.running = false;
+            let window = window::Id::unique();
+            app.quick_entry.window = Some(window);
+            app.quick_entry.target = Some(Target::NewChat);
+            app.quick_entry.text = "keep this capture".into();
+            app.draft_files.pending = 1;
+            let _ = update(&mut app, Action::Submit);
+            assert_eq!(app.quick_entry.window, Some(window));
+            assert_eq!(app.quick_entry.text, "keep this capture");
+            assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("attachment to finish")));
+
+            app.draft_files.pending = 0;
+            app.chat.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "fixture-group".into() });
+            let _ = update(&mut app, Action::Submit);
+            assert_eq!(app.quick_entry.window, Some(window));
+            assert_eq!(app.quick_entry.text, "keep this capture");
+            assert!(app.banner.as_ref().is_some_and(|banner| banner.text.contains("Return to General")));
         });
     }
 }

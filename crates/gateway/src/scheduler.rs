@@ -747,7 +747,7 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let store = &gateway.shared.scheduler;
         let (claim, _) = bound_claim(&gateway).await;
-        let turn = hermes_engine::Turn {
+        let turn = hermes_engine::Turn { message_times: vec![],
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
             status: hermes_engine::Status::Complete,
@@ -779,7 +779,7 @@ mod tests {
         let run = library.create_session(None, Some("Run · nightly")).unwrap();
         Settings { source: "scheduled".into(), ..Default::default() }.save(&run.directory).unwrap();
         let mut history = hermes_engine::History::default();
-        history.turns.push(hermes_engine::Turn {
+        history.turns.push(hermes_engine::Turn { message_times: vec![],
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete,
         });

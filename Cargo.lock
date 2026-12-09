@@ -3806,6 +3806,7 @@ dependencies = [
  "hermes-cliproxyapi-plugin",
  "image",
  "keyring",
+ "libc",
  "mercury-native-speech",
  "process-wrap",
  "rcgen",
@@ -3813,6 +3814,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rusqlite",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3820,6 +3822,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "unicode-normalization",
+ "winapi-util",
  "windows 0.62.2",
 ]
 

@@ -781,6 +781,7 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
                 if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text }); }
             }
             Some("user") if !hidden => history.turns.push(Turn {
+                message_times: vec![],
                 context: String::new(),
                 attachments: vec![],
                 prompt: text,
