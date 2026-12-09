@@ -1,4 +1,5 @@
 mod fixtures;
+mod thread_history;
 
 use axum::http::StatusCode;
 use fixtures::{ACTOR, APP, FIRST, Fixture, Peer, SECOND, bot, event, state, until};
@@ -970,127 +971,6 @@ async fn membership_is_rechecked_after_ack_before_native_claim() {
 }
 
 #[tokio::test]
-async fn a_long_thread_gives_the_root_and_the_replies_just_before_the_mention() {
-    let (_root, model, fixture, gateway) = setup().await;
-    let mut settings = fixture.settings(FIRST, true);
-    settings["thread_history"] = json!(true);
-    let thread = "1730000000.000050";
-    {
-        let mut slack = fixture.service.lock().unwrap();
-        slack.history = vec![json!({"ts":thread,"user":"UPEER","text":"Thread topic"})];
-        // More than one page of replies, so the newest ones sit behind a cursor.
-        for reply in 1..=250 {
-            slack.history.push(json!({"ts":format!("1730000000.{:06}", 50 + reply),"thread_ts":thread,
-                "user":"UPEER","text":format!("Reply {reply:03}")}));
-        }
-    }
-    let mut peer = receiver(&fixture, &gateway, settings).await;
-    let mut mention = event(FIRST, "thread-long", "EvLong", "CPUBLIC", 400, "<@UBOT1> catch me up");
-    mention["payload"]["event"]["thread_ts"] = json!(thread);
-    peer.ack(mention).await;
-    until(|| !fixture.calls("chat.postMessage").is_empty()).await;
-    let request = model.requests()[0].to_string();
-    assert!(request.contains("Thread topic"), "the thread root stays in context");
-    for reply in 240..=250 {
-        assert!(request.contains(&format!("Reply {reply:03}")), "reply {reply} precedes the mention");
-    }
-    for reply in [1, 11, 200, 239] {
-        assert!(!request.contains(&format!("Reply {reply:03}")), "reply {reply} is outside the window");
-    }
-    assert!(fixture.calls("conversations.replies").iter().any(|call| call.body["cursor"].is_string()));
-    gateway.shutdown().await.unwrap();
-}
-
-fn long_thread(fixture: &Fixture, thread: &str, replies: u32, text: impl Fn(u32) -> Value) {
-    let mut slack = fixture.service.lock().unwrap();
-    slack.history = vec![json!({"ts":thread,"user":"UPEER","text":"Thread topic"})];
-    for reply in 1..=replies {
-        let mut message = json!({"ts":format!("1730000000.{:06}", 50 + reply),"thread_ts":thread,"user":"UPEER"});
-        message["text"] = text(reply);
-        if let Some(blocks) = message["text"].as_str().map(|text| json!([{"type":"rich_text","text":text}])) {
-            message["blocks"] = blocks;
-        }
-        slack.history.push(message);
-    }
-}
-
-async fn mention(model: &Model, fixture: &Fixture, peer: &mut Peer, thread: &str, ordinal: u32) {
-    let mut message = event(FIRST, &format!("thread-{ordinal}"), &format!("Ev{ordinal}"), "CPUBLIC", ordinal, "<@UBOT1> catch me up");
-    message["payload"]["event"]["thread_ts"] = json!(thread);
-    // The fixture model echoes its prompt, so a reply carrying long history is split into
-    // several posts: wait for the first one rather than for an exact count.
-    let before = fixture.calls("chat.postMessage").len();
-    let sent = std::time::Instant::now();
-    peer.ack(message).await;
-    let reply = tokio::time::timeout(Duration::from_secs(15), async {
-        while fixture.calls("chat.postMessage").len() <= before {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    if reply.is_err() {
-        // Say where the read stopped, so a stall on another host can be placed.
-        let reads: Vec<String> = fixture.calls("conversations.replies").iter().map(|call| format!(
-            "{:?} limit={} cursor={} oldest={}", call.at.saturating_duration_since(sent),
-            call.body["limit"], call.body["cursor"], call.body["oldest"],
-        )).collect();
-        panic!("no reply within 15s; model requests {}; replies reads {reads:#?}", model.requests().len());
-    }
-}
-
-#[tokio::test]
-async fn an_oversized_replies_page_is_read_again_in_smaller_pages() {
-    let (_root, model, fixture, gateway) = setup().await;
-    let mut settings = fixture.settings(FIRST, true);
-    settings["thread_history"] = json!(true);
-    let thread = "1730000000.000050";
-    // 180 replies of 2,300 three-byte characters in the text and again in a block: one
-    // 200-reply page is over the 2 MiB response limit.
-    long_thread(&fixture, thread, 181, |reply| {
-        let filler = if reply <= 180 { "€".repeat(2_300) } else { String::new() };
-        json!(format!("Reply {reply:03} {filler}"))
-    });
-    let mut peer = receiver(&fixture, &gateway, settings).await;
-    mention(&model, &fixture, &mut peer, thread, 400).await;
-    let request = model.requests()[0].to_string();
-    assert!(request.contains("Thread topic") && request.contains("Reply 181"), "the read recovers in smaller pages");
-    gateway.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_rate_limit_after_the_first_page_keeps_what_was_read() {
-    let (_root, model, fixture, gateway) = setup().await;
-    let mut settings = fixture.settings(FIRST, true);
-    settings["thread_history"] = json!(true);
-    let thread = "1730000000.000050";
-    long_thread(&fixture, thread, 205, |reply| json!(format!("Reply {reply:03}")));
-    fixture.service.lock().unwrap().cursor_failure = Some(StatusCode::TOO_MANY_REQUESTS);
-    let mut peer = receiver(&fixture, &gateway, settings).await;
-    mention(&model, &fixture, &mut peer, thread, 400).await;
-    let request = model.requests()[0].to_string();
-    assert!(request.contains("Thread topic") && request.contains("Reply 199"), "the first page is kept");
-    gateway.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_read_stopped_by_the_page_cap_resumes_where_it_stopped() {
-    let (_root, model, fixture, gateway) = setup().await;
-    let mut settings = fixture.settings(FIRST, true);
-    settings["thread_history"] = json!(true);
-    let thread = "1730000000.000050";
-    long_thread(&fixture, thread, 2_020, |reply| json!(format!("Reply {reply:04}")));
-    let mut peer = receiver(&fixture, &gateway, settings).await;
-    mention(&model, &fixture, &mut peer, thread, 3_000).await;
-    mention(&model, &fixture, &mut peer, thread, 3_001).await;
-    // Ten pages reach reply 1999, so the next read starts there and finds the last 21.
-    let history = fixture.calls("conversations.replies");
-    assert!(history.iter().any(|call| call.body["oldest"] == "1730000000.002049"));
-    let request = model.requests()[1].to_string();
-    assert!(request.contains("Reply 2020") && request.contains("Reply 2009"), "the unread replies are read next");
-    gateway.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn thread_history_is_attributed_and_uses_a_durable_delta_after_restart() {
     let (root, model, fixture, gateway) = setup().await;
     let mut settings = fixture.settings(FIRST, true);
@@ -1292,6 +1172,182 @@ async fn native_stream_start_append_and_stop_use_the_same_scoped_timestamp() {
     gateway.shutdown().await.unwrap();
 }
 
+fn reply_sent(sql: &rusqlite::Connection, connection: &str, text: &str) -> bool {
+    sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messaging_deliveries
+         WHERE connection=?1 AND json_extract(intent,'$.body.reply.text')=?2 AND stage='sent')",
+        [connection, text],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum StreamCompletion {
+    TimedOut,
+    LocalDeadline,
+    AfterAppend,
+}
+
+async fn finalized_stream_reply(reply: &str, completion: StreamCompletion) {
+    let (root, model, fixture, gateway) = setup().await;
+    model.set_waiting_reply(reply);
+    let mut settings = fixture.settings(FIRST, true);
+    settings["agent"] = json!(true);
+    settings["native_streams"] = json!(true);
+    let mut peer = receiver(&fixture, &gateway, settings).await;
+    peer.ack(event(
+        FIRST,
+        "finalized-stream",
+        "EvFinalizedStream",
+        "DFINALIZED",
+        81,
+        "steer wait",
+    ))
+    .await;
+    state(&gateway, |state| {
+        state["deliveries"].as_array().unwrap().iter().any(|row| {
+            row["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("progress-"))
+                && row["part_state"] == "sent"
+        })
+    })
+    .await;
+    let stream = fixture.service.lock().unwrap().streamed[0].clone();
+    let sql = rusqlite::Connection::open(root.path().join("mercury.db")).unwrap();
+    sql.busy_timeout(Duration::from_secs(5)).unwrap();
+    let connection = sql
+        .query_row(
+            "SELECT connection FROM messaging_slack_presentations WHERE message=?1",
+            [&stream],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    let expire_locally = !matches!(completion, StreamCompletion::AfterAppend);
+    if expire_locally {
+        // Advance only the disposable presentation's deadline; no ten-minute sleep.
+        assert_eq!(
+            sql.execute(
+                "UPDATE messaging_slack_presentations SET expires=0 WHERE connection=?1 AND message=?2",
+                [&connection, &stream],
+            )
+            .unwrap(),
+            1
+        );
+        if matches!(completion, StreamCompletion::TimedOut) {
+            fixture
+                .service
+                .lock()
+                .unwrap()
+                .finalized_streams
+                .insert((FIRST.into(), stream.clone()));
+        }
+    } else {
+        // Slack can finalize between two effects before the local deadline is seen.
+        fixture.service.lock().unwrap().finalize_after_append = true;
+    }
+    model.release_waiting_turn();
+    until(|| reply_sent(&sql, &connection, reply)).await;
+    let mut delivered =
+        fixture.service.lock().unwrap().stream_text[&(FIRST.into(), stream.clone())].clone();
+    let posts = fixture.calls("chat.postMessage");
+    for call in &posts {
+        assert_eq!(call.body["channel"], "DFINALIZED");
+        assert_eq!(call.body["thread_ts"], "1730000000.000081");
+        delivered.push_str(call.body["text"].as_str().unwrap());
+    }
+    assert_eq!(delivered, reply);
+    let append_count = fixture.calls("chat.appendStream").len();
+    let stop_count = fixture.calls("chat.stopStream").len();
+    if expire_locally {
+        assert_eq!((append_count, stop_count), (0, 1));
+    } else if reply.len() > 2_800 {
+        assert_eq!((append_count, stop_count), (2, 0));
+    } else {
+        assert_eq!((append_count, stop_count), (1, 1));
+        assert!(posts.is_empty());
+    }
+    assert!(sql.query_row(
+        "SELECT closed FROM messaging_slack_presentations WHERE connection=?1 AND message=?2",
+        [&connection, &stream],
+        |row| row.get::<_, bool>(0),
+    ).unwrap());
+
+    gateway.shutdown().await.unwrap();
+    drop(peer);
+    let gateway = model.gateway(root.path(), vec![]).await;
+    let mut peer = fixture.peer().await;
+    let mut next = event(
+        FIRST,
+        "after-finalized",
+        "EvAfterFinalized",
+        "DFINALIZED",
+        82,
+        "follow-up",
+    );
+    next["payload"]["event"]["thread_ts"] = json!("1730000000.000081");
+    peer.ack(next).await;
+    until(|| reply_sent(&sql, &connection, "answer follow-up")).await;
+    assert_eq!(
+        fixture
+            .calls("chat.postMessage")
+            .iter()
+            .filter(|call| call.body["text"] != "answer follow-up")
+            .count(),
+        posts.len()
+    );
+    assert_eq!(
+        fixture
+            .calls("chat.appendStream")
+            .iter()
+            .filter(|call| call.body["ts"] == stream)
+            .count(),
+        append_count
+    );
+    assert_eq!(
+        fixture
+            .calls("chat.stopStream")
+            .iter()
+            .filter(|call| call.body["ts"] == stream)
+            .count(),
+        stop_count
+    );
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_native_stream_delivers_the_whole_reply_and_releases_the_thread() {
+    finalized_stream_reply(
+        &format!("{}END", "x".repeat(13_000)),
+        StreamCompletion::TimedOut,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_local_stream_deadline_still_requires_slacks_stop_acknowledgement() {
+    finalized_stream_reply(
+        &format!("{}END", "x".repeat(13_000)),
+        StreamCompletion::LocalDeadline,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_finalized_native_stream_keeps_its_prefix_and_posts_only_unsent_chunks() {
+    finalized_stream_reply(
+        &format!("{}END", "x".repeat(13_000)),
+        StreamCompletion::AfterAppend,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_finalized_native_stream_stop_confirms_without_repeating_the_reply() {
+    finalized_stream_reply("Working", StreamCompletion::AfterAppend).await;
+}
+
 #[tokio::test]
 async fn feedback_requires_the_original_reply_and_recipient() {
     let (_root, model, fixture, gateway) = setup().await;
@@ -1354,16 +1410,26 @@ async fn feedback_requires_the_original_reply_and_recipient() {
 
 #[tokio::test]
 async fn ambiguous_stream_append_fences_later_effects_through_a_restart() {
+    ambiguous_stream_step("chat.appendStream", false).await;
+}
+
+#[tokio::test]
+async fn ambiguous_stream_stop_fences_later_effects_through_a_restart() {
+    ambiguous_stream_step("chat.stopStream", false).await;
+}
+
+#[tokio::test]
+async fn an_elapsed_local_deadline_does_not_confirm_an_ambiguous_stream_stop() {
+    ambiguous_stream_step("chat.stopStream", true).await;
+}
+
+async fn ambiguous_stream_step(method: &str, expire_locally: bool) {
     let (root, model, fixture, gateway) = setup().await;
     let mut settings = fixture.settings(FIRST, true);
     settings["agent"] = json!(true);
     settings["native_streams"] = json!(true);
     let mut peer = receiver(&fixture, &gateway, settings).await;
-    fixture.fail_next(
-        FIRST,
-        "chat.appendStream",
-        StatusCode::INTERNAL_SERVER_ERROR,
-    );
+    fixture.fail_next(FIRST, method, StatusCode::INTERNAL_SERVER_ERROR);
     peer.ack(event(
         FIRST,
         "uncertain-stream",
@@ -1373,7 +1439,28 @@ async fn ambiguous_stream_append_fences_later_effects_through_a_restart() {
         "steer wait",
     ))
     .await;
-    until(|| fixture.calls("chat.startStream").len() == 1).await;
+    state(&gateway, |state| {
+        state["deliveries"].as_array().unwrap().iter().any(|row| {
+            row["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("progress-"))
+                && row["part_state"] == "sent"
+        })
+    })
+    .await;
+    if expire_locally {
+        let sql = rusqlite::Connection::open(root.path().join("mercury.db")).unwrap();
+        sql.busy_timeout(Duration::from_secs(5)).unwrap();
+        let stream = fixture.service.lock().unwrap().streamed[0].clone();
+        assert_eq!(
+            sql.execute(
+                "UPDATE messaging_slack_presentations SET expires=0 WHERE message=?1",
+                [&stream]
+            )
+            .unwrap(),
+            1
+        );
+    }
     model.release_waiting_turn();
     let uncertain = |s: &Value| {
         s["deliveries"]
@@ -1418,14 +1505,28 @@ async fn ambiguous_stream_append_fences_later_effects_through_a_restart() {
             .iter()
             .filter(|call| call.body["channel"] == "DRAIN")
             .count(),
-        1
+        usize::from(!expire_locally)
     );
-    assert!(
+    assert_eq!(
         fixture
             .calls("chat.postMessage")
             .iter()
-            .chain(fixture.calls("chat.stopStream").iter())
-            .all(|call| call.body["channel"] != "DRAIN")
+            .filter(|call| call.body["channel"] == "DRAIN")
+            .map(|call| call.body["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        if expire_locally {
+            vec!["Working"]
+        } else {
+            vec![]
+        }
+    );
+    assert_eq!(
+        fixture
+            .calls("chat.stopStream")
+            .iter()
+            .filter(|call| call.body["channel"] == "DRAIN")
+            .count(),
+        usize::from(method == "chat.stopStream")
     );
     gateway.shutdown().await.unwrap();
 }
@@ -1611,7 +1712,16 @@ async fn opting_into_shared_dm_history_preserves_existing_thread_sessions() {
 
 #[tokio::test]
 async fn agent_stop_requires_the_exact_live_stream_and_operator() {
-    let (_root, _model, fixture, gateway) = setup().await;
+    agent_stop(false).await;
+}
+
+#[tokio::test]
+async fn an_already_finalized_stream_can_retire_its_progress_marker() {
+    agent_stop(true).await;
+}
+
+async fn agent_stop(finalized: bool) {
+    let (root, _model, fixture, gateway) = setup().await;
     let mut settings = fixture.settings(FIRST, true);
     settings["agent"] = json!(true);
     settings["native_streams"] = json!(true);
@@ -1645,6 +1755,14 @@ async fn agent_stop_requires_the_exact_live_stream_and_operator() {
     peer.ack(stop(ACTOR, "1740000000.999999", "EvWrongStream"))
         .await;
     assert!(fixture.calls("chat.stopStream").is_empty());
+    if finalized {
+        fixture
+            .service
+            .lock()
+            .unwrap()
+            .finalized_streams
+            .insert((FIRST.into(), recorded.clone()));
+    }
     peer.ack(stop(ACTOR, &recorded, "EvAuthorizedStop")).await;
     until(|| fixture.calls("chat.stopStream").len() == 1).await;
     assert_eq!(fixture.calls("chat.stopStream")[0].body["ts"], recorded);
@@ -1652,6 +1770,13 @@ async fn agent_stop_requires_the_exact_live_stream_and_operator() {
         fixture.calls("chat.stopStream")[0].body["session_status"],
         "active"
     );
+    let sql = rusqlite::Connection::open(root.path().join("mercury.db")).unwrap();
+    sql.busy_timeout(Duration::from_secs(5)).unwrap();
+    until(|| sql.query_row(
+        "SELECT closed FROM messaging_slack_presentations WHERE message=?1",
+        [&recorded],
+        |row| row.get::<_, bool>(0),
+    ).unwrap()).await;
     gateway.shutdown().await.unwrap();
 }
 

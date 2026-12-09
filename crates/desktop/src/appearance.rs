@@ -863,6 +863,9 @@ pub(super) fn palette_for(skin: Skin, dark: bool) -> ui::Palette {
             .expect("stock theme table")
     });
     let entry = &table[skin.id()];
+    if !dark && entry.get("darkColors").is_none() {
+        return synth_light_palette(&entry["colors"]);
+    }
     let values = if dark && entry.get("darkColors").is_some() {
         &entry["darkColors"]
     } else {
@@ -883,6 +886,39 @@ pub(super) fn palette_for(skin: Skin, dark: bool) -> ui::Palette {
         card: get("card", background),
     }
 }
+
+/// Stock `themes/context.tsx::synthLightColors` at 0284ce17, projected onto
+/// the native palette's roles. Previews and the shell share this light variant.
+fn synth_light_palette(seed: &serde_json::Value) -> ui::Palette {
+    let get = |name: &str, fallback: Color| {
+        seed[name].as_str().and_then(color).unwrap_or(fallback)
+    };
+    let accent = get("ring", get("primary", Color::BLACK));
+    // The stock mix helper rounds each sRGB channel to a byte.
+    let mix = |base: [u8; 3], amount| {
+        let mixed = srgb_mix(
+            Color::from_rgb8(base[0], base[1], base[2]),
+            accent,
+            amount,
+        );
+        Color::from_rgb8(
+            (mixed.r * 255.0).round() as u8,
+            (mixed.g * 255.0).round() as u8,
+            (mixed.b * 255.0).round() as u8,
+        )
+    };
+    ui::Palette {
+        background: Color::WHITE,
+        foreground: Color::from_rgb8(22, 22, 22),
+        sidebar: mix([250, 250, 250], 0.05),
+        secondary: mix([255, 255, 255], 0.10),
+        muted: mix([107, 107, 112], 0.16),
+        accent: get("midground", accent),
+        border: mix([236, 236, 239], 0.14),
+        card: Color::WHITE,
+    }
+}
+
 fn color(value: &str) -> Option<Color> {
     let value = value.trim();
     if value == "transparent" {
@@ -1222,11 +1258,15 @@ fn swatch_style(fill: Color, selected: bool, ring: Color, hairline: Color, custo
 
 /// A 22px colour swatch button. `fill` paints it; a `custom` one wears a multi-hue gradient.
 /// `hairline` draws an always-present outline so a pale swatch stays visible on a pale card.
-fn swatch(fill: Color, selected: bool, ring: Color, hairline: Color, custom: bool, on_press: Message) -> Element<'static, Message> {
+fn swatch(style: button::Style, on_press: Message) -> Element<'static, Message> {
     button(Space::new().width(22).height(22)).padding(0)
         .on_press(on_press)
-        .style(move |_, _| swatch_style(fill, selected, ring, hairline, custom))
+        .style(move |_, _| style)
         .into()
+}
+
+fn preset_swatch_style<T: PartialEq>(fill: Color, choice: T, current: T, palette: ui::Palette) -> button::Style {
+    swatch_style(fill, choice == current, palette.foreground, palette.ink(0.18), false)
 }
 
 /// "Make it yours" (discovery/make-it-yours.tsx): accent, background, light or dark, artwork.
@@ -1241,21 +1281,21 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
     let hairline = p.ink(0.18);
     let mut swatches = row![].spacing(10);
     for choice in super::shell_art::ACCENTS {
-        swatches = swatches.push(widget::tooltip(swatch(choice.fill(), choice == accent, p.foreground, hairline, false, Message::PortalAccent(choice)),
+        swatches = swatches.push(widget::tooltip(swatch(preset_swatch_style(choice.fill(), choice, accent, p), Message::PortalAccent(choice)),
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
     // The custom slot opens the picker and wears the current custom colour (or the rainbow when unset).
-    swatches = swatches.push(widget::tooltip(swatch(accent.fill(), accent.is_custom(), p.foreground, hairline, accent.shows_rainbow(), Message::ColorPicker(Picker::Open(Which::Accent))),
+    swatches = swatches.push(widget::tooltip(swatch(swatch_style(accent.fill(), accent.is_custom(), p.foreground, hairline, accent.shows_rainbow()), Message::ColorPicker(Picker::Open(Which::Accent))),
         text("Custom…").size(11), widget::tooltip::Position::Top));
 
     let current = super::shell_art::chosen_ground();
     let mut grounds = row![].spacing(10);
     for choice in super::shell_art::GROUNDS {
         let fill = choice.colors(app.dark).base;
-        grounds = grounds.push(widget::tooltip(swatch(fill, choice == current, p.foreground, hairline, false, Message::PortalBackground(choice)),
+        grounds = grounds.push(widget::tooltip(swatch(preset_swatch_style(fill, choice, current, p), Message::PortalBackground(choice)),
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
-    grounds = grounds.push(widget::tooltip(swatch(current.colors(app.dark).base, current.is_custom(), p.foreground, hairline, current.shows_rainbow(), Message::ColorPicker(Picker::Open(Which::Background))),
+    grounds = grounds.push(widget::tooltip(swatch(swatch_style(current.colors(app.dark).base, current.is_custom(), p.foreground, hairline, current.shows_rainbow()), Message::ColorPicker(Picker::Open(Which::Background))),
         text("Custom…").size(11), widget::tooltip::Position::Top));
 
     let painted = app.artwork.map(|a| super::shell_art::for_mode(a, app.dark));
@@ -1293,3 +1333,6 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
     content = content.push(tiles);
     content.into()
 }
+
+#[cfg(test)]
+mod tests;

@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
+mod archive;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile { pub name: String, pub path: PathBuf, pub is_default: bool, pub is_bot: bool, pub model: String, pub skill_count: usize, pub sessions: usize }
 
@@ -26,6 +28,14 @@ fn is_migration_store(name: &std::ffi::OsStr) -> bool {
     name.eq_ignore_ascii_case("backend_migration") || name.eq_ignore_ascii_case("backend_migration.json")
 }
 
+fn map_profile_create_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        anyhow::anyhow!("A profile with that name already exists")
+    } else {
+        error.into()
+    }
+}
+
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let skill_count = hermes_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
@@ -43,15 +53,23 @@ const PROJECTION_VERSION: i64 = 1;
 /// profile after another profile takes its old name.
 const RENAME_RECORD: &str = "profile-rename.json";
 
+/// Locate the registry of a canonical profile home without opening either directory.
+pub fn registry_root(home: &Path) -> Result<&Path> {
+    if name_for_home(home) == "default" {
+        return Ok(home);
+    }
+    home.parent().and_then(Path::parent).context("A profile folder has no registry")
+}
+
 impl Library {
     /// The library that holds every profile. A named profile's home is `<root>/profiles/<name>`;
     /// its own folder holds no other profiles, so listing or creating them there would make a
     /// nested registry.
     pub fn registry(&self) -> Result<Library> {
-        if name_for_home(self.root()) == "default" {
+        let root = registry_root(self.root())?;
+        if root == self.root() {
             return Ok(self.clone());
         }
-        let root = self.root().parent().and_then(Path::parent).context("A profile folder has no registry")?;
         Library::open(root)
     }
     fn profiles_dir(&self) -> PathBuf { self.root().join("profiles") }
@@ -101,7 +119,7 @@ impl Library {
         ensure!(!self.bots()?.iter().any(|bot| bot.name == name), "A bot with that name already exists");
         ensure!(name != "default" && !path.exists(), "A profile with that name already exists");
         self.ensure_profiles_dir()?;
-        fs::create_dir(&path).context("A profile with that name already exists")?;
+        fs::create_dir(&path).map_err(map_profile_create_error)?;
         Ok(describe(name, &path, false, false))
     }
     pub fn rename_profile(&self, from: &str, to: &str) -> Result<()> {
@@ -244,8 +262,7 @@ impl Library {
         // folder: a chat deleted in between would leave a catalog entry with no folder, which the
         // restored profile refuses to open.
         let archive = Library::open_holding(&profile, Some(&_lock))?.holding_catalog(|| {
-            let _ = fs::remove_file(&copy);
-            hermes_engine::db::snapshot(&profile, &copy)?;
+            let _copy = archive::snapshot(&profile, &copy)?;
             // The archive holds the profile's chats and settings: tar fills a private file, which
             // then takes the chosen name.
             let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -263,7 +280,6 @@ impl Library {
             // The catalog lock makes the member list nonempty even for a new profile.
             // The managed Reliquary enrollment is installation-local; a restored profile enrolls anew.
             let status = Command::new("tar").arg(format!("--exclude={name}/plugin-data/reliquary-storage.json")).arg("-czf").arg(&archive).arg("-C").arg(self.profiles_dir()).args(&members).status();
-            let _ = fs::remove_file(&copy);
             ensure!(status.context("tar is not available")?.success(), "Could not write the profile archive");
             Ok(archive)
         })?;
@@ -343,6 +359,7 @@ impl Library {
                 fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
             }
         }
+        archive::restore_workspaces(&unpacked, &self.profiles_dir().join(name))?;
         // The staged copy is bound to the folder it will occupy before that folder is published, so a
         // stop after the move can no longer leave the import naming the registry it came from.
         self.bind_staged_import(&unpacked, name)?;
@@ -604,6 +621,24 @@ mod tests {
     }
 
     #[test]
+    fn default_and_named_profiles_see_the_same_registry_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let default = Library::open(root.path().join("owner/library")).unwrap();
+        let work = Library::open(default.create_profile("work").unwrap().path).unwrap();
+        let sibling = default.create_profile("sibling").unwrap();
+
+        for (caller, library) in [("default", &default), ("work", &work)] {
+            let profiles = library.registry().unwrap().profiles().unwrap();
+            let observed = profiles.iter().find(|profile| profile.name == sibling.name);
+            assert_eq!(
+                observed.map(|profile| &profile.path),
+                Some(&sibling.path),
+                "{caller} should see the owning registry's sibling",
+            );
+        }
+    }
+
+    #[test]
     fn simultaneous_profile_creates_publish_one_profile() {
         let root = tempfile::tempdir().unwrap();
         let first = Library::open(root.path()).unwrap();
@@ -627,6 +662,69 @@ mod tests {
         assert_eq!(profile.path, first.profile_path("work").unwrap());
         let names: Vec<_> = second.profiles().unwrap().into_iter().map(|profile| profile.name).collect();
         assert_eq!(names, ["default", "work"]);
+    }
+
+    #[test]
+    fn profile_create_error_mapping_preserves_non_duplicate_filesystem_errors() {
+        let duplicate = map_profile_create_error(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+        assert_eq!(duplicate.to_string(), "A profile with that name already exists");
+        assert_eq!(format!("{duplicate:#}"), "A profile with that name already exists");
+
+        let denied = map_profile_create_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        assert_ne!(denied.to_string(), "A profile with that name already exists");
+        assert!(denied.to_string().contains("permission denied"));
+        assert!(format!("{denied:#}").contains("permission denied"));
+        assert_eq!(
+            denied.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_profile_reports_unwritable_profiles_directory_instead_of_duplicate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let profiles_dir = library.profiles_dir();
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let _restore = RestorePermissions(profiles_dir.clone());
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = library.create_profile("work").unwrap_err();
+        assert_ne!(error.to_string(), "A profile with that name already exists");
+        assert_ne!(format!("{error:#}"), "A profile with that name already exists");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_profile_reports_already_exists_for_occupied_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path()).unwrap();
+        let profiles_dir = library.profiles_dir();
+        fs::create_dir_all(&profiles_dir).unwrap();
+        // A dangling symlink makes `path.exists()` false while `fs::create_dir` fails with AlreadyExists.
+        std::os::unix::fs::symlink(root.path().join("missing"), profiles_dir.join("work")).unwrap();
+        let error = library.create_profile("work").unwrap_err();
+        assert_eq!(error.to_string(), "A profile with that name already exists");
     }
 
     #[test]

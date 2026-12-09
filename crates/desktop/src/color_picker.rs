@@ -42,7 +42,7 @@ impl Hsv {
         let h = if d == 0.0 {
             0.0
         } else if max == r {
-            60.0 * (((g - b) / d) % 6.0)
+            60.0 * ((g - b) / d)
         } else if max == g {
             60.0 * ((b - r) / d + 2.0)
         } else {
@@ -117,28 +117,28 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> iced::Task<super::Mess
             }
         }
         Action::Reset => {
-            let choice = match app.color_picker.open {
-                Some(Which::Accent) | None => shell_art::Choice { accent: Some(shell_art::Accent::Blue), ..Default::default() },
-                Some(Which::Background) => shell_art::Choice { background: Some(shell_art::Ground::Navy), ..Default::default() },
+            let Some(which) = app.color_picker.open.take() else { return iced::Task::none() };
+            let choice = match which {
+                Which::Accent => shell_art::Choice { accent: Some(shell_art::Accent::Blue), ..Default::default() },
+                Which::Background => shell_art::Choice { background: Some(shell_art::Ground::Navy), ..Default::default() },
             };
             if let Some(library) = &app.library && let Err(e) = shell_art::choose(library.root(), choice) {
                 app.error(format!("Could not save the color: {e}"));
             }
-            app.color_picker.open = None;
         }
         Action::Apply => {
             if app.color_picker.hex_error {
                 return iced::Task::none();
             }
+            let Some(which) = app.color_picker.open.take() else { return iced::Task::none() };
             let color = app.color_picker.hsv.to_color();
-            let choice = match app.color_picker.open {
-                Some(Which::Accent) | None => shell_art::Choice { accent: Some(shell_art::Accent::Custom(color)), ..Default::default() },
-                Some(Which::Background) => shell_art::Choice { background: Some(shell_art::Ground::Custom(color)), ..Default::default() },
+            let choice = match which {
+                Which::Accent => shell_art::Choice { accent: Some(shell_art::Accent::Custom(color)), ..Default::default() },
+                Which::Background => shell_art::Choice { background: Some(shell_art::Ground::Custom(color)), ..Default::default() },
             };
             if let Some(library) = &app.library && let Err(e) = shell_art::choose(library.root(), choice) {
                 app.error(format!("Could not save the color: {e}"));
             }
-            app.color_picker.open = None;
         }
         Action::Close => app.color_picker.open = None,
     }
@@ -152,7 +152,7 @@ pub(super) fn view(app: &Hermes, which: Which) -> Element<'_, super::Message> {
     let title = match which { Which::Accent => "Custom accent", Which::Background => "Custom background" };
     let preview = state.hsv.to_color();
     let swatch = container(Space::new().width(40).height(40))
-        .style(move |_| container::Style { background: Some(preview.into()), border: Border { color: p.ink(0.2), width: 1.0, radius: 6.0.into() }, ..Default::default() });
+        .style(move |_| preview_style(preview, p.ink(0.2)));
     let square: Element<'_, super::Message> = canvas(SvSquare { hsv: state.hsv }).width(Length::Fixed(220.0)).height(Length::Fixed(150.0)).into();
     let act = super::Message::ColorPicker;
     let hue = slider(0.0..=360.0, state.hsv.h, move |h| act(Action::Hue(h))).step(1.0_f32).width(220);
@@ -170,6 +170,10 @@ pub(super) fn view(app: &Hermes, which: Which) -> Element<'_, super::Message> {
     ].spacing(12)).padding(12).width(Fill);
     // Reuse the settings card role so the panel sits on the ground like the row above it.
     crate::settings::card(vec![body.into()], app.dark)
+}
+
+fn preview_style(color: Color, outline: Color) -> container::Style {
+    container::Style { background: Some(color.into()), border: Border { color: outline, width: 1.0, radius: 6.0.into() }, ..Default::default() }
 }
 
 /// The saturation (x) / value (y) square for the current hue.
@@ -320,6 +324,11 @@ mod tests {
             assert_eq!(saved.background_custom.as_deref(), Some("#0a0b0c"));
             assert_eq!(saved.accent_custom.as_deref(), Some("#123456"), "the accent survives a background change");
             assert_eq!(shell_art::chosen_ground(), shell_art::Ground::Custom(Color::from_rgb8(0x0a, 0x0b, 0x0c)));
+            let _ = app.update(Message::ColorPicker(Action::Apply));
+            let _ = app.update(Message::ColorPicker(Action::Reset));
+            let saved = shell_art::load_choices(&root);
+            assert_eq!(saved.accent_custom.as_deref(), Some("#123456"), "queued actions cannot alter the other slot");
+            assert_eq!(saved.background_custom.as_deref(), Some("#0a0b0c"));
 
             // Reset returns each slot to its preset and closes the picker.
             let _ = app.update(Message::ColorPicker(Action::Open(Which::Background)));
@@ -380,6 +389,7 @@ mod tests {
         let at = |h: f32| Hsv { h, s: 1.0, v: 1.0 }.to_color();
         for (h, expected) in [
             (0.0, Color::from_rgb8(255, 0, 0)),
+            (30.0, Color::from_rgb8(255, 128, 0)),
             (60.0, Color::from_rgb8(255, 255, 0)),
             (120.0, Color::from_rgb8(0, 255, 0)),
             (180.0, Color::from_rgb8(0, 255, 255)),
@@ -410,6 +420,7 @@ mod tests {
             (Color::from_rgb8(0, 255, 128), 120.0 + 60.0 * 128.0 / 255.0),
             // Blue is the largest channel; red above green moves 64/255 of a sector toward magenta.
             (Color::from_rgb8(64, 0, 255), 240.0 + 60.0 * 64.0 / 255.0),
+            (Color::from_rgb8(96, 32, 128), 280.0),
         ] {
             let hsv = Hsv::from_color(color);
             assert!((hsv.h - hue).abs() < 0.01, "{color:?} read as hue {} not {hue}", hsv.h);
@@ -482,6 +493,7 @@ mod tests {
         // Bands step across the square and overlap by one pixel so no seam shows.
         assert_eq!(band_origin(size, 0, 0), Point::new(0.0, 0.0));
         assert_eq!(band_origin(size, 0, STEPS - 1), Point::new(220.0 * (STEPS - 1) as f32 / STEPS as f32, 0.0));
+        assert_eq!(band_origin(size, STEPS / 2, STEPS / 2), Point::new(110.0, 75.0), "the midpoint aligns on both axes");
         assert_eq!(band_size(size), iced::Size::new(220.0 / STEPS as f32 + 1.0, 150.0 / STEPS as f32 + 1.0));
         // The last band reaches past the edge, so the square has no unpainted rim.
         let last = band_origin(size, STEPS - 1, STEPS - 1);
@@ -491,6 +503,23 @@ mod tests {
         assert_eq!(marker(Hsv { h: 0.0, s: 0.0, v: 1.0 }, size), Point::new(0.0, 0.0));
         assert_eq!(marker(Hsv { h: 0.0, s: 1.0, v: 0.0 }, size), Point::new(220.0, 150.0));
         assert_eq!(marker(Hsv { h: 0.0, s: 0.5, v: 0.5 }, size), Point::new(110.0, 75.0));
+
+        use canvas::Program;
+        use iced_core::renderer::Headless;
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            crate::appearance::UI_FONT, 16.into(), Some("tiny-skia"),
+        )).unwrap();
+        let square = SvSquare { hsv: Hsv { h: 0.0, s: 0.5, v: 0.5 } };
+        assert!(!square.draw(&Drag::default(), &renderer, &Theme::Light, Rectangle::with_size(size), mouse::Cursor::Unavailable).is_empty());
+    }
+
+    #[test]
+    fn the_preview_paints_the_selected_color_and_outlines_it() {
+        let color = Color::from_rgb8(0xf0, 0xea, 0xd6);
+        let style = preview_style(color, Color::BLACK);
+        assert_eq!(style.background, Some(color.into()));
+        assert_eq!(style.border.color, Color::BLACK);
+        assert_eq!(style.border.width, 1.0);
     }
 
     #[test]

@@ -46,3 +46,232 @@ fn a_files_type_comes_from_its_name_on_every_platform() {
         assert_eq!(extension(value), want, "{value}");
     }
 }
+
+#[test]
+fn downloading_a_local_image_to_its_original_path_preserves_its_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let original = b"original image bytes";
+    std::fs::write(&source, original).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    let saved = save_with(&artifact, |title, name| {
+        assert_eq!(title, "Download");
+        assert_eq!(name, "image.png");
+        Ok(Some(source.clone()))
+    })
+    .unwrap();
+
+    assert_eq!(saved, Some(source.clone()));
+    assert_eq!(std::fs::read(source).unwrap(), original);
+}
+
+#[test]
+fn downloading_a_relative_image_to_its_absolute_path_preserves_its_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let original = b"relative image bytes";
+    std::fs::write(&source, original).unwrap();
+    let mut artifact = item(Kind::Image, "./image.png");
+    artifact.base_dir = directory.path().to_owned();
+
+    save_with(&artifact, |_, _| Ok(Some(source.clone()))).unwrap();
+
+    assert_eq!(std::fs::read(source).unwrap(), original);
+}
+
+#[test]
+fn downloading_a_local_image_to_a_hard_link_preserves_its_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let destination = directory.path().join("linked.png");
+    let original = b"hard linked image bytes";
+    std::fs::write(&source, original).unwrap();
+    std::fs::hard_link(&source, &destination).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    save_with(&artifact, |_, _| Ok(Some(destination.clone()))).unwrap();
+
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(std::fs::read(&destination).unwrap(), original);
+    assert!(same_file::is_same_file(source, destination).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn downloading_a_local_image_to_a_symlink_preserves_the_link() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let destination = directory.path().join("linked.png");
+    let original = b"symbolically linked image bytes";
+    std::fs::write(&source, original).unwrap();
+    std::os::unix::fs::symlink(&source, &destination).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    save_with(&artifact, |_, _| Ok(Some(destination.clone()))).unwrap();
+
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(std::fs::read(&destination).unwrap(), original);
+    assert!(
+        std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(same_file::is_same_file(source, destination).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn downloading_a_local_image_through_a_directory_alias_preserves_its_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let alias = directory.path().join("alias");
+    let original = b"aliased image bytes";
+    std::fs::write(&source, original).unwrap();
+    std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+    let destination = alias.join("image.png");
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    save_with(&artifact, |_, _| Ok(Some(destination.clone()))).unwrap();
+
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(std::fs::read(destination).unwrap(), original);
+}
+
+#[test]
+fn downloads_are_staged_beside_the_chosen_destination() {
+    let directory = tempfile::tempdir().unwrap();
+    for (destination, parent) in [
+        (directory.path().join("image.png"), directory.path()),
+        (Path::new("image.png").to_owned(), Path::new(".")),
+    ] {
+        let staged = stage_download(&destination).unwrap();
+        assert!(same_file::is_same_file(staged.path().parent().unwrap(), parent).unwrap());
+    }
+}
+
+#[test]
+fn downloading_a_local_image_replaces_a_distinct_file_with_the_original_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let destination = directory.path().join("download.png");
+    let original = b"downloaded image bytes";
+    std::fs::write(&source, original).unwrap();
+    std::fs::write(&destination, b"previous download").unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    let saved = save_with(&artifact, |_, _| Ok(Some(destination.clone()))).unwrap();
+
+    assert_eq!(saved, Some(destination.clone()));
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(std::fs::read(destination).unwrap(), original);
+}
+
+#[test]
+fn downloading_a_local_image_creates_a_distinct_copy() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let destination = directory.path().join("download.png");
+    let original = b"new download bytes";
+    std::fs::write(&source, original).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    let saved = save_with(&artifact, |_, _| Ok(Some(destination.clone()))).unwrap();
+
+    assert_eq!(saved, Some(destination.clone()));
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(std::fs::read(destination).unwrap(), original);
+}
+
+#[test]
+fn downloading_an_image_path_that_is_a_directory_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    std::fs::create_dir(&source).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    let error = save_with(&artifact, |_, _| Ok(Some(source.clone()))).unwrap_err();
+
+    assert!(error.contains("Only regular files"), "{error}");
+    assert!(source.is_dir());
+}
+
+#[test]
+fn cancelling_a_local_image_download_preserves_the_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let original = b"cancelled image bytes";
+    std::fs::write(&source, original).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    assert_eq!(save_with(&artifact, |_, _| Ok(None)).unwrap(), None);
+
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn downloading_an_inline_image_writes_its_decoded_bytes() {
+    use base64::Engine;
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("picked.png");
+    let bytes = b"inline png bytes";
+    let value = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+    let artifact = item(Kind::Image, &value);
+
+    let saved = save_with(&artifact, |_, name| {
+        assert_eq!(name, "image.png");
+        Ok(Some(destination.clone()))
+    })
+    .unwrap();
+
+    assert_eq!(saved, Some(destination.clone()));
+    assert_eq!(std::fs::read(destination).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_existing_destination_is_reported_not_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("image.png");
+    let destination = directory.path().join("locked.png");
+    std::fs::write(&source, b"new bytes").unwrap();
+    std::fs::write(&destination, b"kept bytes").unwrap();
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let artifact = item(Kind::Image, source.to_str().unwrap());
+
+    let result = save_with(&artifact, |_, _| Ok(Some(destination.clone())));
+
+    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(result.is_err(), "comparing against the existing file failed, so nothing is replaced");
+    assert_eq!(std::fs::read(destination).unwrap(), b"kept bytes");
+}
+
+#[test]
+fn a_bare_file_name_downloads_into_the_working_folder() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("image.png");
+        std::fs::write(&source, b"bare name bytes").unwrap();
+        let folder = directory.path().join("downloads");
+        std::fs::create_dir(&folder).unwrap();
+        std::env::set_current_dir(&folder).unwrap();
+        let artifact = item(Kind::Image, source.to_str().unwrap());
+
+        save_with(&artifact, |_, _| Ok(Some(PathBuf::from("saved.png")))).unwrap();
+
+        assert_eq!(std::fs::read(folder.join("saved.png")).unwrap(), b"bare name bytes");
+    });
+}
+
+#[test]
+fn a_download_is_staged_beside_its_destination() {
+    let folder = tempfile::tempdir().unwrap();
+    let destination = folder.path().join("report.pdf");
+    assert_eq!(staging_dir(&destination), folder.path(), "an explicit folder stages on its own filesystem");
+    assert_eq!(staging_dir(Path::new("report.pdf")), Path::new("."), "a bare filename stages in the working directory");
+    let staged = stage_download(&destination).unwrap();
+    assert_eq!(staged.path().parent(), Some(folder.path()));
+}

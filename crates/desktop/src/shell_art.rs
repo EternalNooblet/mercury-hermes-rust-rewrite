@@ -131,7 +131,7 @@ pub(super) mod roles {
     /// --portal-composer-fill.
     pub const NAVY_COMPOSER: Color = Color { r: 22.0 / 255.0, g: 22.0 / 255.0, b: 48.0 / 255.0, a: 1.0 };
     /// The stock ink ladder's mixing grounds: navy `(9,9,33)` in dark, paper `(247,247,250)` in light.
-    pub const NAVY_INK_GROUND: Color = Color { r: 9.0 / 255.0, g: 9.0 / 255.0, b: 33.0 / 255.0, a: 1.0 };
+    pub const NAVY_INK_GROUND: Color = super::rgb(9, 9, 33);
     pub const PAPER_INK_GROUND: Color = Color { r: 247.0 / 255.0, g: 247.0 / 255.0, b: 250.0 / 255.0, a: 1.0 };
     /// The stock rail fills sit on the navy canvas.
     pub const NAVY_RAIL_BASE: Color = Color { r: 9.0 / 255.0, g: 9.0 / 255.0, b: 33.0 / 255.0, a: 1.0 };
@@ -179,8 +179,7 @@ impl Accent {
     pub fn on(self) -> Color {
         match self {
             Self::Yellow | Self::Green | Self::Cyan => NAVY,
-            // Keep the label readable on any custom fill by its luminance.
-            Self::Custom(c) => if luminance(c) > 0.5 { NAVY } else { Color::WHITE },
+            Self::Custom(c) => contrast_ink(c),
             _ => Color::WHITE,
         }
     }
@@ -188,32 +187,42 @@ impl Accent {
     pub fn ink(self, dark: bool) -> Color {
         if dark { match self { Self::Blue => rgb(0x85, 0x85, 0xff), Self::Violet => rgb(0xb7, 0x9c, 0xff), Self::Pink => rgb(0xff, 0x80, 0xb0), Self::Red => rgb(0xff, 0x80, 0x80),
             Self::Orange => rgb(0xff, 0x9a, 0x52), Self::Yellow => rgb(0xf2, 0xf2, 0x00), Self::Green => rgb(0x3f, 0xd6, 0x8a), Self::Cyan => rgb(0x00, 0xf2, 0xf2),
-            Self::Custom(c) => legible(c, ground(dark).sidebar, true) } }
+            Self::Custom(c) => legible(c, ground(dark).sidebar) } }
         else { match self { Self::Red => rgb(0xb0, 0x0c, 0x0c), Self::Yellow => rgb(0x66, 0x60, 0x00), Self::Green => rgb(0x08, 0x6b, 0x36), Self::Cyan => rgb(0x00, 0x69, 0x6b),
-            Self::Custom(c) => legible(c, ground(dark).sidebar, false), other => other.fill() } }
+            Self::Custom(c) => legible(c, ground(dark).sidebar), other => other.fill() } }
     }
 }
 
 /// WCAG contrast ratio between two opaque colours, with the lighter one always on top.
 fn contrast(a: Color, b: Color) -> f32 {
-    let (la, lb) = (luminance(a) + 0.05, luminance(b) + 0.05);
-    if la > lb { la / lb } else { lb / la }
+    let relative = |c: Color| {
+        let linear = |channel: f32| if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) };
+        luminance(Color::from_rgb(linear(c.r), linear(c.g), linear(c.b))) + 0.05
+    };
+    let (la, lb) = (relative(a), relative(b));
+    la.max(lb) / la.min(lb)
 }
 
-/// Nudge `color` away from `ground` (toward white in dark, black in light) until its contrast
-/// clears 3:1, so a custom accent used as a ring or link stays visible on any background. This only
-/// touches the brand-ink role, never the foreground text, which stays exactly as the skin sets it.
-fn legible(color: Color, ground: Color, dark: bool) -> Color {
-    let target = if dark { Color::WHITE } else { Color::BLACK };
-    let mut out = color;
-    for step in 1..=10 {
-        if contrast(out, ground) >= 3.0 {
-            break;
-        }
-        let t = step as f32 / 10.0;
-        out = Color::from_rgb(out.r + (target.r - out.r) * t, out.g + (target.g - out.g) * t, out.b + (target.b - out.b) * t);
+fn contrast_ink(background: Color) -> Color {
+    [Color::WHITE, Color::BLACK]
+        .into_iter()
+        .max_by(|a, b| contrast(*a, background).total_cmp(&contrast(*b, background)))
+        .expect("two contrasting colors")
+}
+
+/// Keep readable brand ink. Otherwise move it toward the endpoint with more contrast.
+fn legible(color: Color, ground: Color) -> Color {
+    if contrast(color, ground) >= 3.0 {
+        return color;
     }
-    out
+    let target = contrast_ink(ground);
+    for step in 1..=10 {
+        let out = mix(color, target, step as f32 / 10.0);
+        if contrast(out, ground) >= 3.0 {
+            return out;
+        }
+    }
+    target
 }
 
 static ACTIVE_ACCENT: Mutex<Accent> = Mutex::new(Accent::Blue);
@@ -464,8 +473,10 @@ mod ground_tests {
         let light = Color::from_rgb8(0xf2, 0xf2, 0x00);
         let dark = Color::from_rgb8(0x20, 0x10, 0x30);
         assert_eq!(Accent::Custom(light).fill(), light);
-        assert_eq!(Accent::Custom(light).on(), NAVY, "dark ink on a bright fill");
+        assert_eq!(Accent::Custom(light).on(), Color::BLACK, "dark ink on a bright fill");
         assert_eq!(Accent::Custom(dark).on(), Color::WHITE, "light ink on a dark fill");
+        let medium = rgb(0x80, 0x80, 0x80);
+        assert!(contrast(Accent::Custom(medium).on(), medium) >= 4.5, "label contrast on mid-gray");
     }
 
     // The active accent/ground are process-wide, so these two cases share one test to keep
@@ -512,6 +523,7 @@ mod ground_tests {
         assert_eq!((bright.r, bright.a), (1.0, 0.80));
         let dim = Ground::Custom(Color::from_rgb8(0x10, 0x10, 0x10)).colors(true).veil();
         assert!((dim.a - 0.943).abs() < 1e-6 && dim.r < 0.1);
+        assert_eq!(Ground::Custom(rgb(102, 102, 102)).colors(true).veil(), Color { a: 0.80, ..Color::WHITE }, "the threshold uses the light veil");
         // The role helper resolves the active ground for the mode.
         set_ground(Ground::Plum);
         assert_eq!(roles::stage_veil(false), Ground::Plum.colors(false).veil());
@@ -558,22 +570,22 @@ mod ground_tests {
     fn legible_keeps_a_readable_colour_and_lifts_one_that_is_not() {
         // Already clear of the ground: the picked colour is applied exactly.
         let clear = rgb(0xff, 0xff, 0xff);
-        assert_eq!(legible(clear, Color::BLACK, true), clear, "a readable ink is untouched");
+        assert_eq!(legible(clear, Color::BLACK), clear, "a readable ink is untouched");
         // Too close to the ground: it is nudged toward white in dark mode until it clears 3:1.
         let quiet = rgb(0x30, 0x30, 0x30);
-        let lifted = legible(quiet, rgb(0x20, 0x20, 0x20), true);
+        let lifted = legible(quiet, rgb(0x20, 0x20, 0x20));
         assert!(contrast(lifted, rgb(0x20, 0x20, 0x20)) >= 3.0, "dark mode lifts toward white");
         assert!(lifted.r > quiet.r && (lifted.r - lifted.g).abs() < 1e-6, "and moves all channels together");
+        assert!(lifted.r < 1.0, "a small adjustment keeps more of the selected color than white");
         // Light mode moves toward black instead, so a pale ink darkens.
         let pale = rgb(0xfa, 0xfa, 0xfa);
-        let deepened = legible(pale, rgb(0xff, 0xff, 0xff), false);
+        let deepened = legible(pale, rgb(0xff, 0xff, 0xff));
         assert!(contrast(deepened, rgb(0xff, 0xff, 0xff)) >= 3.0, "light mode darkens toward black");
         assert!(deepened.r < pale.r);
-        // A colour that never clears 3:1 still takes all ten steps rather than stopping early.
-        let hopeless = rgb(0x00, 0x00, 0x00);
-        let stepped = legible(hopeless, rgb(0x01, 0x01, 0x01), true);
-        assert!(stepped.r > 0.0, "ten tenths of the way to white: {}", stepped.r);
-        assert!((stepped.r - 0.0).abs() > 1e-6 || (stepped.g - 0.0).abs() > 1e-6, "it did move off black");
+        for (color, dark) in [(Color::WHITE, true), (Color::BLACK, false)] {
+            let surface = Ground::Custom(color).colors(dark).sidebar;
+            assert!(contrast(legible(color, surface), surface) >= 3.0, "rendered custom surface: {surface:?}");
+        }
     }
 
     #[test]
