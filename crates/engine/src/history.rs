@@ -24,6 +24,16 @@ pub struct ProviderContinuation {
     pub(crate) parts: Vec<crate::provider::ResponsePart>,
 }
 
+impl ProviderContinuation {
+    pub(crate) fn clear_reasoning(continuation: &mut Option<Self>) {
+        if let Some(saved) = continuation {
+            saved.reasoning_content.clear();
+            saved.parts.retain(|part| !matches!(part, crate::provider::ResponsePart::Reasoning { .. }));
+            if saved.parts.is_empty() { *continuation = None; }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Entry {
@@ -56,6 +66,9 @@ pub struct Turn {
     pub model: String,
     pub entries: Vec<Entry>,
     pub status: Status,
+    /// Original Unix nanosecond timestamps, with the prompt first and then one slot per entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_times: Vec<Option<i64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,7 +100,7 @@ impl Default for History {
 impl History {
     pub fn clear_provider_continuations(&mut self) {
         for entry in self.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
-            if let Entry::Assistant { continuation, .. } = entry { *continuation = None; }
+            if let Entry::Assistant { continuation, .. } = entry { ProviderContinuation::clear_reasoning(continuation); }
         }
     }
 
@@ -99,6 +112,13 @@ impl History {
         for turn in &mut self.turns {
             turn.context.clear();
             turn.attachments.clear();
+            if !turn.message_times.is_empty() {
+                turn.message_times = std::iter::once(turn.message_times.first().copied().flatten())
+                    .chain(turn.entries.iter().enumerate()
+                        .filter(|(_, entry)| !matches!(entry, Entry::Tool { .. }))
+                        .map(|(index, _)| turn.message_times.get(index + 1).copied().flatten()))
+                    .collect();
+            }
             turn.entries.retain(|entry| !matches!(entry, Entry::Tool { .. }));
             for entry in &mut turn.entries {
                 if let Entry::Assistant { calls, .. } = entry {
@@ -112,7 +132,7 @@ impl History {
         self.summary.as_ref().filter(|summary| summary.through <= self.turns.len())
     }
 
-    /// Keep the first `turns` turns and discard provider continuation state when history changes.
+    /// Keep the first `turns` turns and discard private reasoning when history changes.
     /// A summary of removed turns goes with them so it cannot apply when the chat grows again.
     pub fn rewind(&mut self, turns: usize) {
         let shortened = turns < self.turns.len();
@@ -588,7 +608,7 @@ mod storage_tests {
     use serde_json::json;
 
     fn running(text: &str) -> Turn {
-        Turn { attachments: vec![], prompt: "p".into(), context: String::new(), model: "m".into(),
+        Turn { message_times: vec![], attachments: vec![], prompt: "p".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: text.into(), calls: vec![] }], status: Status::Running }
     }
 
@@ -651,6 +671,36 @@ mod storage_tests {
         store.save(&reopened).unwrap();
         assert_eq!(read_history(&dir).unwrap(), reopened);
         assert!(!dir.join(LEGACY).exists());
+    }
+
+    #[test]
+    fn restricting_history_to_text_keeps_the_remaining_message_times() {
+        let mut history: History = serde_json::from_value(json!({
+            "version": 1,
+            "turns": [{
+                "prompt": "Question", "model": "test", "status": {"state":"complete"},
+                "message_times": [1, 2, 3, 4, 5],
+                "entries": [
+                    {"role":"assistant", "text":"Checking", "calls":[{"id":"call", "name":"clock", "arguments":"{}"}]},
+                    {"role":"tool", "id":"call", "name":"clock", "approved":false, "result":"Result"},
+                    {"role":"user", "text":"Continue"},
+                    {"role":"assistant", "text":"Answer", "calls":[]}
+                ]
+            }, {
+                "prompt": "Older saved turn", "model": "test", "status": {"state":"complete"},
+                "entries": [{"role":"assistant", "text":"Older answer", "calls":[]}]
+            }]
+        })).unwrap();
+        history.restrict_to_text();
+        assert_eq!(history.turns[0].message_times, vec![Some(1), Some(2), Some(4), Some(5)]);
+        assert_eq!(history.turns[0].entries.len(), 3);
+        assert!(history.turns[1].message_times.is_empty());
+        assert!(matches!(&history.turns[0].entries[0], Entry::Assistant { calls, .. } if calls.is_empty()));
+        let temporary = tempfile::tempdir().unwrap();
+        create_conversation(temporary.path(), &history).unwrap();
+        assert_eq!(read_history(temporary.path()).unwrap(), history);
+        history.rewind(1);
+        assert_eq!(history.turns[0].message_times, vec![Some(1), Some(2), Some(4), Some(5)]);
     }
 
     #[test]
