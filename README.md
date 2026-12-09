@@ -2,8 +2,10 @@
 
 **Mercury is a native Hermes desktop app that learns workflows you approve.**
 
+![Mercury drafts a meeting-notes skill with /learn, you review and approve it on the Skills page, then it follows it in a fresh chat](assets/docs/mercury-learn-demo.gif)
+
 1. **Teach it once.** Type `/learn` and describe a workflow, such as the format you want for release notes. Mercury drafts it as a skill.
-2. **Review exactly what it learned.** The skill is staged, not active. Open `/skills` to read the whole change and approve or reject it.
+2. **Review exactly what it learned.** The skill waits for review. In a local profile, open `/skills` to read the whole change and approve or reject it.
 3. **Use it in a fresh chat.** Once approved, every new chat can follow it.
 
 | Platform | Download |
