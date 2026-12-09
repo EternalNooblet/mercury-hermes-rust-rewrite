@@ -94,6 +94,12 @@ pub(super) struct State {
     owner: Option<Owner>,
 }
 
+impl State {
+    fn soul_dirty(&self) -> bool {
+        self.soul_saved.as_ref().is_some_and(|saved| self.soul.text() != *saved)
+    }
+}
+
 pub(super) struct Owner {
     name: String, pub(super) library: Option<hermes_library::Library>, pub(super) settings: super::profile_settings::State,
     /// Its model, voice and providers, read when one of those sections is first opened.
@@ -306,7 +312,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 row![text("Sessions").size(12).color(p.muted).width(120), text(profile.sessions.to_string()).size(12)],
                 row![text("Folder").size(12).color(p.muted).width(120), text(profile.path.display().to_string()).size(11).font(iced::Font::MONOSPACE)],
             ].spacing(6);
-            let dirty = state.soul_saved.as_ref().is_some_and(|saved| state.soul.text() != *saved);
+            let dirty = state.soul_dirty();
             let soul = column![
                 row![column![text("SOUL.md").size(13).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet — write the persona this profile always uses.", Some(_) => "The persona this profile always uses." }).size(11).color(p.muted)].spacing(2).width(Fill),
                     text(if dirty { "Unsaved changes" } else { "" }).size(11).color(p.muted),
@@ -526,7 +532,7 @@ pub(super) fn delete_copy(profile: &Profile) -> (String, &'static str, &'static 
 fn soul_editor(state: &State, dark: bool) -> Element<'_, Message> {
     use super::portal_shell::roles;
     let act = Message::Profile;
-    let dirty = state.soul_saved.as_ref().is_some_and(|saved| state.soul.text() != *saved);
+    let dirty = state.soul_dirty();
     column![
         row![column![text("SOUL.md").size(15).font(ui::medium()), text(match state.soul_saved.as_deref() { None => "SOUL.md could not be loaded.", Some("") => "No SOUL.md yet: write the persona this agent always uses.", Some(_) => "The persona this agent always uses." }).size(13).color(roles::ink(dark, 0.55))].spacing(4).width(Fill),
             text(if dirty { "Unsaved changes" } else { "" }).size(12).color(roles::ink(dark, 0.5)),

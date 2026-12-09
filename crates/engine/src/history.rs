@@ -612,6 +612,24 @@ mod storage_tests {
         fs::write(dir.join(LEGACY), serde_json::to_vec(&saved).unwrap()).unwrap();
     }
 
+    #[test]
+    fn the_turn_probe_finds_database_and_legacy_conversations_but_skips_empty_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        let empty = sessions.join("empty");
+        let native = sessions.join("native");
+        let old = sessions.join("legacy");
+        let history = History { turns: vec![running("A saved reply")], ..Default::default() };
+        create_conversation(&empty, &History::default()).unwrap();
+        create_conversation(&native, &history).unwrap();
+        legacy(&old, &history, None, 1);
+
+        let db = db::open(root.path()).unwrap();
+        assert!(!conversation_may_have_turns(&db, &empty).unwrap());
+        assert!(conversation_may_have_turns(&db, &native).unwrap());
+        assert!(conversation_may_have_turns(&db, &old).unwrap());
+    }
+
     fn rows_written(store: &Store, save: impl FnOnce()) -> u64 {
         // Count only canonical rows: derived FTS tables and their shadow writes are
         // intentionally excluded from the incremental transcript-write invariant.
