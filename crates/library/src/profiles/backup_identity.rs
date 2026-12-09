@@ -238,4 +238,47 @@ mod tests {
         assert_ne!(FileIdentity::from(base), FileIdentity::from(other_file));
         assert_ne!(FileIdentity::from(base), FileIdentity::from(other_volume));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_files_and_hardlinks_are_identified_by_file_id() {
+        let root = tempfile::tempdir().unwrap();
+        let protected_path = root.path().join("protected.txt");
+        let protected_alias = root.path().join("protected-alias.txt");
+        let ordinary_path = root.path().join("ordinary.txt");
+        let ordinary_alias = root.path().join("ordinary-alias.txt");
+        let single_path = root.path().join("single.txt");
+
+        fs::write(&protected_path, b"live database").unwrap();
+        fs::hard_link(&protected_path, &protected_alias).unwrap();
+        fs::write(&ordinary_path, b"user data").unwrap();
+        fs::hard_link(&ordinary_path, &ordinary_alias).unwrap();
+        fs::write(&single_path, b"single link").unwrap();
+
+        let protected = ProtectedFiles::load([protected_path.clone()]).unwrap();
+        assert!(protected.open_candidate(&protected_path).unwrap().is_none());
+        assert!(protected.open_candidate(&protected_alias).unwrap().is_none());
+
+        let mut linked = protected.open_candidate(&ordinary_alias).unwrap()
+            .expect("an unrelated hard link must remain eligible for the archive");
+        let linked_metadata = linked.as_file_mut().metadata().unwrap();
+        assert_eq!(
+            linked.hardlink_key(&linked_metadata).unwrap(),
+            Some(linked.identity),
+            "an ordinary file with multiple links must expose its file identity",
+        );
+
+        let mut single = protected.open_candidate(&single_path).unwrap()
+            .expect("an independent file must remain eligible for the archive");
+        let single_metadata = single.as_file_mut().metadata().unwrap();
+        assert_eq!(single.hardlink_key(&single_metadata).unwrap(), None);
+
+        let identity = windows_identity(&File::open(&protected_path).unwrap()).unwrap();
+        let alias_identity = windows_identity(&File::open(&protected_alias).unwrap()).unwrap();
+        let ordinary_identity = windows_identity(&File::open(&ordinary_path).unwrap()).unwrap();
+        assert_ne!(identity, FileIdentity::default());
+        assert_eq!(identity, alias_identity, "hard links share the same Windows file ID");
+        assert_ne!(identity, ordinary_identity, "independent files have different Windows file IDs");
+    }
+
 }
