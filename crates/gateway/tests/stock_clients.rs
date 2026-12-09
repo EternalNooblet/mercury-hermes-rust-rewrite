@@ -69,6 +69,129 @@ fn status(error: Error) -> u16 {
     }
 }
 
+fn provision_password(
+    home: &Path,
+    username: Option<&str>,
+    password: &str,
+    shadow: Option<&str>,
+) -> std::process::Output {
+    use std::io::Write;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
+    command
+        .args(["gateway", "password", "--data-dir"])
+        .arg(home)
+        .arg("--password-stdin");
+    if let Some(name) = username {
+        command.args(["--username", name]);
+    }
+    for key in ["USERNAME", "PASSWORD", "PASSWORD_HASH"] {
+        command.env_remove(format!("HERMES_DASHBOARD_BASIC_AUTH_{key}"));
+    }
+    if let Some(key) = shadow {
+        command.env(key, "override-fixture");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(password.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(password.trim_end()) && !text.contains("override-fixture"));
+    }
+    output
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_provisions_and_rotates_only_the_selected_published_password() {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join("config.yaml");
+    fs::write(
+        &path,
+        format!("webapp:\n  public_url: {ORIGIN}/hermes\nother: keep\n"),
+    )
+    .unwrap();
+    let start = || Gateway::start(GatewayConfig::new(home.path(), Config::from_env()));
+    let login = |base: String, password: &'static str| async move {
+        http()
+            .post(format!("{base}/auth/password-login"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(&json!({"provider":"basic","username":"operator","password":password}))
+            .send()
+            .await
+            .unwrap()
+    };
+    let original = "first fixture pass";
+    let new = "second fixture pass";
+    assert!(
+        provision_password(home.path(), Some("operator"), original, None)
+            .status
+            .success()
+    );
+    let gateway = start().await.unwrap();
+    assert!(
+        login(gateway.http_url(), original)
+            .await
+            .headers()
+            .contains_key(header::SET_COOKIE)
+    );
+    gateway.shutdown().await.unwrap();
+    let before = fs::read(&path).unwrap();
+    let key = if cfg!(windows) {
+        "hermes_dashboard_basic_auth_password"
+    } else {
+        "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD"
+    };
+    assert!(
+        !provision_password(home.path(), None, new, Some(key))
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(
+        provision_password(home.path(), None, new, None)
+            .status
+            .success()
+    );
+    let config = fs::read_to_string(&path).unwrap();
+    assert!(config.contains("other: keep") && config.contains("scrypt$"));
+    assert!(!config.contains(original) && !config.contains(new));
+    let gateway = start().await.unwrap();
+    assert_eq!(
+        login(gateway.http_url(), original).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        login(gateway.http_url(), new)
+            .await
+            .headers()
+            .contains_key(header::SET_COOKIE)
+    );
+    gateway.shutdown().await.unwrap();
+
+    let shared = hermes_gateway::GatewayHost::bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let mounted = shared
+        .start_profile(GatewayConfig::new(home.path(), Config::from_env()))
+        .await
+        .unwrap();
+    let output = provision_password(home.path(), None, original, None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&mounted.api_base_url()));
+    assert_eq!(fs::read_to_string(&path).unwrap(), config);
+    shared.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn published_password_login_and_tickets_are_bound_to_profile_purpose_and_audience() {
     let home = TempDir::new().unwrap();
