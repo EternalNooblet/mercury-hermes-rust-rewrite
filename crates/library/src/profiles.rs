@@ -577,19 +577,23 @@ pub(crate) fn lock_named_open(home: &Path, held: Option<&fs::File>) -> Result<Op
     if !hermes_engine::profile_home::is_named_home(home) { return Ok(None) }
     let registry = registry_root(home)?;
     let managed = registry.join("profiles.lock").is_file();
-    let lock = if held.is_some() { None } else {
-        fs::create_dir_all(registry)?;
-        Some(lock_registry(registry)?)
-    };
     Library::refuse_incomplete_deletion(home)?;
+    // A healthy home has nothing to decide: the open reads it without the registry lock, so it
+    // does not wait behind an export or another profile's mutation.
+    if home.is_dir() { return Ok(None) }
     // A first run may point directly at a standalone named home. Once its registry manages
     // profiles, only creation and import can bring a missing name back.
     ensure!(
-        home.is_dir() || (!managed && held.is_none() && !registry.join("profiles").exists()),
+        !managed && held.is_none() && !registry.join("profiles").exists(),
         "Profile '{}' no longer exists; create it again or open another profile",
         name_for_home(home)
     );
-    Ok(lock)
+    // The one open that changes the registry is the first run that creates the home; it holds the
+    // lock while it decides and creates it.
+    fs::create_dir_all(registry)?;
+    let lock = lock_registry(registry)?;
+    fs::create_dir_all(home)?;
+    Ok(Some(lock))
 }
 
 /// The id a profile's home records, minting the first one for a profile that predates identity

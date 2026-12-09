@@ -55,6 +55,9 @@ fn only_a_finished_delete_record_lets_create_replace_the_leftovers() {
         let library = Library::open(dir.path()).unwrap();
         let work = library.create_profile("work").unwrap();
         if !empty { fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap(); }
+        // A provably empty shell holds nothing: creation records an identity file, so the fixture
+        // removes it to hand the retry the empty folder a finished deletion leaves.
+        else { fs::remove_file(work.path.join(hermes_engine::profile_home::IDENTITY_FILE)).unwrap(); }
         fs::write(delete_record_path(dir.path(), "work"), record).unwrap();
         let created = library.create_profile("work");
         match *expected {

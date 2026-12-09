@@ -207,7 +207,11 @@ impl Library {
     pub(crate) fn open_holding(root: impl AsRef<Path>, held: Option<&std::fs::File>) -> Result<Self> {
         let root = Self::resolved_for_check(&std::path::absolute(root.as_ref())?)?;
         let opened = profiles::lock_named_open(&root, held)?;
-        fs::create_dir_all(&root).context("Could not create the native library directory")?;
+        // A named home was created above when this open was allowed to create it, so only a default
+        // or custom home is created here: a named one a delete removed meanwhile is never put back.
+        if !hermes_engine::profile_home::is_named_home(&root) {
+            fs::create_dir_all(&root).context("Could not create the native library directory")?;
+        }
         let root = fs::canonicalize(&root).context("Could not resolve the native library directory")?;
         Self::refuse_incomplete_deletion(&root)?;
         let identity = profiles::named_home_identity(&root)?;
