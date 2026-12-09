@@ -1552,6 +1552,16 @@ mod tests {
     }
 
     #[test]
+    fn a_soul_that_cannot_be_read_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap();
+        fs::create_dir(work.path.join("SOUL.md")).unwrap();
+        let error = library.profile_soul_snapshot("work").unwrap_err();
+        assert!(format!("{error:#}").contains("Could not read"), "an unreadable SOUL is reported, not shown empty: {error:#}");
+    }
+
+    #[test]
     fn healthy_opens_skip_the_lock_but_initialization_and_repair_take_it() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
@@ -1566,16 +1576,20 @@ mod tests {
         });
         crate::tests::save_history(&chat.directory, &history);
         assert!(opened.touch_session(&chat.id).unwrap().last_active.is_some());
+        let idle = opened.create_session(None, Some("Idle chat")).unwrap();
         let first = opened.create_bot("First", "", "", "").unwrap();
         let second = opened.create_bot("Second", "", "", "").unwrap();
         let group = opened.create_group("Team", &[first.name, second.name]).unwrap();
         let group_chat = opened.group_chat(&group.id).unwrap();
         fs::remove_file(dir.path().join("profiles.lock")).unwrap();
         fs::remove_file(work.path.join("library.lock")).unwrap();
-        // Completed chats and registered group chats do not need repairs.
+        // Recorded activity, an idle chat and a registered group do not need repairs.
         let reopened = Library::open(&work.path).unwrap();
         assert!(!dir.path().join("profiles.lock").exists(), "a healthy open takes no lock");
         assert!(!work.path.join("library.lock").exists(), "a healthy open does not enter the catalog writer");
+        assert_eq!(reopened.identity(), opened.identity());
+        assert_eq!(reopened.session(&chat.id).unwrap().title, "Completed chat");
+        assert_eq!(reopened.session(&idle.id).unwrap().title, "Idle chat");
         assert_eq!(reopened.session(&group_chat.id).unwrap().bot, group_chat.bot);
         assert_eq!(claimed(&work.path), ordinary(&work.path).to_string_lossy());
         // A record to finish makes the same open take it.
