@@ -559,6 +559,34 @@ pub(super) fn emoji_font(value: &str) -> Option<Font> {
 }
 
 #[test]
+fn a_swatch_is_painted_by_its_fill_or_the_custom_gradient_and_rung_when_selected() {
+    let fill = Color::from_rgb8(0x12, 0x34, 0x56);
+    let ring = Color::from_rgb8(0xff, 0x00, 0x00);
+    let hairline = Color::from_rgb8(0x00, 0xff, 0x00);
+    // A preset swatch is a flat fill, not a gradient.
+    let plain = swatch_style(fill, false, ring, hairline, false);
+    match plain.background {
+        Some(iced::Background::Color(color)) => assert_eq!(color, fill, "the swatch wears its own colour"),
+        ref other => panic!("a preset swatch is a flat fill, got {other:?}"),
+    }
+    // The unset custom slot wears the multi-hue gradient instead of any single colour.
+    let custom = swatch_style(fill, false, ring, hairline, true);
+    assert!(matches!(custom.background, Some(iced::Background::Gradient(_))), "the custom slot is a gradient");
+    assert_ne!(custom.background, plain.background, "the gradient is not the picked colour");
+    // The border is always drawn: the ring when selected, else the hairline that keeps a pale swatch visible.
+    assert_eq!(plain.border.color, hairline, "an unselected swatch wears the hairline");
+    assert_eq!(plain.border.width, 2.0);
+    assert_eq!(plain.border.radius, iced::border::Radius::from(12.0));
+    let selected = swatch_style(fill, true, ring, hairline, false);
+    assert_eq!(selected.border.color, ring, "the selected swatch wears its ring");
+    assert_ne!(selected.border.color, hairline);
+    // A selected custom swatch keeps the ring and the gradient.
+    let selected_custom = swatch_style(fill, true, ring, hairline, true);
+    assert_eq!(selected_custom.border.color, ring);
+    assert!(matches!(selected_custom.background, Some(iced::Background::Gradient(_))));
+}
+
+#[test]
 fn system_mode_follows_the_os_theme() {
     let preferences = Preferences::default();
     assert_eq!(preferences.mode, Mode::System);
@@ -807,23 +835,24 @@ pub(super) fn palette(dark: bool) -> ui::Palette {
 pub(super) fn srgb_mix(ground: Color, ink: Color, alpha: f32) -> Color {
     Color::from_rgb(ground.r + (ink.r - ground.r) * alpha, ground.g + (ink.g - ground.g) * alpha, ground.b + (ink.b - ground.b) * alpha)
 }
-/// Light portal roles (color.css :not(.dark)): white stage and sidebar over the
-/// #f2f2f2 canvas, brand blue ink, the 80/72/64 text ladder.
+/// Light portal roles (color.css :not(.dark)): white stage and sidebar over the ground canvas,
+/// brand blue ink, the 80/72/64 text ladder.
 fn portal_light(skin: ui::Palette) -> ui::Palette {
-    let ink = |a: f32| srgb_mix(Color::from_rgb8(250, 250, 250), skin.foreground, a);
+    let ground = super::shell_art::ground(false);
+    let ink = |a: f32| srgb_mix(ground.ink_ground, skin.foreground, a);
     ui::Palette {
-        background: Color::from_rgb8(250, 250, 250), sidebar: Color::from_rgb8(254, 254, 254), card: Color::WHITE, accent: super::shell_art::accent().ink(false),
+        background: ground.base, sidebar: ground.sidebar, card: ground.card, accent: super::shell_art::accent().ink(false),
         foreground: skin.foreground, muted: ink(0.72), secondary: ink(0.05), border: ink(0.10),
     }
 }
-/// Dark mode is the redesign's portal shell: the navy roles over the artwork,
+/// Dark mode is the redesign's portal shell: the ground's navy roles over the artwork,
 /// with the skin supplying only its foreground (--ui-base).
 fn portal_dark(skin: ui::Palette) -> ui::Palette {
-    use super::shell_art::roles;
+    let ground = super::shell_art::ground(true);
     // Opaque: iced blends translucent fills in linear light, where a 5% white reads near 25%.
-    let ink = |a: f32| srgb_mix(roles::STAGE, skin.foreground, a);
+    let ink = |a: f32| srgb_mix(ground.ink_ground, skin.foreground, a);
     ui::Palette {
-        background: roles::STAGE, sidebar: roles::SIDEBAR, card: roles::COMPOSER, accent: super::shell_art::accent().ink(true),
+        background: ground.base, sidebar: ground.sidebar, card: ground.card, accent: super::shell_art::accent().ink(true),
         foreground: skin.foreground, muted: ink(0.6), secondary: ink(0.05), border: ink(0.08),
     }
 }
@@ -1214,20 +1243,61 @@ fn font_row(app: &Hermes, terminal: bool) -> Element<'_, Message> {
     .into()
 }
 
-/// "Make it yours" (discovery/make-it-yours.tsx): accent, light or dark, artwork.
+/// The swatch style: the gradient for the unset custom slot, else the given fill, plus its ring.
+fn swatch_style(fill: Color, selected: bool, ring: Color, hairline: Color, custom: bool) -> button::Style {
+    let border = iced::Border { color: if selected { ring } else { hairline }, width: 2.0, radius: 12.0.into() };
+    button::Style {
+        background: if custom {
+            Some(iced::Background::Gradient(iced::Gradient::Linear(iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_4))
+                .add_stop(0.0, Color::from_rgb8(0xb0, 0x12, 0x4f)).add_stop(0.33, Color::from_rgb8(0xf2, 0xf2, 0x00))
+                .add_stop(0.66, Color::from_rgb8(0x00, 0xf2, 0x79)).add_stop(1.0, Color::from_rgb8(0x00, 0x00, 0xf2)))))
+        } else { Some(fill.into()) },
+        border, ..Default::default()
+    }
+}
+
+/// A 22px colour swatch button. `fill` paints it; a `custom` one wears a multi-hue gradient.
+/// `hairline` draws an always-present outline so a pale swatch stays visible on a pale card.
+fn swatch(style: button::Style, on_press: Message) -> Element<'static, Message> {
+    button(Space::new().width(22).height(22)).padding(0)
+        .on_press(on_press)
+        .style(move |_, _| style)
+        .into()
+}
+
+fn preset_swatch_style<T: PartialEq>(fill: Color, choice: T, current: T, palette: ui::Palette) -> button::Style {
+    swatch_style(fill, choice == current, palette.foreground, palette.ink(0.18), false)
+}
+
+/// "Make it yours" (discovery/make-it-yours.tsx): accent, background, light or dark, artwork.
 /// Shared by Settings › Appearance and the first-run splash.
 pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
+    use super::color_picker::{Action as Picker, Which};
     let p = ui::palette(app.dark);
     let prefs = &app.appearance.preferences;
-    // "Make it yours" (discovery/make-it-yours.tsx): accent, light or dark, artwork.
+    // "Make it yours" (discovery/make-it-yours.tsx): accent, background, light or dark, artwork.
     let accent = super::shell_art::accent();
+    // A hairline keeps a pale swatch (light-mode grounds) visible on the pale settings card.
+    let hairline = p.ink(0.18);
     let mut swatches = row![].spacing(10);
     for choice in super::shell_art::ACCENTS {
-        let selected = choice == accent; let fill = choice.fill(); let ring = p.foreground;
-        swatches = swatches.push(widget::tooltip(button(Space::new().width(22).height(22)).padding(0).on_press(Message::PortalAccent(choice))
-            .style(move |_, _| button::Style { background: Some(fill.into()), border: iced::Border { color: if selected { ring } else { Color::TRANSPARENT }, width: 2.0, radius: 12.0.into() }, ..Default::default() }),
+        swatches = swatches.push(widget::tooltip(swatch(preset_swatch_style(choice.fill(), choice, accent, p), Message::PortalAccent(choice)),
             text(choice.label()).size(11), widget::tooltip::Position::Top));
     }
+    // The custom slot opens the picker and wears the current custom colour (or the rainbow when unset).
+    swatches = swatches.push(widget::tooltip(swatch(swatch_style(accent.fill(), accent.is_custom(), p.foreground, hairline, accent.shows_rainbow()), Message::ColorPicker(Picker::Open(Which::Accent))),
+        text("Custom…").size(11), widget::tooltip::Position::Top));
+
+    let current = super::shell_art::chosen_ground();
+    let mut grounds = row![].spacing(10);
+    for choice in super::shell_art::GROUNDS {
+        let fill = choice.colors(app.dark).base;
+        grounds = grounds.push(widget::tooltip(swatch(preset_swatch_style(fill, choice, current, p), Message::PortalBackground(choice)),
+            text(choice.label()).size(11), widget::tooltip::Position::Top));
+    }
+    grounds = grounds.push(widget::tooltip(swatch(swatch_style(current.colors(app.dark).base, current.is_custom(), p.foreground, hairline, current.shows_rainbow()), Message::ColorPicker(Picker::Open(Which::Background))),
+        text("Custom…").size(11), widget::tooltip::Position::Top));
+
     let painted = app.artwork.map(|a| super::shell_art::for_mode(a, app.dark));
     let mut tiles = column![].spacing(10);
     for group in super::shell_art::artworks_for(app.dark).chunks(5) {
@@ -1246,16 +1316,22 @@ pub(super) fn make_it_yours(app: &Hermes) -> Element<'_, Message> {
         for _ in group.len()..5 { line = line.push(Space::new().width(Fill)); }
         tiles = tiles.push(line);
     }
-    column![
+    let mut content = column![
         super::settings::section_title("Make it yours", app.dark),
         super::settings::card(vec![
             super::settings::card_row("Color", "The accent for buttons, switches, links and selection.", swatches.into(), app.dark),
+            super::settings::card_row("Background", "The base colour behind the shell and artwork.", grounds.into(), app.dark),
             super::settings::card_row("Light or dark", "", row![mode_button("Light", Mode::Light, prefs.mode), mode_button("Dark", Mode::Dark, prefs.mode), mode_button("System", Mode::System, prefs.mode)].spacing(2).into(), app.dark),
         ], app.dark),
-        Space::new().height(6),
-        super::settings::section_title("Make it beautiful", app.dark),
-        tiles,
-    ].spacing(10).into()
+    ].spacing(10);
+    // The open custom picker sits directly under the card, for whichever slot opened it.
+    for which in [super::color_picker::Which::Accent, super::color_picker::Which::Background] {
+        if app.color_picker.is_open(which) { content = content.push(super::color_picker::view(app, which)); }
+    }
+    content = content.push(Space::new().height(6));
+    content = content.push(super::settings::section_title("Make it beautiful", app.dark));
+    content = content.push(tiles);
+    content.into()
 }
 
 #[cfg(test)]
