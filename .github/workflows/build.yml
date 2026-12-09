@@ -263,7 +263,7 @@ jobs:
       - name: Fetch Herdr Zig dependencies
         if: runner.os == 'Linux' || github.event_name != 'pull_request'
         shell: bash
-        timeout-minutes: 10
+        timeout-minutes: 13
         run: |
           # Use the Ghostty checkout and package hashes selected by Cargo.lock.
           rust_host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
@@ -290,6 +290,13 @@ jobs:
           import sys
           import time
 
+          def cache_archive(archive, expected_hash):
+              package_hash = subprocess.check_output(
+                  ["zig", "fetch", str(archive)], timeout=30, text=True,
+              ).strip()
+              if package_hash != expected_hash:
+                  sys.exit(f"{archive.name} does not match the pinned Zig package hash.")
+
           translate_c = Path("pkg/translate-c/build.zig.zon")
           manifest = translate_c.read_text(encoding="utf-8") if translate_c.is_file() else ""
           pin = re.search(
@@ -300,11 +307,7 @@ jobs:
           if pin:
               snapshot = Path(sys.argv[2]) / f"{pin[1]}.tar.gz"
               if snapshot.is_file():
-                  result = subprocess.run(
-                      ["zig", "fetch", str(snapshot)], check=True, timeout=30, text=True, stdout=subprocess.PIPE,
-                  )
-                  if result.stdout.strip() != pin[2]:
-                      sys.exit("Bundled translate-c source does not match the pinned Zig package hash.")
+                  cache_archive(snapshot, pin[2])
                   print(f"Verified bundled translate-c source at {pin[1]}.", flush=True)
               else:
                   # A new upstream pin can still use the original Git and archive sources.
@@ -313,6 +316,26 @@ jobs:
                       subprocess.run(["zig", "fetch", git_url], check=False, timeout=30)
                   except subprocess.TimeoutExpired:
                       print("Herdr translate-c Git fetch timed out. Continuing with the archive fetch.", flush=True)
+
+          # The library build reaches Wuffs' lazy dependencies after --fetch=needed exits.
+          # Use the Windows HTTPS client for these archives and verify Zig's pinned hashes.
+          if sys.platform == "win32":
+              wuffs = Path("pkg/wuffs/build.zig.zon")
+              manifest = wuffs.read_text(encoding="utf-8") if wuffs.is_file() else ""
+              packages = re.findall(
+                  r'\.url\s*=\s*"(https://[^"]+\.tar\.gz)",\s*\.hash\s*=\s*"([^"]+)"', manifest,
+              )
+              for index, (url, expected_hash) in enumerate(packages):
+                  archive = Path(sys.argv[1]).parent / f"ghostty-wuffs-{index}.tar.gz"
+                  subprocess.run(
+                      ["curl.exe", "--fail", "--silent", "--show-error", "--location",
+                       "--proto", "=https", "--retry", "3", "--retry-all-errors",
+                       "--max-time", "25", "--retry-max-time", "50", "--output", str(archive), url],
+                      check=True, timeout=65,
+                  )
+                  cache_archive(archive, expected_hash)
+              if packages:
+                  print(f"Verified {len(packages)} pinned Ghostty Wuffs archives.", flush=True)
 
           fetch = ["zig", "build", "--fetch=needed", "--cache-dir", sys.argv[1]]
           # Five attempts and 150 seconds of backoff must fit inside the step timeout.
