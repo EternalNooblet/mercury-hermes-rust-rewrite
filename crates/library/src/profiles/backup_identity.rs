@@ -180,6 +180,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_paths_only_omit_missing_files() {
+        assert_eq!(optional_path(Ok(42)).unwrap(), Some(42));
+        assert_eq!(optional_path::<()>(Err(ErrorKind::NotFound.into())).unwrap(), None);
+        let error = optional_path::<()>(Err(ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
     fn keeps_independent_files_and_skips_protected_identity() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();

@@ -146,6 +146,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stages_archive_in_the_requested_destination_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("work");
+        let destination = root.path().join("backups");
+        fs::create_dir(&profile).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(profile.join("notes.txt"), "ordinary notes").unwrap();
+
+        let archive = write(&profile, "work", &destination.join("work.tar.gz"), &[], |_| false).unwrap();
+        assert_eq!(archive.parent(), Some(destination.as_path()));
+    }
+
+    #[test]
     fn keeps_unicode_files_empty_directories_and_symlinks() {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("work");
@@ -325,6 +338,18 @@ mod tests {
                 assert_eq!(restored, native, "{}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn the_epoch_uses_the_standard_tar_timestamp_field() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("epoch.txt");
+        let file = fs::File::create(&path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH)).unwrap();
+        let header = member_header(&file.metadata().unwrap());
+        let mut expected = tar::Header::new_gnu();
+        expected.set_mtime(0);
+        assert_eq!(header.as_gnu().unwrap().mtime, expected.as_gnu().unwrap().mtime);
     }
 
     #[cfg(unix)]
