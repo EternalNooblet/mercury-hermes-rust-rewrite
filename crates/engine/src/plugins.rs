@@ -11,10 +11,10 @@
 //! internals fall back to the installed Hermes Python agent. The bridge loads them with
 //! Hermes's own PluginManager.
 use crate::mcp::{Mcp, Stdio};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs, path::{Component, Path, PathBuf}, process::Command};
+use std::{collections::BTreeMap, fs, path::{Component, Path, PathBuf}, process::Command};
 
 mod provenance;
 mod python_packages;
@@ -471,6 +471,14 @@ pub fn signed_in(root: &Path, name: &str) -> bool {
 /// One `extensions.com.nousresearch.hermes.config_schema` field.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field { pub key: String, pub kind: String, pub description: String, pub default: String, pub secret: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretState {
+    Unset,
+    Saved,
+    Unreadable,
+}
+
 pub fn config_schema(root: &Path, name: &str) -> Vec<Field> {
     let Ok(bytes) = fs::read(dir(root).join(name).join("plugin.json")) else { return vec![] };
     let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else { return vec![] };
@@ -482,6 +490,164 @@ pub fn config_schema(root: &Path, name: &str) -> Vec<Field> {
         Some(Field { key: key.clone(), kind, description: spec.get("description").and_then(Value::as_str).unwrap_or_default().into(), default, secret })
     }).collect()).unwrap_or_default()
 }
+
+pub fn secret_states(root: &Path, name: &str) -> BTreeMap<String, SecretState> {
+    let saved = saved_config(root, name);
+    config_schema(root, name)
+        .into_iter()
+        .filter(|field| field.secret)
+        .map(|field| {
+            let state = match saved.get(&field.key).and_then(Value::as_str) {
+                Some(text) if text.trim().is_empty() => SecretState::Unset,
+                Some(text) => {
+                    if crate::secret::unseal(text).is_ok() { SecretState::Saved } else { SecretState::Unreadable }
+                }
+                None => SecretState::Unset,
+            };
+            (field.key, state)
+        })
+        .collect()
+}
+
+fn parse_field_str(field: &Field, raw: &str) -> Result<Option<Value>> {
+    let trimmed = raw.trim();
+    if field.secret {
+        return Ok((!trimmed.is_empty()).then(|| Value::String(raw.to_owned())));
+    }
+    match field.kind.as_str() {
+        "bool" | "boolean" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.eq_ignore_ascii_case("true") {
+                Ok(Some(Value::Bool(true)))
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Ok(Some(Value::Bool(false)))
+            } else {
+                bail!("{}: expected true or false", field.key);
+            }
+        }
+        "int" | "integer" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed = trimmed
+                .parse::<i64>()
+                .map_err(|_| anyhow!("{}: expected an integer", field.key))?;
+            Ok(Some(Value::Number(parsed.into())))
+        }
+        "float" | "number" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed = trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .and_then(serde_json::Number::from_f64)
+                .ok_or_else(|| anyhow!("{}: expected a number", field.key))?;
+            Ok(Some(Value::Number(parsed)))
+        }
+        "list" | "array" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let value: Value = serde_json::from_str(trimmed)
+                .map_err(|_| anyhow!("{}: expected a valid JSON array", field.key))?;
+            ensure!(value.is_array(), "{}: expected a JSON array", field.key);
+            Ok(Some(value))
+        }
+        "dict" | "object" | "map" | "mapping" => {
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let value: Value = serde_json::from_str(trimmed)
+                .map_err(|_| anyhow!("{}: expected a valid JSON object", field.key))?;
+            ensure!(value.is_object(), "{}: expected a JSON object", field.key);
+            Ok(Some(value))
+        }
+        _ => Ok(Some(Value::String(raw.to_owned()))),
+    }
+}
+
+fn validate_field_value(field: &Field, value: &Value) -> Result<Option<Value>> {
+    if field.secret {
+        return match value {
+            Value::Null => Ok(None),
+            Value::String(text) => parse_field_str(field, text),
+            _ => bail!("{}: expected a string", field.key),
+        };
+    }
+    if value.is_null() {
+        return Ok(None);
+    }
+    if let Some(raw) = value.as_str() {
+        return parse_field_str(field, raw);
+    }
+    match field.kind.as_str() {
+        "bool" | "boolean" => {
+            ensure!(value.is_boolean(), "{}: expected true or false", field.key);
+            Ok(Some(value.clone()))
+        }
+        "int" | "integer" => {
+            ensure!(value.as_i64().is_some(), "{}: expected an integer", field.key);
+            Ok(Some(value.clone()))
+        }
+        "float" | "number" => {
+            ensure!(value.as_f64().is_some_and(f64::is_finite), "{}: expected a number", field.key);
+            Ok(Some(value.clone()))
+        }
+        "list" | "array" => {
+            ensure!(value.is_array(), "{}: expected a JSON array", field.key);
+            Ok(Some(value.clone()))
+        }
+        "dict" | "object" | "map" | "mapping" => {
+            ensure!(value.is_object(), "{}: expected a JSON object", field.key);
+            Ok(Some(value.clone()))
+        }
+        "str" | "string" => bail!("{}: expected a string", field.key),
+        _ => Ok(Some(value.clone())),
+    }
+}
+
+/// Validate and coerce string form inputs against a plugin's declared `config_schema`.
+pub fn parse_config_form(
+    schema: &[Field],
+    inputs: &BTreeMap<String, String>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let by_key: BTreeMap<&str, &Field> = schema.iter().map(|f| (f.key.as_str(), f)).collect();
+    for (key, raw) in inputs {
+        if let Some(field) = by_key.get(key.as_str()) {
+            if let Some(value) = parse_field_str(field, raw)? {
+                out.insert(key.clone(), value);
+            }
+        } else {
+            out.insert(key.clone(), Value::String(raw.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// Validate and coerce a JSON settings map against a plugin's declared `config_schema`.
+pub fn validate_config(
+    schema: &[Field],
+    values: &serde_json::Map<String, Value>,
+) -> Result<serde_json::Map<String, Value>> {
+    let mut out = serde_json::Map::new();
+    let by_key: BTreeMap<&str, &Field> = schema.iter().map(|f| (f.key.as_str(), f)).collect();
+    for (key, value) in values {
+        if let Some(field) = by_key.get(key.as_str()) {
+            if let Some(coerced) = validate_field_value(field, value)? {
+                out.insert(key.clone(), coerced);
+            }
+        } else {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(out)
+}
+
 fn config_path(root: &Path, name: &str) -> PathBuf { root.join("plugin-data").join(name).join("config.json") }
 fn saved_config(root: &Path, name: &str) -> serde_json::Map<String, Value> {
     fs::read(config_path(root, name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -497,31 +663,149 @@ fn open_config(values: serde_json::Map<String, Value>) -> serde_json::Map<String
         _ => Some((key, value)),
     }).collect()
 }
-pub fn set_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>) -> Result<()> {
+/// `expected` is the profile id the caller read when it opened this profile. A save into a deleted,
+/// renamed or since-recreated profile is refused before its data folder can be created.
+pub fn set_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>, expected: Option<&str>) -> Result<()> {
     ensure!(valid_name(name), "That plugin name is not valid");
-    let path = config_path(root, name);
-    if config(root, name) != *values {
+    crate::profile_home::ensure_live(root, expected)?;
+    let schema = config_schema(root, name);
+    let validated = validate_config(&schema, values)?;
+    write_sealed_config(root, name, &schema, &validated, None)
+}
+
+/// Validate and save string form inputs (desktop UI or CLI), preserving any previously saved
+/// secrets left blank unless explicitly listed in `cleared_secrets`.
+pub fn save_config_form(
+    root: &Path,
+    name: &str,
+    inputs: &BTreeMap<String, String>,
+    cleared_secrets: &std::collections::BTreeSet<String>,
+    expected: Option<&str>,
+) -> Result<()> {
+    ensure!(valid_name(name), "That plugin name is not valid");
+    crate::profile_home::ensure_live(root, expected)?;
+    let schema = config_schema(root, name);
+    let validated = parse_config_form(&schema, inputs)?;
+    write_sealed_config(root, name, &schema, &validated, Some(cleared_secrets))
+}
+
+fn same_effective_config(
+    before: &serde_json::Map<String, Value>,
+    after: &serde_json::Map<String, Value>,
+    schema: &[Field],
+) -> bool {
+    let secret_keys: std::collections::BTreeSet<&str> = schema
+        .iter()
+        .filter(|field| field.secret)
+        .map(|field| field.key.as_str())
+        .collect();
+    let keys: std::collections::BTreeSet<&str> =
+        before.keys().chain(after.keys()).map(String::as_str).collect();
+
+    for key in keys {
+        if secret_keys.contains(key) {
+            let effective = |value: Option<&Value>| -> Option<(u8, String)> {
+                match value {
+                    None => None,
+                    Some(Value::String(text)) => {
+                        Some(match crate::secret::unseal(text) {
+                            Ok(plaintext) => (0, plaintext),
+                            // Preserve unreadable ciphertext, and treat a different
+                            // unreadable value as a real change rather than guessing.
+                            Err(_) => (1, text.clone()),
+                        })
+                    }
+                    Some(value) => Some((2, value.to_string())),
+                }
+            };
+            if effective(before.get(key)) != effective(after.get(key)) {
+                return false;
+            }
+        } else if before.get(key) != after.get(key) {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_sealed_config(
+    root: &Path,
+    name: &str,
+    schema: &[Field],
+    validated: &serde_json::Map<String, Value>,
+    cleared_secrets: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    let next_sealed = sealed_config(root, name, schema, validated, cleared_secrets)?;
+    let before = saved_config(root, name);
+    if !same_effective_config(&before, &next_sealed, schema) {
         crate::settings::ProfileSettings::invalidate_plugin_memory(root, name)?;
     }
+    let path = config_path(root, name);
     fs::create_dir_all(path.parent().context("No data directory")?)?;
     let temp = tempfile::NamedTempFile::new_in(path.parent().context("No data directory")?)?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?; }
-    serde_json::to_writer_pretty(temp.as_file(), &sealed_config(root, name, values)?)?;
+    serde_json::to_writer_pretty(temp.as_file(), &next_sealed)?;
     temp.persist(path)?;
     Ok(())
 }
-/// `values` with the plugin's secrets encrypted. One that could not be opened is kept as it is.
-fn sealed_config(root: &Path, name: &str, values: &serde_json::Map<String, Value>) -> Result<serde_json::Map<String, Value>> {
+
+/// `values` with the plugin's secrets encrypted. Blank secrets are never persisted; an unreadable
+/// secret (and any untouched saved secret when saving a form) is preserved unless explicitly cleared.
+fn sealed_config(
+    root: &Path,
+    name: &str,
+    schema: &[Field],
+    values: &serde_json::Map<String, Value>,
+    cleared_secrets: Option<&std::collections::BTreeSet<String>>,
+) -> Result<serde_json::Map<String, Value>> {
     let mut sealed = values.clone();
     let before = saved_config(root, name);
-    for field in config_schema(root, name).into_iter().filter(|field| field.secret) {
-        match sealed.get(&field.key).and_then(Value::as_str).filter(|text| !text.is_empty()) {
+    for field in schema.iter().filter(|field| field.secret) {
+        let cleared = cleared_secrets.is_some_and(|set| set.contains(&field.key));
+        if cleared {
+            sealed.remove(&field.key);
+            continue;
+        }
+        match sealed.get(&field.key).and_then(Value::as_str).filter(|text| !text.trim().is_empty()) {
             Some(text) => {
-                let text = crate::secret::seal(root, text)?;
-                sealed.insert(field.key, text.into());
+                let unchanged = before
+                    .get(&field.key)
+                    .and_then(Value::as_str)
+                    .filter(|existing| {
+                        crate::secret::is_sealed(existing)
+                            && crate::secret::unseal(existing).ok().as_deref() == Some(text)
+                    });
+                if let Some(existing) = unchanged {
+                    sealed.insert(field.key.clone(), existing.into());
+                } else {
+                    let text = crate::secret::seal(root, text)?;
+                    sealed.insert(field.key.clone(), text.into());
+                }
             }
-            None => if let Some(kept) = before.get(&field.key).filter(|value| value.as_str().is_some_and(|text| crate::secret::is_sealed(text) && crate::secret::unseal(text).is_err())) {
-                sealed.insert(field.key, kept.clone());
+            None => {
+                sealed.remove(&field.key);
+                let preserve_existing = before.get(&field.key).and_then(Value::as_str).filter(|text| {
+                    if text.trim().is_empty() {
+                        return false;
+                    }
+                    if cleared_secrets.is_some() {
+                        true
+                    } else {
+                        crate::secret::is_sealed(text) && crate::secret::unseal(text).is_err()
+                    }
+                });
+                if let Some(existing) = preserve_existing {
+                    // Older plugin configs may still contain plaintext secrets. A blank form
+                    // field means "leave unchanged", not "write plaintext back to disk".
+                    // Upgrade legacy values to sealed storage while preserving unreadable
+                    // ciphertext verbatim so an unrelated settings edit cannot destroy it.
+                    let kept = if crate::secret::is_sealed(existing) {
+                        existing.to_owned()
+                    } else {
+                        crate::secret::seal(root, existing)?
+                    };
+                    sealed.insert(field.key.clone(), kept.into());
+                }
             }
         }
     }
@@ -1298,7 +1582,7 @@ def register(ctx):
         fs::create_dir_all(&package).unwrap();
         fs::write(package.join("plugin.json"), r#"{"name":"kit","extensions":{"com.nousresearch.hermes":{"config_schema":{"api_key":{"type":"str"},"volume":{"type":"str"}}}}}"#).unwrap();
         let values = serde_json::json!({"api_key":"fixture-value","volume":"loud"});
-        set_config(root.path(), "kit", values.as_object().unwrap()).unwrap();
+        set_config(root.path(), "kit", values.as_object().unwrap(), None).unwrap();
         let text = fs::read_to_string(config_path(root.path(), "kit")).unwrap();
         assert!(!text.contains("fixture-value") && text.contains("loud"), "{text}");
         assert_eq!(Value::Object(config(root.path(), "kit")), values);
@@ -1306,8 +1590,31 @@ def register(ctx):
         let damaged = text.replace("hermes-sealed:1:", "hermes-sealed:1:AAAA");
         fs::write(config_path(root.path(), "kit"), &damaged).unwrap();
         assert!(!config(root.path(), "kit").contains_key("api_key"));
-        set_config(root.path(), "kit", serde_json::json!({"volume":"quiet"}).as_object().unwrap()).unwrap();
+        set_config(root.path(), "kit", serde_json::json!({"volume":"quiet"}).as_object().unwrap(), None).unwrap();
         assert_eq!(saved_config(root.path(), "kit")["api_key"], serde_json::from_str::<Value>(&damaged).unwrap()["api_key"]);
+    }
+
+    #[test]
+    fn a_stale_plugin_save_never_creates_a_profile_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("profiles/work");
+        fs::create_dir_all(&home).unwrap();
+        let identity = crate::profile_home::ensure_identity(&home).unwrap();
+        let values = serde_json::json!({"volume":"quiet"}).as_object().unwrap().clone();
+        set_config(&home, "kit", &values, Some(&identity)).unwrap();
+        assert!(config_path(&home, "kit").is_file());
+        fs::remove_dir_all(&home).unwrap();
+        let error = set_config(&home, "kit", &values, Some(&identity)).unwrap_err();
+        assert!(format!("{error:#}").contains("no longer exists"), "{error:#}");
+        assert!(!home.exists(), "a refused save creates nothing");
+        // A profile created again under the name is a different profile.
+        fs::create_dir_all(&home).unwrap();
+        crate::profile_home::write_identity(&home).unwrap();
+        let error = set_config(&home, "kit", &values, Some(&identity)).unwrap_err();
+        assert!(format!("{error:#}").contains("created again"), "{error:#}");
+        assert!(!home.join("plugin-data").exists(), "the replacement's data is untouched");
+        // A caller that recorded nothing may still save into the profile that exists.
+        set_config(&home, "kit", &values, None).unwrap();
     }
 
     fn shout_plugin(root: &Path, code: &str) {
@@ -1496,3 +1803,6 @@ def register(ctx):
         assert!(installed(root.path()).unwrap().is_empty() && !root.path().join("plugins/aave-mcp").exists());
     }
 }
+
+#[cfg(test)]
+mod settings_tests;

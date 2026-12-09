@@ -1342,6 +1342,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
         })).await.unwrap();

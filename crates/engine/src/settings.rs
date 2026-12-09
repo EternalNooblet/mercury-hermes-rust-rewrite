@@ -338,7 +338,7 @@ impl ProfileSettings {
         }
         self.compact(&data,hint.as_deref())
     }
-    fn within_limits(&self,value:&serde_json::Value)->bool {
+    pub(super) fn within_limits(&self,value:&serde_json::Value)->bool {
         match value {
             serde_json::Value::String(text)=>text.lines().count()<=self.tool_output_lines
                 && text.lines().all(|line|line.chars().count()<=self.tool_output_line_length),

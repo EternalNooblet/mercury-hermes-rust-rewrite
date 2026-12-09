@@ -10,6 +10,8 @@ use iced::{Alignment, Border, Color, ContentFit, Element, Fill, Length, Task,
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::LazyLock};
 
+mod review;
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page { #[default] Skills, Plugins, Connectors, Toolsets }
 
@@ -31,9 +33,10 @@ pub(super) enum Action {
     PluginInstall(String), PluginInstalled(String, Result<String, String>), PluginEnable(String, bool), PluginRemove(String), PluginsInstalledOnly(bool),
     PluginsCheck, PluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
     LaunchPluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
-    PluginOpen(String), PluginClose, PluginField(String, String), PluginSaveConfig, PluginSignIn(String), PluginSignedIn(String, Result<usize, String>),
+    PluginOpen(String), PluginClose, PluginField(String, String), PluginClearSecret(String), PluginSaveConfig, PluginSignIn(String), PluginSignedIn(String, Result<usize, String>),
     DiscoverSkills, SkillsReady(u64, Result<Value, String>), RuntimePlugins(Result<Value,String>),
     Url(String), Token(String), Save(bool), DiscoverTools, ToolsReady(u64, Result<Vec<String>, String>),
+    Review(review::Action),
 }
 
 /// A filter value shown in a pick list; `None` is the "All …" row.
@@ -53,7 +56,8 @@ pub(super) struct State {
     status: skill_catalog::Status, installing: BTreeSet<String>, detail: Option<String>, document: Option<String>,
     sources: Vec<Facet>, categories: Vec<Facet>, plugin_category: Option<String>,
     plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: hermes_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
-    plugin_detail: Option<String>, plugin_form: std::collections::BTreeMap<String, String>, gateway_plugins: Vec<Value>,
+    plugin_detail: Option<String>, plugin_form: std::collections::BTreeMap<String, String>, plugin_clear_secrets: BTreeSet<String>, gateway_plugins: Vec<Value>,
+    review: review::State,
     local: Vec<Value>, url: String, saved_url: String, token: String, has_token: bool, environment: bool, tools: Vec<String>, busy: bool, revision: u64,
 }
 
@@ -109,6 +113,11 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     Task::batch(tasks)
 }
 
+pub(super) fn open_skills(app: &mut Hermes) -> Task<Message> {
+    app.capabilities.page = Page::Skills;
+    app.update(Message::Navigate(super::Screen::Tools))
+}
+
 impl State {
     /// Plugin pages of the enabled plugins: each adds a destination to the global rail.
     pub(super) fn plugin_pages(&self) -> &[super::plugin_pages::Page] { &self.plugin_pages }
@@ -130,7 +139,7 @@ pub(super) fn at_launch(app: &Hermes) -> Task<Message> {
         |result| pressed(Action::LaunchPluginsChecked(result)))
 }
 
-fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; }
+fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; state.review.close(); }
 
 fn refresh_runtime_plugins(app:&mut Hermes)->Task<Message>{
     let Ok(conn)=app.chat_connection() else{return Task::none()};
@@ -140,13 +149,14 @@ fn refresh_runtime_plugins(app:&mut Hermes)->Task<Message>{
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let status_conn = if matches!(&action,Action::Show(Page::Plugins)){app.chat_connection().ok()}else{None};
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
+    let review_root = root.as_deref().filter(|_| review::local_root(app).is_some());
     let workspace = matches!(action, Action::DiscoverSkills).then(|| app.workspace()).flatten();
     let state = &mut app.capabilities;
     match action {
         Action::Show(page) => {
             state.revision = state.revision.wrapping_add(1); state.busy = false; state.page = page; state.error = None; state.notice = None;
             reset_paging(state);
-            if page == Page::Skills { return update(app, Action::DiscoverSkills); }
+            if page == Page::Skills { review::refresh(state, review_root); return update(app, Action::DiscoverSkills); }
             if page == Page::Plugins {
                 if let Some(root) = &root { load_plugins(state, root); }
                 if let Some(conn)=status_conn {return Task::perform(async move{conn.request("commands.catalog",json!({})).await},|r|Message::Capability(Action::RuntimePlugins(r)));}
@@ -222,14 +232,41 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::PluginOpen(name) => if let Some(root) = &root {
             let values = hermes_engine::plugins::config(root, &name);
             state.plugin_form = hermes_engine::plugins::config_schema(root, &name).into_iter()
-                .map(|f| { let v = values.get(&f.key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or(f.default); (f.key, v) }).collect();
+                .map(|f| {
+                    let v = if f.secret {
+                        String::new()
+                    } else {
+                        values.get(&f.key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or(f.default)
+                    };
+                    (f.key, v)
+                }).collect();
+            state.plugin_clear_secrets.clear();
             state.plugin_detail = Some(name); state.error = None; state.notice = None;
         },
-        Action::PluginClose => { state.plugin_detail = None; state.plugin_form.clear(); }
-        Action::PluginField(key, value) => { state.plugin_form.insert(key, value); }
-        Action::PluginSaveConfig => if let (Some(root), Some(name)) = (&root, &state.plugin_detail) {
-            let values = state.plugin_form.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-            match hermes_engine::plugins::set_config(root, name, &values) { Ok(()) => {state.notice = Some("Plugin settings saved. They apply from the next message.".into());return refresh_runtime_plugins(app);}, Err(e) => state.error = Some(format!("{e:#}")) }
+        Action::PluginClose => { state.plugin_detail = None; state.plugin_form.clear(); state.plugin_clear_secrets.clear(); }
+        Action::PluginField(key, value) => {
+            if !value.trim().is_empty() { state.plugin_clear_secrets.remove(&key); }
+            state.plugin_form.insert(key, value);
+        }
+        Action::PluginClearSecret(key) => {
+            if !state.plugin_clear_secrets.remove(&key) {
+                state.plugin_clear_secrets.insert(key.clone());
+                state.plugin_form.insert(key, String::new());
+            }
+        }
+        Action::PluginSaveConfig => if let (Some(library), Some(name)) = (app.library.as_ref(), &state.plugin_detail) {
+            match library.save_plugin_config_form(name, &state.plugin_form, &state.plugin_clear_secrets) {
+                Ok(()) => {
+                    for field in hermes_engine::plugins::config_schema(library.root(), name).into_iter().filter(|f| f.secret) {
+                        state.plugin_form.insert(field.key, String::new());
+                    }
+                    state.plugin_clear_secrets.clear();
+                    state.error = None;
+                    state.notice = Some("Plugin settings saved. They apply from the next message.".into());
+                    return refresh_runtime_plugins(app);
+                }
+                Err(e) => { state.notice = None; state.error = Some(format!("{e:#}")); }
+            }
         },
         Action::PluginSignIn(name) => {
             let Some(root) = root else { return Task::none() };
@@ -341,6 +378,8 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.revision = state.revision.wrapping_add(1); let rev = state.revision; state.busy = true; state.error = None;
             return Task::perform(async move { connector::discover(&root).await.map_err(|e| e.to_string()) }, move |r| Message::Capability(Action::ToolsReady(rev, r)));
         }
+        Action::Review(action) if app.screen == super::Screen::Tools && state.page == Page::Skills && state.detail.is_none() =>
+            return review::update(state, review_root, action),
         Action::ToolsReady(rev, r) if rev == state.revision => { state.busy = false; match r { Ok(tools) => state.tools = tools, Err(e) => state.error = Some(e) } }
         _ => {}
     }
@@ -429,9 +468,11 @@ fn search_bar<'a>(placeholder: &'a str, value: &'a str, p: ui::Palette, trailing
 fn skills(app: &Hermes) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     if let Some(id) = &state.detail { return detail(app, id); }
+    if review::is_open(app) { return review::detail(app); }
     let all_on = !state.status.installed.is_empty() && state.status.disabled.is_empty();
     let bulk = row![text("All").size(12).color(p.muted), toggler(all_on).size(15).on_toggle(|on| pressed(Action::EnableAll(on)))].spacing(6).align_y(Alignment::Center);
     let mut col = column![search_bar("Search skills…", &state.search, p, bulk.into())].spacing(14);
+    if let Some(shelf) = review::shelf(app) { col = col.push(shelf); }
     if !state.loaded {
         return col.push(container(text(if state.loading { "Loading the skills catalog…" } else { "The skills catalog is unavailable." }).size(13).color(p.muted)).padding(30).center_x(Fill)).into();
     }
@@ -622,6 +663,24 @@ fn detail<'a>(app: &'a Hermes, id: &'a str) -> Element<'a, Message> {
 
 fn display(plugin: &Plugin) -> String { if plugin.entry.title.is_empty() { plugin.name.clone() } else { plugin.entry.title.clone() } }
 
+fn plugin_field_placeholder<'a>(
+    field: &'a hermes_engine::plugins::Field,
+    secret_state: Option<hermes_engine::plugins::SecretState>,
+    clearing: bool,
+) -> &'a str {
+    if field.secret && clearing {
+        "will clear on save"
+    } else if secret_state == Some(hermes_engine::plugins::SecretState::Unreadable) {
+        "saved (unreadable) · paste to replace"
+    } else if secret_state == Some(hermes_engine::plugins::SecretState::Saved) {
+        "saved · paste to replace"
+    } else if field.default.is_empty() {
+        &field.kind
+    } else {
+        &field.default
+    }
+}
+
 fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let root = app.library.as_ref().map(|l| l.root().to_owned()).unwrap_or_default();
@@ -646,13 +705,23 @@ fn plugin_detail<'a>(app: &'a Hermes, name: &'a str) -> Element<'a, Message> {
     if !record.skills.is_empty() { body = body.push(text(format!("Skills: {}", record.skills.join(", "))).size(12).color(p.muted)); }
     let schema = hermes_engine::plugins::config_schema(&root, name);
     if !schema.is_empty() {
+        let secret_states = hermes_engine::plugins::secret_states(&root, name);
         body = body.push(text("Settings").size(13).font(ui::medium()));
         for field in schema {
             let value = state.plugin_form.get(&field.key).cloned().unwrap_or_default();
             let key = field.key.clone();
-            let input = text_input(if field.default.is_empty() { &field.kind } else { &field.default }, &value).secure(field.secret).size(13).padding([6, 9]).width(320)
+            let secret_state = field.secret.then(|| secret_states.get(&field.key).copied().unwrap_or(hermes_engine::plugins::SecretState::Unset));
+            let clearing = state.plugin_clear_secrets.contains(&field.key);
+            let placeholder = plugin_field_placeholder(&field, secret_state, clearing);
+            let input = text_input(placeholder, &value).secure(field.secret).size(13).padding([6, 9]).width(320)
                 .on_input(move |v| pressed(Action::PluginField(key.clone(), v)));
-            body = body.push(row![column![text(field.key.clone()).size(13), text(field.description.clone()).size(11).color(p.muted)].spacing(2).width(Fill), input].spacing(16).align_y(Alignment::Center));
+            let mut control = row![input].spacing(8).align_y(Alignment::Center);
+            if matches!(secret_state, Some(hermes_engine::plugins::SecretState::Saved | hermes_engine::plugins::SecretState::Unreadable)) {
+                let clear_key = field.key.clone();
+                control = control.push(button(text(if clearing { "Undo" } else { "Clear" }).size(11)).padding([5, 9]).style(ui::quiet_button)
+                    .on_press(pressed(Action::PluginClearSecret(clear_key))));
+            }
+            body = body.push(row![column![text(field.key.clone()).size(13), text(field.description.clone()).size(11).color(p.muted)].spacing(2).width(Fill), control].spacing(16).align_y(Alignment::Center));
         }
         body = body.push(row![Space::new().width(Fill), button(text("Save settings").size(12)).padding([5, 12]).on_press(pressed(Action::PluginSaveConfig))]);
     }
@@ -890,5 +959,74 @@ mod catalog_tests {
         assert!(!can_discover(&state));
         state.token.clear();
         assert!(can_discover(&state));
+    }
+
+    #[test]
+    fn plugin_settings_form_validates_saves_and_clears_secrets() {
+        use hermes_engine::plugins::{Field, SecretState, config, secret_states};
+
+        // Cover every placeholder state branch.
+        let secret_field = Field { key: "api_key".into(), kind: "str".into(), description: String::new(), default: String::new(), secret: true };
+        let plain_field = Field { key: "retries".into(), kind: "int".into(), description: String::new(), default: "3".into(), secret: false };
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Saved), true), "will clear on save");
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Unreadable), false), "saved (unreadable) · paste to replace");
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Saved), false), "saved · paste to replace");
+        assert_eq!(plugin_field_placeholder(&secret_field, Some(SecretState::Unset), false), "str");
+        assert_eq!(plugin_field_placeholder(&plain_field, None, true), "3");
+
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let profile = app.library.as_ref().unwrap().create_profile("work").unwrap();
+            app.library = Some(hermes_library::Library::open(&profile.path).unwrap());
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            std::fs::write(root.join(".sealed-in-tests"), "").unwrap();
+            let package = root.join("plugins").join("kit");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("plugin.json"),
+                r#"{"name":"kit","extensions":{"com.nousresearch.hermes":{"config_schema":{"api_key":{"type":"str","secret":true},"tags":{"type":"list"},"retries":{"type":"int","default":2}}}}}"#,
+            ).unwrap();
+
+            // Open loads defaults and keeps secrets blank.
+            let _ = update(&mut app, Action::PluginOpen("kit".into()));
+            assert_eq!(app.capabilities.plugin_detail.as_deref(), Some("kit"));
+            assert_eq!(app.capabilities.plugin_form["retries"], "2");
+            assert_eq!(app.capabilities.plugin_form["api_key"], "");
+
+            // Invalid list edit fails before saving.
+            let _ = update(&mut app, Action::PluginField("tags".into(), "[broken".into()));
+            let _ = update(&mut app, Action::PluginSaveConfig);
+            assert!(app.capabilities.error.as_deref().is_some_and(|e| e.contains("tags")));
+            assert!(!root.join("plugin-data/kit/config.json").exists());
+
+            // Valid typed values + secret save cleanly, clearing secret input buffer.
+            let _ = update(&mut app, Action::PluginField("tags".into(), r#"["a"]"#.into()));
+            let _ = update(&mut app, Action::PluginField("api_key".into(), "s3cr3t".into()));
+            let _ = update(&mut app, Action::PluginSaveConfig);
+            assert!(app.capabilities.error.is_none());
+            assert_eq!(app.capabilities.plugin_form["api_key"], "");
+            assert_eq!(config(&root, "kit")["tags"], json!(["a"]));
+            assert_eq!(config(&root, "kit")["retries"], json!(2));
+            assert_eq!(secret_states(&root, "kit")["api_key"], SecretState::Saved);
+
+            // Toggle Clear on, then Undo off; typing cancels Clear; Clear + Save removes secret.
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            assert!(app.capabilities.plugin_clear_secrets.contains("api_key"));
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            assert!(!app.capabilities.plugin_clear_secrets.contains("api_key"));
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            let _ = update(&mut app, Action::PluginField("api_key".into(), "new".into()));
+            assert!(!app.capabilities.plugin_clear_secrets.contains("api_key"));
+            let _ = update(&mut app, Action::PluginClearSecret("api_key".into()));
+            assert_eq!(app.capabilities.plugin_form["api_key"], "");
+            let _ = update(&mut app, Action::PluginSaveConfig);
+            assert_eq!(secret_states(&root, "kit")["api_key"], SecretState::Unset);
+
+            // Close resets detail, form, and pending clears.
+            let _ = update(&mut app, Action::PluginClose);
+            assert!(app.capabilities.plugin_detail.is_none());
+            assert!(app.capabilities.plugin_form.is_empty());
+            assert!(app.capabilities.plugin_clear_secrets.is_empty());
+        });
     }
 }

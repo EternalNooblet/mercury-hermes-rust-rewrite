@@ -668,7 +668,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, Router::new().route("/v1/chat/completions", post(model))).await.unwrap();
         });
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: base, model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: base, model: "fixture".into(), api_key: String::new() };
         let mut gateway = Gateway::start(GatewayConfig::new(root, config)).await.unwrap();
         let scheduler = gateway.scheduler_task.take().unwrap();
         scheduler.abort();
@@ -747,7 +747,7 @@ mod tests {
         let (gateway, server) = isolated_gateway(dir.path()).await;
         let store = &gateway.shared.scheduler;
         let (claim, _) = bound_claim(&gateway).await;
-        let turn = hermes_engine::Turn {
+        let turn = hermes_engine::Turn { message_times: vec![],
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }],
             status: hermes_engine::Status::Complete,
@@ -779,7 +779,7 @@ mod tests {
         let run = library.create_session(None, Some("Run · nightly")).unwrap();
         Settings { source: "scheduled".into(), ..Default::default() }.save(&run.directory).unwrap();
         let mut history = hermes_engine::History::default();
-        history.turns.push(hermes_engine::Turn {
+        history.turns.push(hermes_engine::Turn { message_times: vec![],
             prompt: "scheduled".into(), context: String::new(), attachments: vec![], model: "fixture".into(),
             entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete,
         });
@@ -829,7 +829,7 @@ mod tests {
         fs::remove_dir(&workspace).unwrap();
         drop(store);
         let view = Store::open_view(dir.path()).unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let mut gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         timeout(Duration::from_secs(5), async {
             loop {
@@ -939,7 +939,7 @@ mod tests {
         fs::create_dir(&workspace).unwrap();
         let view = Store::open_view(dir.path()).unwrap();
         let job = view.create(Draft { name: "Recovery".into(), prompt: "scheduled".into(), workdir: Some(workspace.clone()), paused: true, ..Draft::default() }, chrono::Utc::now()).unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: base, model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: base, model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         let routine = routine_for(&gateway.shared, &job.id, job.title()).await.unwrap();
         let routine_id = lock(&routine.summary).id.clone();
@@ -958,7 +958,7 @@ mod tests {
         drop(routine);
         gateway.shutdown().await.unwrap();
         fs::remove_dir(&workspace).unwrap();
-        let invalid = Config { kind: Default::default(), cliproxyapi: None, base_url: String::new(), model: "fixture".into(), api_key: String::new() };
+        let invalid = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: String::new(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), invalid)).await.unwrap();
         timeout(Duration::from_secs(20), async { loop {
             if view.runs(&job.id).unwrap().iter().any(|run| run.status == RunStatus::Completed) { break; }
@@ -985,7 +985,7 @@ mod tests {
         let draft = job.draft();
         assert!(draft.no_agent && draft.script == "report.py");
         // Nothing listens here: a model request would fail the run.
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
         gateway.shared.scheduler.claim_gateway_now(&job.id, "manual-script", chrono::Utc::now()).unwrap();
         gateway.shared.scheduler_notify.notify_one();
@@ -1028,7 +1028,7 @@ mod tests {
         let job = view.create(cron::Draft {
             script: "slow.py".into(), no_agent: true, paused: true, ..Default::default()
         }, chrono::Utc::now()).unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone())).await.unwrap();
         gateway.shared.scheduler.claim_gateway_now(&job.id, "manual-script", chrono::Utc::now()).unwrap();
         gateway.shared.scheduler_notify.notify_one();

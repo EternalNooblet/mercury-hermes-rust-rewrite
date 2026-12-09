@@ -67,7 +67,7 @@ fn agent_pty_session_id(turn: &hermes_engine::Turn, tool_id: &str, name: &str, r
     hermes_engine::herdr::valid_id(&id).then_some(id)
 }
 
-fn tool_failed(name: &str, result: &str) -> bool {
+pub(super) fn tool_failed(name: &str, result: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(result).is_ok_and(|value| {
         value.get("error").is_some()
             // MCP names come from the client, and `isError` belongs to its result
@@ -82,7 +82,7 @@ mod agent_pty_tests {
     use super::*;
 
     fn turn(arguments: &str) -> hermes_engine::Turn {
-        hermes_engine::Turn {
+        hermes_engine::Turn { message_times: vec![],
             attachments: vec![],
             prompt: String::new(),
             context: String::new(),
@@ -915,6 +915,7 @@ impl Hermes {
             if let Some(name) = speaker {
                 turn_block = turn_block.push(row![icon("hubot", 12, p.accent), text(name).size(12).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center));
             }
+            let mut run_open = false;
             for (entry_index, entry) in turn.entries.iter().enumerate() {
                 match entry {
                     Entry::User { text: body } => {
@@ -931,7 +932,12 @@ impl Hermes {
                             settings.style.code_block_font = Font::with_name("JetBrains Mono");
                             assistant = assistant.push(markdown::view_with(content.items(), settings, &Reply));
                         }
-                        for call in calls {
+                        // Completed calls are represented by the result group. Keep unanswered
+                        // declarations visible while we wait for their own results.
+                        let results = turn.entries[entry_index + 1..].iter()
+                            .take_while(|entry| matches!(entry, Entry::Tool { .. }));
+                        for call in calls.iter().filter(|call| !results.clone().any(|entry|
+                            matches!(entry, Entry::Tool { id, .. } if *id == call.id))) {
                             assistant = assistant.push(row![icon("chevron-right", 11, p.muted), icon("tools", 12, p.muted), text(tool_label(&call.name)).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center));
                         }
                         if !body.is_empty() && turn.status != Status::Running {
@@ -953,6 +959,15 @@ impl Hermes {
                         turn_block = turn_block.push(assistant_block);
                     }
                     Entry::Tool { id, name, approved, result, .. } => {
+                        // The run's summary is computed once, at its first call; the rest follow its fold.
+                        if super::tool_summary::starts_run(&turn.entries, entry_index) {
+                            let run = super::tool_summary::Run::of(turn, entry_index);
+                            // A failed run starts open unless the user chose otherwise.
+                            run_open = self.tool_runs_open.get(&(self.run_id, turn_index, entry_index)).copied().unwrap_or_else(|| run.starts_open());
+                            let toggle = Message::ToggleToolRun(self.run_id, turn_index, entry_index, !run_open);
+                            turn_block = turn_block.push(container(super::tool_summary::pill(&run, run.label(tool_label), run_open, toggle, p)).padding([0, 12]));
+                        }
+                        if !run_open { continue; }
                         let failed = tool_failed(name, result);
                         let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
@@ -1002,7 +1017,7 @@ impl Hermes {
         ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
-    fn composer_view(&self) -> Element<'_, Message> {
+    pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
         let slash_open = !slash::items(self).is_empty();
@@ -1039,9 +1054,9 @@ impl Hermes {
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
         let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
-            .on_press_maybe((!self.running).then_some(Message::Models(models::Action::Open))).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
+            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
         if reasoning::supports(self) {
-            controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
+            controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
         if self.offers_queue(has_payload) {
             controls = controls.push(icon_button(
@@ -1195,7 +1210,7 @@ impl Hermes {
 
 pub(super) fn medium() -> Font { Font { weight: iced::font::Weight::Medium, ..appearance::font() } }
 pub(super) fn short(value: &str, limit: usize) -> String { if value.chars().count() > limit { format!("{}…", value.chars().take(limit.saturating_sub(1)).collect::<String>()) } else { value.into() } }
-fn tool_label(name: &str) -> &str { match name { "get_current_time" => "Read system clock", "read_file" => "Read file", "list_directory" => "List directory", "search_files" => "Search files", "write_file" => "Write file", "skills_list" => "Skills", "skill_view" => "Read skill", _ => name } }
+pub(super) fn tool_label(name: &str) -> &str { match name { "get_current_time" => "Read system clock", "read_file" => "Read file", "list_directory" => "List directory", "search_files" => "Search files", "write_file" => "Write file", "skills_list" => "Skills", "skill_view" => "Read skill", _ => name } }
 fn section_label(label: &str, count: Option<String>, p: Palette) -> Element<'_, Message> {
     // sidebar-label.tsx: an 8px dithered square in the theme primary, not a glyph.
     let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
@@ -1224,7 +1239,7 @@ fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
 impl Hermes {
     /// A draft can be queued behind a running reply or one that is continuing after a pause.
     pub(super) fn offers_queue(&self, has_payload: bool) -> bool {
-        (self.running || self.chat.pause.active()) && has_payload
+        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue()
     }
 }
 
@@ -1426,3 +1441,7 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
         widget::rich_text(spans).size(settings.text_size).on_link_click(Message::Link).into()
     }
 }
+
+#[cfg(test)]
+#[path = "tool_summary_view_tests.rs"]
+mod tool_summary_view_tests;

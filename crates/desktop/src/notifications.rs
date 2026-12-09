@@ -23,12 +23,19 @@ impl Default for State{fn default()->Self{Self{prefs:Prefs::default(),focused:tr
 impl State{
     pub fn load(root:&Path)->Self{
         let mut state=Self::default();
-        match std::fs::File::open(root.join("desktop-notifications.json")){
-            Ok(file)=>match serde_json::from_reader(file){Ok(p)=>state.prefs=p,Err(e)=>state.feedback=Some(Err(e.to_string()))},
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
-            Err(e)=>state.feedback=Some(Err(e.to_string())),
-        } state
+        state.refresh(root);
+        state
     }
+    fn refresh(&mut self,root:&Path){
+        match std::fs::File::open(root.join("desktop-notifications.json")){
+            Ok(file)=>match serde_json::from_reader(file){Ok(p)=>self.prefs=p,Err(e)=>self.feedback=Some(Err(e.to_string()))},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>self.prefs=Prefs::default(),
+            Err(e)=>self.feedback=Some(Err(e.to_string())),
+        }
+    }
+}
+pub(super) fn refresh(app:&mut Hermes){
+    if let Some(library)=&app.library{app.notifications.refresh(library.root());}
 }
 pub(super) fn focus(event:iced::Event,_:iced::event::Status,_:iced::window::Id)->Option<Message>{
     match event{
@@ -37,17 +44,18 @@ pub(super) fn focus(event:iced::Event,_:iced::event::Status,_:iced::window::Id)-
         _=>None,
     }
 }
-pub(super) fn on_event(app:&Hermes,event:&Message)->Task<Message>{
+pub(super) fn on_event(app:&mut Hermes,event:&Message)->Task<Message>{
     match alert_for(app,event) { Some(body)=>send(body,app.notifications.prefs.mute,false), None=>Task::none() }
 }
-/// What this message should announce, if anything. Notifications run before the chat update, so the
-/// chat's own rules are applied here: the window is in the background, the frame belongs to this
-/// connection, and a terminal frame has to be about the turn the chat is on.
-pub(super) fn alert_for(app:&Hermes,event:&Message)->Option<&'static str>{
-    let state=&app.notifications;
-    if state.focused || !state.prefs.enabled {return None;}
+/// Refresh device preferences just before a background delivery on the current connection.
+fn alert_for(app:&mut Hermes,event:&Message)->Option<&'static str>{
     let Message::Gateway(epoch,update)=event else {return None};
-    if *epoch!=app.run_id {return None;}
+    if *epoch!=app.run_id || app.notifications.focused {return None;}
+    if !matches!(update,remote::Update::Snapshot(_))
+        && !matches!(update,remote::Update::Event(frame) if frame["type"]=="message.complete") {return None;}
+    refresh(app);
+    let state=&app.notifications;
+    if !state.prefs.enabled {return None;}
     let known:Vec<&str>=app.approvals.iter().map(|approval|approval.call.id.as_str()).collect();
     alert(&state.prefs,&known,app.chat.generation,update)
 }
@@ -79,6 +87,7 @@ fn send(body:&'static str,mute:bool,test:bool)->Task<Message>{
     Task::perform(deliver(body,mute),move|r|Message::Notification(Action::Receipt(r,test)))
 }
 pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
+    if matches!(&action,Action::Focus(_)|Action::Test){refresh(app);}
     let state=&mut app.notifications;
     match action{
         Action::Focus(on)=>state.focused=on,
@@ -96,7 +105,7 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
             };
             match write(){Ok(prefs)=>{state.prefs=prefs;state.feedback=None;},Err(e)=>state.feedback=Some(Err(e.to_string()))}
         }
-        Action::Test=>return send("Notifications are working.",state.prefs.mute,true),
+        Action::Test=>if state.prefs.enabled{return send("Notifications are working.",state.prefs.mute,true)},
         Action::Receipt(Err(e),_)=>state.feedback=Some(Err(e)),
         Action::Receipt(Ok(()),true)=>state.feedback=Some(Ok("Test sent. Check Notification Centre if Focus is enabled.".into())),
         Action::Receipt(Ok(()),false)=>{}
@@ -208,6 +217,111 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn preferences_changed_in_another_window_apply_before_alerts_and_on_sync() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut first, _boot) = Hermes::new();
+            let (mut second, _boot) = Hermes::new();
+            let complete = Message::Gateway(second.run_id, remote::Update::Event(json!({
+                "type":"message.complete", "payload":{"status":"complete"}
+            })));
+            let _ = update(&mut second, Action::Focus(false));
+            second.notifications.feedback = Some(Ok("Existing feedback".into()));
+            super::super::sync::tick(&mut second);
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_some());
+
+            let _ = update(&mut first, Action::Set(Kind::All, false));
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_none(),
+                "a disabled alert stays silent before the next sync tick");
+
+            let _ = update(&mut first, Action::Set(Kind::All, true));
+            let _ = update(&mut first, Action::Set(Kind::Mute, true));
+            let _ = update(&mut first, Action::Set(Kind::Ready, false));
+            super::super::sync::tick(&mut second);
+            assert!(second.notifications.prefs.enabled && second.notifications.prefs.mute);
+            assert!(!second.notifications.prefs.ready, "settings refresh without a catalog change");
+            assert!(!second.notifications.focused, "refresh preserves this window's focus");
+            assert_eq!(second.notifications.feedback, Some(Ok("Existing feedback".into())));
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_none());
+
+            let _ = update(&mut first, Action::Set(Kind::Ready, true));
+            assert!(iced_runtime::task::into_stream(on_event(&mut second, &complete)).is_some(),
+                "reenabling also applies before the next tick");
+            assert!(second.notifications.prefs.mute, "the alert uses the shared sound preference");
+
+            let _ = update(&mut first, Action::Set(Kind::All, false));
+            assert!(iced_runtime::task::into_stream(update(&mut second, Action::Test)).is_none(),
+                "a stale test button cannot bypass the disabled preference");
+        });
+    }
+
+    #[test]
+    fn load_distinguishes_saved_preferences_missing_preferences_and_io_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = State::load(root.path());
+        assert!(missing.prefs.enabled && missing.feedback.is_none());
+        let path = root.path().join("desktop-notifications.json");
+        std::fs::write(&path, r#"{"enabled":false}"#).unwrap();
+        assert!(!State::load(root.path()).prefs.enabled);
+        #[cfg(unix)]
+        {
+            // A regular file used as the parent produces ENOTDIR.
+            assert!(matches!(State::load(&path).feedback, Some(Err(_))));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _exclusive = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            assert!(matches!(State::load(root.path()).feedback, Some(Err(_))));
+        }
+    }
+
+    #[test]
+    fn alert_refresh_only_reads_preferences_for_current_unfocused_delivery_events() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let path = app
+                .library
+                .as_ref()
+                .unwrap()
+                .root()
+                .join("desktop-notifications.json");
+            std::fs::write(path, r#"{"mute":true}"#).unwrap();
+            let epoch = app.run_id;
+            for (focused, id, event, refresh) in [
+                (true, epoch, remote::Update::Snapshot(json!({})), false),
+                (
+                    false,
+                    epoch.wrapping_add(1),
+                    remote::Update::Snapshot(json!({})),
+                    false,
+                ),
+                (
+                    false,
+                    epoch,
+                    remote::Update::Event(json!({"type":"message.delta"})),
+                    false,
+                ),
+                (false, epoch, remote::Update::Snapshot(json!({})), true),
+                (
+                    false,
+                    epoch,
+                    remote::Update::Event(json!({"type":"message.complete"})),
+                    true,
+                ),
+            ] {
+                app.notifications.focused = focused;
+                app.notifications.prefs.mute = false;
+                let _ = on_event(&mut app, &Message::Gateway(id, event));
+                assert_eq!(app.notifications.prefs.mute, refresh);
+            }
+        });
+    }
+
+    #[test]
     fn gateway_approvals_and_finished_turns_raise_alerts() {
         let prefs=Prefs::default();
         let current=7;
@@ -262,24 +376,24 @@ mod tests {
                 "type":"message.complete","execution_generation":generation,
                 "payload":{"status":status,"error":"boom"},
             })));
-            assert_eq!(alert_for(&app,&done(11,"complete")),None,"an older frame in this connection announces nothing");
-            assert_eq!(alert_for(&app,&done(11,"failed")),None,"an older frame's failure announces nothing either");
-            assert_eq!(alert_for(&app,&done(12,"complete")),Some("Response ready"));
-            app.notifications.prefs.ready=false;
-            assert_eq!(alert_for(&app,&done(12,"complete")),None,"the preference still decides");
-            app.notifications.prefs.ready=true;
-            app.notifications.prefs.failed=false;
-            assert_eq!(alert_for(&app,&done(12,"failed")),None,"the failure preference still decides");
-            app.notifications.prefs.failed=true;
+            assert_eq!(alert_for(&mut app,&done(11,"complete")),None,"an older frame in this connection announces nothing");
+            assert_eq!(alert_for(&mut app,&done(11,"failed")),None,"an older frame's failure announces nothing either");
+            assert_eq!(alert_for(&mut app,&done(12,"complete")),Some("Response ready"));
+            let _ = update(&mut app, Action::Set(Kind::Ready, false));
+            assert_eq!(alert_for(&mut app,&done(12,"complete")),None,"the preference still decides");
+            let _ = update(&mut app, Action::Set(Kind::Ready, true));
+            let _ = update(&mut app, Action::Set(Kind::Failed, false));
+            assert_eq!(alert_for(&mut app,&done(12,"failed")),None,"the failure preference still decides");
+            let _ = update(&mut app, Action::Set(Kind::Failed, true));
             app.notifications.focused=true;
-            assert_eq!(alert_for(&app,&done(12,"complete")),None,"a focused window announces nothing");
+            assert_eq!(alert_for(&mut app,&done(12,"complete")),None,"a focused window announces nothing");
             app.notifications.focused=false;
             let other=Message::Gateway(3,remote::Update::Event(json!({
                 "type":"message.complete","execution_generation":12,"payload":{"status":"complete"},
             })));
-            assert_eq!(alert_for(&app,&other),None,"another connection's frame is ignored");
+            assert_eq!(alert_for(&mut app,&other),None,"another connection's frame is ignored");
             let approval=Message::Gateway(4,remote::Update::Snapshot(json!({"running":true,"prompts":[{"prompt_id":"a","execution_generation":12}]})));
-            assert_eq!(alert_for(&app,&approval),Some("Approval needed"),"approvals still announce");
+            assert_eq!(alert_for(&mut app,&approval),Some("Approval needed"),"approvals still announce");
         });
     }
 }

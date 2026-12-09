@@ -78,7 +78,7 @@ pub(super) fn entries(home: &Path) -> Result<Vec<Entry>> {
     Ok(vault
         .list()?
         .into_iter()
-        .filter(|profile| profile.kind == ProviderKind::CliProxyApi)
+        .filter(|profile| profile.kind == ProviderKind::CliProxyApi || profile.kind.uses_catalog_route())
         .filter(|profile| !matches!(profile.id.as_str(), "current" | "cpa-current"))
         .filter_map(|profile| {
             let config = vault.config(&profile.id).ok()?;
@@ -215,7 +215,7 @@ impl Shared {
             .map_err(RpcError::internal)?;
         let config = route.config;
         let group = route.group;
-        if config.kind != ProviderKind::CliProxyApi {
+        if config.kind != ProviderKind::CliProxyApi && !config.kind.uses_catalog_route() {
             return Err(RpcError::unsupported(
                 "This saved endpoint has no native provider selection",
             ));
@@ -225,5 +225,32 @@ impl Shared {
             group,
             config,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn save(home: &Path, id: &str, name: &str, kind: ProviderKind, base: &str) {
+        let vault = EndpointStore::open(&home.join("providers")).unwrap();
+        let config = Config { base_url: base.into(), model: "m".into(), api_key: "key".into(), kind, ..Default::default() };
+        // The endpoint store seals keys with a profile marker in tests.
+        if !home.join("providers/.sealed-in-tests").exists() {
+            fs::write(home.join("providers/.sealed-in-tests"), []).unwrap();
+        }
+        vault.save(Some(id), name, &config).unwrap();
+    }
+
+    #[test]
+    fn entries_include_saved_commandcode_and_opencode_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), "cc", "Command Code", ProviderKind::CommandCode, "https://api.commandcode.ai/provider/v1");
+        save(dir.path(), "go", "Go", ProviderKind::OpenCodeGo, "https://opencode.ai/inference/go");
+        save(dir.path(), "plain", "Plain", ProviderKind::Auto, "https://example.test/v1");
+        let list = entries(dir.path()).unwrap();
+        assert!(list.iter().any(|entry| entry.id == "cc"));
+        assert!(list.iter().any(|entry| entry.id == "go"), "the pre-existing OpenCode Go gap is closed");
+        assert!(!list.iter().any(|entry| entry.id == "plain"), "generic endpoints stay out of the native picker");
     }
 }

@@ -91,13 +91,15 @@ pub(super) fn invoke(profile: &Path, args: &Value, session_id: Option<String>) -
             validate_page(offset, limit)?;
             let name = name.strip_prefix("managed:").unwrap_or(&name);
             let file = store.read(name, file_path.as_deref(), include_archived)?;
-            Ok(file_value(
+            let mut value = file_value(
                 file.skill,
                 file.path,
                 file.content,
                 offset,
                 limit,
-            ))
+            );
+            crate::record_skill_read(profile, &mut value)?;
+            Ok(value)
         }
         Request::Propose { operations } => {
             ensure!(
@@ -158,6 +160,18 @@ pub(super) fn read(profile: &Path, args: &Value) -> Result<Value> {
     ))
 }
 
+/// Read an approved skill named without its `managed:` prefix, once neither the
+/// workspace nor the installed catalog has a skill of that name.
+pub(super) fn read_by_name(profile: &Path, args: &Value) -> Option<Result<Value>> {
+    let name = args["name"].as_str().filter(|name| !name.contains(':'))?;
+    let active = Store::new(profile).list(false).ok()?;
+    active.iter().any(|skill| skill.name == name).then(|| {
+        let mut args = args.clone();
+        args["name"] = json!(format!("managed:{name}"));
+        read(profile, &args)
+    })
+}
+
 fn validate_page(offset: usize, limit: usize) -> Result<()> {
     ensure!(
         (1..=MAX_READ_OFFSET).contains(&offset),
@@ -214,4 +228,77 @@ fn file_value(
         "linked_files": linked_files,
         "linked_files_truncated": false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed_skills::{CuratorPolicy, FileEdit, SkillAction};
+
+    fn approved_skill(store: &Store) {
+        let proposal = store.propose_from(vec![Operation {
+            name: "procedure".into(),
+            action: SkillAction::Create,
+            expected_revision: None,
+            files: vec![
+                FileEdit::Put {
+                    path: "SKILL.md".into(),
+                    content: "---\nname: procedure\ndescription: A reusable procedure\n---\nFollow these steps.\n".into(),
+                },
+                FileEdit::Put {
+                    path: "references/details.md".into(),
+                    content: "First detail\nSecond detail\n".into(),
+                },
+            ],
+        }], ProposalSource { origin: ProposalOrigin::AgentAuthored, session_id: None }).unwrap();
+        store.resolve(&proposal.id, &proposal.revision, true).unwrap();
+    }
+
+    #[test]
+    fn managed_reads_refresh_activity_and_record_the_served_revision() {
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        approved_skill(&store);
+        let now = chrono::Utc::now().timestamp_millis() - 2_000;
+        store.configure_curator(CuratorPolicy {
+            idle_seconds: 1, interval_seconds: 1, stale_days: 1, archive_days: 2,
+        }, now - 1_000).unwrap();
+        let db = crate::db::open(profile.path()).unwrap();
+        db.execute("UPDATE skill_curation SET content_changed_ms = ?1 WHERE name = 'procedure'", [now - 3 * 86_400_000]).unwrap();
+        assert_eq!(store.curate_due(now).unwrap().last_marked_stale, 1);
+        assert!(store.read_snapshot("procedure").unwrap().skill.stale);
+
+        let value = invoke(profile.path(), &json!({"action":"read","name":"managed:procedure"}), None).unwrap();
+        assert_eq!(value["revision"], 2);
+        assert!(value["content"].as_str().unwrap().contains("Follow these steps."));
+        assert!(!store.read_snapshot("procedure").unwrap().skill.stale);
+        assert_eq!(store.curate_due(now + 4_000).unwrap().last_archived, 0);
+        let graph = store.learning_graph(&[], Some("procedure"), 0, 10, 0, 10).unwrap();
+        assert_eq!(graph["skills"][0]["usage"][0]["revision"], "2");
+        assert_eq!(graph["skills"][0]["usage"][0]["read_count"], 1);
+    }
+
+    #[test]
+    fn managed_usage_counts_returned_pages_and_preserves_read_failures() {
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        approved_skill(&store);
+        invoke(profile.path(), &json!({"action":"list"}), None).unwrap();
+        assert!(invoke(profile.path(), &json!({"action":"read","name":"procedure","file_path":"references/missing.md"}), None).is_err());
+        assert!(invoke(profile.path(), &json!({"action":"read","name":"procedure","limit":0}), None).is_err());
+        let beyond = invoke(profile.path(), &json!({"action":"read","name":"procedure","offset":100}), None).unwrap();
+        assert_eq!(beyond["lines_returned"], 0);
+        let graph = store.learning_graph(&[], Some("procedure"), 0, 10, 0, 10).unwrap();
+        assert_eq!(graph["skills"][0]["usage"], json!([]));
+
+        let page = invoke(profile.path(), &json!({"action":"read","name":"procedure","file_path":"references/details.md","limit":1}), None).unwrap();
+        assert_eq!(page["content"], "1|First detail\n");
+        invoke(profile.path(), &json!({"action":"read","name":"procedure","file_path":"references/details.md","offset":2,"limit":1}), None).unwrap();
+        let graph = store.learning_graph(&[], Some("procedure"), 0, 10, 0, 10).unwrap();
+        assert_eq!(graph["skills"][0]["usage"][0]["read_count"], 2);
+
+        let db = crate::db::open(profile.path()).unwrap();
+        db.execute_batch("CREATE TRIGGER refuse_usage BEFORE INSERT ON skill_usage BEGIN SELECT RAISE(ABORT, 'unavailable'); END;").unwrap();
+        assert!(invoke(profile.path(), &json!({"action":"read","name":"procedure"}), None).is_err());
+    }
 }

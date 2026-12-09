@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::HashSet;
 
 const MAX_PATHS: usize = 32;
 const MAX_TOTAL: usize = 8 * 1024 * 1024;
@@ -146,6 +145,168 @@ fn check_target(dir: &Dir, path: &Path) -> Result<()> {
     );
     Ok(())
 }
+
+struct TerminalPathKey {
+    parent: String,
+    name: String,
+    file: Option<(u64, u64)>,
+}
+
+impl TerminalPathKey {
+    fn conflicts_with(&self, other: &Self, case_sensitive: impl FnOnce() -> Option<bool>) -> bool {
+        if self.parent == other.parent && self.name == other.name {
+            return true;
+        }
+        if let (Some(left), Some(right)) = (self.file, other.file) {
+            return left == right;
+        }
+        self.parent == other.parent
+            && self.name.to_lowercase() == other.name.to_lowercase()
+            && case_sensitive() != Some(true)
+    }
+}
+
+fn path_identity(dir: &Dir, path: &Path) -> Result<Option<(u64, u64)>> {
+    let metadata = match dir.symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        Ok(Some((metadata.dev(), metadata.ino())))
+    }
+    #[cfg(windows)]
+    {
+        if metadata.is_dir() {
+            return identity(&dir.open_dir(path)?);
+        }
+        let info = winapi_util::file::information(dir.open(path)?.into_std())?;
+        Ok(Some((info.volume_serial_number(), info.file_index())))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        bail!("File identity unavailable")
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn posix_case_capability(value: i64) -> Option<bool> {
+    match value {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_case_capability(flags: u32) -> bool {
+    // FILE_CS_FLAG_CASE_SENSITIVE_DIR is the low bit of FILE_CASE_SENSITIVE_INFO.
+    flags & 1 != 0
+}
+
+// Superblock magics from linux/magic.h; libc does not export RAMFS_MAGIC on every Linux target.
+#[cfg(any(target_os = "linux", test))]
+mod linux_fs {
+    pub const TMPFS: u64 = 0x0102_1994;
+    pub const RAMFS: u64 = 0x8584_58f6;
+    pub const EXT4: u64 = 0xef53;
+    pub const F2FS: u64 = 0xf2f5_2010;
+    /// FS_CASEFOLD_FL: the directory looks names up case-insensitively.
+    pub const CASEFOLD: i32 = 0x4000_0000;
+}
+
+/// Case behaviour from the filesystem type. tmpfs and ramfs are always case-sensitive; ext4 and
+/// F2FS decide per directory through the casefold inode flag; anything else is unknown.
+#[cfg(any(target_os = "linux", test))]
+fn linux_case_capability(kind: u64, inode_flags: impl FnOnce() -> Option<i32>) -> Option<bool> {
+    match kind {
+        linux_fs::TMPFS | linux_fs::RAMFS => Some(true),
+        linux_fs::EXT4 | linux_fs::F2FS => inode_flags().map(|flags| flags & linux_fs::CASEFOLD == 0),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn filesystem_kind(dir: &Dir) -> Option<u64> {
+    Some(rustix::fs::fstatfs(dir).ok()?.f_type as u64)
+}
+
+fn directory_case_capability(dir: &Dir) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // The descriptor remains open and this query does not modify the directory.
+        posix_case_capability(unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, ioctl_getflags, openat};
+        linux_case_capability(filesystem_kind(dir)?, || {
+            // An O_PATH descriptor cannot serve ioctl. Reopen the same directory for reading.
+            let flags = OFlags::RDONLY
+                .union(OFlags::DIRECTORY)
+                .union(OFlags::CLOEXEC);
+            let readable = openat(dir, ".", flags, Mode::empty()).ok()?;
+            Some(ioctl_getflags(readable).ok()?.bits() as i32)
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_CASE_SENSITIVE_INFO, FileCaseSensitiveInfo, GetFileInformationByHandleEx,
+            },
+        };
+        let mut info = FILE_CASE_SENSITIVE_INFO::default();
+        // The borrowed directory handle and typed output buffer outlive this call.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(dir.as_raw_handle()),
+                FileCaseSensitiveInfo,
+                (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
+                std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+            )
+            .ok()?;
+        }
+        Some(windows_case_capability(info.Flags))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+fn observed_case_sensitivity(dir: &Dir) -> Option<bool> {
+    // Unknown filesystems can still prove their behavior through an existing
+    // entry, without creating a probe before command approval.
+    for entry in dir.entries().ok()? {
+        let entry = entry.ok()?;
+        if entry.file_type().ok()?.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let mut alternate = name.as_bytes().to_vec();
+        let Some(letter) = alternate.iter_mut().find(|byte| byte.is_ascii_alphabetic()) else {
+            continue;
+        };
+        *letter ^= 0x20;
+        let alternate = String::from_utf8(alternate).ok()?;
+        let original = path_identity(dir, Path::new(name)).ok()??;
+        let other = path_identity(dir, Path::new(&alternate)).ok()?;
+        if path_identity(dir, Path::new(name)).ok()? == Some(original) {
+            return Some(other != Some(original));
+        }
+    }
+    None
+}
+
 impl Store {
     fn terminal_lock(&self) -> Result<File> {
         let path = self.root.join("terminal.lock");
@@ -241,7 +402,7 @@ impl Store {
         ensure!(root.is_dir(), "Workspace unavailable");
         let dir = Dir::open_ambient_dir(&root, ambient_authority())?;
         let _ = workspace_identity(&dir)?;
-        let mut seen = HashSet::new();
+        let mut seen = Vec::<TerminalPathKey>::new();
         let mut out = Vec::new();
         let mut total = 0usize;
         for p in paths {
@@ -274,8 +435,6 @@ impl Store {
                     "Unsupported Windows path"
                 );
             }
-            let key = p.to_string_lossy().replace('\\', "/").to_lowercase();
-            ensure!(seen.insert(key), "Duplicate checkpoint path");
             check_links(&dir, &p)?;
             #[cfg(windows)]
             {
@@ -327,6 +486,20 @@ impl Store {
             let current = read_current(&dir, &p)?;
             total += current.as_ref().map_or(0, String::len);
             ensure!(total <= MAX_TOTAL, "Checkpoint selection is too large");
+            let parent = dir.open_dir(parent)?;
+            let key = TerminalPathKey {
+                parent: workspace_identity(&parent)?,
+                name: p.file_name().context("Invalid checkpoint path")?.to_str()
+                    .context("Checkpoint paths must be UTF-8")?.to_owned(),
+                file: path_identity(&dir, &p)?,
+            };
+            for previous in &seen {
+                let conflict = key.conflicts_with(previous, || {
+                    directory_case_capability(&parent).or_else(|| observed_case_sensitivity(&parent))
+                });
+                ensure!(!conflict, "Duplicate checkpoint path");
+            }
+            seen.push(key);
             out.push(p);
         }
         Ok(out)
@@ -424,6 +597,10 @@ impl Store {
             .context("Checkpoint not found")?;
         let g = &mut index.groups[pos];
         ensure!(g.state == "pending", "Checkpoint is not pending");
+        self.validate_terminal_paths(
+            &g.workspace,
+            &g.items.iter().map(|item| item.path.clone()).collect::<Vec<_>>(),
+        )?;
         let dir = open_identified(&g.workspace, &g.identity)?;
         let mut total = 0;
         for item in &mut g.items {
@@ -645,18 +822,7 @@ impl Store {
             let result = (|| -> Result<()> {
                 match &item.before {
                     Some(before) => {
-                        // Preserve a later chmod when replacing an existing file.
-                        #[cfg(unix)]
-                        let mode = {
-                            use cap_std::fs::MetadataExt;
-                            dir.symlink_metadata(&item.path)
-                                .ok()
-                                .map(|m| m.mode())
-                                .or(item.mode)
-                        };
-                        #[cfg(not(unix))]
-                        let mode = item.mode;
-                        atomic_write(&dir, &item.path, before, mode, expected.as_deref())?
+                        atomic_write(&dir, &item.path, before, item.mode, expected.as_deref())?
                     }
                     None => {
                         let parent = open_parent(&dir, &item.path)?;
@@ -738,6 +904,339 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn case_fixture() -> Result<(tempfile::TempDir, PathBuf, Store)> {
+        let base = tempfile::tempdir()?;
+        let profile = base.path().join("profile");
+        let workspace = base.path().join("workspace");
+        fs::create_dir(&profile)?;
+        fs::create_dir(&workspace)?;
+        let store = Store::open(&profile, 10)?;
+        Ok((base, workspace, store))
+    }
+
+    #[test]
+    fn path_identity_distinguishes_files_absence_and_lookup_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+        dir.write("first", b"")?;
+        dir.write("second", b"")?;
+        let first = path_identity(&dir, Path::new("first"))?.context("missing file identity")?;
+        assert_eq!(path_identity(&dir, Path::new("first"))?, Some(first));
+        assert_ne!(path_identity(&dir, Path::new("second"))?, Some(first));
+        assert_eq!(path_identity(&dir, Path::new("absent"))?, None);
+        assert!(path_identity(&dir, Path::new("invalid\0name")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_native_directory_case_reports() {
+        for (value, expected) in [(-1, None), (0, Some(false)), (1, Some(true)), (2, None)] {
+            assert_eq!(posix_case_capability(value), expected);
+        }
+        for (flags, sensitive) in [(0, false), (1, true), (2, false), (3, true)] {
+            assert_eq!(windows_case_capability(flags), sensitive);
+        }
+    }
+
+    #[test]
+    fn unknown_directory_uses_an_existing_entry_as_a_case_witness() -> Result<()> {
+        for (name, alternate) in [("Upper", "upper"), ("lower", "Lower")] {
+            let temp = tempfile::tempdir()?;
+            let dir = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+            assert_eq!(observed_case_sensitivity(&dir), None);
+            dir.write(name, b"witness")?;
+            assert_eq!(
+                observed_case_sensitivity(&dir),
+                Some(!temp.path().join(alternate).exists())
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unclassified_filesystem_has_no_declared_case_capability() -> Result<()> {
+        if Path::new("/proc/self").is_dir() {
+            let proc = Dir::open_ambient_dir("/proc/self", ambient_authority())?;
+            assert_eq!(directory_case_capability(&proc), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_aliases_use_file_identity_before_ambiguous_case_spelling() {
+        let key = |parent: &str, name: &str, file: Option<(u64, u64)>| TerminalPathKey {
+            parent: parent.into(),
+            name: name.into(),
+            file,
+        };
+        let one = Some((1, 2));
+        let two = Some((1, 3));
+        let original = key("root", "Note", one);
+        for (other, capability, conflict) in [
+            (key("elsewhere", "alias", one), Some(true), true),
+            (key("root", "Note", two), Some(true), true),
+            (key("root", "note", two), None, false),
+            (key("root", "other", None), None, false),
+            (key("elsewhere", "Note", None), None, false),
+            (key("root", "note", None), None, true),
+            (key("root", "note", None), Some(false), true),
+            (key("root", "note", None), Some(true), false),
+        ] {
+            assert_eq!(original.conflicts_with(&other, || capability), conflict);
+            assert_eq!(other.conflicts_with(&original, || capability), conflict);
+        }
+    }
+
+    #[test]
+    fn linux_filesystems_map_to_case_behaviour() {
+        use linux_fs::*;
+        let unreachable = || -> Option<i32> { panic!("tmpfs and ramfs need no inode flags") };
+        assert_eq!(linux_case_capability(TMPFS, unreachable), Some(true));
+        assert_eq!(linux_case_capability(RAMFS, unreachable), Some(true));
+        for kind in [EXT4, F2FS] {
+            assert_eq!(linux_case_capability(kind, || Some(0)), Some(true));
+            assert_eq!(linux_case_capability(kind, || Some(CASEFOLD | 1)), Some(false));
+            assert_eq!(linux_case_capability(kind, || Some(!CASEFOLD)), Some(true));
+            assert_eq!(linux_case_capability(kind, || None), None, "unreadable flags stay unknown");
+        }
+        assert_eq!(linux_case_capability(0x9123_683e, || Some(0)), None, "btrfs is not assumed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_directories_report_what_lookup_actually_does() -> Result<()> {
+        for base in [PathBuf::from("/dev/shm"), std::env::temp_dir()] {
+            if !base.is_dir() {
+                continue;
+            }
+            let temp = tempfile::tempdir_in(&base)?;
+            let dir = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+            let kind = filesystem_kind(&dir);
+            let reported = directory_case_capability(&dir);
+            fs::write(temp.path().join("probe"), "")?;
+            let distinct = !temp.path().join("PROBE").exists();
+            if base == Path::new("/dev/shm") {
+                assert_eq!(kind, Some(linux_fs::TMPFS), "/dev/shm is tmpfs");
+            }
+            if matches!(kind, Some(linux_fs::TMPFS | linux_fs::RAMFS | linux_fs::EXT4 | linux_fs::F2FS)) {
+                assert_eq!(reported, Some(distinct), "{base:?} kind {kind:x?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_case_distinct_files_follow_the_filesystem_and_restore_separately() -> Result<()> {
+        let (_base, workspace, store) = case_fixture()?;
+        let upper = workspace.join("Case.txt");
+        let lower = workspace.join("case.txt");
+        fs::write(&upper, "upper before")?;
+        let distinct = match fs::OpenOptions::new().write(true).create_new(true).open(&lower) {
+            Ok(mut file) => {
+                file.write_all(b"lower before")?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error.into()),
+        };
+        let paths = vec![PathBuf::from("Case.txt"), PathBuf::from("case.txt")];
+        if !distinct {
+            assert!(store.begin_terminal(&workspace, "session", 0, "call", &paths).is_err());
+            assert_eq!(fs::read_to_string(&upper)?, "upper before");
+            return Ok(());
+        }
+
+        let token = store.begin_terminal(&workspace, "session", 0, "call", &paths)?;
+        fs::write(&upper, "upper after")?;
+        fs::write(&lower, "lower after")?;
+        let saved = store.finish_terminal(&token)?.context("Missing changed files")?;
+        let plan = store.prepare_terminal_restore(&workspace, "session", &saved.id)?;
+        let restored = store.restore_terminal(
+            &workspace,
+            "session",
+            &saved.id,
+            plan.confirmation.as_deref().context("Missing confirmation")?,
+        )?;
+        assert!(restored.error.is_none());
+        assert_eq!(restored.restored_files.len(), 2);
+        assert_eq!(fs::read_to_string(&upper)?, "upper before");
+        assert_eq!(fs::read_to_string(&lower)?, "lower before");
+        Ok(())
+    }
+
+    #[test]
+    fn new_case_distinct_files_use_read_only_directory_evidence() -> Result<()> {
+        let (_base, workspace, store) = case_fixture()?;
+        fs::write(workspace.join("CaseWitness"), "unchanged")?;
+        let distinct = !workspace.join("caseWitness").exists();
+        let paths = vec![PathBuf::from("New.txt"), PathBuf::from("new.txt")];
+        let before = fs::read_dir(&workspace)?.count();
+        let validation = store.validate_terminal_paths(&workspace, &paths);
+        assert_eq!(fs::read_dir(&workspace)?.count(), before);
+        if !distinct {
+            assert!(validation.is_err());
+            assert!(!workspace.join("New.txt").exists());
+            return Ok(());
+        }
+        assert_eq!(validation?, paths);
+        let token = store.begin_terminal(&workspace, "session", 0, "call", &paths)?;
+        fs::write(workspace.join("New.txt"), "upper")?;
+        fs::write(workspace.join("new.txt"), "lower")?;
+        let saved = store.finish_terminal(&token)?.context("Missing new files")?;
+        let plan = store.prepare_terminal_restore(&workspace, "session", &saved.id)?;
+        let restored = store.restore_terminal(
+            &workspace,
+            "session",
+            &saved.id,
+            plan.confirmation.as_deref().context("Missing confirmation")?,
+        )?;
+        assert!(restored.error.is_none());
+        assert_eq!(restored.restored_files.len(), 2);
+        assert!(!workspace.join("New.txt").exists());
+        assert!(!workspace.join("new.txt").exists());
+        assert_eq!(fs::read_to_string(workspace.join("CaseWitness"))?, "unchanged");
+        Ok(())
+    }
+
+    #[test]
+    fn existing_and_new_case_variants_follow_actual_lookup() -> Result<()> {
+        let (_base, workspace, store) = case_fixture()?;
+        fs::write(workspace.join("Existing.txt"), "before")?;
+        let distinct = !workspace.join("existing.txt").exists();
+        let paths = vec![PathBuf::from("Existing.txt"), PathBuf::from("existing.txt")];
+        assert_eq!(store.validate_terminal_paths(&workspace, &paths).is_ok(), distinct);
+        assert_eq!(fs::read_dir(&workspace)?.count(), 1);
+        assert_eq!(fs::read_to_string(workspace.join("Existing.txt"))?, "before");
+        Ok(())
+    }
+
+    #[test]
+    fn case_variant_parent_directories_use_directory_identity() -> Result<()> {
+        let (_base, workspace, store) = case_fixture()?;
+        fs::create_dir(workspace.join("Parts"))?;
+        let distinct = match fs::create_dir(workspace.join("parts")) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error.into()),
+        };
+        let paths = vec![PathBuf::from("Parts/new.txt"), PathBuf::from("parts/new.txt")];
+        assert_eq!(store.validate_terminal_paths(&workspace, &paths).is_ok(), distinct);
+        assert_eq!(fs::read_dir(workspace.join("Parts"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_directory_validation_keeps_aliases_protected_without_probe_files() -> Result<()> {
+        let (_base, workspace, store) = case_fixture()?;
+        let aliases = vec![PathBuf::from("New.txt"), PathBuf::from("new.txt")];
+        let accepted = store.validate_terminal_paths(&workspace, &aliases).is_ok();
+        let duplicates = vec![PathBuf::from("new.txt"), PathBuf::from("./new.txt")];
+        assert!(store.validate_terminal_paths(&workspace, &duplicates).is_err());
+        assert_eq!(fs::read_dir(&workspace)?.count(), 0);
+        fs::write(workspace.join("New.txt"), "upper")?;
+        let distinct = match fs::OpenOptions::new().write(true).create_new(true)
+            .open(workspace.join("new.txt"))
+        {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error.into()),
+        };
+        assert!(!accepted || distinct, "Validation must not admit two names for one new file");
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_case_distinct_files_can_restore_them_into_an_empty_directory() -> Result<()> {
+        let (_base, workspace, store) = case_fixture()?;
+        let upper = workspace.join("Case.txt");
+        let lower = workspace.join("case.txt");
+        fs::write(&upper, "upper before")?;
+        match fs::OpenOptions::new().write(true).create_new(true).open(&lower) {
+            Ok(mut file) => file.write_all(b"lower before")?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                assert!(store.validate_terminal_paths(
+                    &workspace,
+                    &[PathBuf::from("Case.txt"), PathBuf::from("case.txt")],
+                ).is_err());
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let directory = Dir::open_ambient_dir(&workspace, ambient_authority())?;
+        // Empty directories on unrecognized filesystems remain conservative.
+        if directory_case_capability(&directory) != Some(true) {
+            return Ok(());
+        }
+        let token = store.begin_terminal(
+            &workspace,
+            "session",
+            0,
+            "call",
+            &[PathBuf::from("Case.txt"), PathBuf::from("case.txt")],
+        )?;
+        fs::remove_file(&upper)?;
+        fs::remove_file(&lower)?;
+        assert_eq!(fs::read_dir(&workspace)?.count(), 0);
+        let saved = store.finish_terminal(&token)?.context("Missing deleted files")?;
+        let plan = store.prepare_terminal_restore(&workspace, "session", &saved.id)?;
+        let result = store.restore_terminal(
+            &workspace,
+            "session",
+            &saved.id,
+            plan.confirmation.as_deref().context("Missing confirmation")?,
+        )?;
+        assert!(result.error.is_none());
+        assert_eq!(result.restored_files.len(), 2);
+        assert_eq!(fs::read_to_string(&upper)?, "upper before");
+        assert_eq!(fs::read_to_string(&lower)?, "lower before");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_restore_and_undo_preserve_permissions_changed_after_review() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_base, workspace, store) = case_fixture()?;
+        let path = workspace.join("script.sh");
+        fs::write(&path, "before")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let token = store.begin_terminal(
+            &workspace,
+            "session",
+            0,
+            "call",
+            &[PathBuf::from("script.sh")],
+        )?;
+        fs::write(&path, "after")?;
+        let saved = store.finish_terminal(&token)?.context("Missing changed file")?;
+        let plan = store.prepare_terminal_restore(&workspace, "session", &saved.id)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        let result = store.restore_terminal(
+            &workspace,
+            "session",
+            &saved.id,
+            plan.confirmation.as_deref().context("Missing confirmation")?,
+        )?;
+        assert!(result.error.is_none());
+        assert_eq!(fs::read_to_string(&path)?, "before");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o755);
+        let undo = result.undo_checkpoint_id.context("Missing undo checkpoint")?;
+        let plan = store.prepare_terminal_restore(&workspace, "session", &undo)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        let result = store.restore_terminal(
+            &workspace,
+            "session",
+            &undo,
+            plan.confirmation.as_deref().context("Missing confirmation")?,
+        )?;
+        assert!(result.error.is_none());
+        assert_eq!(fs::read_to_string(&path)?, "after");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o700);
+        Ok(())
+    }
+
     #[test]
     fn grouped_restore_conflict_and_interruption() -> Result<()> {
         let base = tempfile::tempdir()?;

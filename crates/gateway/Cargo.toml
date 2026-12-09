@@ -7,6 +7,10 @@ publish = false
 [lib]
 path = "src/bundled.rs"
 
+[[test]]
+name = "status_report_environment"
+harness = false
+
 [features]
 default = ["reliquary"]
 reliquary = ["hermes-gateway-core/reliquary", "dep:hermes-reliquary-plugin"]

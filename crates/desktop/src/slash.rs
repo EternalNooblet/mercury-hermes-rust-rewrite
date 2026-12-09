@@ -5,6 +5,7 @@
 use super::{Hermes, Message, Screen, models, reasoning, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Element, Fill, Task, widget::{Space, button, column, container, row, scrollable, text_editor}};
+use std::sync::Arc;
 
 /// (name, aliases, description, takes an argument)
 /// The desktop-visible commands of desktop-slash-registry.json with the upstream descriptions.
@@ -37,7 +38,7 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/import", &[], "Import a shared profile archive as a new profile", false),
     ("/init", &[], "Generate or update AGENTS.md project instructions from a repo scan", false),
     ("/journey", &["/learning", "/memory-graph"], "Open the memory graph — skills + memories over time", false),
-    ("/learn", &[], "Learn a reusable skill from anything you describe (dirs, URLs, this chat, notes)", true),
+    ("/learn", &[], "Draft a reusable skill from supplied text or selected references", true),
     ("/loop", &[], "Re-run a prompt on a recurring interval in this session", true),
     ("/memory", &[], "Review pending memory writes / toggle the approval gate", false),
     ("/moa", &[], "Run one prompt through the default Mixture of Agents preset, then restore your model", false),
@@ -52,7 +53,7 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/prompt", &[], "Compose your next prompt in $EDITOR (markdown), then send it", false),
     ("/queue", &["/q"], "Queue a prompt for the next turn, or list/edit/rm/move/clear queued prompts", true),
     ("/reasoning", &[], "Reasoning effort or display [<level> [--global]|show|hide|full|clamp]", true),
-    ("/refine", &[], "Review this conversation now and save lessons to memory/skills", false),
+    ("/refine", &[], "Draft a reusable lesson from recent completed work", true),
     ("/resume", &["/sessions", "/switch"], "Resume a saved session", false),
     ("/retry", &[], "Retry the last message (resend to agent)", false),
     ("/review", &[], "Spawn an independent subagent to review the work just discussed (PR, code, docs)", false),
@@ -87,10 +88,46 @@ const TERMINAL_ONLY: &[&str] = &["/busy", "/clear", "/copy", "/cron", "/exit", "
 pub(super) struct Item { pub name: String, pub description: String, pub group: &'static str }
 
 #[derive(Default)]
-pub(super) struct State { pub index: usize, pub dismissed_for: Option<String>, catalog: Vec<Item>, catalog_profile: Option<String>, plugin_no_args: std::collections::HashSet<String> }
+pub(super) struct State { pub index: usize, pub dismissed_for: Option<String>, catalog: Vec<Item>, catalog_profile: Option<String>, plugin_no_args: std::collections::HashSet<String>, skill_request: Option<SkillRequest> }
+#[derive(Clone)]
+struct SkillRequest {
+    connection: Arc<super::remote::Connection>,
+    session_id: Option<String>,
+    command: String,
+    request_id: String,
+    from_composer: bool,
+    in_flight: bool,
+}
 impl State {
     pub fn reset_picker(&mut self) { self.index=0; self.dismissed_for=None; }
-    pub fn invalidate(&mut self) { self.catalog.clear(); self.catalog_profile = None; self.plugin_no_args.clear(); self.reset_picker(); }
+    pub fn invalidate(&mut self) { self.catalog.clear(); self.catalog_profile = None; self.plugin_no_args.clear(); self.skill_request = None; self.reset_picker(); }
+
+    pub(super) fn begin_skill_request(&mut self, connection: Arc<super::remote::Connection>, session_id: Option<String>, command: String, from_composer: bool) -> Result<String, &'static str> {
+        if let Some(request) = self.skill_request.as_mut()
+            && Arc::ptr_eq(&request.connection, &connection) && request.session_id == session_id
+        {
+            if request.in_flight { return Err("A skill draft is already in progress."); }
+            if request.command == command && request.from_composer == from_composer {
+                request.in_flight = true;
+                return Ok(request.request_id.clone());
+            }
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        self.skill_request = Some(SkillRequest { connection, session_id, command, request_id: request_id.clone(), from_composer, in_flight: true });
+        Ok(request_id)
+    }
+
+    pub(super) fn attach_skill_request(&mut self, request_id: &str, session_id: &str) {
+        if let Some(request) = self.skill_request.as_mut().filter(|request| request.request_id == request_id) {
+            request.session_id = Some(session_id.to_owned());
+        }
+    }
+
+    pub(super) fn fail_skill_request(&mut self, request_id: &str) {
+        if let Some(request) = self.skill_request.as_mut().filter(|request| request.request_id == request_id) {
+            request.in_flight = false;
+        }
+    }
 }
 
 pub(super) fn refresh(app: &mut Hermes) -> Task<Message> {
@@ -193,7 +230,7 @@ fn reference_items(app: &Hermes, line: &str) -> Option<Vec<Item>> {
 
 /// Keys the composer hands to the popup while it is open.
 #[derive(Clone)]
-pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,Result<serde_json::Value,String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>) }
+pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,Result<serde_json::Value,String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let action = match action {
@@ -215,6 +252,34 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     },
     Action::PluginFinished(connection,session_id,epoch,result) => {
         if app.plugin_target_is_current(&connection,&session_id,epoch) {match result { Ok(value) => app.note(value["output"].as_str().unwrap_or_default().to_owned()), Err(error) => app.error(error) }}
+        return Task::none();
+    },
+    Action::SkillFinished(connection,session_id,epoch,request_id,result) => {
+        let Some(request) = app.slash.skill_request.as_mut().filter(|request| request.request_id == request_id).map(|request| {
+            request.in_flight = false;
+            request.clone()
+        }) else { return Task::none(); };
+        let current = app.plugin_target_is_current(&connection,&session_id,epoch);
+        match result {
+            Ok(value) => {
+                if current {
+                    app.slash.skill_request = None;
+                    if request.from_composer && app.composer.text().trim() == request.command {
+                        app.composer = text_editor::Content::new();
+                        let _ = app.save_draft();
+                        app.slash.reset_picker();
+                    }
+                    app.note(skill_result_text(&value));
+                }
+            }
+            Err(error) if current => {
+                if request.from_composer && app.composer.text().trim().is_empty() {
+                    app.composer = text_editor::Content::with_text(&request.command);
+                }
+                app.error(error);
+            }
+            Err(_) => {}
+        }
         return Task::none();
     },
     action => action,
@@ -258,19 +323,41 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             app.slash.index = 0;
             return iced::widget::operation::focus(super::COMPOSER_ID);
         }
-        Action::CatalogLoaded(..) | Action::PluginFinished(..) => unreachable!(),
+        Action::CatalogLoaded(..) | Action::PluginFinished(..) | Action::SkillFinished(..) => unreachable!(),
     }
     Task::none()
 }
 
+fn skill_result_text(value: &serde_json::Value) -> String {
+    let result = value.get("result").unwrap_or(value);
+    if let (Some(id), Some(revision)) = (result["review"]["id"].as_str(), result["review"]["revision"].as_str()) {
+        let status = result["review"]["status"].as_str().unwrap_or("pending");
+        let bot = result["bot"].as_str().map(|bot| format!(" · Bot: {bot}")).unwrap_or_default();
+        return format!("Skill review {id} is {status}. Revision: {revision}{bot}");
+    }
+    result["output"].as_str().or_else(|| value["output"].as_str()).unwrap_or("No reusable skill change was proposed").to_owned()
+}
+
+#[cfg(test)]
+#[path = "slash_skill_tests.rs"]
+mod skill_tests;
+
 /// Runs a "/command args" line. Returns None when the text is not a slash command.
 pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
+    run_with_origin(app, line, true)
+}
+
+pub(super) fn run_with_origin(app: &mut Hermes, line: &str, from_composer: bool) -> Option<Task<Message>> {
     let line = line.trim();
     if !line.starts_with('/') || line.starts_with("//") { return None; }
     let (word, arg) = line.split_once(char::is_whitespace).map_or((line, ""), |(w, a)| (w, a.trim()));
     let word = word.to_lowercase();
     let canonical = COMMANDS.iter().find(|(name, aliases, _, _)| *name == word || aliases.contains(&word.as_str())).map(|c| c.0);
-    let clear = |app: &mut Hermes| { app.composer = text_editor::Content::new(); let _ = app.save_draft(); app.slash.reset_picker(); };
+    let clear = |app: &mut Hermes| {
+        if from_composer {
+            app.composer = text_editor::Content::new(); let _ = app.save_draft(); app.slash.reset_picker();
+        }
+    };
     if canonical.is_none() && (app.slash.catalog.iter().any(|item| item.name == word)
         || word == "/cpa" || word == "/identity" && app.profile_settings.saved.memory_ego_enabled) {
         clear(app);
@@ -311,8 +398,7 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
         Some("/stop") => { clear(app); app.update(Message::Stop) }
         Some("/retry") => {
             let Some(last) = app.history.turns.last().map(|t| t.prompt.clone()) else { app.note("Nothing to retry yet."); return Some(Task::none()); };
-            app.composer = text_editor::Content::with_text(&last); app.slash.reset_picker();
-            app.update(Message::Send)
+            send_command_prompt(app, last, from_composer, false)
         }
         Some("/title") => {
             clear(app);
@@ -370,13 +456,11 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
         }
         Some("/queue") => {
             if arg.is_empty() { clear(app); app.note("Use /queue <prompt>."); return Some(Task::none()); }
-            app.composer = text_editor::Content::with_text(arg); app.slash.reset_picker();
-            app.update(Message::QueueCurrent)
+            send_command_prompt(app, arg.to_owned(), from_composer, true)
         }
         Some("/steer") => {
             if arg.is_empty() { clear(app); app.note("Use /steer <message>."); return Some(Task::none()); }
-            app.composer = text_editor::Content::with_text(arg); app.slash.reset_picker();
-            app.update(Message::Send)
+            send_command_prompt(app, arg.to_owned(), from_composer, false)
         }
         Some("/resume") => { clear(app); app.update(Message::OpenCommands) }
         Some("/palette") => { clear(app); app.update(Message::OpenCommands) }
@@ -388,24 +472,22 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
         }
         Some("/config") => { clear(app); app.update(Message::SettingsView(settings::View::Models)) }
         Some("/agents") => { clear(app); app.update(Message::Navigate(Screen::Agents)) }
-        Some("/cron") => { clear(app); app.update(Message::Navigate(Screen::Cron)) }
-        Some("/skills") | Some("/tools") => { clear(app); app.update(Message::Navigate(Screen::Tools)) }
-        Some("/plan") | Some("/init") | Some("/review") | Some("/btw") | Some("/learn") | Some("/refine") | Some("/goal") | Some("/subgoal") => {
+        Some("/skills") => { clear(app); super::capabilities::open_skills(app) }
+        Some("/tools") => { clear(app); app.update(Message::Navigate(Screen::Tools)) }
+        Some(name @ ("/learn" | "/refine")) => app.run_skill_command(name[1..].to_owned(),arg.to_owned(),from_composer),
+        Some("/plan") | Some("/init") | Some("/review") | Some("/btw") | Some("/goal") | Some("/subgoal") => {
             let instruction = match canonical.unwrap() {
                 "/plan" => format!("Write a markdown implementation plan for the following and save it under .hermes/plans/. Do not execute anything else.\n\n{arg}"),
                 "/init" => "Scan this project and generate or update AGENTS.md with concise project instructions for agents.".to_owned(),
                 "/review" => format!("Independently review the work just discussed (code, docs or PR). Report concrete issues, most severe first.{}", if arg.is_empty() { String::new() } else { format!("\n\nFocus: {arg}") }),
                 "/btw" => format!("Side question — answer it without changing the current task:\n\n{arg}"),
-                "/learn" => format!("Learn a reusable skill from the following and write it as a SKILL.md I can install:\n\n{arg}"),
-                "/refine" => "Review this conversation now and save the lessons worth keeping to memory.".to_owned(),
                 "/goal" => format!("Standing goal for this session — keep working on it across turns until it is achieved:\n\n{arg}"),
                 _ => format!("Add this criterion to the active goal:\n\n{arg}"),
             };
-            if matches!(canonical, Some("/plan") | Some("/btw") | Some("/learn") | Some("/goal") | Some("/subgoal")) && arg.is_empty() {
+            if matches!(canonical, Some("/plan") | Some("/btw") | Some("/goal") | Some("/subgoal")) && arg.is_empty() {
                 clear(app); app.note(format!("Use {} <text>.", canonical.unwrap())); return Some(Task::none());
             }
-            app.composer = text_editor::Content::with_text(&instruction); app.slash.reset_picker();
-            app.update(Message::Send)
+            send_command_prompt(app, instruction, from_composer, false)
         }
         Some("/diff") => { clear(app); app.update(Message::Navigate(Screen::Git)) }
         Some("/context") => {
@@ -454,7 +536,7 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
             Task::none()
         }
         Some("/help") => {
-            app.composer = text_editor::Content::with_text("/"); app.slash.reset_picker();
+            if from_composer { app.composer = text_editor::Content::with_text("/"); app.slash.reset_picker(); }
             app.note("Slash commands: type / to browse them.");
             Task::batch([refresh(app), iced::widget::operation::focus(super::COMPOSER_ID)])
         }
@@ -467,15 +549,25 @@ pub(super) fn run(app: &mut Hermes, line: &str) -> Option<Task<Message>> {
             match installed {
                 Some(id) => {
                     let request = if arg.is_empty() { "Follow this skill's instructions.".to_owned() } else { arg.to_owned() };
-                    app.composer = text_editor::Content::with_text(&format!("Use the \"{slug}\" skill (call skill_view with name \"catalog:{id}\" first), then: {request}"));
-                    app.slash.reset_picker();
-                    app.update(Message::Send)
+                    send_command_prompt(app, format!("Use the \"{slug}\" skill (call skill_view with name \"catalog:{id}\" first), then: {request}"), from_composer, false)
                 }
                 None => { app.error(format!("Unknown command {word}. Type / to see what's available.")); Task::none() }
             }
         }
     };
     Some(task)
+}
+
+fn send_command_prompt(app: &mut Hermes, prompt: String, from_composer: bool, queued: bool) -> Task<Message> {
+    if from_composer {
+        app.composer = text_editor::Content::with_text(&prompt);
+        app.slash.reset_picker();
+        app.update(if queued { Message::QueueCurrent } else { Message::Send })
+    } else if queued && app.running {
+        app.submit_gateway_prompt(prompt, false)
+    } else {
+        app.send_prompt(prompt, false)
+    }
 }
 
 /// The popup above the composer (ComposerTriggerPopover): grouped rows,

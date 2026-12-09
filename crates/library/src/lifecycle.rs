@@ -295,7 +295,7 @@ mod tests {
             .create_session(None, Some("A durable conversation"))
             .unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { context: String::new(),
+        history.turns.push(Turn { message_times: vec![], context: String::new(),
             attachments: vec![],
             prompt: "Synthetic original prompt".into(),
             model: "fixture".into(),

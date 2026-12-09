@@ -4,10 +4,12 @@
 
 ## Connect a provider and send a message
 
-1. Download the package for your platform from [the README](../README.md#download), or follow [Build from source](../README.md#build-from-source). Open Hermes. On the welcome screen choose **Make it yours** to continue.
+1. Download the package for your platform from [the README](../README.md#mercury), or follow [Build from source](../README.md#build-from-source). Open Hermes. On the welcome screen choose **Make it yours** to continue.
 2. Use the settings gear to open **Providers**. Choose **Accounts** to connect a supported account, **API keys** to save a key for a provider, or **Custom Endpoints** to supply an endpoint URL, model, and its key. Save changes before sending a chat.
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
-4. Open the chat again from the sidebar. The saved transcript should still be there.
+4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
+
+You can choose a different model or reasoning effort during a reply for your next message.
 
 ![Hermes Desktop welcome screen on Windows](../assets/docs/first-launch.png)
 
@@ -41,6 +43,24 @@ When a model whose native API is Responses or Messages has to use the Chat Compl
 
 OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace without Go, or a model outside the plan stops the turn instead of retrying another provider.
 
+## Use Command Code
+
+**Settings → Providers → Accounts → Command Code** (or **API keys → Command Code**) opens the Command Code key form. Model discovery reads `https://api.commandcode.ai/provider/v1/models`, which is public, so **Discover models** works before a key is entered; saving a key is still required to chat. Each model advertises `supported_endpoints` (`/chat/completions`, `/responses`, `/messages`) and Mercury picks the matching native route — Responses for `gpt-*`, Messages for `claude-*`, Chat Completions otherwise — and saves it with the endpoint. Command Code authenticates with `Authorization: Bearer` on every route, including the Anthropic Messages wire, so it never sends `x-api-key`.
+
+**Zero Data Retention** is a labeled switch on the Command Code provider page, **on by default** for a new endpoint. When on, Mercury sends `x-cmd-zdr: 1` on every inference, compaction, plugin-structured, and delegated request, so only upstreams that store nothing and never train on your prompts serve them. Some models cost more under ZDR, and a model with no ZDR-capable upstream **refuses** the request with `422 cmd_zdr_no_providers`; Mercury shows that message naming the model, with a link to the ZDR docs, instead of silently downgrading. Turn the switch off for that model, or pick another. ZDR also only allows client-executed `function` tools, which is what Mercury sends.
+
+Command Code publishes no usage or balance API, so the Go-style meters are not shown; billing and usage live in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
+
+## Find your chats
+
+The sidebar keeps pinned chats in their own **Pinned** section above your agents; select **Pinned** to fold it away. Under **Agents**, the open agent's card lists its chats. Select the card to fold or show them; the fold stays with that agent. While you search, matches show even in a folded section, and the folds return when the search clears. Use **⋯** beside **Agents** to manage agents. A green dot marks the chat you have open, and each row shows how long ago it changed, with **Now** for the last minute.
+
+## Follow what a tool did
+
+A reply's tool calls fold into one line above it, such as **Read system clock and 2 more steps**. Select the line to see each call and its result. A run with a failed or refused call starts open and says how many failed or did not run; select the line to fold it like any other.
+
+![A turn whose three tool calls fold into one summary line, opened to show each call and its result](../assets/docs/tool-run.png)
+
 ## Respond to a tool approval
 
 Choose **Manual**, **Smart**, or **Off** in **Settings → Safety → Approval mode** to set the local profile’s tool approval policy.
@@ -58,6 +78,10 @@ When a turn reaches a tool requiring approval, Hermes shows **Approval required*
 | Queue a message while a turn runs | Ctrl+Enter | Command+Return |
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
+
+When the terminal pane is open beside chat, click the pane you want to type in. A focused terminal also accepts text committed by an input method.
+
+To send a separate prompt while keeping an unfinished draft, open **Quick Entry**, choose **Current chat**, and send. The draft text and its attachments stay in the main composer.
 
 Open **Settings → Keyboard Shortcuts** to view or customize the available bindings. A keyboard layout or an existing custom binding can change what the app displays.
 

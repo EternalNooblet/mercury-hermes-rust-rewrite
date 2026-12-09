@@ -53,6 +53,8 @@ mod catalog;
 mod drain;
 mod host;
 mod readiness;
+mod status_report;
+pub use status_report::capture_report_environment;
 mod socket_events;
 mod turn_control;
 use authority::{Authority, Receipt};
@@ -1333,7 +1335,7 @@ impl Shared {
         // client) takes the complete route saved with the active endpoint: protocol, catalog
         // base URL, reasoning field and reasoning efforts. A desktop-owned selection keeps its
         // protocol and only gains metadata it did not save.
-        if config.kind.is_opencode_go() {
+        if config.kind.uses_catalog_route() {
             let route = self.provider_route();
             if settings.generation_options.api_protocol.is_none() {
                 settings.generation_options.set_native_route(&route);
@@ -3763,6 +3765,9 @@ fn provider_label(config: &Config) -> &'static str {
     if config.kind == hermes_engine::ProviderKind::CliProxyApi {
         return config.kind.as_str();
     }
+    if config.kind.is_commandcode() {
+        return "commandcode";
+    }
     let base = config.base_url.trim_end_matches('/');
     if hermes_engine::portal::is_portal(base) {
         "nous"
@@ -3857,8 +3862,10 @@ fn turn_transcript(
         message["turn_id"] = json!(turn_id);
         message["message_id"] = json!(format!("{turn_id}-row-{ordinal}"));
         message["model"] = json!(turn.model);
-        if let Some(ns) = sent {
-            message["timestamp"] = json!(ns as f64 / 1_000_000_000.0);
+        if let Some(ns) = turn.message_times.get(ordinal).copied().flatten().filter(|ns| *ns > 0).or(sent) {
+            let seconds = ns / 1_000_000_000;
+            let nanos = ns % 1_000_000_000;
+            message["timestamp"] = json!(seconds as f64 + nanos as f64 / 1_000_000_000.0);
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);
@@ -4449,6 +4456,7 @@ mod scoped_projection_tests {
             model: "test".into(),
             entries: Vec::new(),
             status: hermes_engine::Status::Complete,
+            message_times: Vec::new(),
         });
         assert_eq!(message_count(&single_prompt), 1);
         assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
@@ -4470,6 +4478,7 @@ mod scoped_projection_tests {
                 },
             ],
             status: hermes_engine::Status::Complete,
+            message_times: Vec::new(),
         });
         assert_eq!(message_count(&multi), 4);
         assert_eq!(message_count(&multi), transcript("sid", &multi, None).len());

@@ -116,7 +116,7 @@ impl HermesHistory {
                 "Unsupported Hermes schema: sessions.{column} is missing"
             );
         }
-        for column in ["id", "session_id", "role", "content", "timestamp"] {
+        for column in ["id", "session_id", "role", "content"] {
             ensure!(
                 message_columns.contains(column),
                 "Unsupported Hermes schema: messages.{column} is missing"
@@ -520,6 +520,7 @@ fn row_map(row: &rusqlite::Row<'_>, names: &[String]) -> Result<BTreeMap<String,
         let value = match row.get_ref(index)? {
             ValueRef::Null => Value::Null,
             ValueRef::Integer(value) => Value::from(value),
+            ValueRef::Real(value) if name == "timestamp" && !value.is_finite() => json!({"$sqlite_real": value.to_string()}),
             ValueRef::Real(value) => { ensure!(value.is_finite(), "The Hermes database contains a non-finite numeric value"); Value::from(value) },
             ValueRef::Text(value) => Value::String(std::str::from_utf8(value).context("The Hermes database contains invalid UTF-8 text")?.to_owned()),
             ValueRef::Blob(value) => json!({"$sqlite_blob_hex": value.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
@@ -573,6 +574,12 @@ fn decode_json_field(value: &Value) -> Value {
         .unwrap_or_else(|| value.clone())
 }
 
+fn decode_display_metadata(value: &Value) -> Value {
+    let decoded = decode_json_field(value);
+    let decoded = decode_json_field(&decoded);
+    if decoded.is_object() { decoded } else { Value::Null }
+}
+
 fn decode_content(value: &Value) -> Value {
     value
         .as_str()
@@ -597,7 +604,7 @@ fn parse_message(raw: BTreeMap<String, Value>) -> Result<HermesMessage> {
         timestamp: number(&raw, "timestamp"),
         active: flag(&raw, "active", true),
         compacted: flag(&raw, "compacted", false),
-        display_metadata: decode_json_field(raw.get("display_metadata").unwrap_or(&Value::Null)),
+        display_metadata: decode_display_metadata(raw.get("display_metadata").unwrap_or(&Value::Null)),
         raw,
     })
 }
@@ -621,6 +628,9 @@ fn child_rank(session: &HermesSession) -> u8 {
 }
 
 fn legacy_identity(message: &HermesMessage) -> String {
+    if message_time(message).is_none() {
+        return format!("row:{}", message.id);
+    }
     format!(
         "legacy:{}",
         json!([
@@ -801,6 +811,11 @@ fn content_text(content: &Value, warnings: &mut HashSet<String>) -> String {
     }
 }
 
+fn message_time(message: &HermesMessage) -> Option<i64> {
+    let nanos = Duration::try_from_secs_f64(message.timestamp).ok()?.as_nanos();
+    i64::try_from(nanos).ok().filter(|nanos| *nanos > 0)
+}
+
 fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
     let mut history = History::default();
     let mut warnings = HashSet::new();
@@ -814,6 +829,9 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
             .and_then(|session| session.model.clone())
             .unwrap_or_else(|| "imported-hermes".to_owned());
         let text = content_text(&message.content, &mut warnings);
+        if message_time(message).is_none() {
+            warnings.insert("Some original message dates are unavailable; those messages use the import date.".to_owned());
+        }
         if message.role == "user" {
             if text.trim().is_empty() {
                 warnings.insert("An upstream user message has no text; its complete original content is retained in hermes-source.json.".to_owned());
@@ -824,6 +842,7 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
                 model,
                 entries: vec![],
                 status: Status::Complete,
+                message_times: vec![message_time(message)],
             });
             continue;
         }
@@ -838,6 +857,7 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
                 model,
                 entries: vec![],
                 status: Status::Complete,
+                message_times: vec![None],
             });
             warnings.insert("The upstream transcript begins without a user message; a labeled opening turn was added.".to_owned());
         }
@@ -900,6 +920,7 @@ fn convert_history(archive: &HermesArchive) -> (History, usize, Vec<String>) {
                 result: text,
             });
         }
+        turn.message_times.push(message_time(message));
     }
     for turn in &mut history.turns {
         if turn.entries.is_empty()

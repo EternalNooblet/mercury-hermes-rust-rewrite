@@ -1676,6 +1676,7 @@ mod publication_tests {
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
         })).await.unwrap();
@@ -1725,7 +1726,7 @@ mod publication_tests {
     #[tokio::test]
     async fn legacy_parked_group_expands_atomically_at_resume() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let library = Library::open(dir.path()).unwrap();
         let ada = library.create_bot("Ada", "", "", "").unwrap();
         let grace = library.create_bot("Grace", "", "", "").unwrap();
@@ -1867,11 +1868,11 @@ mod publication_tests {
     #[tokio::test]
     async fn producer_result_is_committed_once_across_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let config = || Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = || Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
         let chat = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&chat.id).await.unwrap();
-        let turn = hermes_engine::Turn { context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete };
+        let turn = hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete };
         assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &turn, || Ok(())).unwrap());
         assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &turn, || Ok(())).unwrap());
         assert_eq!(lock(&session.view).history.turns.len(), 1);

@@ -47,6 +47,8 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
+Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
+
 Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.
 
 Deleting a named profile records the deletion in the registry root (`profile-delete-<name>`) before anything is removed. If the cleanup or removal refuses, or the process stops, the record stays incomplete: the profile is listed as delete incomplete, and opening it, creating or importing under its name, renaming it and editing its SOUL.md all refuse while its remaining files are preserved. Deleting the name again finishes the deletion under the profiles lock. A record that does not read as finished protects the leftovers the same way, so only a finished record lets a same-name create replace a shell a stale writer remade. A finished record is retired when a rename or import publishes under its name, only an empty shell at a finished name is replaced by create, and an incomplete deletion whose folder is already gone remains listed until it is finished. Bot profiles are deleted from the Bots page and are not covered by this record.
@@ -91,6 +93,8 @@ copied into the catalog once. Its source file is retained unchanged.
 
 ## Roster transcripts
 
+Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
+
 The catalog keeps canonical Bot Chat and Group Chat transcripts under their existing session IDs. `registered_bots` returns stable registrations. Renaming a bot's display name leaves its registration unchanged. `roster_audience(session_id)` reads the original bot registration and profile name or durable group ID from the session record. Existing active roster chats derive the binding from the current registry and persist it on their next open.
 
 A deleted bot or group leaves its transcript archived for the owner. The record keeps the original roster audience for source maintenance. Detached backups imported into another profile keep their history and receive a new local session ID. Their former scope stays outside the receiving profile's member policy until the host can establish ownership.
@@ -103,6 +107,10 @@ and `persistence/sqlite/conversation/_store/messages.py`. It validates real
 decodes `\0json:` content and JSON tool calls, and combines compression ancestry
 and its preferred continuation without merging explicitly marked branches,
 delegates or resets. It deduplicates copied display/message identities.
+
+The visible transcript excludes model-only rows, including older rows whose
+display metadata was encoded twice. Imported messages with a source timestamp
+keep their original send time in the native transcript.
 
 SQLite never opens the original database. Read-only file handles copy the main
 database and its optional WAL into a private temporary directory. Source size,

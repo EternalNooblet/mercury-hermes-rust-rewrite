@@ -21,7 +21,7 @@ fn a_refused_delete_is_shown_as_delete_incomplete_until_retried() {
     assert!(all[0].name == "default" && !all[0].delete_incomplete, "the default profile is untouched");
     let shown = all.iter().find(|profile| profile.name == "work").unwrap();
     assert!(shown.delete_incomplete, "the registry shows the profile as delete incomplete, not normal");
-    assert!(Library { root: work.path.clone() }.profile_delete_incomplete("work"), "a named library answers from its registry");
+    assert!(Library { root: work.path.clone(), identity: None }.profile_delete_incomplete("work"), "a named library answers from its registry");
     let open = Library::open(&work.path).unwrap_err();
     assert!(open.to_string().contains("did not finish"), "ordinary startup refuses the remnants: {open:#}");
     let create = library.create_profile("work").unwrap_err();
@@ -30,7 +30,7 @@ fn a_refused_delete_is_shown_as_delete_incomplete_until_retried() {
     assert!(rename.to_string().contains("did not finish"), "renaming the remnants is refused: {rename:#}");
     assert_eq!(read_delete_state(dir.path(), "work"), Some(DeleteState::Incomplete), "the refused rename leaves the record as it is");
     assert!(!library.profile_path("office").unwrap().exists());
-    let soul = library.set_profile_soul("work", "edited").unwrap_err();
+    let soul = library.set_profile_soul("work", "edited", None).unwrap_err();
     assert!(soul.to_string().contains("did not finish"), "editing the remnants is refused: {soul:#}");
     // The explicit finish operation is deleting again, under the same registry lock.
     library.delete_profile("work").unwrap();
@@ -55,6 +55,9 @@ fn only_a_finished_delete_record_lets_create_replace_the_leftovers() {
         let library = Library::open(dir.path()).unwrap();
         let work = library.create_profile("work").unwrap();
         if !empty { fs::write(work.path.join("preserved-note.txt"), "keep me").unwrap(); }
+        // A provably empty shell holds nothing: creation records an identity file, so the fixture
+        // removes it to hand the retry the empty folder a finished deletion leaves.
+        else { fs::remove_file(work.path.join(hermes_engine::profile_home::IDENTITY_FILE)).unwrap(); }
         fs::write(delete_record_path(dir.path(), "work"), record).unwrap();
         let created = library.create_profile("work");
         match *expected {

@@ -184,10 +184,10 @@ pub async fn compress_history_with_group(
     compress_history_with_options(history, config, profile, session, options).await
 }
 
-/// The saved native route for a Go endpoint, for callers that have no desktop options bag.
+/// The saved native route for a catalog-routed endpoint, for callers that have no desktop options bag.
 fn saved_native_options(config: &Config, profile: Option<&Path>) -> crate::models::GenerationOptions {
     let mut options = crate::models::GenerationOptions::default();
-    if config.kind.is_opencode_go()
+    if config.kind.uses_catalog_route()
         && let Some(profile) = profile
         && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&profile.join("providers"))
             .and_then(|store| store.native_route_for_config(config))
@@ -483,7 +483,7 @@ mod tests {
     use std::{convert::Infallible, sync::Arc};
 
     fn turn(prompt: &str, reply: &str) -> Turn {
-        Turn {
+        Turn { message_times: vec![],
             attachments: vec![], prompt: prompt.into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: reply.into(), calls: vec![] }], status: Status::Complete,
         }
@@ -515,7 +515,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (Provider::new(Config { kind: Default::default(), cliproxyapi: None, base_url, model: "m".into(), api_key: String::new() }).unwrap(), seen)
+        (Provider::new(Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, model: "m".into(), api_key: String::new() }).unwrap(), seen)
     }
 
     #[test]
@@ -584,7 +584,7 @@ mod tests {
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"same-id".into(), api_key:String::new(), kind:Default::default(), cliproxyapi:None };
+        let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"same-id".into(), api_key:String::new(), kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
         let other = Config { base_url: "second-endpoint".into(), ..config.clone() };
         WINDOWS.lock().unwrap().insert(window_key(&other), 65_536);
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -645,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_summarizer_does_not_stop_the_chat() {
-        let provider = Provider::new(Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "m".into(), api_key: String::new() }).unwrap();
+        let provider = Provider::new(Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "m".into(), api_key: String::new() }).unwrap();
         let mut history = History::default();
         history.turns.push(turn(&format!("remember the red door {}", "x".repeat(9_000)), "noted"));
         history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("now", "") });
@@ -701,6 +701,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config {
             kind: crate::ProviderKind::OpenCodeGo,
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{}", listener.local_addr().unwrap()),
             model: "gpt-6-luna".into(),
@@ -750,6 +751,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config {
             kind: crate::ProviderKind::OpenCodeGo,
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{}", listener.local_addr().unwrap()),
             model: "m".into(),

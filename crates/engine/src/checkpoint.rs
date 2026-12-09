@@ -681,6 +681,17 @@ fn atomic_write(
     let mut file = parent.open_with(&name, &options)?;
     let result = (|| -> Result<()> {
         file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        verify_current(&parent, Path::new(destination), expected_hash)?;
+        // Existing files keep the permissions observed after preparing the data.
+        // A missing file instead needs the permissions saved with its contents.
+        #[cfg(unix)]
+        let mode = if expected_hash.is_some() {
+            use cap_std::fs::MetadataExt;
+            Some(parent.symlink_metadata(destination)?.mode())
+        } else {
+            mode
+        };
         #[cfg(unix)]
         if let Some(mode) = mode {
             use cap_std::fs::PermissionsExt;
@@ -691,6 +702,14 @@ fn atomic_write(
         file.sync_all()?;
         drop(file);
         verify_current(&parent, Path::new(destination), expected_hash)?;
+        #[cfg(unix)]
+        if expected_hash.is_some() {
+            use cap_std::fs::MetadataExt;
+            ensure!(
+                Some(parent.symlink_metadata(destination)?.mode()) == mode,
+                "File permissions changed while preparing rollback; later edits were left untouched"
+            );
+        }
         if expected_hash.is_some() {
             parent.rename(&name, &parent, destination)?;
         } else {
@@ -728,6 +747,62 @@ mod tests {
         fs::create_dir(&workspace).unwrap();
         fs::write(workspace.join("note.txt"), "after").unwrap();
         assert!(store.prepare_restore(&id).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_and_undo_preserve_permissions_changed_after_review() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, workspace, store) = fixture();
+        let path = workspace.join("note.txt");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let token = store.capture(
+            &workspace,
+            Path::new("note.txt"),
+            Some("before"),
+            Some("after"),
+        )?;
+        fs::write(&path, "after")?;
+        token.mark_applied();
+        store.commit(&token)?;
+        let id = token.id.clone();
+        drop(token);
+        let plan = store.prepare_restore(&id)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        store.restore(&plan, true)?;
+        assert_eq!(fs::read_to_string(&path)?, "before");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o755);
+
+        let undo = store.list()?.remove(0);
+        let plan = store.prepare_restore(&undo.id)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        store.restore(&plan, true)?;
+        assert_eq!(fs::read_to_string(&path)?, "after");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o700);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undoing_a_created_files_rollback_restores_its_last_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, workspace, store) = fixture();
+        let relative = Path::new("script.sh");
+        let path = workspace.join(relative);
+        let token = store.capture(&workspace, relative, None, Some("run"))?;
+        fs::write(&path, "run")?;
+        token.mark_applied();
+        store.commit(&token)?;
+        let id = token.id.clone();
+        drop(token);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o751))?;
+        store.restore(&store.prepare_restore(&id)?, true)?;
+        assert!(!path.exists());
+        let undo = store.list()?.remove(0);
+        store.restore(&store.prepare_restore(&undo.id)?, true)?;
+        assert_eq!(fs::read_to_string(&path)?, "run");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o751);
+        Ok(())
     }
 
     #[test]

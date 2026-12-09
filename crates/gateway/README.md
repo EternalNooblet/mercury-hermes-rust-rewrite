@@ -36,6 +36,14 @@ Use `owner::discover(home)` and `OwnerConnection::connect` for the native connec
 
 The private owner can mint a one-use native ticket with `OwnerConnection::mint_scoped`. Supply a `SessionGrant` with an actor, existing session IDs and explicit `Discover`, `Read`, `Submit` or `Control` permissions. `rpc.discover` reports the methods granted to that client. `Read` grants a session subscription. A client can submit or control work with those permissions alone, without subscribing to the transcript or events.
 
+### Deployment status reports
+
+A hosting supervisor can set `GATEWAY_STATUS_REPORT_URL` in the launch environment of the standalone default-profile owner. Supply an absolute HTTPS receiver URL with one `t` query parameter containing its bearer credential. The owner moves the credential into the Authorization header and preserves routing parameters. Treat the entire launch value as a secret. Setting it in a profile file has no effect. Both executable entry points remove it before launching workers.
+
+The owner sends a version 1 beat immediately and then every 120 seconds with 10% jitter. The receiver can return `Report-Interval` on success (60–600 seconds), or `Retry-After` on HTTP 429 or 503 (up to 600 seconds). Authentication rejections back off from two minutes to one hour. A network failure or other server error gets one retry with the original sequence number and body. The sender refuses redirects. Owners using the same OS account and destination elect one sender across installations. On Linux the lock lives under the registered account home, independent of launch-specific home and XDG settings.
+
+The report includes a per-start ID and sequence number, native readiness and bounded stock messaging platform states. An explicit profile drain sends one final `draining` beat when the receiver permits it, with a three-second deadline. Ordinary process shutdown cancels reporting. The upstream `goodbye` event describes a gateway suspending its own machine, which Mercury currently does not do. Named profiles and shared local listeners do not run a sender. [Upstream receiver fixtures](https://github.com/NousResearch/hermes-agent/tree/e39c86af8e84f3935c5cc5bc8dab8944c25cc06a/tests/fixtures/status_report/v1)
+
 ### Readiness and orderly restart
 
 ```sh
@@ -124,6 +132,14 @@ Configure at least one remote credential.
 - Mercury OAuth uses the project's Google Desktop registration. Release builds take the shared public ID from the `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` build variable. A deployment can supply that ID at gateway startup. Supply `MERCURY_GOOGLE_DESKTOP_CLIENT_SECRET` through the gateway process environment if the registration requires it for code exchange. Enrol the owner from the local Desktop gateway settings before using published sign-in.
 - `HERMES_DASHBOARD_SESSION_TOKEN` provisions the stock deployment credential, either a literal token or `file:PATH`. Authenticate HTTP requests with a bearer or the `X-Hermes-Session-Token` header. The deployment credential is independent of the private local owner token. `dashboard.session_token_auth.enabled: false` disables it.
 - `dashboard.basic_auth.username` plus `password_hash` accepts the stock `scrypt$n$r$p$salt$hash` format. The corresponding `HERMES_DASHBOARD_BASIC_AUTH_*` environment variables and the stock plaintext `password` setting are also supported. Sign in through `/login` for a secure browser session or through the native PKCE flow for bearer credentials. Sessions issued by the password provider expire when the gateway restarts.
+
+Supply the password through redirected standard input when configuring a published listener.
+
+```sh
+hermes-gateway gateway password --data-dir /path/to/profile --username operator --password-stdin < /path/to/private-password-file
+```
+
+Restart the standalone listener for the selected profile. To rotate its password, supply the new value and omit `--username` to keep the current name. The command writes a salted scrypt hash. If the deployment supplies sign-in credentials in the environment, update them at their source. A profile mounted on a shared local listener accepts private tickets and has no published password to rotate.
 
 After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging.
 
@@ -237,8 +253,8 @@ Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.
 | `session.close` | Detach this socket from an idle session; release its engine lock when its last attachment closes it. It never deletes history. |
 | `session.rewind.preview`, `session.mutate` with `operation: "rewind"` | Review and rewind an idle, owned native conversation. The shortened transcript and rewind receipt commit together. |
 | `rollback.list`, `rollback.diff`, `rollback.restore` | Inspect and recover files in an opted-in session workspace. Restore uses the confirmation from `rollback.diff`. |
-| `provider.get` | Read the active provider's base URL, model, key-presence flag, kind, saved native route (`protocol`, `api_base_url`, `reasoning_field`, `reasoning_efforts`) and source (`profile` or `environment`). The key is never returned. |
-| `provider.set` | Replace the active provider with `{base_url, model, api_key?, kind?, protocol?, api_base_url?, reasoning_field?, reasoning_efforts?}`. Omitting `api_key` keeps the saved key when the endpoint is unchanged. Omitting the native route fields clears them; `protocol` is accepted only for `opencode_go`. Requires the local owner or deployment token; password/OAuth sessions get `permission_denied`. Refuses with `provider_busy` while a turn or scheduled work is active. The change applies to new and idle sessions without a restart and is persisted for the next start. |
+| `provider.get` | Read the active provider's base URL, model, key-presence flag, kind, saved native route (`protocol`, `api_base_url`, `reasoning_field`, `reasoning_efforts`), and for Command Code the `zdr` posture, plus source (`profile` or `environment`). The key is never returned. |
+| `provider.set` | Replace the active provider with `{base_url, model, api_key?, kind?, protocol?, api_base_url?, reasoning_field?, reasoning_efforts?, zdr?}`. Omitting `api_key` keeps the saved key when the endpoint is unchanged. Omitting the native route fields clears them; `protocol` is accepted only for `opencode_go` or `commandcode`, and `zdr` (default on) is accepted only for `commandcode`. Requires the local owner or deployment token; password/OAuth sessions get `permission_denied`. Refuses with `provider_busy` while a turn or scheduled work is active. The change applies to new and idle sessions without a restart and is persisted for the next start. |
 | `cron.trigger` | Start a saved job by `job_id` and `request_id`. Retrying the same request ID returns the same run, including its computation and channel delivery status. |
 
 The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
@@ -250,6 +266,8 @@ Requests use JSON-RPC 2.0 IDs and object parameters. Unknown methods return `-32
 On a private native connection, resume the session and pass a `turn_id` from its transcript as `through_turn_id` to `session.rewind.preview`. Use `keep_turns: 0` to preview removing every committed turn. Apply through `session.mutate` with a stable `request_id`, the same selector in `payload`, and the preview's revision, execution generation, and authority epoch as `expected_revision`, `expected_generation`, and `expected_authority_epoch`. Resume again to load the shortened transcript. An exact retry returns the original rewind result.
 
 Set `checkpoints_enabled` in the profile to recover selected workspace files. The agent's foreground `terminal` tool accepts `checkpoint_paths` with up to 32 workspace-relative paths. Checkpointed commands follow the profile's terminal approval mode. Mercury supports creating, editing, and deleting bounded UTF-8 files under existing directories. After a confirmed process exit, use `rollback.list` to find the checkpoint. Pass its `hash` to `rollback.diff`, then send it to `rollback.restore` with `confirm: true` and the returned `confirmation`. Restore checks that the selected files still match their captured contents and records undo data.
+
+On Unix, restoring an edit keeps the file's current permissions. Recreating a deleted file restores its captured permissions. For terminal checkpoints, existing files whose names differ only by case can be selected together when the host identifies them as distinct files. For new names that differ only by case, Mercury needs to establish that the parent directory distinguishes them.
 
 ### Local composer capture
 
@@ -339,6 +357,8 @@ The gateway commits a successful script or agent result to run history before pu
 Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
 
 ## Managed skills
+
+Successful reads of a managed skill through either `skill_view` or `skill_manage` count toward its recorded use. The idle curator uses recent activity when considering that skill for archival.
 
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
@@ -470,6 +490,8 @@ Mercury enqueues protected source capture after committing the verified transcri
 A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
 
 ## Search saved session history
+
+Search accepts combining accents in a word. Each excerpt is limited to 240 characters and includes a match when the matching word fits within that limit.
 
 Use `session.search` on a native WebSocket with profile-wide access to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
 

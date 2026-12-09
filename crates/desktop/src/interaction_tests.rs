@@ -110,7 +110,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert!(std::env::var_os("HERMES_RUST_BASE_URL").is_none());
     assert!(std::env::var_os("HERMES_RUST_API_KEY").is_none());
     assert!(std::env::var_os("HERMES_RUST_MODEL").is_none());
-    let config = Config { kind: Default::default(), cliproxyapi: None, base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: hermes_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
     let vault = hermes_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
     vault.save(None, "Saved provider", &config).unwrap();
     Preferences::save(&config, None).unwrap();
@@ -212,6 +212,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     hermes_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
     let config = Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: format!("http://{addr}/v1"),
         model: "fixture-model".into(),
@@ -400,6 +401,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
     let _ = test_root();
     Preferences::save(&Config {
         kind: Default::default(),
+        commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: portal::INFERENCE.into(),
         model: "qwen/qwen4-max:free".into(),
@@ -665,11 +667,18 @@ fn texts(app: &Hermes) -> Vec<String> {
 
 /// Every text `element` draws at 1220×800.
 pub(super) fn element_texts(element: Element<'_, Message>) -> Vec<String> {
+    element_text_layout(element).into_iter().map(|(text, _)| text).collect()
+}
+
+/// Text and its laid-out bounds at the test window size.
+pub(super) fn element_text_layout(element: Element<'_, Message>) -> Vec<(String, iced::Rectangle)> {
     use iced_core::{Rectangle, renderer::Headless, widget::{Id, Operation}};
-    struct Texts(Vec<String>);
+    struct Texts(Vec<(String, Rectangle)>);
     impl Operation for Texts {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) { operate(self) }
-        fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) { self.0.push(text.to_owned()); }
+        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_owned(), bounds));
+        }
     }
     let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
     let mut ui = iced_runtime::UserInterface::build(element, iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
@@ -692,8 +701,8 @@ fn agents_overview_is_drawn_once_in_both_shells() {
     });
 }
 
-#[test]
-fn connections_opens_webhooks_from_the_default_shell() {
+/// Click the visible control with this label and return its Iced messages.
+pub(super) fn click_label(element: Element<'_, Message>, label: &str) -> Vec<Message> {
     use iced_core::{Event, Rectangle, clipboard, mouse, renderer::Headless, widget::{Id, Operation}};
 
     struct Target<'a> { label: &'a str, bounds: Option<Rectangle> }
@@ -703,25 +712,34 @@ fn connections_opens_webhooks_from_the_default_shell() {
             if text == self.label && self.bounds.is_none() { self.bounds = Some(bounds); }
         }
     }
+    let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+        crate::appearance::UI_FONT, 16.into(), None,
+    )).unwrap();
+    let events = [
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ];
+    let mut messages = Vec::new();
+    {
+        let mut ui = iced_runtime::UserInterface::build(element, iced::Size::new(1220.0, 800.0),
+            iced_runtime::user_interface::Cache::new(), &mut renderer);
+        let mut target = Target { label, bounds: None };
+        ui.operate(&renderer, &mut target);
+        let bounds = target.bounds.unwrap_or_else(|| panic!("missing control: {label}"));
+        assert!(bounds.width > 0.0 && bounds.height > 0.0 && bounds.x >= 0.0 && bounds.y >= 0.0
+            && bounds.x + bounds.width <= 1220.0 && bounds.y + bounds.height <= 800.0,
+            "control is outside the window: {label} {bounds:?}");
+        let at = bounds.center();
+        let _ = ui.update(&events, mouse::Cursor::Available(at), &mut renderer, &mut clipboard::Null, &mut messages);
+    }
+    messages
+}
 
-    fn click(app: &mut Hermes, renderer: &mut iced::Renderer, label: &str) {
-        let messages = {
-            let size = iced::Size::new(1220.0, 800.0);
-            let mut ui = iced_runtime::UserInterface::build(app.view(), size, iced_runtime::user_interface::Cache::new(), renderer);
-            let mut target = Target { label, bounds: None };
-            ui.operate(renderer, &mut target);
-            let bounds = target.bounds.unwrap_or_else(|| panic!("missing control: {label}"));
-            assert!(bounds.width > 0.0 && bounds.height > 0.0 && bounds.x >= 0.0 && bounds.y >= 0.0
-                && bounds.x + bounds.width <= size.width && bounds.y + bounds.height <= size.height,
-                "control is outside the window: {label} {bounds:?}");
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))],
-                mouse::Cursor::Available(bounds.center()), renderer, &mut clipboard::Null, &mut messages,
-            );
-            assert!(!messages.is_empty(), "control did not respond to a click: {label}");
-            messages
-        };
+#[test]
+fn connections_opens_webhooks_from_the_default_shell() {
+    fn click(app: &mut Hermes, label: &str) {
+        let messages = click_label(app.view(), label);
+        assert!(!messages.is_empty(), "control did not respond to a click: {label}");
         for message in messages { let _ = app.update(message); }
     }
 
@@ -733,19 +751,18 @@ fn connections_opens_webhooks_from_the_default_shell() {
             name: "deployment-events".into(), description: "Build notifications".into(), deliver_only: true,
             ..Default::default()
         }).unwrap();
-        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None)).unwrap();
         assert_eq!(app.screen, Screen::Chat);
         // The Connections rail button displays the organization icon.
-        click(&mut app, &mut renderer, "\u{ea7e}");
+        click(&mut app, "\u{ea7e}");
         assert_eq!(app.screen, Screen::Messaging);
-        click(&mut app, &mut renderer, "Webhooks");
+        click(&mut app, "Webhooks");
         assert_eq!(app.screen, Screen::Webhooks);
         let shown = texts(&app);
         assert!(shown.iter().any(|label| label == "deployment-events"), "navigation loads saved subscriptions");
-        click(&mut app, &mut renderer, "New webhook");
+        click(&mut app, "New webhook");
         assert!(texts(&app).iter().any(|label| label == "Log only"), "the creation form is reachable");
-        click(&mut app, &mut renderer, "Cancel");
-        click(&mut app, &mut renderer, "Messaging");
+        click(&mut app, "Cancel");
+        click(&mut app, "Messaging");
         assert_eq!(app.screen, Screen::Messaging, "the tabs also return to messaging");
     });
 }
@@ -1058,6 +1075,23 @@ fn usage_stats_are_asked_from_the_tray_shared_only_on_a_yes_and_switched_off_in_
 }
 
 #[test]
+fn the_make_it_yours_choices_are_saved_when_their_swatch_is_picked() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let _ = app.update(Message::PortalAccent(shell_art::Accent::Green));
+        assert_eq!(shell_art::load_choices(&root).accent, "green", "the accent choice is written");
+        assert_eq!(shell_art::accent(), shell_art::Accent::Green, "and applies at once");
+        let _ = app.update(Message::PortalBackground(shell_art::Ground::Plum));
+        assert_eq!(shell_art::load_choices(&root).background, "plum", "the background choice is written");
+        assert_eq!(shell_art::chosen_ground(), shell_art::Ground::Plum);
+        let _ = app.update(Message::PortalArtwork(shell_art::Artwork::Forest));
+        assert_eq!(shell_art::load_choices(&root).artwork.as_deref(), Some("forest"), "the artwork choice is written");
+        assert_eq!(app.artwork, Some(shell_art::Artwork::Forest), "and the window paints it");
+    });
+}
+
+#[test]
 fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboard() {
     fn press(app: &mut Hermes, named: keyboard::key::Named) {
         let key = keyboard::Key::Named(named);
@@ -1186,6 +1220,7 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
             base_url: "http://127.0.0.1:8317/v1".into(),
             model: "initial-proxy-model".into(),
             kind: ProviderKind::CliProxyApi,
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             api_key: "proxy-fixture-key".into(),
         }).unwrap();
@@ -1243,13 +1278,14 @@ fn the_composers_effort_pill_is_where_the_reasoning_menu_opens() {
         };
         let (bounds, opened) = click(&app, &mut renderer);
         assert!(opened);
+        // The menu also opens during a reply; the choice applies to the next turn.
         app.running = true;
-        assert!(!click(&app, &mut renderer).1);
+        assert!(click(&app, &mut renderer).1);
         app.running = false;
         app.artwork = Some(shell_art::Artwork::Ascend);
         assert!(click(&app, &mut renderer).1);
         app.running = true;
-        assert!(!click(&app, &mut renderer).1);
+        assert!(click(&app, &mut renderer).1);
         app.running = false;
         app.artwork = None;
         let _ = app.update(Message::Reasoning(reasoning::Action::Anchor(reasoning::key(&app), Some(bounds))));
@@ -1589,6 +1625,7 @@ fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
         let (mut app, _boot) = Hermes::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.history.turns.push(hermes_engine::Turn {
+            message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "Partial".into(), calls: vec![] }],
             status: hermes_engine::Status::Interrupted,
@@ -1611,7 +1648,7 @@ fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
 fn a_redirected_remote_reply_streams_into_its_own_entry() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();
-        app.history.turns.push(hermes_engine::Turn {
+        app.history.turns.push(hermes_engine::Turn { message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
             status: hermes_engine::Status::Running,
@@ -1628,7 +1665,7 @@ fn a_redirected_remote_reply_streams_into_its_own_entry() {
 }
 
 fn compacted_history(app: &mut Hermes, summary: &str) {
-    let turn = |prompt: String, reply: &str| hermes_engine::Turn {
+    let turn = |prompt: String, reply: &str| hermes_engine::Turn { message_times: vec![],
         attachments: vec![], prompt, context: String::new(), model: "m".into(),
         entries: vec![
             Entry::Tool { id: "t".into(), name: "clock".into(), approved: true, result: "12345678".into(), content: None },
