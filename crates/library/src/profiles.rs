@@ -1700,6 +1700,20 @@ mod tests {
     }
 
     #[test]
+    fn a_soul_read_error_is_not_treated_as_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let work = library.create_profile("work").unwrap().path;
+        let soul = work.join("SOUL.md");
+        assert!(library.profile_soul_snapshot("work").unwrap().0.is_empty());
+        fs::create_dir(&soul).unwrap();
+
+        let error = library.profile_soul_snapshot("work").unwrap_err();
+        assert_eq!(error.to_string(), format!("Could not read {}", soul.display()));
+        assert_ne!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn a_current_profile_saves_its_soul_and_plugin_settings() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path()).unwrap();
