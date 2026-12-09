@@ -1075,6 +1075,23 @@ fn usage_stats_are_asked_from_the_tray_shared_only_on_a_yes_and_switched_off_in_
 }
 
 #[test]
+fn the_make_it_yours_choices_are_saved_when_their_swatch_is_picked() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let _ = app.update(Message::PortalAccent(shell_art::Accent::Green));
+        assert_eq!(shell_art::load_choices(&root).accent, "green", "the accent choice is written");
+        assert_eq!(shell_art::accent(), shell_art::Accent::Green, "and applies at once");
+        let _ = app.update(Message::PortalBackground(shell_art::Ground::Plum));
+        assert_eq!(shell_art::load_choices(&root).background, "plum", "the background choice is written");
+        assert_eq!(shell_art::chosen_ground(), shell_art::Ground::Plum);
+        let _ = app.update(Message::PortalArtwork(shell_art::Artwork::Forest));
+        assert_eq!(shell_art::load_choices(&root).artwork.as_deref(), Some("forest"), "the artwork choice is written");
+        assert_eq!(app.artwork, Some(shell_art::Artwork::Forest), "and the window paints it");
+    });
+}
+
+#[test]
 fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboard() {
     fn press(app: &mut Hermes, named: keyboard::key::Named) {
         let key = keyboard::Key::Named(named);
