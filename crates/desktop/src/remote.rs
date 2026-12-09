@@ -753,6 +753,8 @@ pub(super) fn scoped_sessions(sessions: Vec<hermes_library::SessionSummary>, sco
     sessions.into_iter().filter(|session| session.roster_audience.is_none() && session.project_id.as_deref() == scope).collect()
 }
 
+mod inflight;
+
 pub(super) fn history(snapshot: &Value) -> Result<History, String> {
     if let Some(native) = snapshot.get("native_history") {
         return serde_json::from_value(native.clone())
@@ -763,7 +765,11 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
         .ok_or("The gateway returned no session history")?;
     let mut history = History::default();
     let model = snapshot["info"]["model"].as_str().unwrap_or_default();
-    for row in rows {
+    let live = (snapshot["running"] == true).then_some(&snapshot["inflight"])
+        .filter(|live| live["display_kind"] != "hidden")
+        .and_then(|live| Some((live, live["user"].as_str().filter(|s| !s.is_empty())?)));
+    let saved_prompt = live.and_then(|(live, _)| inflight::saved_prompt(rows, live));
+    for (index, row) in rows.iter().enumerate() {
         let hidden = row["display_kind"] == "hidden";
         let text = row["text"]
             .as_str()
@@ -771,6 +777,9 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             .unwrap_or_default()
             .to_owned();
         match row["role"].as_str() {
+            Some("user") if !hidden && saved_prompt.is_some_and(|prompt| index > prompt) => {
+                if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text }); }
+            }
             Some("user") if !hidden => history.turns.push(Turn {
                 context: String::new(),
                 attachments: vec![],
@@ -827,6 +836,9 @@ pub(super) fn history(snapshot: &Value) -> Result<History, String> {
             }
             _ => {}
         }
+    }
+    if let Some((live, prompt)) = live {
+        inflight::restore(&mut history, live, prompt, saved_prompt.is_some(), model);
     }
     if let Some(last) = history.turns.last_mut() {
         if snapshot["running"] == true {

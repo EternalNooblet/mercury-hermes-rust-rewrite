@@ -37,7 +37,7 @@ pub(super) enum Action {
     ProviderSave, ProviderSaved(u64, Result<serde_json::Value, String>),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct ProviderForm {
     base_url: String,
     model: String,
@@ -47,11 +47,34 @@ pub(super) struct ProviderForm {
     api_base_url: Option<String>,
     reasoning_field: Option<String>,
     reasoning_efforts: Vec<String>,
+    zdr: bool,
     has_key: bool,
     source: String,
     loading: bool,
     saving: bool,
     result: Option<Result<String, String>>,
+}
+
+impl Default for ProviderForm {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            kind: hermes_engine::ProviderKind::default(),
+            protocol: None,
+            api_base_url: None,
+            reasoning_field: None,
+            reasoning_efforts: Vec::new(),
+            // Command Code's ZDR starts on for a new endpoint.
+            zdr: true,
+            has_key: false,
+            source: String::new(),
+            loading: false,
+            saving: false,
+            result: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -301,7 +324,7 @@ fn provider_set_body(form: &ProviderForm) -> serde_json::Value {
         "model": form.model.trim(),
         "kind": form.kind,
     });
-    if form.kind.is_opencode_go() {
+    if form.kind.uses_catalog_route() {
         if let Some(protocol) = form.protocol.as_deref() {
             body["protocol"] = serde_json::json!(protocol);
         }
@@ -313,6 +336,9 @@ fn provider_set_body(form: &ProviderForm) -> serde_json::Value {
         }
         if !form.reasoning_efforts.is_empty() {
             body["reasoning_efforts"] = serde_json::json!(form.reasoning_efforts);
+        }
+        if form.kind.is_commandcode() {
+            body["zdr"] = serde_json::json!(form.zdr);
         }
     }
     if !form.api_key.trim().is_empty() {
@@ -331,6 +357,8 @@ fn provider_status(form: &mut ProviderForm, value: &serde_json::Value, note: &st
     form.reasoning_efforts = value["reasoning_efforts"].as_array()
         .map(|efforts| efforts.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
+    // ZDR defaults on for a new endpoint; take the gateway's reported value when present.
+    form.zdr = value["zdr"].as_bool().unwrap_or(true);
     form.has_key = value["has_key"].as_bool().unwrap_or(false);
     form.source = value["source"].as_str().unwrap_or_default().to_owned();
     form.api_key.clear();
@@ -1108,6 +1136,42 @@ mod tests {
         assert!(form.has_key);
         assert_eq!(form.source, "profile");
         assert_eq!(form.result, Some(Ok("Provider saved.".into())));
+    }
+
+    #[test]
+    fn a_commandcode_save_carries_the_route_and_zdr() {
+        let form = ProviderForm {
+            base_url: "https://api.commandcode.ai/provider/v1".into(),
+            model: "claude-sonnet-5-5".into(),
+            api_key: "cc-fixture-key".into(),
+            kind: hermes_engine::ProviderKind::CommandCode,
+            protocol: Some("messages".into()),
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            zdr: false,
+            ..Default::default()
+        };
+        let body = provider_set_body(&form);
+        assert_eq!(body["kind"], "commandcode");
+        assert_eq!(body["protocol"], "messages");
+        assert_eq!(body["reasoning_efforts"], serde_json::json!(["low", "high"]));
+        assert_eq!(body["zdr"], false);
+        assert_eq!(body["api_key"], "cc-fixture-key");
+    }
+
+    #[test]
+    fn provider_status_defaults_commandcode_zdr_on_and_reads_the_reported_value() {
+        let mut form = ProviderForm::default();
+        assert!(form.zdr, "a new form starts ZDR-enabled");
+        provider_status(&mut form, &serde_json::json!({
+            "base_url": "https://api.commandcode.ai/provider/v1",
+            "model": "claude-sonnet-5-5",
+            "kind": "commandcode",
+            "protocol": "messages",
+            "zdr": false,
+            "has_key": true,
+            "source": "profile"
+        }), "ok");
+        assert!(!form.zdr);
     }
 }
 

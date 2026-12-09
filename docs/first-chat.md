@@ -4,10 +4,10 @@
 
 ## Connect a provider and send a message
 
-1. Download the package for your platform from [the README](../README.md#download), or follow [Build from source](../README.md#build-from-source). Open Hermes. On the welcome screen choose **Make it yours** to continue.
+1. Download the package for your platform from [the README](../README.md#mercury), or follow [Build from source](../README.md#build-from-source). Open Hermes. On the welcome screen choose **Make it yours** to continue.
 2. Use the settings gear to open **Providers**. Choose **Accounts** to connect a supported account, **API keys** to save a key for a provider, or **Custom Endpoints** to supply an endpoint URL, model, and its key. Save changes before sending a chat.
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
-4. Open the chat again from the sidebar. The saved transcript should still be there.
+4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
 
 ![Hermes Desktop welcome screen on Windows](../assets/docs/first-launch.png)
 
@@ -40,6 +40,14 @@ OpenCode Go requires a stable `x-opencode-session` on every inference request; M
 When a model whose native API is Responses or Messages has to use the Chat Completions fallback, OpenCode translates the request and response. Tool calls keep the same Mercury contract, but protocol-specific features from the native wire may not be available on the fallback route. Mercury saves the selected native route — protocol, catalog base URL, reasoning field, and supported efforts — with the saved endpoint and the remote gateway's provider record. Sessions created without desktop options, conversation compaction, one-shot requests, and plugin structured inference all use that route, so they do not silently switch to Chat Completions. Remote gateway sessions keep the same route after a restart.
 
 OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace without Go, or a model outside the plan stops the turn instead of retrying another provider.
+
+## Use Command Code
+
+**Settings → Providers → Accounts → Command Code** (or **API keys → Command Code**) opens the Command Code key form. Model discovery reads `https://api.commandcode.ai/provider/v1/models`, which is public, so **Discover models** works before a key is entered; saving a key is still required to chat. Each model advertises `supported_endpoints` (`/chat/completions`, `/responses`, `/messages`) and Mercury picks the matching native route — Responses for `gpt-*`, Messages for `claude-*`, Chat Completions otherwise — and saves it with the endpoint. Command Code authenticates with `Authorization: Bearer` on every route, including the Anthropic Messages wire, so it never sends `x-api-key`.
+
+**Zero Data Retention** is a labeled switch on the Command Code provider page, **on by default** for a new endpoint. When on, Mercury sends `x-cmd-zdr: 1` on every inference, compaction, plugin-structured, and delegated request, so only upstreams that store nothing and never train on your prompts serve them. Some models cost more under ZDR, and a model with no ZDR-capable upstream **refuses** the request with `422 cmd_zdr_no_providers`; Mercury shows that message naming the model, with a link to the ZDR docs, instead of silently downgrading. Turn the switch off for that model, or pick another. ZDR also only allows client-executed `function` tools, which is what Mercury sends.
+
+Command Code publishes no usage or balance API, so the Go-style meters are not shown; billing and usage live in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
 
 ## Find your chats
 

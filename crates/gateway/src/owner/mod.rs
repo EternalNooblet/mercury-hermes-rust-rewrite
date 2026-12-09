@@ -725,7 +725,8 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                         Ok(ticket_reply(ticket))
                     }
                     "rust.local-token" => Ok(json!({"token":shared.token})),
-                    "rust.readiness" => Ok(json!({"state":state,"accepting_work":accepting_work,"reasons":readiness.reasons})),
+                    "rust.readiness" => Ok(json!({"state":state,"accepting_work":accepting_work,"reasons":readiness.reasons,
+                        "password_environment_override":crate::auth::password_overridden()})),
                     "rust.drain" => {
                         ensure!(params.as_object().is_some_and(|params| params.keys().all(|key| {
                             matches!(key.as_str(), "profile_id" | "instance_id" | "grace_ms")
@@ -852,7 +853,7 @@ mod tests {
 
     #[test]
     fn provider_comparison_is_instance_scoped_and_ignores_model_selection() {
-        let mut config = Config { kind: Default::default(), cliproxyapi: None, base_url: "https://api.openai.com/v1/".into(), model: "first".into(), api_key: "synthetic-key".into() };
+        let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "https://api.openai.com/v1/".into(), model: "first".into(), api_key: "synthetic-key".into() };
         let first = provider_identity(&config, "owner-a");
         config.model = "second".into();
         config.base_url.pop();
@@ -875,7 +876,7 @@ mod tests {
     async fn provider_restart_refuses_work_then_fences_late_admission() {
         let directory = tempfile::tempdir().unwrap();
         let home = profile_id(directory.path()).unwrap();
-        let config = Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "first".into(), api_key: "synthetic-key".into() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "first".into(), api_key: "synthetic-key".into() };
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), config.clone())).await.unwrap();
         let summary = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&summary.id).await.unwrap_or_else(|error| panic!("{}", error.message));

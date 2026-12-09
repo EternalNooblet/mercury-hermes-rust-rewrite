@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::{Value, json};
 
+#[cfg(test)]
+mod stock_transcript_tests;
+
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
