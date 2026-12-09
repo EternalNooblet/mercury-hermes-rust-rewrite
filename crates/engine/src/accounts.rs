@@ -480,6 +480,7 @@ mod tests {
         for account in CATALOG.iter().filter(|account| for_base_url(account.base_url).is_some()) {
             let original = Config {
                 kind: Default::default(),
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
                 base_url: account.base_url.into(),
                 model: account.default_model.into(),
@@ -497,6 +498,7 @@ mod tests {
         for base_url in [managed.base_url, "http://127.0.0.1:12345/v1"] {
             let original = Config {
                 kind: Default::default(),
+                commandcode_env_zdr: None,
                 cliproxyapi: None,
                 base_url: base_url.into(), model: "fixture-model".into(), api_key: "explicit-fixture-key".into(),
             };
@@ -507,6 +509,7 @@ mod tests {
         }
         let custom = Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:12345/v1".into(), model: "fixture-model".into(), api_key: String::new(),
         };

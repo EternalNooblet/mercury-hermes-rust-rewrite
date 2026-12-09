@@ -52,6 +52,7 @@ fn value(shared: &Shared) -> Value {
         "api_base_url": state.route.base_url,
         "reasoning_field": state.route.reasoning_field,
         "reasoning_efforts": state.route.reasoning_efforts,
+        "zdr": state.config.commandcode_env_zdr.unwrap_or(state.route.zdr),
         "source": state.source,
     })
 }
@@ -117,6 +118,10 @@ pub(super) struct Configure {
     /// The catalog's reasoning efforts for the selected model. Absent clears them.
     #[serde(default)]
     reasoning_efforts: Vec<String>,
+    /// Command Code Zero Data Retention. `None` (absent) keeps a new endpoint's default (on);
+    /// an explicit value overrides.
+    #[serde(default)]
+    zdr: Option<bool>,
 }
 
 fn optional_text(value: Option<String>) -> Option<String> {
@@ -134,7 +139,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     if body.base_url.trim().len() > MAX_URL {
         return Err(invalid("Enter a provider base URL up to 2048 characters"));
     }
-    if !matches!(body.kind, ProviderKind::Auto | ProviderKind::OpenCodeGo) {
+    if !matches!(body.kind, ProviderKind::Auto | ProviderKind::OpenCodeGo | ProviderKind::CommandCode) {
         return Err(invalid("This provider kind cannot be configured remotely"));
     }
     let base_url = scope_for(body.base_url.trim(), body.kind).map_err(invalid)?;
@@ -147,16 +152,19 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         return Err(invalid("Enter an API key up to 4096 characters"));
     }
     let protocol = optional_text(body.protocol);
-    if protocol.is_some() && !body.kind.is_opencode_go() {
+    if protocol.is_some() && !body.kind.uses_catalog_route() {
         return Err(invalid("Unsupported provider protocol"));
     }
-    let protocol = body.kind.is_opencode_go().then_some(protocol).flatten();
-    let route = body.kind.is_opencode_go().then(|| NativeRoute {
+    let protocol = body.kind.uses_catalog_route().then_some(protocol).flatten();
+    let route = body.kind.uses_catalog_route().then(|| NativeRoute {
         protocol,
         base_url: optional_text(body.api_base_url),
         reasoning_field: optional_text(body.reasoning_field),
         reasoning_efforts: body.reasoning_efforts,
+        zdr: body.zdr.unwrap_or(true),
     }).unwrap_or_default();
+    // An explicit ZDR choice only applies to Command Code; other kinds stay at the default.
+    let route = if body.kind.is_commandcode() { route } else { NativeRoute { zdr: true, ..route } };
     route.validate().map_err(invalid)?;
     let sessions = shared.sessions.lock().await;
     let _admissions = lock(&shared.admissions);
@@ -263,7 +271,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         {
             settings.model = Some(config.model.clone());
         }
-        if config.kind.is_opencode_go() {
+        if config.kind.uses_catalog_route() {
             // Every remaining session follows the gateway-wide provider (a per-session endpoint
             // was skipped above), so it takes the new route exactly, including clearing it.
             settings.generation_options.set_native_route(&route);
@@ -321,6 +329,7 @@ mod tests {
             api_base_url: None,
             reasoning_field: None,
             reasoning_efforts: Vec::new(),
+            zdr: None,
         }
     }
 
@@ -422,6 +431,7 @@ mod tests {
                 api_base_url: Some("https://opencode.ai/inference/go/openai/v1".into()),
                 reasoning_field: Some("reasoning_content".into()),
                 reasoning_efforts: vec!["low".into(), "high".into()],
+                zdr: None,
             },
         )
         .await
@@ -462,6 +472,7 @@ mod tests {
             api_base_url: Some("https://opencode.ai/inference/go/anthropic/v1".into()),
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["low".into(), "high".into()],
+            zdr: None,
         }).await.unwrap();
         // The session is created after the provider: it has no options of its own.
         let summary = gateway.shared.library.create_session(None, None).unwrap();
@@ -498,6 +509,7 @@ mod tests {
             api_base_url: Some(base.into()),
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["low".into(), "high".into()],
+            zdr: None,
         };
         apply(&gateway.shared, go("messages", "https://opencode.ai/inference/go/anthropic/v1")).await.unwrap();
         {
@@ -552,6 +564,7 @@ mod tests {
                 api_base_url: None,
                 reasoning_field: None,
                 reasoning_efforts: Vec::new(),
+                zdr: None,
             },
         )
         .await

@@ -1732,7 +1732,7 @@ mod tests {
                     phy.owner_id().to_string():{"kind":"phylactery","path":phy.path()}}});
             fs::write(dir.join("capture-enrollment-v1.json"), br#"{"version":1,"cutoff":1}"#).unwrap();
             fs::write(dir.join("topology-v1.json"), serde_json::to_vec(&topology).unwrap()).unwrap();
-            let config = Config { kind: Default::default(), cliproxyapi: None, base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new() };
+            let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new() };
             let endpoint = hermes_engine::credentials::EndpointStore::open(&tmp.path().join("providers")).unwrap()
                 .save(Some("embedding"), "Embedding", &config).unwrap();
             let settings = json!({"memory_embedding":{"endpoint_id":endpoint.id,"dimensions":8}});
@@ -1869,6 +1869,7 @@ mod tests {
         // The open import can delay acknowledgment while the explicit deletion fences capture.
         let config = Config {
             kind: Default::default(),
+            commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: String::new(),
             model: String::new(),

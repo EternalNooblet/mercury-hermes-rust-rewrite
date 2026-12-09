@@ -500,6 +500,7 @@ fn import_instance(
             base_url: source.to_string(),
             model,
             api_key,
+            commandcode_env_zdr: None,
             cliproxyapi: Some(Arc::new(options)),
         },
     })
