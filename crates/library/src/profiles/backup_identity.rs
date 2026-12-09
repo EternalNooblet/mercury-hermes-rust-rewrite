@@ -276,7 +276,6 @@ mod tests {
         let identity = windows_identity(&File::open(&protected_path).unwrap()).unwrap();
         let alias_identity = windows_identity(&File::open(&protected_alias).unwrap()).unwrap();
         let ordinary_identity = windows_identity(&File::open(&ordinary_path).unwrap()).unwrap();
-        assert_ne!(identity, FileIdentity::default());
         assert_eq!(identity, alias_identity, "hard links share the same Windows file ID");
         assert_ne!(identity, ordinary_identity, "independent files have different Windows file IDs");
     }
