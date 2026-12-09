@@ -15,6 +15,14 @@
 
 If there is no usable model, check the connected provider under **Settings → Providers** and select one of its models in the chat picker. If the UI cannot attach to a local profile or a reply was interrupted, see [local runtime and recovery](local-runtime.md#recover-a-chat-without-resending). For an isolated test of a code change, the [contributor guide](../CONTRIBUTING.md#run-your-first-test) has a local test that uses a temporary catalog.
 
+If Mercury confirms the selected local model accepts only text, an image stays in your draft and the app asks you to choose an image-capable model or remove the image. Local profiles with configured fallback providers can still attempt the turn.
+
+Open **Context usage** in the status bar to see the estimated size of the conversation. **Your messages** includes expanded file references and attached text or images. Once earlier turns are summarized, their files count toward the summary only through the summary text.
+
+In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five most recent runs. Each routine shows its own history.
+
+From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
+
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
 
 ## Open a Hermes Cloud chat
@@ -55,9 +63,23 @@ Open **Settings → Keyboard Shortcuts** to view or customize the available bind
 
 ![The Keyboard Shortcuts settings page with bindings grouped by task](../assets/docs/keyboard-shortcuts.png)
 
+## Work with project files
+
+In the composer, use the reference picker to include a file’s contents or a folder’s directory listing in your message. You can also browse into a directory to select a file. The picker quotes paths containing spaces so the complete name reaches the gateway.
+
+If a file has both staged and unstaged edits, open **Review**, select the file, and use **Staged** or **Unstaged** to inspect each change.
+
+## Find webhook subscriptions
+
+Open **Connections → Webhooks** to see the profile’s subscriptions or create a new one. Choose **Messaging** on the same page to return to the messaging connections.
+
 ## Voice
 
 On Windows and Linux, Mercury provides [local Rust dictation and a personalized wake phrase](native-voice.md).
+
+## Move and resize the window on Linux
+
+On Linux the window has no desktop title bar. Use the Minimize, Maximize and Close buttons at its top right. Drag an empty part of the header or of a side rail to move the window, and double-click there to maximize or restore it. Drag any edge or corner to resize it. On a touchscreen, drag an empty part of a side rail or of the header once with a finger, or touch an edge of the window, to bring back the desktop's title bar and edges, then move and resize the window by those. The row of chat tabs scrolls instead.
 
 ## KDE Plasma on Wayland
 

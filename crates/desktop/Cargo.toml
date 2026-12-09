@@ -27,6 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cap-std = "4"
 tempfile = "3"
+same-file = "1"
 axum = "0.8"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 vt100 = "0.16"
@@ -47,6 +48,7 @@ wry = { version = "0.57.3", default-features = false, features = ["os-webview"] 
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+hermes-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
 iced_core = "0.14"
 iced_runtime = "0.14"
 iced_tiny_skia = "0.14"
