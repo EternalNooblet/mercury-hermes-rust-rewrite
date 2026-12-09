@@ -1853,7 +1853,10 @@ mod skill_usage_tests {
         let mut value = read().unwrap();
         record_skill_read(profile.path(), &mut value).unwrap();
         let missing = json!({"name":"missing"});
-        assert!(merge_skills(profile.path(), "skill_view", &missing, tools::invoke("skill_view", &missing, &context)).is_err());
+        let error = merge_skills(
+            profile.path(), "skill_view", &missing, tools::invoke("skill_view", &missing, &context),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "Skill not found in the workspace. Use skills_list to discover available skill IDs");
         let graph = managed_skills::Store::new(profile.path()).learning_graph(&[], None, 0, 100, 0, 8).unwrap();
         let skills = graph["skills"].as_array().unwrap();
         let observed = skills.iter().find(|skill| skill["source"] == "external").unwrap();
