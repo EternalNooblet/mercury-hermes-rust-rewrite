@@ -116,8 +116,7 @@ jobs:
           if (( jobs > 8 )); then jobs=8; fi
           shards=$(jq -cn --argjson n "$jobs" '[range($n) | "\(.)/\($n)"]')
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          printf 'Mutations selected = %s, jobs requested = %s
-' "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Mutations selected = %s, jobs requested = %s\n' "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
   # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
   bot-screen:
     needs: [lint]
