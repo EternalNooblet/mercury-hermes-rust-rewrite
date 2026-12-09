@@ -1189,7 +1189,6 @@ impl Hermes {
         self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
-        let was_running = self.running;
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::Select(..) | models::Action::Preset(_) | models::Action::UseEndpoint(_)
@@ -1197,6 +1196,10 @@ impl Hermes {
                 | models::Action::SaveEndpoint | models::Action::ApplyProvider(_) | models::Action::SaveOptions | models::Action::ResetOptions)
             | Message::Reasoning(reasoning::Action::Pick(_) | reasoning::Action::Fast | reasoning::Action::Toggle)
             | Message::Account(accounts::Action::Use(_)) | Message::SaveProvider);
+        if self.chat.held.applying && edits_settings {
+            self.note("Wait for your new chat settings to apply before changing them again.");
+            return Task::none();
+        }
         if self.chat.submitting && edits_settings {
             self.note("Wait for the message to be acknowledged before changing chat settings.");
             return Task::none();
@@ -1238,7 +1241,7 @@ impl Hermes {
         } else {
             Task::none()
         };
-        let held = self.apply_held_settings(was_running);
+        let held = self.apply_held_settings();
         let queued = std::mem::take(&mut self.chat.tasks);
         Task::batch([alert, work, settings, held, Task::batch(queued)])
     }

@@ -1239,7 +1239,7 @@ fn shortcut_tooltip(label: &str, shortcut: Option<String>) -> String {
 impl Hermes {
     /// A draft can be queued behind a running reply or one that is continuing after a pause.
     pub(super) fn offers_queue(&self, has_payload: bool) -> bool {
-        (self.running || self.chat.pause.active()) && has_payload
+        (self.running || self.chat.pause.active()) && has_payload && !self.chat.held.blocks_queue()
     }
 }
 

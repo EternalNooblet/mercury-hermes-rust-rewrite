@@ -110,6 +110,7 @@ impl Hermes {
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
         self.bots.roster = false;
+        self.chat.held = Default::default();
         self.chat.scope = scope; self.chat.roster_audience = None; self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
         self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
@@ -233,6 +234,7 @@ impl Hermes {
         }
         self.run_id = self.run_id.wrapping_add(1);
         self.chat.ready = false;
+        self.chat.held.applying = false;
         let detach = CancellationToken::new();
         self.chat.detach = Some(detach.clone());
         self.chat.tasks.push(conn.watch(sid, self.run_id, detach, self.stream_mode.subscribe()));
@@ -439,6 +441,7 @@ impl Hermes {
         self.chat.ready = false;
         self.chat.draft_loaded = false;
         self.chat.generation = 0;
+        self.chat.held = Default::default();
         self.chat.terminal_status = None;
         self.chat.pause = Default::default();
         self.chat.submitting = false;
@@ -509,6 +512,7 @@ impl Hermes {
         if let Err(error) = self.save_draft() { self.error(error); return; }
         if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
         self.run_id = self.run_id.wrapping_add(1);
+        self.chat.held = Default::default();
         self.chat.scope = None; self.chat.roster_audience = summary.roster_audience.clone();
         self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
         self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
@@ -522,6 +526,7 @@ impl Hermes {
         let directory=self.current.as_ref().map(|current|current.directory.clone());
         if let Some(detach)=self.chat.detach.take(){detach.cancel();}
         self.run_id=self.run_id.wrapping_add(1); self.bots.roster=false;
+        self.chat.held = Default::default();
         self.chat.roster_audience=None; self.chat.scope=None; self.chat.sid=None; self.chat.ready=false; self.chat.draft_loaded=false;
         self.chat.pending=None; self.chat.pending_plugin=None; self.chat.creating=false; self.chat.create_params=None;
         self.chat.pending_queue.clear();self.chat.submitting=false;self.chat.generation=0;self.chat.terminal_status=None; self.chat.pause=Default::default();self.chat.quick_prompt=None;self.fresh_draft=false;
@@ -725,7 +730,11 @@ impl Hermes {
             params["attachments"] = json!(files);
         }
         let local = conn.route == remote::Route::Local;
-        if local && self.running && self.chat.held.local {
+        if self.chat.held.applying {
+            self.note("Wait for your new chat settings to apply before sending.");
+            return Task::none();
+        }
+        if self.running && self.chat.held.blocks_queue() {
             self.note("This reply keeps its model. Send when it finishes to use your new choice.");
             return Task::none();
         }
@@ -847,6 +856,7 @@ impl Hermes {
                 }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.run_id = self.run_id.wrapping_add(1);
+                self.chat.held = Default::default();
                 self.chat.sid = None; self.chat.ready = false; self.chat.draft_loaded = false;
                 self.chat.creating = false; self.chat.create_params = None; self.chat.pending = None; self.chat.pending_plugin = None;
                 self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
@@ -867,6 +877,14 @@ impl Hermes {
                     }
                     self.list_gateway_chats();
                 }
+            }
+            Update::HeldProviderPushed(result) => match result {
+                Ok(_) => self.note("Provider applied to the remote gateway"),
+                Err(error) => self.models.error = Some(error),
+            },
+            Update::HeldSettingsApplied(refresh) => {
+                self.chat.held.applying = false;
+                if refresh { return self.refresh_gateway_chat(); }
             }
             Update::Configured(revision, result) => {
                 if revision != self.chat.settings_revision { return Task::none(); }
@@ -1922,6 +1940,30 @@ mod remote_settings_tests {
                 assert_eq!(options["fast"], false);
                 assert_eq!(options["reasoning_effort"], "high");
                 assert_eq!(options["temperature"], 0.25);
+
+                app.running = true;
+                let _ = app.update(Message::Reasoning(reasoning::Action::Toggle));
+                assert_eq!(reasoning::label(&app), "Off");
+                let _ = app.update(Message::Reasoning(reasoning::Action::Toggle));
+                assert_eq!(reasoning::label(&app), "Med");
+                let _ = app.update(Message::Reasoning(reasoning::Action::Fast));
+                assert!(reasoning::fast_enabled(&app));
+                let _ = app.update(Message::Reasoning(reasoning::Action::Fast));
+                assert!(!reasoning::fast_enabled(&app));
+                assert_eq!(resume().await.unwrap()["info"]["generation_options"]["reasoning_effort"], "high");
+                app.running = false;
+                app.chat.submitting = true;
+                assert!(iced_runtime::task::into_stream(app.apply_held_settings()).is_none());
+                assert!(app.chat.held.blocks_queue());
+                app.chat.submitting = false;
+                let mut stream = iced_runtime::task::into_stream(app.apply_held_settings()).expect("held options survive pending acknowledgment");
+                while let Some(action) = stream.next().await {
+                    if let iced_runtime::Action::Output(message) = action { let _ = app.update(message); }
+                }
+                assert!(!app.chat.held.applying);
+                let options = &resume().await.unwrap()["info"]["generation_options"];
+                assert_eq!(options["reasoning_effort"], "medium");
+                assert_eq!(options["fast"], false);
 
                 let task = app.update(Message::Models(models::Action::ResetOptions));
                 let mut stream = iced_runtime::task::into_stream(task).expect("defaults apply to the gateway session");

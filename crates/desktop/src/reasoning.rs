@@ -9,7 +9,11 @@ pub(super) enum Action{Open,Anchor(String,Option<Rectangle>),Close,Pick(&'static
 #[derive(Default)]
 pub(super) struct State{pub anchor:Option<Rectangle>,cursor:usize}
 pub(super) fn effective(app:&Hermes)->&str{
-    app.composer_options().reasoning_effort.as_deref().unwrap_or(
+    let effort = match app.chat.held.option("reasoning_effort") {
+        Some(value) => value.as_str(),
+        None => app.composer_options().reasoning_effort.as_deref(),
+    };
+    effort.unwrap_or(
         if app.composer_config().kind == hermes_engine::ProviderKind::CliProxyApi { "default" } else { "medium" }
     )
 }
@@ -27,6 +31,9 @@ pub(super) fn label(app: &Hermes) -> &str {
 }
 pub(super) fn supports(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
 fn fast(app:&Hermes)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
+pub(super) fn fast_enabled(app: &Hermes) -> bool {
+    app.chat.held.option("fast").and_then(serde_json::Value::as_bool).unwrap_or(app.composer_options().fast)
+}
 fn allows_off(app:&Hermes)->bool{
     if let Some(model) = app.composer_model()
         && !model.reasoning_efforts.is_empty() {
@@ -88,7 +95,7 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
                     "reasoning_object": desired.reasoning_object,
                 })
             } else if fast(app) {
-                desired.fast = !desired.fast;
+                desired.fast = !fast_enabled(app);
                 serde_json::json!({ "fast": desired.fast })
             } else {
                 return Task::none();
@@ -143,7 +150,7 @@ pub(super) fn overlay(app:&Hermes,bounds:Rectangle,below:bool)->Element<'_,Messa
         items=items.push(row![text("Thinking").size(13).width(Fill),toggler(picked!="none").size(17).on_toggle(|_|Message::Reasoning(Action::Toggle))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     if fast(app){
-        items=items.push(row![text("Fast").size(13).width(Fill),toggler(app.composer_options().fast).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
+        items=items.push(row![text("Fast").size(13).width(Fill),toggler(fast_enabled(app)).size(17).on_toggle(|_|Message::Reasoning(Action::Fast))].align_y(Alignment::Center).height(27).padding([0,5]));
     }
     items=items.push(rule::horizontal(1)).push(text("Effort").size(11).color(p.muted));
     let choices=levels(app);

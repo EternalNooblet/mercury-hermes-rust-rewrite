@@ -14,11 +14,16 @@ use serde_json::{Map, Value};
 pub(super) struct Held {
     changes: Map<String, Value>,
     provider: bool,
+    pub(super) applying: bool,
     /// A local chat's model or options changed during the reply; the next submission applies them.
     pub(super) local: bool,
 }
 
 impl Held {
+    pub(super) fn option(&self, key: &str) -> Option<&Value> { self.changes.get(key) }
+
+    pub(super) fn blocks_queue(&self) -> bool { self.applying || !self.is_empty() }
+
     fn is_empty(&self) -> bool { self.changes.is_empty() && !self.provider && !self.local }
 }
 
@@ -44,14 +49,23 @@ impl Hermes {
     }
 
     /// Apply what was held once the turn that was running has ended.
-    pub(super) fn apply_held_settings(&mut self, was_running: bool) -> Task<Message> {
-        if !was_running || self.running || self.chat.held.is_empty() {
+    pub(super) fn apply_held_settings(&mut self) -> Task<Message> {
+        if self.running || self.chat.submitting || self.chat.held.applying || self.chat.held.is_empty() {
             return Task::none();
         }
-        let Held { changes, provider, local: _ } = std::mem::take(&mut self.chat.held);
-        let push = if provider { self.push_provider_to_remote() } else { Task::none() };
+        let Held { changes, provider, .. } = std::mem::take(&mut self.chat.held);
+        if !provider && changes.is_empty() { return Task::none(); }
+
+        self.chat.held.applying = true;
+        let epoch = self.run_id;
+        let push = if provider {
+            self.push_provider_to_remote().map(move |message| match message {
+                Message::Models(models::Action::ProviderPushed(result)) => Message::Gateway(epoch, remote::Update::HeldProviderPushed(result)),
+                message => message,
+            })
+        } else { Task::none() };
         let settings = if changes.is_empty() { Task::none() } else { self.sync_selected_settings(Some(changes)) };
-        Task::batch([push, settings])
+        push.chain(settings).chain(Task::done(Message::Gateway(epoch, remote::Update::HeldSettingsApplied(provider))))
     }
 }
 

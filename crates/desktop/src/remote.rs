@@ -684,6 +684,8 @@ pub(super) enum Update {
     StockProfiles(Result<Vec<StockProfile>, String>),
     Projects(Result<Value, String>),
     Configured(u64, Result<Value, String>),
+    HeldProviderPushed(Result<Value, String>),
+    HeldSettingsApplied(bool),
 }
 
 // Only UI state lives under this directory. Remote strings never become literal paths.

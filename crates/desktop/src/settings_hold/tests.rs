@@ -40,12 +40,12 @@ fn a_model_picked_during_a_reply_waits_for_the_next_message() {
         assert!(app.chat.held.local, "the running turn keeps its model; the next message applies the new one");
 
         // Nothing is released while the reply continues.
-        let _ = app.apply_held_settings(true);
+        let _ = app.apply_held_settings();
         assert!(app.chat.held.local);
 
         // The turn ends: the next submission applies the choice, so nothing is left waiting.
         app.running = false;
-        let _ = app.apply_held_settings(true);
+        let _ = app.apply_held_settings();
         assert!(!app.chat.held.local);
         assert_eq!(app.config.model, "second");
     });
