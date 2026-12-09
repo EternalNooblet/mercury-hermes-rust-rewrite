@@ -1074,6 +1074,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commands_register_process_group_cleanup() {
+        let mut command = CommandWrap::with_new("unused", |_| {});
+        wrap_process_group(&mut command);
+
+        assert!(command.has_wrap::<KillOnDrop>());
+        #[cfg(unix)]
+        assert!(command.has_wrap::<process_wrap::tokio::ProcessGroup>());
+        #[cfg(windows)]
+        {
+            assert!(command.has_wrap::<process_wrap::tokio::JobObject>());
+            assert_eq!(
+                command.get_wrap::<process_wrap::tokio::CreationFlags>().map(|flags| flags.0),
+                Some(windows::Win32::System::Threading::CREATE_NO_WINDOW.0),
+            );
+        }
+    }
+
+    #[test]
     fn a_delegated_child_shares_its_parents_terminal_service() {
         let dir = tempfile::tempdir().unwrap();
         let mut parent = Registry::new(dir.path(), dir.path());
