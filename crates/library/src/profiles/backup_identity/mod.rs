@@ -2,7 +2,7 @@
 #[path = "unix.rs"]
 mod platform;
 #[cfg(windows)]
-#[path = "windows.rs"]
+#[path = "native.windows.rs"]
 mod platform;
 
 pub(super) use platform::{Candidate, FileIdentity};

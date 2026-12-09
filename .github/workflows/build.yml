@@ -12,6 +12,8 @@ on:
         default: false
 permissions:
   contents: read
+env:
+  MUTATION_WINDOWS_FILES: '**/*.windows.rs'
 # A new push to a pull request cancels its older run. Every main or tag build keeps its own group,
 # so none is dropped.
 concurrency:
@@ -104,19 +106,27 @@ jobs:
         id: mutations
         shell: bash
         run: |
-          count=0
-          if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then
-            cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" --list --json > "$RUNNER_TEMP/list.json"
-            # Version 27 exits successfully without printing JSON when the diff selects no mutants.
-            if [[ -s "$RUNNER_TEMP/list.json" ]]; then
-              count=$(jq -e 'arrays | length' "$RUNNER_TEMP/list.json")
+          shards='[]'
+          # Discovery sees source from both targets regardless of the runner OS.
+          for os in ubuntu-24.04 windows-2022; do
+            filter=--exclude
+            if [[ "$os" == windows-2022 ]]; then filter=--file; fi
+            count=0
+            if [[ -s "$RUNNER_TEMP/pr.diff" ]]; then
+              cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" \
+                "$filter" "$MUTATION_WINDOWS_FILES" --list --json > "$RUNNER_TEMP/list.json"
+              # Version 27 exits successfully without printing JSON when the diff selects no mutants.
+              if [[ -s "$RUNNER_TEMP/list.json" ]]; then
+                count=$(jq -e 'arrays | length' "$RUNNER_TEMP/list.json")
+              fi
             fi
-          fi
-          jobs=$(( (count + 15) / 16 ))
-          if (( jobs > 8 )); then jobs=8; fi
-          shards=$(jq -cn --argjson n "$jobs" '[range($n) | "\(.)/\($n)"]')
+            jobs=$(( (count + 15) / 16 ))
+            if (( jobs > 8 )); then jobs=8; fi
+            shards=$(jq -c --arg os "$os" --arg filter "$filter" --argjson n "$jobs" \
+              '. + [range($n) | {os: $os, filter: $filter, shard: "\(.)/\($n)"}]' <<< "$shards")
+            printf '%s: mutations selected = %s, jobs requested = %s\n' "$os" "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
+          done
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          printf 'Mutations selected = %s, jobs requested = %s\n' "$count" "$jobs" >> "$GITHUB_STEP_SUMMARY"
   # A bot's Screen on a real host: TigerVNC and the Xfce core, started, pictured and stopped.
   bot-screen:
     needs: [lint]
@@ -401,7 +411,7 @@ jobs:
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
   # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
   mutants:
-    name: Changed code is tested (${{ matrix.shard }})
+    name: Changed code is tested (${{ matrix.os == 'windows-2022' && 'Windows ' || '' }}${{ matrix.shard }})
     if: >-
       github.event_name == 'pull_request' &&
       needs.lint.outputs.mutation-shards != '' &&
@@ -410,8 +420,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(needs.lint.outputs.mutation-shards) }}
-    runs-on: ubuntu-24.04
+        include: ${{ fromJSON(needs.lint.outputs.mutation-shards) }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -424,23 +434,45 @@ jobs:
         with:
           bun-version: 1.4.5
           no-cache: true # a cache written by a pull request must not reach a release build
-      - run: >
+      - if: runner.os == 'Linux'
+        run: >
           scripts/ci-apt-install.sh
           libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
           libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
-      - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
-      - run: scripts/install-cargo-mutants.sh
+      - if: runner.os == 'Linux'
+        run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - if: runner.os == 'Linux'
+        run: scripts/install-cargo-mutants.sh
+      - if: runner.os == 'Windows'
+        run: |
+          $python = ./scripts/python-runtime.ps1
+          "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path $python >> $env:GITHUB_PATH
+      - if: runner.os == 'Windows'
+        name: Install cargo-mutants 27.1.0 (prebuilt, checksum pinned)
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-mutants.zip'
+          $url = 'https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-pc-windows-msvc.zip'
+          curl.exe -fsSL --retry 3 -o $archive $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '2a2f00e47d4b458262a41501b0820aa26015fd35779903d2c8b30b2993f36791') {
+            throw 'cargo-mutants Windows archive checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:USERPROFILE '.cargo/bin') -Force
       # cargo-mutants tests each package in a copy without the workspace's other binaries. Build
       # the host the engine tests spawn and point them at it from the copy.
       - run: cargo build --locked -p hermes-python-host
       - name: Provision the pinned native voice model for mutation tests
+        if: runner.os == 'Linux'
         run: |
           bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
           echo "MERCURY_TEST_WHISPER_MODEL=$RUNNER_TEMP/whisper-base-q8" >> "$GITHUB_ENV"
       - name: Break each changed line and require a test to notice
+        shell: bash
         env:
           SHARD: ${{ matrix.shard }}
-          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host
+          PLATFORM_FILTER: ${{ matrix.filter }}
+          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           # Match the line numbers in the PR merge commit checked out above.
           git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
@@ -463,11 +495,13 @@ jobs:
             launcher+=(--cargo-arg=--package=hermes-cliproxyapi-launcher)
           fi
           cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
+            "$PLATFORM_FILTER" "$MUTATION_WINDOWS_FILES" \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
             --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
       - if: failure()
         name: List the changes no test noticed
+        shell: bash
         run: |
           for kind in missed timeout; do
             [[ -s "$RUNNER_TEMP/mutants.out/$kind.txt" ]] || continue
