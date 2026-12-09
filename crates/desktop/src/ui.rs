@@ -1017,7 +1017,7 @@ impl Hermes {
         ].spacing(10)).padding(14).width(Fill).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
-    fn composer_view(&self) -> Element<'_, Message> {
+    pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
         let slash_open = !slash::items(self).is_empty();
@@ -1054,9 +1054,9 @@ impl Hermes {
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
         let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
-            .on_press_maybe((!self.running).then_some(Message::Models(models::Action::Open))).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
+            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
         if reasoning::supports(self) {
-            controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press_maybe((!self.running).then_some(Message::Reasoning(reasoning::Action::Open))).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
+            controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
         if self.offers_queue(has_payload) {
             controls = controls.push(icon_button(

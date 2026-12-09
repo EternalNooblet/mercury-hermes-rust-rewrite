@@ -23,6 +23,7 @@ pub(super) struct View {
     pending: Option<PendingSubmission>,
     pub submitting: bool,
     pub settings_explicit: bool,
+    pub(super) held: super::settings_hold::Held,
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
     pub remote_model: Option<String>,
     pub remote_provider_kind: Option<hermes_engine::ProviderKind>,
@@ -724,6 +725,10 @@ impl Hermes {
             params["attachments"] = json!(files);
         }
         let local = conn.route == remote::Route::Local;
+        if local && self.running && self.chat.held.local {
+            self.note("This reply keeps its model. Send when it finishes to use your new choice.");
+            return Task::none();
+        }
         let text_only_endpoint = if local && files.iter().any(|file| file.media_type.starts_with("image/")) {
             self.models.selected_image_support(&self.config)
                 .and_then(|(endpoint, supported)| (!supported).then_some(endpoint))

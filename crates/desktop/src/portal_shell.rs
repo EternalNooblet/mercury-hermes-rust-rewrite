@@ -709,11 +709,11 @@ impl Hermes {
             button(row![icon("zap", 13, muted), text(approval.to_owned()).size(13).color(muted), icon("chevron-down", 10, quiet)].spacing(5).align_y(Alignment::Center))
                 .padding([2, 4]).style(quiet_button).on_press(Message::Statusbar(statusbar::Action::Approval)),
             Space::new().width(Fill),
-            pill(ui::short(self.models.model_label(&shown), 28), (!self.running).then_some(Message::Models(models::Action::Open)), self.ready()),
+            pill(ui::short(self.models.model_label(&shown), 28), Some(Message::Models(models::Action::Open)), self.ready()),
         ].spacing(6).align_y(Alignment::Center);
         if reasoning::supports(self) {
             // The menu opens at the element carrying this id; without it the pill did nothing.
-            top = top.push(container(pill(reasoning::label(self).to_owned(), (!self.running).then_some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
+            top = top.push(container(pill(reasoning::label(self).to_owned(), Some(Message::Reasoning(reasoning::Action::Open)), false)).id(reasoning::TRIGGER));
         }
         let dictating = self.voice.recording && !self.voice.wake_listening;
         let microphone = button(icon(if dictating { "primitive-square" } else { "mic" }, 15, if dictating { shell_art::accent().ink(dark) } else { muted })).padding(4).style(quiet_button)

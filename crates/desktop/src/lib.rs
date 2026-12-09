@@ -64,6 +64,7 @@ mod updates;
 mod remote;
 mod stream_pacing;
 mod reply_pause;
+mod settings_hold;
 mod chat_view;
 mod tool_summary;
 mod ssh_tunnel;
@@ -1188,6 +1189,7 @@ impl Hermes {
         self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        let was_running = self.running;
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::Select(..) | models::Action::Preset(_) | models::Action::UseEndpoint(_)
@@ -1232,12 +1234,13 @@ impl Hermes {
                 Task::none()
             }
         } else if (changed && !draft_edit) || commit {
-            self.sync_selected_settings(None)
+            if self.running { self.hold_local_settings() } else { self.sync_selected_settings(None) }
         } else {
             Task::none()
         };
+        let held = self.apply_held_settings(was_running);
         let queued = std::mem::take(&mut self.chat.tasks);
-        Task::batch([alert, work, settings, Task::batch(queued)])
+        Task::batch([alert, work, settings, held, Task::batch(queued)])
     }
     fn chat_mounted(&self) -> bool {
         matches!(

@@ -58,7 +58,7 @@ impl Operation<Option<Rectangle>> for FindTrigger{
 }
 pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
     match action{
-        Action::Open if !app.running && app.screen==Screen::Chat && supports(app)=>{
+        Action::Open if app.screen==Screen::Chat && supports(app)=>{
             if app.reasoning.anchor.is_some(){return update(app,Action::Close);}
             let key=key(app);
             return widget::operate(FindTrigger(None)).map(move|bounds|Message::Reasoning(Action::Anchor(key.clone(),bounds)));
@@ -73,7 +73,7 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
             }else{"none"};
             return update(app,Action::Pick(value));
         }
-        action @ (Action::Pick(_)|Action::Fast) if supports(app) && !app.running && app.reasoning.anchor.is_some()=>{
+        action @ (Action::Pick(_)|Action::Fast) if supports(app) && app.reasoning.anchor.is_some()=>{
             let mut desired = app.composer_options().clone();
             let changes = if let Action::Pick(level) = action {
                 let choices = levels(app);
@@ -94,7 +94,8 @@ pub(super) fn update(app:&mut Hermes,action:Action)->Task<Message>{
                 return Task::none();
             };
             if app.chat.is_remote() {
-                return app.sync_selected_settings(changes.as_object().cloned());
+                let changes = changes.as_object().cloned().unwrap_or_default();
+                return if app.running { app.hold_remote_settings(changes) } else { app.sync_selected_settings(Some(changes)) };
             }
             let old = std::mem::replace(&mut app.models.options, desired);
             if let Err(error)=app.models.save_options(&app.config){
@@ -254,7 +255,8 @@ mod tests {
             app.reasoning.anchor = Some(Rectangle::default());
             app.running = true;
             let _ = update(&mut app, Action::Pick("high"));
-            assert!(app.models.options.reasoning_effort.is_none());
+            assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("high"), "a pick during a reply is kept for the next turn");
+            app.models.options.reasoning_effort = None;
             app.running = false;
             app.models.catalog[0].supported_parameters.clear();
             let _ = update(&mut app, Action::Pick("high"));
