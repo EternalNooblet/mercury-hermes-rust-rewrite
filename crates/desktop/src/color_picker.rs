@@ -418,6 +418,7 @@ mod tests {
             (Color::from_rgb8(255, 0, 255), 300.0),
             // Green is the largest channel here; blue above red moves 128/255 of a sector toward cyan.
             (Color::from_rgb8(0, 255, 128), 120.0 + 60.0 * 128.0 / 255.0),
+            (Color::from_rgb8(32, 128, 96), 160.0),
             // Blue is the largest channel; red above green moves 64/255 of a sector toward magenta.
             (Color::from_rgb8(64, 0, 255), 240.0 + 60.0 * 64.0 / 255.0),
             (Color::from_rgb8(96, 32, 128), 280.0),

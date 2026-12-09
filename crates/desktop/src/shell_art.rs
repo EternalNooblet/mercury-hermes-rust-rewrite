@@ -125,16 +125,16 @@ pub(super) fn layer<'a, M: 'a>(artwork: Artwork, dark: bool) -> Element<'a, M> {
 pub(super) mod roles {
     use iced::Color;
     /// --portal-surface-stage, solid.
-    pub const NAVY_STAGE: Color = Color { r: 13.0 / 255.0, g: 13.0 / 255.0, b: 35.0 / 255.0, a: 1.0 };
+    pub const NAVY_STAGE: Color = super::rgb(13, 13, 35);
     /// --portal-sidebar-background over the photo ground.
-    pub const NAVY_SIDEBAR: Color = Color { r: 6.0 / 255.0, g: 6.0 / 255.0, b: 31.0 / 255.0, a: 1.0 };
+    pub const NAVY_SIDEBAR: Color = super::rgb(6, 6, 31);
     /// --portal-composer-fill.
-    pub const NAVY_COMPOSER: Color = Color { r: 22.0 / 255.0, g: 22.0 / 255.0, b: 48.0 / 255.0, a: 1.0 };
+    pub const NAVY_COMPOSER: Color = super::rgb(22, 22, 48);
     /// The stock ink ladder's mixing grounds: navy `(9,9,33)` in dark, paper `(247,247,250)` in light.
     pub const NAVY_INK_GROUND: Color = super::rgb(9, 9, 33);
-    pub const PAPER_INK_GROUND: Color = Color { r: 247.0 / 255.0, g: 247.0 / 255.0, b: 250.0 / 255.0, a: 1.0 };
+    pub const PAPER_INK_GROUND: Color = super::rgb(247, 247, 250);
     /// The stock rail fills sit on the navy canvas.
-    pub const NAVY_RAIL_BASE: Color = Color { r: 9.0 / 255.0, g: 9.0 / 255.0, b: 33.0 / 255.0, a: 1.0 };
+    pub const NAVY_RAIL_BASE: Color = super::rgb(9, 9, 33);
     /// The conversation veil over the stage at the default ground: navy at .943.
     pub fn stage_veil(dark: bool) -> Color { super::ground(dark).veil() }
 }
@@ -386,9 +386,9 @@ mod ground_tests {
     #[test]
     fn the_default_navy_ground_reproduces_the_redesign_constants() {
         let dark = Ground::Navy.colors(true);
-        assert_eq!(dark.base, roles::NAVY_STAGE);
-        assert_eq!(dark.sidebar, roles::NAVY_SIDEBAR);
-        assert_eq!(dark.card, roles::NAVY_COMPOSER);
+        assert_eq!(dark.base, rgb(13, 13, 35));
+        assert_eq!(dark.sidebar, rgb(6, 6, 31));
+        assert_eq!(dark.card, rgb(22, 22, 48));
         let light = Ground::Navy.colors(false);
         assert_eq!(light.base, Color::from_rgb8(0xFA, 0xFA, 0xFA));
         assert_eq!(light.sidebar, Color::from_rgb8(0xFE, 0xFE, 0xFE));
@@ -452,9 +452,9 @@ mod ground_tests {
     fn the_default_ground_keeps_the_stock_ink_and_rail_grounds() {
         // The ink ladder and rail fills mixed over these grounds in the redesign; a preset keeps them
         // so the default chrome stays byte-identical.
-        assert_eq!(Ground::Navy.colors(true).ink_ground, roles::NAVY_INK_GROUND);
-        assert_eq!(Ground::Navy.colors(true).rail_base, roles::NAVY_RAIL_BASE);
-        assert_eq!(Ground::Navy.colors(false).ink_ground, roles::PAPER_INK_GROUND);
+        assert_eq!(Ground::Navy.colors(true).ink_ground, rgb(9, 9, 33));
+        assert_eq!(Ground::Navy.colors(true).rail_base, rgb(9, 9, 33));
+        assert_eq!(Ground::Navy.colors(false).ink_ground, rgb(247, 247, 250));
         // A non-default ground mixes over its own base instead of the navy.
         assert_eq!(Ground::Plum.colors(true).ink_ground, Ground::Plum.colors(true).base);
     }
