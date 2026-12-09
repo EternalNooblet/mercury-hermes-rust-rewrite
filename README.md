@@ -2,6 +2,14 @@
 
 **Mercury is a native Rust desktop app and agent engine for Hermes. No Electron and no separate Python backend to install.**
 
+## Why Mercury?
+
+- **Find the conversation behind a decision.** With Reliquary built in, ask why you dropped an approach three weeks ago and trace the answer back to the original exchange. Project and personal memory are stored separately, with no memory server to run.
+- **Close the window without stopping the work.** The local profile's gateway keeps chats running in the background, so you can reopen Mercury and pick up where you left off.
+- **See what `/learn` changed before you approve it.** Teach Mercury how you write release notes, review the proposed skill changes file by file, and approve the exact revision you saw.
+- **Talk instead of typing.** Dictate or start a voice conversation. On Windows and Linux, the built-in recognizer runs locally and can listen for a wake phrase you choose.
+- **Pick up a running terminal.** Mercury embeds [Herdr](https://herdr.dev/tui/), so you can close the desktop window and reconnect to the same shell when you reopen it.
+
 ## Mercury vs. stock Hermes Desktop
 
 | Metric | Stock Hermes | Mercury | Difference |
@@ -12,18 +20,9 @@
 | Windows idle processes, including backend | 8 | **2** | **75% fewer** |
 | Windows time to first visible window | **0.54 s** | 1.30 s | Stock opens first |
 | macOS Apple Silicon ZIP download | 931 MB | **99 MB** | **89% smaller** |
-| macOS idle CPU, including backend (historical) | 4.5% | **1.2%** | **73% lower** |
+| macOS idle CPU, including backend | 4.5% | **1.2%** | **73% lower** |
 
-Except for the historical CPU row, this compares stock Hermes Desktop 1.0.0 and Mercury build 1050. Windows runtime figures are medians from three runs per app on the same Windows 11 PC (Intel Core i9-11900H), using separate test profiles. Idle memory is the combined private working set of the UI, gateway and helper processes, sampled about 35 seconds after launch. First visible window is not time to first chat.
-
-Windows package sizes compare the [Mercury build 1050 ZIP](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050) and the [stock x64 MSIX bundle](https://hermes-assets.nousresearch.com/releases/tag/rc.3-v1.0.0/HermesBundled-1.0.0-win-x64.msixbundle). Unpacked sizes count the bundled app files, not user data or disk allocation. The macOS download row compares Apple Silicon ZIPs using the [stock stable update feed](https://hermes-assets.nousresearch.com/releases/darwin/stable/stable-mac.yml). The idle CPU row comes from the original Mercury v0.1.0 comparison on an Apple M4. It includes both apps’ backends and was not rerun on current macOS builds. See the [original macOS measurements](benchmarks/results).
-
-## Why Mercury?
-
-- **Find the conversation behind a decision.** With Reliquary built in, ask why you dropped an approach three weeks ago and trace the answer back to the original exchange. Project and personal memory are stored separately, with no memory server to run.
-- **Close the window without stopping the work.** The local profile's gateway keeps chats running in the background, so you can reopen Mercury and pick up where you left off.
-- **See what `/learn` changed before you approve it.** Teach Mercury how you write release notes, review the proposed skill changes file by file, and approve the exact revision you saw.
-- **Talk instead of typing.** Dictate or start a voice conversation. On Windows and Linux, the built-in recognizer runs locally and can listen for a wake phrase you choose.
+Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/tag/rc.3-v1.0.0/HermesBundled-1.0.0-win-x64.msixbundle) with [Mercury build 1050](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050). The [macOS idle CPU figures](benchmarks/results) are from the Mercury v0.1.0 run.
 
 [Download the benchmark build](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050) · [Start your first chat](docs/first-chat.md)
 
