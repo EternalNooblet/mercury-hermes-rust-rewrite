@@ -36,6 +36,14 @@ Use `owner::discover(home)` and `OwnerConnection::connect` for the native connec
 
 The private owner can mint a one-use native ticket with `OwnerConnection::mint_scoped`. Supply a `SessionGrant` with an actor, existing session IDs and explicit `Discover`, `Read`, `Submit` or `Control` permissions. `rpc.discover` reports the methods granted to that client. `Read` grants a session subscription. A client can submit or control work with those permissions alone, without subscribing to the transcript or events.
 
+### Deployment status reports
+
+A hosting supervisor can set `GATEWAY_STATUS_REPORT_URL` in the launch environment of the standalone default-profile owner. Supply an absolute HTTPS receiver URL with one `t` query parameter containing its bearer credential. The owner moves the credential into the Authorization header and preserves routing parameters. Treat the entire launch value as a secret. Setting it in a profile file has no effect. Both executable entry points remove it before launching workers.
+
+The owner sends a version 1 beat immediately and then every 120 seconds with 10% jitter. The receiver can return `Report-Interval` on success (60–600 seconds), or `Retry-After` on HTTP 429 or 503 (up to 600 seconds). Authentication rejections back off from two minutes to one hour. A network failure or other server error gets one retry with the original sequence number and body. The sender refuses redirects. Owners using the same OS account and destination elect one sender across installations. On Linux the lock lives under the registered account home, independent of launch-specific home and XDG settings.
+
+The report includes a per-start ID and sequence number, native readiness and bounded stock messaging platform states. An explicit profile drain sends one final `draining` beat when the receiver permits it, with a three-second deadline. Ordinary process shutdown cancels reporting. The upstream `goodbye` event describes a gateway suspending its own machine, which Mercury currently does not do. Named profiles and shared local listeners do not run a sender. [Upstream receiver fixtures](https://github.com/NousResearch/hermes-agent/tree/e39c86af8e84f3935c5cc5bc8dab8944c25cc06a/tests/fixtures/status_report/v1)
+
 ### Readiness and orderly restart
 
 ```sh

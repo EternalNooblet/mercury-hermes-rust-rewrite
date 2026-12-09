@@ -452,7 +452,17 @@ jobs:
           # The mutants profile keeps incremental builds on: each mutant rebuilds one crate, and the
           # dev profile's from-scratch crate builds made that most of a shard's time. Round-robin
           # spreads the mutants evenly, so no shard is the long pole.
-          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle \
+          # Each branded binary is feature-gated. Exercise its real entry point when it changes.
+          launcher=()
+          for role in desktop gateway; do
+            if ! git diff --quiet HEAD^1 HEAD -- "crates/providers/cliproxyapi-launcher/src/bin/$role.rs"; then
+              launcher+=(--features "hermes-cliproxyapi-launcher/$role")
+            fi
+          done
+          if (( ${#launcher[@]} )); then
+            launcher+=(--cargo-arg=--package=hermes-cliproxyapi-launcher)
+          fi
+          cargo mutants --workspace --in-diff "$RUNNER_TEMP/pr.diff" --no-shuffle "${launcher[@]}" \
             --minimum-test-timeout 150 --timeout-multiplier 3 --profile mutants \
             --jobs 2 --shard "$SHARD" --sharding round-robin --output "$RUNNER_TEMP" \
             --cargo-arg=--locked --cargo-arg=--package=hermes-python-host
