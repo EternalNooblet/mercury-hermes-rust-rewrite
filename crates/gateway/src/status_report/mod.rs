@@ -59,9 +59,38 @@ pub(super) fn start(shared: &Arc<Shared>, root: &Path) {
     ));
 }
 
-/// Where the election lock lives. It is shared by independent profile roots running as this OS
-/// user, so it must not depend on the launch environment: a login session has `XDG_RUNTIME_DIR`
-/// and a service under the same account often does not, and two lock folders would let both send.
+/// Use a per-account path. Linux login sessions and services can have different HOME and
+/// XDG directories, so neither launch gets to choose its own election folder.
+#[cfg(target_os = "linux")]
+fn lease_dir() -> Option<PathBuf> {
+    use std::{ffi::{CStr, OsStr}, mem::MaybeUninit, os::unix::ffi::OsStrExt, ptr};
+
+    // SAFETY: reading the process identity takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let mut record = MaybeUninit::<libc::passwd>::uninit();
+        let mut result = ptr::null_mut();
+        // SAFETY: the output record and buffer are valid for this call. A successful
+        // non-null result points to the initialized record and borrows the live buffer.
+        let code = unsafe {
+            libc::getpwuid_r(uid, record.as_mut_ptr(), buffer.as_mut_ptr().cast(), buffer.len(), &mut result)
+        };
+        if code == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if code != 0 || result.is_null() { return None; }
+        // SAFETY: a non-null successful result identifies the initialized passwd record.
+        let home = unsafe { (*result).pw_dir };
+        if home.is_null() { return None; }
+        // SAFETY: pw_dir is a NUL-terminated string in the still-live buffer.
+        let home = Path::new(OsStr::from_bytes(unsafe { CStr::from_ptr(home) }.to_bytes()));
+        return home.is_absolute().then(|| home.join(".local/share/hermesrustdesktop/status-report-leases"));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn lease_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("org", "HermesRust", "Hermes Rust Desktop")
         .map(|dirs| dirs.data_local_dir().join("status-report-leases"))

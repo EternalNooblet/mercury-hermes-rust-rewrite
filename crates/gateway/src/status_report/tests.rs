@@ -145,7 +145,13 @@ fn a_login_and_a_service_launch_share_one_lease_folder() {
     let launch = |with_runtime: bool| {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child.args(["--exact", "status_report::tests::print_lease_dir", "--ignored", "--nocapture", "--test-threads=1"]);
-        if with_runtime { child.env("XDG_RUNTIME_DIR", runtime.path()); } else { child.env_remove("XDG_RUNTIME_DIR"); }
+        if with_runtime {
+            child.env("XDG_RUNTIME_DIR", runtime.path());
+            #[cfg(target_os = "linux")]
+            child.env("XDG_DATA_HOME", runtime.path()).env("HOME", runtime.path());
+        } else {
+            child.env_remove("XDG_RUNTIME_DIR").env_remove("XDG_DATA_HOME");
+        }
         let output = child.output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         {
