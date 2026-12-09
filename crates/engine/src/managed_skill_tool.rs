@@ -160,6 +160,18 @@ pub(super) fn read(profile: &Path, args: &Value) -> Result<Value> {
     ))
 }
 
+/// Read an approved skill named without its `managed:` prefix, once neither the
+/// workspace nor the installed catalog has a skill of that name.
+pub(super) fn read_by_name(profile: &Path, args: &Value) -> Option<Result<Value>> {
+    let name = args["name"].as_str().filter(|name| !name.contains(':'))?;
+    let active = Store::new(profile).list(false).ok()?;
+    active.iter().any(|skill| skill.name == name).then(|| {
+        let mut args = args.clone();
+        args["name"] = json!(format!("managed:{name}"));
+        read(profile, &args)
+    })
+}
+
 fn validate_page(offset: usize, limit: usize) -> Result<()> {
     ensure!(
         (1..=MAX_READ_OFFSET).contains(&offset),

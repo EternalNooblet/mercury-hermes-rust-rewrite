@@ -1620,7 +1620,13 @@ fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) 
     if name == "skill_view" && args["name"].as_str().is_some_and(|id| id.starts_with("managed:")) {
         return managed_skill_tool::read(profile, args);
     }
-    let value = skill_catalog::merge(profile, name, args, local)?;
+    let value = match skill_catalog::merge(profile, name, args, local) {
+        // Models often name an approved skill without its `managed:` prefix.
+        Err(error) if name == "skill_view" && error.is::<tools::WorkspaceSkillNotFound>() => {
+            return managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error));
+        }
+        value => value?,
+    };
     let mut value = managed_skill_tool::merge(profile, name, args, value)?;
     if name == "skills_list" && let Some(rows) = value["skills"].as_array_mut() {
         let limit = managed_skills::description_limit(profile);
@@ -1748,6 +1754,57 @@ mod skill_usage_tests {
     }
 
     #[test]
+    fn an_approved_skill_is_read_by_its_plain_name() {
+        use managed_skills::{FileEdit, Operation, SkillAction, Store};
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        let propose = |name: &str| store.propose(vec![Operation {
+            name: name.into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: format!("---\nname: {name}\ndescription: Example\n---\nInstructions\n") }],
+        }]).unwrap();
+        let approved = propose("meeting-notes");
+        store.resolve(&approved.id, &approved.revision, true).unwrap();
+        propose("pending-notes");
+        let workspace = tempfile::tempdir().unwrap();
+        let context = tools::Context::new(workspace.path()).unwrap();
+        let view = |args: Value| merge_skills(profile.path(), "skill_view", &args, tools::invoke("skill_view", &args, &context));
+        let plain = || json!({"name":"meeting-notes"});
+
+        let mut page = view(plain()).unwrap();
+        assert_eq!(page["id"], "managed:meeting-notes", "{page}");
+        assert!(page["content"].as_str().unwrap().contains("Instructions"), "{page}");
+        let revision = page["revision"].as_u64().unwrap().to_string();
+        record_skill_read(profile.path(), &mut page).unwrap();
+        let graph = store.learning_graph(&[], Some("meeting-notes"), 0, 100, 0, 8).unwrap();
+        assert_eq!(graph["skills"][0]["usage"][0]["revision"], revision);
+        assert_eq!(graph["skills"][0]["usage"][0]["read_count"], 1);
+        assert!(view(json!({"name":"pending-notes"})).unwrap_err().is::<tools::WorkspaceSkillNotFound>());
+        assert!(view(json!({"name":"catalog:fixture/meeting-notes"})).is_err());
+
+        let write_workspace = |folder: &str| {
+            let path = workspace.path().join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("SKILL.md"), "---\nname: meeting-notes\n---\nworkspace copy\n").unwrap();
+        };
+        write_workspace("skills/first");
+        assert!(view(plain()).unwrap()["content"].as_str().unwrap().contains("workspace copy"));
+        assert_eq!(view(json!({"name":"managed:meeting-notes"})).unwrap()["id"], "managed:meeting-notes");
+        write_workspace("skills/second");
+        assert!(view(plain()).unwrap_err().to_string().contains("Several skills have this name"));
+        std::fs::remove_dir_all(workspace.path().join("skills")).unwrap();
+
+        skill_catalog::put_documents(profile.path(), "fixture/", vec![
+            ("fixture/meeting-notes".into(), "installed copy".into()),
+        ]).unwrap();
+        assert_eq!(view(plain()).unwrap()["content"], "installed copy");
+        assert_eq!(view(json!({"name":"catalog:fixture/meeting-notes"})).unwrap()["content"], "installed copy");
+        let error = view(json!({"name":"meeting-notes","file_path":"notes.md"})).unwrap_err();
+        assert!(error.to_string().contains("supporting file"));
+        skill_catalog::enable(profile.path(), "fixture/meeting-notes", false).unwrap();
+        assert!(view(plain()).unwrap_err().to_string().contains("disabled or missing"));
+    }
+
+    #[test]
     fn managed_view_records_the_served_revision() {
         use managed_skills::{FileEdit, Operation, SkillAction, Store};
         let profile = tempfile::tempdir().unwrap();
@@ -1796,7 +1853,10 @@ mod skill_usage_tests {
         let mut value = read().unwrap();
         record_skill_read(profile.path(), &mut value).unwrap();
         let missing = json!({"name":"missing"});
-        assert!(merge_skills(profile.path(), "skill_view", &missing, tools::invoke("skill_view", &missing, &context)).is_err());
+        let error = merge_skills(
+            profile.path(), "skill_view", &missing, tools::invoke("skill_view", &missing, &context),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "Skill not found in the workspace. Use skills_list to discover available skill IDs");
         let graph = managed_skills::Store::new(profile.path()).learning_graph(&[], None, 0, 100, 0, 8).unwrap();
         let skills = graph["skills"].as_array().unwrap();
         let observed = skills.iter().find(|skill| skill["source"] == "external").unwrap();
