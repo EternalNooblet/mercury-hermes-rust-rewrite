@@ -401,6 +401,7 @@ impl Connection {
         // The caller's own page size, before the canonical clamp narrows it: a replay on the
         // polling dialect must not hand the sidebar a 200-row page it never asked for.
         let asked_limit = params.get("limit").and_then(Value::as_i64);
+        let asked = params.clone();
         if stock {
             self.prepare_stock_request_for(method, &mut params, polling).await?;
         }
@@ -409,12 +410,43 @@ impl Connection {
                 self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
             reply => reply,
         }.map_err(|e| describe_error(method, &e))?;
+        let result = match (method, asked_limit) {
+            ("session.list", Some(wanted)) if self.lists_canonically() =>
+                self.rest_of_stock_listing(result, &asked, wanted).await.map_err(|e| describe_error(method, &e))?,
+            _ => result,
+        };
         if self.is_stock() && method == "session.create" {
             let stored = result["stored_session_id"].as_str()
                 .filter(|id| !id.is_empty()).ok_or("The gateway returned no stored session ID")?;
             self.remember_stock_session(stored, &result)?;
         }
         Ok(result)
+    }
+    /// A stock gateway on the canonical dialect, the only one whose listing hands back a cursor.
+    fn lists_canonically(&self) -> bool {
+        self.is_stock() && !self.legacy.load(Ordering::SeqCst)
+    }
+    /// The canonical gateway serves a stored listing at most 200 rows a call and hands back a
+    /// `next_cursor` for the rest: follow it until the caller's own limit is met.
+    async fn rest_of_stock_listing(&self, mut listing: Value, asked: &Value, wanted: i64) -> Result<Value, ClientError> {
+        let Some(sessions) = listing["sessions"].as_array().cloned() else { return Ok(listing) };
+        let mut sessions = sessions;
+        let mut cursor = listing["next_cursor"].take();
+        while let Value::String(next) = cursor
+            && (sessions.len() as i64) < wanted
+        {
+            let mut page = asked.clone();
+            if self.prepare_stock_request_for("session.list", &mut page, false).await.is_err() { break; }
+            page["limit"] = json!((wanted - sessions.len() as i64).clamp(1, 200));
+            page["cursor"] = json!(next);
+            let mut reply = self.client.request("session.list", page).await?;
+            let rows = reply["sessions"].as_array_mut().map(std::mem::take).unwrap_or_default();
+            if rows.is_empty() { break; } // a cursor that brings nothing must not loop forever
+            sessions.extend(rows);
+            cursor = reply["next_cursor"].take();
+        }
+        listing["sessions"] = Value::Array(sessions);
+        Ok(listing)
     }
     /// Older stock gateways can create a chat without a key after explicitly rejecting the field.
     async fn send_shape(&self, method: &str, mut params: Value, stock: bool) -> Result<Value, ClientError> {
