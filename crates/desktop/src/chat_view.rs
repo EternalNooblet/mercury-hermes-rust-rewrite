@@ -618,7 +618,7 @@ impl Hermes {
         self.chat.tasks.push(Task::perform(
             async move {
                 let created = conn.request("session.create", params).await?;
-                let key = if conn.route.is_stock() { "stored_session_id" } else { "session_id" };
+                let key = if conn.is_stock() { "stored_session_id" } else { "session_id" };
                 created[key]
                     .as_str()
                     .map(str::to_owned)
@@ -638,7 +638,7 @@ impl Hermes {
         };
         let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
         let epoch = self.run_id;
-        if conn.route.is_stock() {
+        if conn.is_stock() {
             if self.connections.stock_profiles.is_empty() {
                 let profiles = conn.clone();
                 self.chat.tasks.push(Task::perform(
@@ -831,13 +831,13 @@ impl Hermes {
                         let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;
                         let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
                             "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
-                        if conn.route.is_stock() {
+                        if conn.is_stock() {
                             append_stock_attachment(&mut params, &upload)?;
                         } else {
                             refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
                         }
                     }
-                    if conn.route.is_stock() {
+                    if conn.is_stock() {
                         params.as_object_mut().unwrap().remove("attachments");
                     } else {
                         params["attachments"] = Value::Array(refs);
@@ -992,7 +992,7 @@ impl Hermes {
                 {
                     self.chat.audience_available = rows["audience_available"] == true;
                     self.chat.scopes_available = rows["project_scope_available"] == true && self.chat.audience_available;
-                    let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.route.is_stock());
+                    let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.is_stock());
                     let search = self.search.trim().to_lowercase();
                     let sessions: Vec<_> = rows["sessions"]
                         .as_array()

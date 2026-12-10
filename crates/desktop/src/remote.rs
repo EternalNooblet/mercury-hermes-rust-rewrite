@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -48,6 +48,19 @@ pub(super) fn snapshot_in_scope(value:&Value, scope:Option<&str>, roster:Option<
 const POLICY_INVALID: &str = "Gateway permission changed";
 fn resume_error(error: ClientError) -> String {
     if matches!(error.reason(), Some("permission_denied" | "policy_changed")) { POLICY_INVALID.into() } else { error.to_string() }
+}
+/// Whether a refusal is a stock gateway's parameter contract turning down a key it does not
+/// declare: the canonical dispatcher answers `invalid_params` and the Pydantic fallback names
+/// the extra input. A Mercury gateway's refusal carries its own reason text instead.
+fn stock_refusal(error: &ClientError) -> bool {
+    match error {
+        ClientError::Rpc { message, .. } => {
+            let message = message.trim();
+            message == "invalid_params" || message.contains("invalid params for")
+                || message.contains("Extra inputs are not permitted")
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -164,6 +177,9 @@ pub(super) struct Connection {
     configuration: tokio::sync::Mutex<()>,
     owner_instance: Mutex<Option<String>>,
     stock_sessions: Mutex<HashMap<String, StockSession>>,
+    /// Set once a remote gateway refuses the Mercury shape, which proves it is stock: every
+    /// later call on this connection is prepared in the stock dialect.
+    stock: AtomicBool,
     selection: AtomicU64,
     stop: CancellationToken,
 }
@@ -188,12 +204,16 @@ impl Connection {
             configuration: Default::default(),
             owner_instance: Mutex::new(None),
             stock_sessions: Mutex::new(HashMap::new()),
+            stock: AtomicBool::new(false),
             selection: AtomicU64::new(0),
             stop: CancellationToken::new(),
         })
     }
     pub fn close(&self) { self.stop.cancel(); self.client.close(); }
     pub fn is_open(&self) -> bool { self.client.connection_state() == ConnectionState::Open }
+    /// Whether this connection speaks the stock gateway's dialect: the route recognized one,
+    /// or a refused Mercury-shaped call made the gateway prove it.
+    pub fn is_stock(&self) -> bool { self.route.is_stock() || self.stock.load(Ordering::SeqCst) }
     pub fn watch_policy(self: Arc<Self>) -> Task<Message> {
         let mut events = self.client.subscribe();
         let stop = self.stop.clone();
@@ -313,10 +333,10 @@ impl Connection {
     }
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
-        if self.route.is_stock() {
+        if self.is_stock() {
             self.prepare_stock_request(method, &mut params).await?;
         }
-        let result = if self.route.is_stock() && method == "session.create" && params.get("idempotency_key").is_some() {
+        let result = if self.is_stock() && method == "session.create" && params.get("idempotency_key").is_some() {
             let result = self.client.request(method, params.clone()).await;
             match result {
                 Err(error @ ClientError::Rpc { code: Some(-32602), .. }) if error.to_string().contains("idempotency_key") => {
@@ -326,14 +346,30 @@ impl Connection {
                 result => result,
             }
         } else {
-            self.client.request(method, params).await
+            match self.client.request(method, params.clone()).await {
+                Err(error) if !self.is_stock() && stock_refusal(&error) =>
+                    self.retry_in_stock_dialect(method, &params).await.unwrap_or(Err(error)),
+                reply => reply,
+            }
         }.map_err(|e| format!("{method}: {e}"))?;
-        if self.route.is_stock() && method == "session.create" {
+        if self.is_stock() && method == "session.create" {
             let stored = result["stored_session_id"].as_str()
                 .filter(|id| !id.is_empty()).ok_or("The gateway returned no stored session ID")?;
             self.remember_stock_session(stored, &result)?;
         }
         Ok(result)
+    }
+    /// A remote gateway that would not answer the Mercury shape proved it is stock: replay the
+    /// call in the stock dialect and keep that dialect for the rest of the connection. `None`
+    /// when the stock shape is identical (nothing to learn) or the route is not remote.
+    async fn retry_in_stock_dialect(&self, method: &str, params: &Value) -> Option<Result<Value, ClientError>> {
+        if !matches!(&self.route, Route::Remote { .. }) { return None; }
+        let mut stock = params.clone();
+        self.prepare_stock_request(method, &mut stock).await.ok()?;
+        if stock == *params { return None; }
+        let reply = self.client.request(method, stock).await;
+        if reply.is_ok() { self.stock.store(true, Ordering::SeqCst); }
+        Some(reply)
     }
     fn stock_runtime(&self, stored: &str, attached: bool) -> Option<String> {
         self.stock_sessions.lock().unwrap().get(stored)
@@ -505,7 +541,7 @@ impl Connection {
         self.client.request("prompt.submit", params).await.map_err(|e| format!("prompt.submit: {e}"))
     }
     async fn resume(&self, sid: &str, detach_others: bool) -> Result<Value, String> {
-        if self.route.is_stock() {
+        if self.is_stock() {
             if let Some(runtime) = self.stock_runtime(sid, false) {
                 if let Some(barrier) = self.client.session_replay_barrier(&runtime) {
                     match barrier.wait().await {
@@ -1156,6 +1192,88 @@ mod tests {
         assert_eq!(worker.stock_runtime("saved-old", true).as_deref(), Some("live-old"));
         worker.close();
         dashboard.close();
+        server.abort();
+    }
+
+    #[test]
+    fn only_a_parameter_contract_refusal_is_read_as_a_stock_gateway() {
+        let rpc = |message: &str| ClientError::Rpc { code: Some(4001), message: message.into(), data: Value::Null };
+        assert!(stock_refusal(&rpc("invalid_params")));
+        assert!(stock_refusal(&rpc("invalid params for session.list: scope: Extra inputs are not permitted")));
+        assert!(!stock_refusal(&rpc("session scope is not available on this gateway")));
+        assert!(!stock_refusal(&ClientError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn a_remote_that_refuses_the_mercury_shape_replays_as_stock_and_keeps_it() {
+        use axum::{
+            Json, Router,
+            extract::{State, WebSocketUpgrade, ws::Message as WsMessage},
+            http::HeaderMap,
+            routing::{get, post},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        async fn ticket(headers: HeaderMap) -> Json<Value> {
+            assert_eq!(headers["authorization"], "Bearer pasted-token");
+            Json(json!({"ticket":"dialect-fixture"}))
+        }
+        async fn socket(State(refusals): State<Arc<AtomicUsize>>, ws: WebSocketUpgrade) -> axum::response::Response {
+            ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let params = request["params"].clone();
+                    let reply = match request["method"].as_str().unwrap() {
+                        "session.list" => {
+                            if ["scope", "query", "archive"].iter().any(|key| params.get(*key).is_some()) {
+                                refusals.fetch_add(1, Ordering::SeqCst);
+                                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
+                            } else {
+                                assert_eq!(params, json!({"limit":10}), "a latched connection lists in the stock shape");
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[{"id":"saved","title":"Saved chat"}]}})
+                            }
+                        }
+                        "session.create" => {
+                            assert_eq!(params, json!({"title":"New chat","source":"gui","idempotency_key":"creation"}),
+                                "the refused list latched the dialect before the create");
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"stored_session_id":"saved","session_id":"live"}})
+                        }
+                        "session.activate" => {
+                            assert_eq!(params, json!({"session_id":"live"}), "resume addresses the runtime id");
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"stored_session_id":"saved","session_id":"live","messages":[]}})
+                        }
+                        method => panic!("unexpected method {method}"),
+                    };
+                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                }
+            })
+        }
+
+        let refusals = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/api/auth/ws-ticket", post(ticket))
+            .route("/api/ws", get(socket))
+            .with_state(refusals.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let root = tempfile::tempdir().unwrap();
+        // A pasted token: the route has no sign-in record to read a dialect from, so its first
+        // call is the Mercury shape and the gateway's refusal is the only evidence there is.
+        let conn = Connection::new(root.path().to_owned(), Route::Remote {
+            origin: base, stock_base: None, token: "pasted-token".into(), binding: "pasted".into(), tls_ca: None, tls_pin: None,
+        }, Config::default());
+        assert!(!conn.is_stock());
+        let list = conn.request("session.list", json!({"scope":"stored","query":"","archive":"active","limit":10})).await.unwrap();
+        assert_eq!(list["sessions"][0]["id"], "saved");
+        assert!(conn.is_stock(), "a refused Mercury shape proves the gateway is stock");
+        let again = conn.request("session.list", json!({"scope":"stored","query":"","archive":"active","limit":10})).await.unwrap();
+        assert_eq!(again["sessions"][0]["id"], "saved");
+        assert_eq!(refusals.load(Ordering::SeqCst), 1, "a latched connection never asks twice");
+        let created = conn.request("session.create", json!({"title":"New chat","source":"gui","request_id":"creation"})).await.unwrap();
+        assert_eq!(created["stored_session_id"], "saved");
+        assert_eq!(conn.resume("saved", true).await.unwrap()["session_id"], "live");
+        conn.close();
         server.abort();
     }
 

@@ -435,7 +435,7 @@ impl Hermes {
         ].spacing(6).align_y(Alignment::Start);
 
         let stock = self.connections.config.mode == connections::Mode::Cloud
-            || self.chat.connection().is_some_and(|conn| conn.route.is_stock());
+            || self.chat.connection().is_some_and(|conn| conn.is_stock());
         let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
         let manage_agents = match stock {
             true => None,
