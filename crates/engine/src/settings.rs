@@ -259,6 +259,16 @@ impl ProfileSettings {
         })
     }
 
+    /// Apply a Warlock control to the current settings under the profile settings lock.
+    #[cfg(feature = "warlock")]
+    pub fn update_warlock(root: &Path, edit: impl FnOnce(&mut WarlockSettings)) -> Result<Self> {
+        Self::update_locked(root, |previous| {
+            let mut next = previous.clone();
+            edit(next.warlock.get_or_insert_with(WarlockSettings::default));
+            Ok(next)
+        })
+    }
+
     /// Retain the saved choice while invalidating deliveries admitted under a removed activation.
     pub fn invalidate_plugin_memory(root: &Path, plugin_id: &str) -> Result<Self> {
         Self::update_locked(root, |previous| {

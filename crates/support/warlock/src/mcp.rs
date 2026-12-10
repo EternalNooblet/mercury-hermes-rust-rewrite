@@ -12,12 +12,13 @@ use process_wrap::tokio::CommandWrap;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, ElicitRequestParams,
     ElicitResult, ElicitationAction, ElicitationCapability, FormElicitationCapability,
-    Implementation, JsonObject, ProtocolVersion,
+    Implementation, JsonObject, ListToolsResult, ProtocolVersion,
 };
 use rmcp::service::{RequestContext, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 use rmcp::{ClientHandler, ErrorData, ServiceExt};
 use serde_json::{Value, json};
+use tokio_util::task::AbortOnDropHandle;
 
 use warlock_operations::{Configuration, TOOLSET_VERSION, approval_message, catalog};
 
@@ -113,7 +114,7 @@ impl ClientHandler for Client {
 pub struct ManagedServer {
     service: RunningService<RoleClient, Client>,
     granted: Arc<dyn Fn() -> bool + Send + Sync>,
-    watch_grant: Option<tokio::task::JoinHandle<()>>,
+    watch_grant: Option<AbortOnDropHandle<()>>,
 }
 
 impl ManagedServer {
@@ -181,7 +182,7 @@ impl ManagedServer {
         command.wrap(process_wrap::tokio::KillOnDrop);
         let transport = TokioChildProcess::builder(command)
             .stderr(std::process::Stdio::null())
-            .max_line_length(4 * 1024 * 1024)
+            .max_line_length(4_194_304)
             .spawn()?
             .0;
         let service =
@@ -191,29 +192,11 @@ impl ManagedServer {
         let info = service
             .peer_info()
             .context("Missing Warlock MCP server identity")?;
-        ensure!(
-            info.protocol_version == ProtocolVersion::V_2025_11_25
-                && info.server_info.as_ref().is_some_and(|identity| {
-                    identity.name == "warlock" && identity.version == TOOLSET_VERSION
-                }),
-            "Warlock MCP protocol or catalog version mismatch"
-        );
+        verify_peer(&info.protocol_version, info.server_info.as_ref())?;
         let tools = tokio::time::timeout(Duration::from_secs(10), service.list_tools(None))
             .await
             .context("Warlock MCP tool discovery timed out")??;
-        ensure!(
-            tools.next_cursor.is_none()
-                && tools.tools.len() == catalog().len()
-                && catalog()
-                    .iter()
-                    .all(|definition| tools.tools.iter().any(|tool| {
-                        tool.name == definition.name
-                            && tool.description.as_deref() == Some(definition.description.as_str())
-                            && definition.input_schema.as_object()
-                                == Some(tool.input_schema.as_ref())
-                    })),
-            "Warlock MCP tool schemas differ from the linked Warlock catalog"
-        );
+        verify_tools(&tools)?;
         ensure!(
             granted(),
             "The Warlock MCP checkout grant ended during discovery."
@@ -246,7 +229,7 @@ impl ManagedServer {
             .lock()
             .expect("Warlock approval slot") = approval;
         let response = tokio::time::timeout(
-            Duration::from_secs(15 * 60),
+            Duration::from_secs(900),
             self.service
                 .call_tool_once(CallToolRequestParams::new(name.to_owned()).with_arguments(args)),
         )
@@ -278,29 +261,47 @@ impl ManagedServer {
                 {
                     let grant = Arc::clone(&self.granted);
                     let cancel = self.service.cancellation_token();
-                    self.watch_grant = Some(tokio::spawn(async move {
+                    self.watch_grant = Some(AbortOnDropHandle::new(tokio::spawn(async move {
                         while grant() {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         }
                         cancel.cancel();
-                    }));
+                    })));
                 }
-                "warlock_lexicon_watch_stop" => self.stop_watching_grant(),
+                "warlock_lexicon_watch_stop" => self.watch_grant = None,
                 _ => {}
             }
         }
         Ok((success, value))
     }
-
-    fn stop_watching_grant(&mut self) {
-        if let Some(watcher) = self.watch_grant.take() {
-            watcher.abort();
-        }
-    }
 }
 
-impl Drop for ManagedServer {
-    fn drop(&mut self) {
-        self.stop_watching_grant();
-    }
+fn verify_peer(version: &ProtocolVersion, identity: Option<&Implementation>) -> Result<()> {
+    ensure!(
+        *version == ProtocolVersion::V_2025_11_25
+            && identity.is_some_and(|identity| {
+                identity.name == "warlock" && identity.version == TOOLSET_VERSION
+            }),
+        "Warlock MCP protocol or catalog version mismatch"
+    );
+    Ok(())
 }
+
+fn verify_tools(tools: &ListToolsResult) -> Result<()> {
+    ensure!(
+        tools.next_cursor.is_none()
+            && tools.tools.len() == catalog().len()
+            && catalog()
+                .iter()
+                .all(|definition| tools.tools.iter().any(|tool| {
+                    tool.name == definition.name
+                        && tool.description.as_deref() == Some(definition.description.as_str())
+                        && definition.input_schema.as_object() == Some(tool.input_schema.as_ref())
+                })),
+        "Warlock MCP tool schemas differ from the linked Warlock catalog"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -124,11 +124,12 @@ impl Turn {
     ) -> Result<Binding> {
         let expected = selected.clone();
         let profile_path = profile.to_owned();
+        let checkout = context.clone();
         let workspace = plugin::Workspace::open_with_access(
             context.workspace_root(),
             profile,
             config.clone(),
-            move || profile_grants(&profile_path, &expected),
+            move || checkout_granted(&profile_path, &expected, &checkout),
         )?;
         let server = if selected.use_mcp {
             let path = selected
@@ -154,9 +155,7 @@ impl Turn {
                 context.workspace_root(),
                 &profile.join("warlock"),
                 &config,
-                move || {
-                    profile_grants(&profile_path, &expected) && checkout.verify_workspace().is_ok()
-                },
+                move || checkout_granted(&profile_path, &expected, &checkout),
             )
             .await
             .context(
@@ -244,24 +243,18 @@ impl Turn {
             arguments: review.to_string(),
             ..call.clone()
         });
-        let local_prompt =
-            if call.name == "warlock_help" || server.is_some() && review_call.is_some() {
-                false
-            } else {
-                review_call.is_some() || settings.needs_approval(&call.name, false, false)
-            };
-        if local_prompt
-            && !request_approval(
-                review_call.clone().unwrap_or_else(|| call.clone()),
-                events,
-                settings.approval_timeout,
-            )
-            .await?
-        {
-            return Ok((
-                false,
-                json!({"error":{"code":"approval_required","message":"Warlock approval declined or expired."}}),
-            ));
+        let local_prompt = match (call.name.as_str(), server, &review_call) {
+            ("warlock_help", _, _) | (_, Some(_), Some(_)) => false,
+            (_, _, review) => review.is_some() || settings.needs_approval(&call.name, false, false),
+        };
+        if local_prompt {
+            let prompt = review_call.clone().unwrap_or_else(|| call.clone());
+            if !request_approval(prompt, events, settings.approval_timeout).await? {
+                return Ok((
+                    false,
+                    json!({"error":{"code":"approval_required","message":"Warlock approval declined or expired."}}),
+                ));
+            }
         }
 
         let current = ProfileSettings::load(profile)?;
@@ -282,21 +275,10 @@ impl Turn {
                     &call.name,
                     prepared.approval().expect("reviewed Warlock operation"),
                     async move {
-                        if !profile_grants(&profile, &authorization)
-                            || context.verify_workspace().is_err()
-                        {
-                            return false;
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = cancellation.cancelled() => false,
-                            decision = request_approval(review_call, &events, timeout) => {
-                                decision.unwrap_or(false)
-                                    && !cancellation.is_cancelled()
-                                    && profile_grants(&profile, &authorization)
-                                    && context.verify_workspace().is_ok()
-                            }
-                        }
+                        confirm_mcp_review(review_call, &events, timeout, &cancellation, || {
+                            checkout_granted(&profile, &authorization, &context)
+                        })
+                        .await
                     },
                 )
             });
@@ -321,9 +303,6 @@ impl Turn {
         let permit = WORKERS.acquire().await?;
         let output = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if !profile_grants(&profile, &authorization) || context.verify_workspace().is_err() {
-                return (false, super::unavailable_tool());
-            }
             match prepared.execute_with_cancel(true, || cancellation.is_cancelled()) {
                 Ok(value) => (true, plugin::bounded_result(value, output_limit)),
                 Err(error) => (false, error.value()),
@@ -333,6 +312,33 @@ impl Turn {
         .context("Warlock operation worker stopped")?;
         Ok(output)
     }
+}
+
+async fn confirm_mcp_review(
+    review: ToolCall,
+    events: &Sender<Event>,
+    timeout: u64,
+    cancel: &CancellationToken,
+    granted: impl Fn() -> bool,
+) -> bool {
+    if !granted() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        decision = request_approval(review, events, timeout) => {
+            decision.unwrap_or(false) && !cancel.is_cancelled() && granted()
+        }
+    }
+}
+
+fn checkout_granted(
+    profile: &Path,
+    expected: &WarlockSettings,
+    context: &crate::tools::Context,
+) -> bool {
+    profile_grants(profile, expected) && context.verify_workspace().is_ok()
 }
 
 fn profile_grants(profile: &Path, expected: &WarlockSettings) -> bool {
@@ -387,3 +393,6 @@ pub(super) fn add_skills(value: &mut Value) {
         }));
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -772,17 +772,13 @@ impl Session {
                 eprintln!("plugin server unavailable: {error}");
             }
         }
+        let interactive_native = input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended;
         #[cfg(feature = "warlock")]
         let warlock = native_warlock::Turn::open(
             &mut self.warlock, &self.tools, &self.profile_root, &self.settings,
-            input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended
-                && controls.hosted_lease_expires_at_ms.is_none(),
+            interactive_native && controls.hosted_lease_expires_at_ms.is_none(),
         ).await;
-        let managed_skill_available = input == SessionInput::Native
-            && !self.child
-            && !self.scheduled
-            && !controls.unattended
-            && self.settings.skill_tools;
+        let managed_skill_available = interactive_native && self.settings.skill_tools;
         let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
         let mut live = PromptSnapshot {
             system: String::new(), host_system: None, plugin_prompt: String::new(),
@@ -1270,15 +1266,6 @@ impl Session {
                     });
                 let (approved, result) = if !available {
                     (false, unavailable_tool().to_string())
-                } else if owner.is_some_and(|owner| owner == "native-warlock") {
-                    #[cfg(feature = "warlock")]
-                    {
-                        let (approved, result) = warlock.as_ref().expect("advertised Warlock")
-                            .call(&call, events, &self.tools, &self.profile_root, &self.settings, cancel).await?;
-                        (approved, result.to_string())
-                    }
-                    #[cfg(not(feature = "warlock"))]
-                    (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
                 } else if !allow_tools && !(scoped_memory
@@ -1316,6 +1303,15 @@ impl Session {
                     (false, json!({"error":"This skill is unavailable for the channel"}).to_string())
                 } else if let Some(message) = plugin_hooks::pre_tool_call(&mut mcp, &call).await {
                     (false, json!({"error": message}).to_string())
+                } else if owner.is_some_and(|owner| owner == "native-warlock") {
+                    #[cfg(feature = "warlock")]
+                    {
+                        let (approved, result) = warlock.as_ref().expect("advertised Warlock")
+                            .call(&call, events, &self.tools, &self.profile_root, &self.settings, cancel).await?;
+                        (approved, result.to_string())
+                    }
+                    #[cfg(not(feature = "warlock"))]
+                    (false, unavailable_tool().to_string())
                 } else if call.name == "create_memory" && retention.is_some() {
                     let valid = serde_json::from_str::<Value>(&call.arguments).ok()
                         .is_some_and(|value| value.as_object().is_some_and(|args| args.is_empty()));

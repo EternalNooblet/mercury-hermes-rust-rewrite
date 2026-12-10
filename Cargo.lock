@@ -230,7 +230,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -241,7 +241,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -261,8 +261,8 @@ dependencies = [
 
 [[package]]
 name = "arcana"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "atomicwrites",
  "fs2",
@@ -1047,7 +1047,7 @@ dependencies = [
  "maybe-owned",
  "rustix 1.1.6",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -2126,32 +2126,11 @@ dependencies = [
 
 [[package]]
 name = "derive_more"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a9b99b9cbbe49445b21764dc0625032a89b145a2642e67603e1c936f5458d05"
-dependencies = [
- "derive_more-impl 1.0.0",
-]
-
-[[package]]
-name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
 dependencies = [
- "derive_more-impl 2.1.1",
-]
-
-[[package]]
-name = "derive_more-impl"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7330aeadfbe296029522e6c40f315320aba36fc43a5b3632f3795348f3bd22"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "unicode-xid",
+ "derive_more-impl",
 ]
 
 [[package]]
@@ -2216,7 +2195,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2505,7 +2484,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3603,9 +3582,6 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
-]
 
 [[package]]
 name = "hashbrown"
@@ -3829,6 +3805,7 @@ dependencies = [
  "fs2",
  "global-hotkey",
  "hermes-cliproxyapi-plugin",
+ "hermes-desktop",
  "hermes-engine",
  "hermes-gateway",
  "hermes-library",
@@ -3922,6 +3899,7 @@ dependencies = [
  "glob",
  "herdr-core",
  "hermes-cliproxyapi-plugin",
+ "hermes-engine",
  "hermes-warlock-tools",
  "image",
  "keyring",
@@ -3989,6 +3967,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "hermes-engine",
+ "hermes-gateway-core",
  "hermes-library",
  "hermes-reliquary-plugin",
  "hermes-teams-plugin",
@@ -4149,6 +4128,7 @@ dependencies = [
  "rmcp",
  "serde_json",
  "tokio",
+ "tokio-util",
  "warlock-operations",
 ]
 
@@ -5242,8 +5222,8 @@ dependencies = [
 
 [[package]]
 name = "lexicon"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "anyhow",
  "atomicwrites",
@@ -5267,8 +5247,8 @@ dependencies = [
 
 [[package]]
 name = "lexicon-cli"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "ctrlc",
  "humantime",
@@ -5761,64 +5741,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
-name = "malachite"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fbdf9cb251732db30a7200ebb6ae5d22fe8e11397364416617d2c2cf0c51cb5"
-dependencies = [
- "malachite-base",
- "malachite-nz",
- "malachite-q",
-]
-
-[[package]]
-name = "malachite-base"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ea0ed76adf7defc1a92240b5c36d5368cfe9251640dcce5bd2d0b7c1fd87aeb"
-dependencies = [
- "hashbrown 0.14.5",
- "itertools 0.11.0",
- "libm",
- "ryu",
-]
-
-[[package]]
-name = "malachite-bigint"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d149aaa2965d70381709d9df4c7ee1fc0de1c614a4efc2ee356f5e43d68749f8"
-dependencies = [
- "derive_more 1.0.0",
- "malachite",
- "num-integer",
- "num-traits",
- "paste",
-]
-
-[[package]]
-name = "malachite-nz"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34a79feebb2bc9aa7762047c8e5495269a367da6b5a90a99882a0aeeac1841f7"
-dependencies = [
- "itertools 0.11.0",
- "libm",
- "malachite-base",
-]
-
-[[package]]
-name = "malachite-q"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50f235d5747b1256b47620f5640c2a17a88c7569eebdf27cd9cb130e1a619191"
-dependencies = [
- "itertools 0.11.0",
- "malachite-base",
- "malachite-nz",
-]
-
-[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6210,7 +6132,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -7316,8 +7238,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-arcana"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "arcana",
  "pitlord-core",
@@ -7328,8 +7250,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-calibrate"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "pitlord-core",
  "pitlord-scan",
@@ -7340,8 +7262,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-cli"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "pitlord-arcana",
  "pitlord-calibrate",
@@ -7354,8 +7276,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-core"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "serde",
  "serde_json",
@@ -7364,8 +7286,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-docguard"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "pitlord-core",
  "serde",
@@ -7374,8 +7296,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-policy"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "pitlord-arcana",
  "pitlord-core",
@@ -7387,8 +7309,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-report"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "pitlord-core",
  "pitlord-docguard",
@@ -7399,8 +7321,8 @@ dependencies = [
 
 [[package]]
 name = "pitlord-scan"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "pitlord-core",
  "rustc-hash 1.1.0",
@@ -7935,7 +7857,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.5",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -8789,9 +8711,11 @@ dependencies = [
  "indexmap",
  "jiff",
  "libc",
+ "pastey",
  "percent-encoding",
  "pin-project-lite",
  "process-wrap",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -8803,6 +8727,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -8933,7 +8858,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9000,7 +8925,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cdaf8ee5c1473b993b398c174641d3aa9da847af36e8d5eb8291930b72f31a5"
 dependencies = [
  "is-macro",
- "malachite-bigint",
+ "num-bigint",
  "rustpython-parser-core",
  "static_assertions",
 ]
@@ -9016,7 +8941,7 @@ dependencies = [
  "itertools 0.11.0",
  "lalrpop-util",
  "log",
- "malachite-bigint",
+ "num-bigint",
  "num-traits",
  "phf 0.11.3",
  "phf_codegen 0.11.3",
@@ -9777,7 +9702,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10273,7 +10198,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11074,7 +10999,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11218,12 +11143,6 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "unicode-xid"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "unicode_categories"
@@ -11436,8 +11355,8 @@ dependencies = [
 
 [[package]]
 name = "warlock-operations"
-version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
+version = "0.4.0"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=93046e298808bef9a24456c19199adce84c49c0c#93046e298808bef9a24456c19199adce84c49c0c"
 dependencies = [
  "arcana",
  "lexicon",
@@ -11993,7 +11912,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13064,7 +12983,7 @@ dependencies = [
  "memchr",
  "nix 0.32.0",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "zeroize",
 ]
 

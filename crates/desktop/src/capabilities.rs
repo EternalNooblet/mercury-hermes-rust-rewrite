@@ -372,17 +372,16 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         #[cfg(feature = "warlock")]
         Action::WarlockEnable(_) | Action::WarlockUseMcp(_) | Action::WarlockSaveBundle => {
             let Some(root) = root else { return Task::none() };
-            let mut warlock = app.profile_settings.saved.warlock.clone().unwrap_or_default();
-            if let Action::WarlockEnable(enabled) = action {
-                warlock.enabled = enabled;
-            } else if let Action::WarlockUseMcp(use_mcp) = action {
-                warlock.use_mcp = use_mcp;
-            } else {
-                let path = state.warlock_bundle.trim();
-                warlock.bundle = (!path.is_empty()).then(|| std::path::PathBuf::from(path));
-            }
-            let patch = serde_json::Map::from_iter([("warlock".into(), json!(warlock))]);
-            match ProfileSettings::update(&root, &patch) {
+            let update = ProfileSettings::update_warlock(&root, |warlock| match action {
+                Action::WarlockEnable(enabled) => warlock.enabled = enabled,
+                Action::WarlockUseMcp(use_mcp) => warlock.use_mcp = use_mcp,
+                Action::WarlockSaveBundle => {
+                    let path = state.warlock_bundle.trim();
+                    warlock.bundle = (!path.is_empty()).then(|| std::path::PathBuf::from(path));
+                }
+                _ => unreachable!("Warlock settings control"),
+            });
+            match update {
                 Ok(saved) => app.profile_settings.saved = saved,
                 Err(error) => state.error = Some(error.to_string()),
             }
@@ -1098,6 +1097,51 @@ mod catalog_tests {
             assert!(app.capabilities.plugin_detail.is_none());
             assert!(app.capabilities.plugin_form.is_empty());
             assert!(app.capabilities.plugin_clear_secrets.is_empty());
+        });
+    }
+}
+
+#[cfg(all(test, feature = "warlock"))]
+mod warlock_tests {
+    use super::*;
+
+    #[test]
+    fn controls_apply_only_their_field_to_current_profile_settings() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let _ = open(&mut app);
+            let bundle = root.join("warlock-bundle");
+            let presets = root.join("allowed-consumers.json");
+            let executable = root.join("warlock-mcp");
+            let externally_saved = ProfileSettings::update_warlock(&root, |config| {
+                config.bundle = Some(root.join("old-bundle"));
+                config.consumer_presets = Some(presets.clone());
+                config.mcp_executable = Some(executable.clone());
+                config.embedding_endpoint = Some("http://127.0.0.1:8000/v1".into());
+            }).unwrap();
+            assert_ne!(app.profile_settings.saved.warlock, externally_saved.warlock);
+
+            let _ = update(&mut app, Action::WarlockEnable(true));
+            assert!(ProfileSettings::load(&root).unwrap().warlock.unwrap().enabled);
+            let _ = update(&mut app, Action::WarlockUseMcp(true));
+            assert!(ProfileSettings::load(&root).unwrap().warlock.unwrap().use_mcp);
+            let _ = update(&mut app, Action::WarlockBundle(format!(" {} ", bundle.display())));
+            let _ = update(&mut app, Action::WarlockSaveBundle);
+            let saved = ProfileSettings::load(&root).unwrap().warlock.unwrap();
+            assert_eq!(saved.bundle, Some(bundle));
+            assert_eq!(saved.consumer_presets, Some(presets));
+            assert_eq!(saved.mcp_executable, Some(executable));
+            assert_eq!(saved.embedding_endpoint.as_deref(), Some("http://127.0.0.1:8000/v1"));
+            assert_eq!(app.profile_settings.saved.warlock, Some(saved));
+
+            let _ = update(&mut app, Action::WarlockBundle(String::new()));
+            let _ = update(&mut app, Action::WarlockSaveBundle);
+            assert!(ProfileSettings::load(&root).unwrap().warlock.unwrap().bundle.is_none());
+            let _ = update(&mut app, Action::WarlockManual);
+            assert!(app.capabilities.warlock_manual);
+            let _ = update(&mut app, Action::WarlockManual);
+            assert!(!app.capabilities.warlock_manual);
         });
     }
 }

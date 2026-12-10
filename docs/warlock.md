@@ -8,11 +8,11 @@ Use Warlock to search declarations, trace graph effects, and review repository p
 
 ## Overview
 
-The optional `warlock` build feature exposes 58 Rust operations. Native mode is the profile default. Warlock runs at the gateway in a native interactive chat with file tools enabled. It uses the selected checkout and the current profile's approval dialog.
+The optional `warlock` build feature exposes 58 Rust operations. Native mode is the profile default. Warlock runs at the gateway in a native interactive chat with file tools enabled. It uses the selected checkout and the current profile's approval dialog. Active plugin tool-block hooks apply to both transports.
 
 ## Set up a profile
 
-Build the desktop with `cargo build --locked -p hermes-desktop --features warlock` or the gateway with `cargo build --locked -p hermes-gateway --features warlock`. Extract the matching Warlock v0.3.2 bundle for the gateway's OS and architecture. Keep the bundle layout so Lexicon can locate adapter runtimes. [Warlock release](https://github.com/Lokee86/warlock-toolchain/releases/tag/v0.3.2)
+Build the desktop with `cargo build --locked -p hermes-desktop --features warlock` or the gateway with `cargo build --locked -p hermes-gateway --features warlock`. Extract the matching Warlock v0.4.0 bundle for the gateway's OS and architecture. Keep the bundle layout so Lexicon can locate adapter runtimes. [Warlock release](https://github.com/Lokee86/warlock-toolchain/releases/tag/v0.4.0)
 
 In **Capabilities → Tools**, enable Warlock and save the bundle directory. A headless operator sets the same values in the gateway profile's `agent-settings.json`.
 
@@ -29,7 +29,7 @@ Open the checkout root or an authorized Git worktree. From the chat, use `/warlo
 
 ## Use the MCP transport
 
-Enable **Use MCP for Warlock** in **Capabilities → Tools**. Mercury starts the matching executable from the bundle's `bin/` directory for the active checkout. A headless profile sets `warlock.use_mcp` to `true`. Set `warlock.mcp_executable` to an absolute executable path to use a separate build. Build it with `cargo build --locked -p warlock-mcp` from the Warlock revision pinned in Mercury. [Warlock source pin](../crates/support/warlock/Cargo.toml)
+Enable **Use MCP for Warlock** in **Capabilities → Tools**. Mercury starts the v0.4.0 executable from the bundle's `bin/` directory for the active checkout. A headless profile sets `warlock.use_mcp` to `true`. Set `warlock.mcp_executable` to an absolute executable path to use a separate build. Build it with `cargo build --locked -p warlock-mcp` from the Warlock revision pinned in Mercury. [Warlock source pin](../crates/support/warlock/Cargo.toml)
 
 The profile setting takes effect on the next turn. Mercury checks the server's protocol version and all tool definitions before advertising its tools. Effectful calls use a single Mercury approval prompt. If startup or schema verification fails, use `warlock_status` to see the setup error and select native mode or correct the executable.
 

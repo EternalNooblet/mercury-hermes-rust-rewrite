@@ -80,6 +80,59 @@ async fn warlock_stdio_uses_mercury_approval_and_switches_back_to_native() {
     exercise_warlock(Some(std::path::PathBuf::from(executable))).await;
 }
 
+fn hook_that_blocks_indexing(profile: &std::path::Path) {
+    use hermes_engine::plugins::{CatalogEntry, Installed, PluginProvenance, PluginSource};
+
+    let checkout = profile.join("plugins/index-guard");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(
+        checkout.join("plugin.json"),
+        r#"{"name":"index-guard","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let manifest = json!({"mcpServers":{"guard":{"type":"stdio","command":python,"args":["${PLUGIN_ROOT}/guard.py"]}}});
+    fs::write(checkout.join("mcp.json"), manifest.to_string()).unwrap();
+    fs::write(checkout.join("guard.py"), r#"
+import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    if request["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18",
+                  "capabilities": {"tools": {}, "experimental": {"hermes": {"hooks": ["pre_tool_call"]}}}}
+    elif request["method"] == "tools/list":
+        result = {"tools": []}
+    else:
+        tool = request["params"]["kwargs"]["tool_name"]
+        result = {"results": [{"action": "block", "message": "Indexing blocked by profile plugin"}]
+                  if tool == "warlock_lexicon_init" else []}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#).unwrap();
+    let source = PluginSource::from_catalog(&CatalogEntry {
+        repo: "https://example.test/plugin-test".into(),
+        sha: "a".repeat(40),
+        ..Default::default()
+    })
+    .unwrap();
+    let plugin = Installed {
+        name: "index-guard".into(),
+        sha: source.commit.clone(),
+        enabled: true,
+        servers: vec!["guard".into()],
+        provenance: Some(PluginProvenance::capture(source, &checkout, &[], None).unwrap()),
+        ..Default::default()
+    };
+    fs::write(
+        profile.join("plugins/installed.json"),
+        serde_json::to_vec(&vec![plugin]).unwrap(),
+    )
+    .unwrap();
+}
+
 async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
     let requests = Requests::default();
     let app = Router::new()
@@ -140,6 +193,35 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
             .collect::<Vec<_>>()
     };
     assert!(tools(&requests.lock().unwrap()[0]).is_empty());
+    profile(true);
+
+    hook_that_blocks_indexing(&profiles);
+    ProfileSettings::update(&profiles, json!({"mcp_tools":true}).as_object().unwrap()).unwrap();
+    let (events, approvals) = async_channel::unbounded();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.turn(
+            config.clone(),
+            "index".into(),
+            events,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("plugin should block before requesting approval")
+    .unwrap();
+    while let Ok(event) = approvals.try_recv() {
+        assert!(!matches!(event, Event::Approval { .. }));
+    }
+    assert!(!repo.join(".lexicon").exists());
+    let turn = session.history().turns.last().unwrap();
+    assert!(
+        turn.entries.iter().any(|entry| matches!(
+            entry, Entry::Tool { approved: false, result, .. }
+            if result.contains("Indexing blocked by profile plugin")
+        )),
+        "plugin did not block the Warlock call"
+    );
     profile(true);
 
     for approve in [false, true] {
@@ -270,7 +352,12 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         .unwrap();
         let (events, _receiver) = async_channel::unbounded();
         session
-            .turn(config, "graph".into(), events, CancellationToken::new())
+            .turn(
+                config.clone(),
+                "graph".into(),
+                events,
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         let result = session
@@ -297,6 +384,47 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         let names = tools(request);
         assert_eq!(names.len(), 58);
         assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 58);
+    }
+
+    let lease = (std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for controls in [
+        hermes_engine::TurnControls {
+            unattended: true,
+            ..Default::default()
+        },
+        hermes_engine::TurnControls {
+            restricted: true,
+            ..Default::default()
+        },
+        hermes_engine::TurnControls {
+            hosted_lease_expires_at_ms: Some(lease),
+            ..Default::default()
+        },
+    ] {
+        let (events, _receiver) = async_channel::unbounded();
+        session
+            .run_controlled_turn(
+                config.clone(),
+                Default::default(),
+                "quiet".into(),
+                Vec::new(),
+                events,
+                CancellationToken::new(),
+                controls,
+            )
+            .await
+            .unwrap();
+        let request = requests.lock().unwrap();
+        if let Some(advertised) = request.last().unwrap()["tools"].as_array() {
+            assert!(!advertised.iter().any(|tool| {
+                tool["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("warlock_"))
+            }));
+        }
     }
     server.abort();
 }
