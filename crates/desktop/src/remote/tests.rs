@@ -216,10 +216,11 @@ async fn stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids()
                                 "Legacy" => json!({"stored_session_id":"saved-legacy","session_id":"live-legacy"}),
                                 "Rejected" | "Unkeyed" | "Unavailable" => {
                                     let (code, message) = match params["title"].as_str().unwrap() {
-                                        "Rejected" => (-32602, "bad title"),
+                                        "Rejected" if params.get("idempotency_key").is_some() =>
+                                            (-32602, "bad title"),
                                         "Unavailable" if params.get("idempotency_key").is_some() =>
                                             (4001, "idempotency_key service unavailable"),
-                                        "Unavailable" => (4001, "unexpected retry"),
+                                        "Rejected" | "Unavailable" => (4001, "unexpected retry"),
                                         _ => {
                                             unkeyed_attempts += 1;
                                             (-32602, if unkeyed_attempts == 1 {
