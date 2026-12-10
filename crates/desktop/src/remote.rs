@@ -892,7 +892,11 @@ pub fn remote_summary(
     }
     let profile = cache(&root.join("gateway-views"), origin);
     let directory = cache(&profile.join("sessions"), id);
-    let title = row["title"].as_str().unwrap_or("New chat").to_owned();
+    // A stored session can have no title yet (an empty chat the desktop created on launch, or a
+    // platform session that never got a message); the stock list sends "" and a blank row is a
+    // worse label than the composer's own placeholder.
+    let title = row["title"].as_str().filter(|title| !title.trim().is_empty())
+        .unwrap_or("New chat").to_owned();
     let created_at = session_timestamp(&row["started_at"]).unwrap_or_default();
     let last_active = session_timestamp(&row["last_active_at"])
         .or_else(|| session_timestamp(&row["last_active"]));
@@ -1168,6 +1172,16 @@ mod tests {
         assert_eq!(stopped.turns[0].status, Status::Interrupted);
         assert_eq!(stopped.turns[0].entries.len(), 3);
         assert_eq!(stopped.turns[1].prompt, "Next question");
+    }
+
+    #[test]
+    fn a_stored_session_without_a_title_reads_as_the_composer_placeholder() {
+        let root = tempfile::tempdir().unwrap();
+        let title = |row: Value| remote_summary(root.path(), "view", &row).unwrap().title;
+        assert_eq!(title(json!({"id":"a","title":""})), "New chat", "an empty stored title is not a blank row");
+        assert_eq!(title(json!({"id":"b","title":"   "})), "New chat");
+        assert_eq!(title(json!({"id":"c"})), "New chat");
+        assert_eq!(title(json!({"id":"d","title":"Real chat"})), "Real chat");
     }
 
     #[test]
