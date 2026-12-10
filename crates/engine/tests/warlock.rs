@@ -36,6 +36,20 @@ async fn model(
             }]}),
             "tool_calls",
         ),
+        Some("graph") if last["role"] == "user" => (
+            json!({"tool_calls":[{
+                "index":0,"id":"warlock-graph","type":"function",
+                "function":{"name":"warlock_arcana_stats","arguments":"{}"}
+            }]}),
+            "tool_calls",
+        ),
+        Some("watch") if last["role"] == "user" => (
+            json!({"tool_calls":[{
+                "index":0,"id":"warlock-watch","type":"function",
+                "function":{"name":"warlock_lexicon_watch_start","arguments":"{\"debounce_ms\":100,\"reconcile_ms\":500}"}
+            }]}),
+            "tool_calls",
+        ),
         Some("skills") if last["role"] == "user" => (
             json!({"tool_calls":[{
                 "index":0,"id":"warlock-skills","type":"function",
@@ -54,6 +68,19 @@ async fn model(
 
 #[tokio::test]
 async fn native_warlock_discovery_requires_checkout_approval_and_serves_skills() {
+    exercise_warlock(None).await;
+}
+
+#[tokio::test]
+async fn warlock_stdio_uses_mercury_approval_and_switches_back_to_native() {
+    let Some(executable) = std::env::var_os("WARLOCK_MCP_TEST_EXE") else {
+        eprintln!("Set WARLOCK_MCP_TEST_EXE to exercise the released stdio executable.");
+        return;
+    };
+    exercise_warlock(Some(std::path::PathBuf::from(executable))).await;
+}
+
+async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
     let requests = Requests::default();
     let app = Router::new()
         .route("/v1/chat/completions", post(model))
@@ -74,7 +101,9 @@ async fn native_warlock_discovery_requires_checkout_approval_and_serves_skills()
     fs::write(repo.join("worker.py"), "def respond():\n    return 200\n").unwrap();
     let profile = |enabled| {
         ProfileSettings::update(&profiles, json!({
-            "approval_mode":"off", "mcp_tools":false, "warlock":{"enabled":enabled,"bundle":bundle}
+            "approval_mode":"off", "mcp_tools":false, "warlock":{
+                "enabled":enabled,"bundle":bundle,"use_mcp":executable.is_some(),"mcp_executable":executable
+            }
         }).as_object().unwrap()).unwrap();
     };
     let config = Config {
@@ -162,7 +191,12 @@ async fn native_warlock_discovery_requires_checkout_approval_and_serves_skills()
     }
     let (events, _receiver) = async_channel::unbounded();
     session
-        .turn(config, "skills".into(), events, CancellationToken::new())
+        .turn(
+            config.clone(),
+            "skills".into(),
+            events,
+            CancellationToken::new(),
+        )
         .await
         .unwrap();
     let turn = session.history().turns.last().unwrap();
@@ -181,6 +215,83 @@ async fn native_warlock_discovery_requires_checkout_approval_and_serves_skills()
         .filter(|skill| skill["source"] == "warlock")
         .collect::<Vec<_>>();
     assert_eq!(bundled.len(), 5);
+
+    if executable.is_some() {
+        let lexicon = repo.join(".lexicon/CURRENT");
+        let arcana = repo.join(".arcana/CURRENT");
+        let before = fs::read_to_string(&lexicon).unwrap();
+        let (events, receiver) = async_channel::unbounded();
+        let cfg = config.clone();
+        let watcher_turn = tokio::spawn(async move {
+            session
+                .turn(cfg, "watch".into(), events, CancellationToken::new())
+                .await
+                .unwrap();
+            session
+        });
+        let mut approvals = 0;
+        while let Ok(event) = receiver.recv().await {
+            if let Event::Approval { call, answer } = event {
+                assert_eq!(call.name, "warlock_lexicon_watch_start");
+                approvals += 1;
+                answer.send(true).await.unwrap();
+            }
+        }
+        session = watcher_turn.await.unwrap();
+        assert_eq!(approvals, 1);
+        fs::write(repo.join("worker.py"), "def respond():\n    return 201\n").unwrap();
+        let active_snapshot = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if let Ok(current) = fs::read_to_string(&lexicon)
+                    && current != before
+                    && fs::read_to_string(&arcana).is_ok_and(|graph| graph == current)
+                {
+                    break current;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("MCP watcher published the approved refresh");
+        profile(false);
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        fs::write(repo.join("worker.py"), "def respond():\n    return 202\n").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        assert_eq!(fs::read_to_string(&lexicon).unwrap(), active_snapshot);
+
+        ProfileSettings::update(
+            &profiles,
+            json!({"warlock":{
+                "enabled":true,"bundle":bundle,"use_mcp":false
+            }})
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let (events, _receiver) = async_channel::unbounded();
+        session
+            .turn(config, "graph".into(), events, CancellationToken::new())
+            .await
+            .unwrap();
+        let result = session
+            .history()
+            .turns
+            .last()
+            .unwrap()
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Tool { result, .. } => serde_json::from_str::<Value>(result).ok(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            result["snapshot"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("sha256:")),
+            "{result}"
+        );
+    }
 
     for request in &requests.lock().unwrap()[1..] {
         let names = tools(request);

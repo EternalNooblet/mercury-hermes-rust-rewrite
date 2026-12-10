@@ -33,6 +33,8 @@ pub(super) enum Action {
     #[cfg(feature = "warlock")]
     WarlockEnable(bool),
     #[cfg(feature = "warlock")]
+    WarlockUseMcp(bool),
+    #[cfg(feature = "warlock")]
     WarlockBundle(String),
     #[cfg(feature = "warlock")]
     WarlockSaveBundle,
@@ -368,11 +370,13 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         #[cfg(feature = "warlock")]
         Action::WarlockManual => state.warlock_manual = !state.warlock_manual,
         #[cfg(feature = "warlock")]
-        Action::WarlockEnable(_) | Action::WarlockSaveBundle => {
+        Action::WarlockEnable(_) | Action::WarlockUseMcp(_) | Action::WarlockSaveBundle => {
             let Some(root) = root else { return Task::none() };
             let mut warlock = app.profile_settings.saved.warlock.clone().unwrap_or_default();
             if let Action::WarlockEnable(enabled) = action {
                 warlock.enabled = enabled;
+            } else if let Action::WarlockUseMcp(use_mcp) = action {
+                warlock.use_mcp = use_mcp;
             } else {
                 let path = state.warlock_bundle.trim();
                 warlock.bundle = (!path.is_empty()).then(|| std::path::PathBuf::from(path));
@@ -963,6 +967,11 @@ fn toolsets(app: &Hermes) -> Element<'_, Message> {
                     text("Repository indexing, graph queries, and architecture policy").size(12).color(p.muted)].width(Fill),
                 toggler(enabled).size(16).on_toggle(|on| pressed(Action::WarlockEnable(on))),
             ].align_y(Alignment::Center),
+            row![
+                toggler(saved.warlock.as_ref().is_some_and(|config| config.use_mcp))
+                    .size(15).on_toggle(|on| pressed(Action::WarlockUseMcp(on))),
+                text("Use MCP for Warlock").size(13),
+            ].spacing(8).align_y(Alignment::Center),
             row![
                 text_input("Absolute path to Warlock bundle", &state.warlock_bundle)
                     .on_input(|value| pressed(Action::WarlockBundle(value))).size(13).padding([7, 10]).width(Fill),

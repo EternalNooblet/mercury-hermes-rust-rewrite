@@ -156,6 +156,8 @@ pub struct MemoryEmbedding {
 #[serde(default, deny_unknown_fields)]
 pub struct WarlockSettings {
     pub enabled: bool,
+    pub use_mcp: bool,
+    pub mcp_executable: Option<PathBuf>,
     pub bundle: Option<PathBuf>,
     pub consumer_presets: Option<PathBuf>,
     pub embedding_endpoint: Option<String>,
@@ -219,8 +221,8 @@ impl ProfileSettings {
         }
         self.delegation.validate()?;
         if let Some(warlock) = &self.warlock {
-            ensure!(warlock.bundle.iter().chain(&warlock.consumer_presets).all(|path| path.is_absolute()),
-                "Warlock bundle and consumer preset paths must be absolute");
+            ensure!(warlock.bundle.iter().chain(&warlock.consumer_presets).chain(&warlock.mcp_executable).all(|path| path.is_absolute()),
+                "Warlock bundle, consumer preset and MCP executable paths must be absolute");
         }
         ensure!((1..=100).contains(&self.checkpoint_max_snapshots),"Checkpoint retention must be between 1 and 100 snapshots");
         ensure!(self.personality=="default" || PERSONALITIES.contains_key(&self.personality),"Unknown assistant personality");

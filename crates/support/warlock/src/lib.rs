@@ -1,5 +1,8 @@
 //! Warlock's linked repository tools and their Mercury model definitions.
 
+mod mcp;
+
+pub use mcp::{Approval, ManagedServer};
 use serde_json::{Value, json};
 
 pub use warlock_operations::{

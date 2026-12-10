@@ -273,7 +273,7 @@ enum SessionInput {
 
 pub struct Session { processes: Option<processes::Registry>, child: bool, profile_root:PathBuf, scheduled:bool, input:SessionInput, settings:settings::ProfileSettings, directory: PathBuf, store: Arc<Store>, history: History, tools: tools::Context, memory: Option<memory::MemoryStore>,
     #[cfg(feature = "warlock")]
-    warlock: Option<Arc<hermes_warlock_tools::Workspace>>,
+    warlock: Option<Arc<native_warlock::Binding>>,
     notes_config: memory::MemoryConfig, native_enrolled: bool, native_query: Option<Arc<dyn native_memory::MemoryQuery>>,
     native_ego: Option<Arc<dyn native_ego::EgoAccess>>,
     memory_retention: Option<Arc<dyn Fn() -> Result<String> + Send + Sync>>,
@@ -777,7 +777,7 @@ impl Session {
             &mut self.warlock, &self.tools, &self.profile_root, &self.settings,
             input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended
                 && controls.hosted_lease_expires_at_ms.is_none(),
-        );
+        ).await;
         let managed_skill_available = input == SessionInput::Native
             && !self.child
             && !self.scheduled
@@ -806,8 +806,8 @@ impl Session {
                 prompt_snapshot::add_tools(&mut live, "processes", processes::specs());
             }
             #[cfg(feature = "warlock")]
-            if warlock.is_some() {
-                prompt_snapshot::add_tools(&mut live, "native-warlock", hermes_warlock_tools::tool_specs());
+            if let Some(turn) = &warlock {
+                prompt_snapshot::add_tools(&mut live, "native-warlock", turn.tool_specs());
             }
             for server in &mcp {
                 if let Some(owner) = server.owner() && server.current(&self.profile_root, &self.settings) {

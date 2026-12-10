@@ -54,7 +54,7 @@ The gateway and desktop launchers consume deployment reporting credentials befor
 - The Python host owns the direct PyO3 dependencies. It runs separately for embedded CPython plugins. The desktop and gateway use the existing process boundary.
 - Source ownership follows responsibility. The desktop and bundled gateway entry points assemble the runtime. Profile ownership and shared messaging live in gateway core, and platform implementations stay in their adapter crates. A focused split can live beside its owner or under the existing adapter or shared support area.
 
-The optional Warlock feature links the repository operations through engine support. The engine provides the selected checkout and profile approval, and the gateway exposes the native command and capability inventory. [Use Warlock](warlock.md)
+The optional Warlock feature links the repository operations through engine support. The engine provides the selected checkout and profile approval. Opt-in MCP runs through a gateway-owned stdio process that receives that same checkout and uses the same approval dialog. The gateway exposes the command and capability inventory. [Use Warlock](warlock.md)
 
 ## Related docs
 

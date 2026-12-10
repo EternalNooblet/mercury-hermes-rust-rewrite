@@ -48,15 +48,21 @@ pub(super) fn refresh_catalog(
     snapshot
 }
 
+pub(super) struct Binding {
+    workspace: Arc<plugin::Workspace>,
+    settings: WarlockSettings,
+    server: Option<tokio::sync::Mutex<Option<plugin::ManagedServer>>>,
+}
+
 pub(super) struct Turn {
-    workspace: Option<Arc<plugin::Workspace>>,
+    binding: Option<Arc<Binding>>,
     setup_error: Option<String>,
     settings: WarlockSettings,
 }
 
 impl Turn {
-    pub(super) fn open(
-        cached: &mut Option<Arc<plugin::Workspace>>,
+    pub(super) async fn open(
+        cached: &mut Option<Arc<Binding>>,
         context: &crate::tools::Context,
         profile: &Path,
         settings: &ProfileSettings,
@@ -79,33 +85,102 @@ impl Turn {
         if let Err(error) = context.verify_workspace() {
             *cached = None;
             setup_error = Some(error.to_string());
-        } else if !cached
-            .as_ref()
-            .is_some_and(|ws| ws.matches(context.workspace_root(), &config))
-        {
-            let expected = selected.clone();
-            let profile_path = profile.to_owned();
-            match plugin::Workspace::open_with_access(
-                context.workspace_root(),
-                profile,
-                config,
-                move || {
-                    ProfileSettings::load(&profile_path).is_ok_and(|settings| {
-                        settings.warlock_available() && settings.warlock.as_ref() == Some(&expected)
-                    })
-                },
-            ) {
-                Ok(ready) => *cached = Some(ready),
-                Err(error) => {
-                    *cached = None;
-                    setup_error = Some(error.to_string());
+        } else {
+            let current = if let Some(binding) = cached.as_ref()
+                && binding.settings == *selected
+                && binding.workspace.matches(context.workspace_root(), &config)
+            {
+                match &binding.server {
+                    Some(server) => server
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_some_and(|server| !server.is_closed()),
+                    None => true,
+                }
+            } else {
+                false
+            };
+            if !current {
+                *cached = None;
+                match Self::bind(context, profile, selected, config).await {
+                    Ok(binding) => *cached = Some(Arc::new(binding)),
+                    Err(error) => setup_error = Some(format!("{error:#}")),
                 }
             }
         }
         Some(Self {
-            workspace: cached.clone(),
+            binding: cached.clone(),
             setup_error,
             settings: selected.clone(),
+        })
+    }
+
+    async fn bind(
+        context: &crate::tools::Context,
+        profile: &Path,
+        selected: &WarlockSettings,
+        config: plugin::Configuration,
+    ) -> Result<Binding> {
+        let expected = selected.clone();
+        let profile_path = profile.to_owned();
+        let workspace = plugin::Workspace::open_with_access(
+            context.workspace_root(),
+            profile,
+            config.clone(),
+            move || profile_grants(&profile_path, &expected),
+        )?;
+        let server = if selected.use_mcp {
+            let path = selected
+                .mcp_executable
+                .clone()
+                .or_else(|| {
+                    let executable = if cfg!(windows) {
+                        "warlock-mcp.exe"
+                    } else {
+                        "warlock-mcp"
+                    };
+                    selected
+                        .bundle
+                        .as_ref()
+                        .map(|bundle| bundle.join("bin").join(executable))
+                })
+                .context("Set the bundle or the warlock-mcp executable in the profile")?;
+            let expected = selected.clone();
+            let profile_path = profile.to_owned();
+            let checkout = context.clone();
+            let server = plugin::ManagedServer::connect(
+                &path,
+                context.workspace_root(),
+                &profile.join("warlock"),
+                &config,
+                move || {
+                    profile_grants(&profile_path, &expected) && checkout.verify_workspace().is_ok()
+                },
+            )
+            .await
+            .context(
+                "Warlock MCP unavailable. Verify the executable or select native Warlock mode",
+            )?;
+            Some(tokio::sync::Mutex::new(Some(server)))
+        } else {
+            None
+        };
+        Ok(Binding {
+            workspace,
+            settings: selected.clone(),
+            server,
+        })
+    }
+
+    pub(super) fn tool_specs(&self) -> impl Iterator<Item = Value> + use<> {
+        let ready = !self.settings.use_mcp || self.binding.is_some();
+        plugin::tool_specs().filter(move |tool| {
+            ready
+                || matches!(
+                    tool["function"]["name"].as_str(),
+                    Some("warlock_help" | "warlock_status")
+                )
         })
     }
 
@@ -122,7 +197,7 @@ impl Turn {
         settings: &ProfileSettings,
         cancel: &CancellationToken,
     ) -> Result<(bool, Value)> {
-        let args: Value = match serde_json::from_str(&call.arguments) {
+        let args: serde_json::Map<String, Value> = match serde_json::from_str(&call.arguments) {
             Ok(args) => args,
             Err(error) => {
                 return Ok((
@@ -131,15 +206,18 @@ impl Turn {
                 ));
             }
         };
-        if call.name == "warlock_help" {
-            return Ok(match plugin::help(&args) {
+        let server = self
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.server.as_ref());
+        if call.name == "warlock_help" && server.is_none() {
+            return Ok(match plugin::help(&Value::Object(args)) {
                 Ok(result) => (true, result),
                 Err(error) => (false, error.value()),
             });
         }
-        let Some(workspace) = &self.workspace else {
-            if call.name == "warlock_status" && args.as_object().is_some_and(|args| args.is_empty())
-            {
+        let Some(binding) = &self.binding else {
+            if call.name == "warlock_status" && args.is_empty() {
                 return Ok((true, json!({"configured":false,"setup":self.setup_error})));
             }
             return Ok((
@@ -147,12 +225,13 @@ impl Turn {
                 json!({"error":{"code":"setup_required","message":self.setup_error}}),
             ));
         };
-        let workspace = Arc::clone(workspace);
+        let workspace = Arc::clone(&binding.workspace);
         let name = call.name.clone();
+        let input = Value::Object(args.clone());
         let permit = WORKERS.acquire().await?;
         let prepared = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            workspace.prepare(&name, &args)
+            workspace.prepare(&name, &input)
         })
         .await
         .context("Warlock validation worker stopped")?;
@@ -160,16 +239,20 @@ impl Turn {
             Ok(prepared) => prepared,
             Err(error) => return Ok((false, error.value())),
         };
-        if (prepared.approval().is_some() || settings.needs_approval(&call.name, false, false))
+
+        let review_call = prepared.approval().map(|review| ToolCall {
+            arguments: review.to_string(),
+            ..call.clone()
+        });
+        let local_prompt =
+            if call.name == "warlock_help" || server.is_some() && review_call.is_some() {
+                false
+            } else {
+                review_call.is_some() || settings.needs_approval(&call.name, false, false)
+            };
+        if local_prompt
             && !request_approval(
-                if let Some(review) = prepared.approval() {
-                    ToolCall {
-                        arguments: review.to_string(),
-                        ..call.clone()
-                    }
-                } else {
-                    call.clone()
-                },
+                review_call.clone().unwrap_or_else(|| call.clone()),
                 events,
                 settings.approval_timeout,
             )
@@ -180,32 +263,82 @@ impl Turn {
                 json!({"error":{"code":"approval_required","message":"Warlock approval declined or expired."}}),
             ));
         }
-        let permit = WORKERS.acquire().await?;
+
         let current = ProfileSettings::load(profile)?;
         if !self.allowed(&current) || context.verify_workspace().is_err() {
             return Ok((false, super::unavailable_tool()));
         }
+        let output_limit = current.tool_output_bytes.min(48_000);
         let context = context.clone();
         let profile = profile.to_owned();
         let authorization = self.settings.clone();
         let cancellation = cancel.clone();
+
+        if let Some(server) = server {
+            let approval = review_call.map(|review_call| {
+                let events = events.clone();
+                let timeout = settings.approval_timeout.min(60);
+                plugin::Approval::new(
+                    &call.name,
+                    prepared.approval().expect("reviewed Warlock operation"),
+                    async move {
+                        if !profile_grants(&profile, &authorization)
+                            || context.verify_workspace().is_err()
+                        {
+                            return false;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => false,
+                            decision = request_approval(review_call, &events, timeout) => {
+                                decision.unwrap_or(false)
+                                    && !cancellation.is_cancelled()
+                                    && profile_grants(&profile, &authorization)
+                                    && context.verify_workspace().is_ok()
+                            }
+                        }
+                    },
+                )
+            });
+            let mut connection = server.lock().await;
+            let Some(mut sidecar) = connection.take() else {
+                return Ok((false, super::unavailable_tool()));
+            };
+            // A cancelled or failed call drops this connection. The next turn can
+            // start another process, while the original call remains settled once.
+            return Ok(match sidecar.call(&call.name, args, approval).await {
+                Ok((success, value)) => {
+                    *connection = Some(sidecar);
+                    (success, plugin::bounded_result(value, output_limit))
+                }
+                Err(error) => (
+                    false,
+                    json!({"error":{"code":"mcp_unavailable","message":error.to_string()}}),
+                ),
+            });
+        }
+
+        let permit = WORKERS.acquire().await?;
         let output = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if cancellation.is_cancelled() {
-                return (false, json!({"error":{"code":"cancelled","message":"Warlock cancelled before execution."}}));
-            }
-            if !ProfileSettings::load(&profile).is_ok_and(|live| live.warlock_available() && live.warlock.as_ref() == Some(&authorization))
-                || context.verify_workspace().is_err()
-            {
+            if !profile_grants(&profile, &authorization) || context.verify_workspace().is_err() {
                 return (false, super::unavailable_tool());
             }
-            match prepared.execute(true) {
-                Ok(value) => (true, plugin::bounded_result(value, current.tool_output_bytes.min(48_000))),
+            match prepared.execute_with_cancel(true, || cancellation.is_cancelled()) {
+                Ok(value) => (true, plugin::bounded_result(value, output_limit)),
                 Err(error) => (false, error.value()),
             }
-        }).await.context("Warlock operation worker stopped")?;
+        })
+        .await
+        .context("Warlock operation worker stopped")?;
         Ok(output)
     }
+}
+
+fn profile_grants(profile: &Path, expected: &WarlockSettings) -> bool {
+    ProfileSettings::load(profile).is_ok_and(|settings| {
+        settings.warlock_available() && settings.warlock.as_ref() == Some(expected)
+    })
 }
 
 pub(super) fn skill_view(args: &Value) -> Option<Result<Value>> {

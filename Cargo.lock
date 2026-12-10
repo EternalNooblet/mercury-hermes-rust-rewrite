@@ -262,7 +262,7 @@ dependencies = [
 [[package]]
 name = "arcana"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "atomicwrites",
  "fs2",
@@ -4144,7 +4144,11 @@ dependencies = [
 name = "hermes-warlock-tools"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
+ "process-wrap",
+ "rmcp",
  "serde_json",
+ "tokio",
  "warlock-operations",
 ]
 
@@ -4828,6 +4832,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -4973,6 +4979,41 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5202,7 +5243,7 @@ dependencies = [
 [[package]]
 name = "lexicon"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "anyhow",
  "atomicwrites",
@@ -5227,7 +5268,7 @@ dependencies = [
 [[package]]
 name = "lexicon-cli"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "ctrlc",
  "humantime",
@@ -7276,7 +7317,7 @@ dependencies = [
 [[package]]
 name = "pitlord-arcana"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "arcana",
  "pitlord-core",
@@ -7288,7 +7329,7 @@ dependencies = [
 [[package]]
 name = "pitlord-calibrate"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "pitlord-core",
  "pitlord-scan",
@@ -7300,7 +7341,7 @@ dependencies = [
 [[package]]
 name = "pitlord-cli"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "pitlord-arcana",
  "pitlord-calibrate",
@@ -7314,7 +7355,7 @@ dependencies = [
 [[package]]
 name = "pitlord-core"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "serde",
  "serde_json",
@@ -7324,7 +7365,7 @@ dependencies = [
 [[package]]
 name = "pitlord-docguard"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "pitlord-core",
  "serde",
@@ -7334,7 +7375,7 @@ dependencies = [
 [[package]]
 name = "pitlord-policy"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "pitlord-arcana",
  "pitlord-core",
@@ -7347,7 +7388,7 @@ dependencies = [
 [[package]]
 name = "pitlord-report"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "pitlord-core",
  "pitlord-docguard",
@@ -7359,7 +7400,7 @@ dependencies = [
 [[package]]
 name = "pitlord-scan"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "pitlord-core",
  "rustc-hash 1.1.0",
@@ -8736,6 +8777,32 @@ dependencies = [
  "crossbeam-utils",
  "portable-atomic",
  "portable-atomic-util",
+]
+
+[[package]]
+name = "rmcp"
+version = "3.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
+dependencies = [
+ "futures",
+ "indexmap",
+ "jiff",
+ "libc",
+ "percent-encoding",
+ "pin-project-lite",
+ "process-wrap",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "url",
 ]
 
 [[package]]
@@ -10487,6 +10554,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-tungstenite"
 version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11076,6 +11154,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e"
 
 [[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11353,7 +11437,7 @@ dependencies = [
 [[package]]
 name = "warlock-operations"
 version = "0.3.2"
-source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3#4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3"
+source = "git+https://github.com/Lokee86/warlock-toolchain.git?rev=c1522c726fbfea87ce24cc25490a77513fcfe24e#c1522c726fbfea87ce24cc25490a77513fcfe24e"
 dependencies = [
  "arcana",
  "lexicon",
