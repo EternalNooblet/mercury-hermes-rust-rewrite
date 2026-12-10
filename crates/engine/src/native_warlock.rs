@@ -205,11 +205,7 @@ impl Turn {
                 ));
             }
         };
-        let server = self
-            .binding
-            .as_ref()
-            .and_then(|binding| binding.server.as_ref());
-        if call.name == "warlock_help" && server.is_none() {
+        if call.name == "warlock_help" {
             return Ok(match plugin::help(&Value::Object(args)) {
                 Ok(result) => (true, result),
                 Err(error) => (false, error.value()),
@@ -224,6 +220,7 @@ impl Turn {
                 json!({"error":{"code":"setup_required","message":self.setup_error}}),
             ));
         };
+        let server = binding.server.as_ref();
         let workspace = Arc::clone(&binding.workspace);
         let name = call.name.clone();
         let input = Value::Object(args.clone());
@@ -243,9 +240,9 @@ impl Turn {
             arguments: review.to_string(),
             ..call.clone()
         });
-        let local_prompt = match (call.name.as_str(), server, &review_call) {
-            ("warlock_help", _, _) | (_, Some(_), Some(_)) => false,
-            (_, _, review) => review.is_some() || settings.needs_approval(&call.name, false, false),
+        let local_prompt = match (server, &review_call) {
+            (Some(_), Some(_)) => false,
+            (_, review) => review.is_some() || settings.needs_approval(&call.name, false, false),
         };
         if local_prompt {
             let prompt = review_call.clone().unwrap_or_else(|| call.clone());

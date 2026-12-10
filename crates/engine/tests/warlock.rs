@@ -50,6 +50,13 @@ async fn model(
             }]}),
             "tool_calls",
         ),
+        Some("skill") if last["role"] == "user" => (
+            json!({"tool_calls":[{
+                "index":0,"id":"warlock-skill","type":"function",
+                "function":{"name":"skill_view","arguments":"{\"name\":\"warlock:arcana\"}"}
+            }]}),
+            "tool_calls",
+        ),
         Some("skills") if last["role"] == "user" => (
             json!({"tool_calls":[{
                 "index":0,"id":"warlock-skills","type":"function",
@@ -167,18 +174,33 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         api_key: String::new(),
         model: "warlock-fixture".into(),
     };
-    let (events, _receiver) = async_channel::unbounded();
     profile(false);
     let mut session = Session::open_for_profile(&chat, Some(&repo), &profiles).unwrap();
-    session
-        .turn(
-            config.clone(),
-            "disabled".into(),
-            events,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+    for prompt in ["skills", "skill"] {
+        let (events, _receiver) = async_channel::unbounded();
+        session
+            .turn(
+                config.clone(),
+                prompt.into(),
+                events,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let output = last_tool(&session);
+        if prompt == "skills" {
+            assert!(
+                output["skills"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|skill| skill["source"] != "warlock")
+            );
+        } else {
+            assert_ne!(output["id"], "warlock:arcana");
+        }
+    }
+    let disabled_requests = requests.lock().unwrap().len();
     let tools = |request: &Value| {
         request["tools"]
             .as_array()
@@ -192,7 +214,13 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
             })
             .collect::<Vec<_>>()
     };
-    assert!(tools(&requests.lock().unwrap()[0]).is_empty());
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| tools(request).is_empty())
+    );
     profile(true);
 
     hook_that_blocks_indexing(&profiles);
@@ -297,6 +325,19 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         .filter(|skill| skill["source"] == "warlock")
         .collect::<Vec<_>>();
     assert_eq!(bundled.len(), 5);
+    let (events, _receiver) = async_channel::unbounded();
+    session
+        .turn(
+            config.clone(),
+            "skill".into(),
+            events,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let page = last_tool(&session);
+    assert_eq!(page["id"], "warlock:arcana");
+    assert!(page["content"].as_str().unwrap().contains("Arcana"));
 
     if executable.is_some() {
         let lexicon = repo.join(".lexicon/CURRENT");
@@ -380,7 +421,7 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         );
     }
 
-    for request in &requests.lock().unwrap()[1..] {
+    for request in &requests.lock().unwrap()[disabled_requests..] {
         let names = tools(request);
         assert_eq!(names.len(), 58);
         assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 58);
@@ -427,4 +468,19 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
         }
     }
     server.abort();
+}
+
+fn last_tool(session: &Session) -> Value {
+    session
+        .history()
+        .turns
+        .last()
+        .unwrap()
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::Tool { result, .. } => serde_json::from_str(result).ok(),
+            _ => None,
+        })
+        .expect("the model fixture returned a tool result")
 }

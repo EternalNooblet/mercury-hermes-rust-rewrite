@@ -39,18 +39,17 @@ impl ServerHandler for Peer {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let response = match request.name.as_ref() {
             "forms" => {
-                assert!(
-                    context
-                        .peer
-                        .peer_info()
-                        .unwrap()
-                        .capabilities
+                if !context.peer.peer_info().is_some_and(|info| {
+                    info.capabilities
                         .elicitation
                         .as_ref()
-                        .unwrap()
-                        .form
-                        .is_some()
-                );
+                        .is_some_and(|elicitation| elicitation.form.is_some())
+                }) {
+                    return Err(ErrorData::invalid_request(
+                        "Missing form elicitation capability",
+                        None,
+                    ));
+                }
                 let mut decisions = Vec::new();
                 for form in args["forms"].as_array().unwrap() {
                     let form = serde_json::from_value(form.clone()).unwrap();
@@ -74,7 +73,11 @@ impl ServerHandler for Peer {
 
 async fn connect() -> (ManagedServer, RunningService<RoleServer, Peer>) {
     let (remote, local) = tokio::io::duplex(64 * 1024);
-    let (remote, local) = tokio::join!(Peer.serve(remote), Client::default().serve(local));
+    let (remote, local) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(Peer.serve(remote), Client::default().serve(local))
+    })
+    .await
+    .expect("MCP fixture initialized");
     let service = local.unwrap();
     let info = service.peer_info().unwrap();
     verify_peer(&info.protocol_version, info.server_info.as_ref()).unwrap();
