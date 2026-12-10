@@ -131,13 +131,15 @@ pub(super) struct StockProfile {
     pub model: Option<String>,
 }
 
+/// A profile name is any single decoder-safe segment. The name travels as an RPC parameter, not a
+/// URL path, so the only names refused are ones that are empty, longer than the gateway accepts, or
+/// could address another directory (a separator, `.`/`..`, a control character). No cap on how
+/// many profiles a host serves, and no assumed naming scheme.
 fn valid_stock_profile(name: &str) -> bool {
-    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    match name.as_bytes() {
-        [first, rest @ ..] if alphanumeric(*first) && rest.len() < 64 =>
-            rest.iter().copied().all(|byte| alphanumeric(byte) || matches!(byte, b'-' | b'_')),
-        _ => false,
-    }
+    !name.is_empty() && name.len() <= 64 && !matches!(name, "." | "..")
+        && name.trim() == name
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
 }
 
 impl Route {
@@ -490,6 +492,8 @@ impl Connection {
                     (None, false) => {
                         input.insert("scope".into(), json!("stored"));
                         input.insert("limit".into(), json!(limit));
+                        // Per-row `workspace`/`cwd`: the sidebar groups chats by project folder.
+                        input.insert("picker".into(), json!(true));
                         if let Some(query) = query { input.insert("query".into(), json!(query)); }
                     }
                 }
@@ -1089,11 +1093,13 @@ mod tests {
     }
 
     #[test]
-    fn stock_profile_names_fit_a_single_mount_segment() {
-        for name in ["a", "0", "staff-2_dev", &"a".repeat(64)] {
+    fn stock_profile_names_are_single_safe_segments() {
+        // The name is an RPC parameter now, so any naming scheme the gateway serves is fine:
+        for name in ["a", "0", "staff-2_dev", "Staff", "team.alpha", &"a".repeat(64)] {
             assert!(valid_stock_profile(name), "{name}");
         }
-        for name in ["", "-staff", "_staff", "Staff", "a/b", "a%2fb", &"a".repeat(65)] {
+        // ...and only a name that could address another directory, or none at all, is refused.
+        for name in ["", ".", "..", " a", "a ", "a/b", "a\\b", "a\u{1}b", &"a".repeat(65)] {
             assert!(!valid_stock_profile(name), "{name}");
         }
     }
@@ -1232,7 +1238,7 @@ mod tests {
                         let params = &params;
                         let outcome = match request["method"].as_str().unwrap() {
                             "session.list" => {
-                                assert_eq!(params, &json!({"scope":"stored","limit":10}));
+                                assert_eq!(params, &json!({"scope":"stored","limit":10,"picker":true}));
                                 json!({"sessions":[{"id":"saved-old","title":"Saved chat"}]})
                             }
                             "session.create" => {
@@ -1357,10 +1363,11 @@ mod tests {
         // treats an empty `query` as invalid; archived rows come back with the page.
         let mut canonical = list();
         conn.prepare_stock_request("session.list", &mut canonical).await.unwrap();
-        assert_eq!(canonical, json!({"scope":"stored","limit":200}));
+        assert_eq!(canonical, json!({"scope":"stored","limit":200,"picker":true}),
+            "the picker fields are what the sidebar groups by folder");
         let mut search = json!({"scope":"stored","query":"  inbox  ","limit":5000});
         conn.prepare_stock_request("session.list", &mut search).await.unwrap();
-        assert_eq!(search, json!({"scope":"stored","limit":200,"query":"inbox"}));
+        assert_eq!(search, json!({"scope":"stored","limit":200,"query":"inbox","picker":true}));
         let mut titled = json!({"scope":"stored","title":"Saved chat","limit":10});
         conn.prepare_stock_request("session.list", &mut titled).await.unwrap();
         assert_eq!(titled, json!({"title":"Saved chat","limit":10}), "a title lookup takes no scope");
@@ -1372,7 +1379,7 @@ mod tests {
         conn.legacy.store(true, Ordering::SeqCst);
         let mut polling = list();
         conn.prepare_stock_request("session.list", &mut polling).await.unwrap();
-        assert_eq!(polling, json!({"limit":200}));
+        assert_eq!(polling, json!({"limit":200}), "the polling dialect has no picker");
         let mut legacy = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"});
         conn.prepare_stock_request("session.create", &mut legacy).await.unwrap();
         assert_eq!(legacy, json!({"title":"New chat","source":"gui","idempotency_key":"r"}));
@@ -1431,7 +1438,7 @@ mod tests {
                                     json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params","data":data}})
                                 }
                                 None => {
-                                    assert_eq!(params, json!({"scope":"stored","limit":10}), "a latched connection lists in the stock shape");
+                                    assert_eq!(params, json!({"scope":"stored","limit":10,"picker":true}), "a latched connection lists in the stock shape");
                                     json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[{"id":"saved","title":"Saved chat"}]}})
                                 }
                             }

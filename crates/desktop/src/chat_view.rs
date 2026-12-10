@@ -18,6 +18,8 @@ pub(super) struct View {
     pub(super) pause: super::reply_pause::ReplyPause,
     draft_loaded: bool,
     pub remote_projects: Vec<(String, String)>,
+    /// Session id -> the workspace folder the gateway reports for it (stock list `picker` fields).
+    pub remote_workspaces: std::collections::HashMap<String, String>,
     pub scope: Option<String>,
     pub scopes_available: bool,
     pub roster_audience: Option<hermes_library::RosterAudience>,
@@ -528,7 +530,7 @@ impl Hermes {
                 }
             }
         }
-        self.fresh_draft = summary.is_empty_draft();
+        self.fresh_draft = summary.is_empty_draft() && !self.chat.is_remote();
         self.refresh_archived_availability();
         self.tabs.activate(&summary, self.fresh_draft);
         self.current = Some(summary);
@@ -1007,6 +1009,14 @@ impl Hermes {
                         })
                         .filter_map(|row| remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), row))
                         .collect();
+                    self.chat.remote_workspaces = match stock {
+                        true => rows["sessions"].as_array().into_iter().flatten()
+                            .filter_map(|row| Some((row["id"].as_str()?.to_owned(),
+                                row["workspace"].as_str().or_else(|| row["cwd"].as_str())?.to_owned())))
+                            .filter(|(_, workspace)| !workspace.trim().is_empty())
+                            .collect(),
+                        false => Default::default(),
+                    };
                     if self.chat.scopes_available {
                         for id in sessions.iter().filter_map(|s| s.project_id.as_ref()) {
                             if !self.chat.remote_projects.iter().any(|(known, _)| known == id) { self.chat.remote_projects.push((id.clone(), format!("Project {}", id.chars().take(8).collect::<String>()))); }
@@ -1181,7 +1191,7 @@ impl Hermes {
                         })
                     })
                     .collect();
-                self.fresh_draft = self.history.turns.is_empty() && !self.running;
+                self.fresh_draft = self.fresh_draft && self.history.turns.is_empty() && !self.running;
                 self.refresh_archived_availability();
                 if let Some(prompt) = self.chat.quick_prompt.take() {
                     return self.send_prompt(prompt, false);
