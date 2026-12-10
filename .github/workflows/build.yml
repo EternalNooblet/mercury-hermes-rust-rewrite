@@ -74,10 +74,6 @@ jobs:
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
           echo "macOS build needed: $macos" >> "$GITHUB_STEP_SUMMARY"
       - run: rustup update stable && rustup component add clippy
-      - name: Keep Windows Cargo checkout paths short
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
       - if: github.event_name == 'pull_request'
@@ -183,6 +179,10 @@ jobs:
           version: 0.16.0
           use-cache: false # a cache written elsewhere must not reach a release build
       - run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
       - if: github.event_name == 'pull_request'
