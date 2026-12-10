@@ -30,6 +30,14 @@ pub(super) enum Action {
     Hero(isize), Open(String), CloseDetail, Install(String), Installed(String, Result<skill_catalog::Status, String>),
     Enable(String, bool), Remove(String), EnableAll(bool),
     PluginCategory(Facet), Toolset(&'static str, bool),
+    #[cfg(feature = "warlock")]
+    WarlockEnable(bool),
+    #[cfg(feature = "warlock")]
+    WarlockBundle(String),
+    #[cfg(feature = "warlock")]
+    WarlockSaveBundle,
+    #[cfg(feature = "warlock")]
+    WarlockManual,
     PluginInstall(String), PluginInstalled(String, Result<String, String>), PluginEnable(String, bool), PluginRemove(String), PluginsInstalledOnly(bool),
     PluginsCheck, PluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
     LaunchPluginsChecked(Result<hermes_engine::plugins::updates::Status, String>),
@@ -58,6 +66,10 @@ pub(super) struct State {
     plugins_installed: Vec<hermes_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: hermes_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>, plugin_form: std::collections::BTreeMap<String, String>, plugin_clear_secrets: BTreeSet<String>, gateway_plugins: Vec<Value>,
     review: review::State,
+    #[cfg(feature = "warlock")]
+    warlock_bundle: String,
+    #[cfg(feature = "warlock")]
+    warlock_manual: bool,
     local: Vec<Value>, url: String, saved_url: String, token: String, has_token: bool, environment: bool, tools: Vec<String>, busy: bool, revision: u64,
 }
 
@@ -96,6 +108,12 @@ pub(super) fn open(app: &mut Hermes) -> Task<Message> {
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let state = &mut app.capabilities;
     state.detail = None; state.document = None; state.error = None; state.token.clear(); state.limit = PAGE;
+    #[cfg(feature = "warlock")]
+    {
+        state.warlock_bundle = app.profile_settings.saved.warlock.as_ref()
+            .and_then(|config| config.bundle.as_ref()).map(|path| path.display().to_string()).unwrap_or_default();
+        state.warlock_manual = false;
+    }
     if let Some(root) = &root {
         match skill_catalog::status(root) { Ok(status) => state.status = status, Err(e) => state.error = Some(format!("Could not read installed skills: {e:#}")) }
         match connector::summary(root) {
@@ -344,6 +362,26 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             return Task::perform(async move {
                 tokio::task::spawn_blocking(move || hermes_engine::plugins::uninstall(&root, &removed).map(|()| "Plugin removed.".to_owned()).map_err(|e| format!("{e:#}"))).await.unwrap_or_else(|e| Err(e.to_string()))
             }, move |result| pressed(Action::PluginInstalled(name.clone(), result)));
+        }
+        #[cfg(feature = "warlock")]
+        Action::WarlockBundle(value) => state.warlock_bundle = value,
+        #[cfg(feature = "warlock")]
+        Action::WarlockManual => state.warlock_manual = !state.warlock_manual,
+        #[cfg(feature = "warlock")]
+        Action::WarlockEnable(_) | Action::WarlockSaveBundle => {
+            let Some(root) = root else { return Task::none() };
+            let mut warlock = app.profile_settings.saved.warlock.clone().unwrap_or_default();
+            if let Action::WarlockEnable(enabled) = action {
+                warlock.enabled = enabled;
+            } else {
+                let path = state.warlock_bundle.trim();
+                warlock.bundle = (!path.is_empty()).then(|| std::path::PathBuf::from(path));
+            }
+            let patch = serde_json::Map::from_iter([("warlock".into(), json!(warlock))]);
+            match ProfileSettings::update(&root, &patch) {
+                Ok(saved) => app.profile_settings.saved = saved,
+                Err(error) => state.error = Some(error.to_string()),
+            }
         }
         Action::Toolset(key, on) => {
             let Some(root) = root else { return Task::none() };
@@ -914,6 +952,30 @@ fn toolsets(app: &Hermes) -> Element<'_, Message> {
             column![text(title).size(14).font(ui::medium()), text(blurb).size(12).color(p.muted), text(tools_line).size(11).color(p.muted).font(iced::Font::MONOSPACE)].spacing(3).width(Fill),
             toggler(on).size(16).on_toggle(move |v| pressed(Action::Toolset(key, v))),
         ].align_y(Alignment::Center)).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
+    }
+    #[cfg(feature = "warlock")]
+    {
+        let state = &app.capabilities;
+        let enabled = saved.warlock.as_ref().is_some_and(|config| config.enabled);
+        let mut warlock = column![
+            row![
+                column![text("Warlock").size(14).font(ui::medium()),
+                    text("Repository indexing, graph queries, and architecture policy").size(12).color(p.muted)].width(Fill),
+                toggler(enabled).size(16).on_toggle(|on| pressed(Action::WarlockEnable(on))),
+            ].align_y(Alignment::Center),
+            row![
+                text_input("Absolute path to Warlock bundle", &state.warlock_bundle)
+                    .on_input(|value| pressed(Action::WarlockBundle(value))).size(13).padding([7, 10]).width(Fill),
+                button(text("Save bundle").size(13)).on_press(pressed(Action::WarlockSaveBundle)),
+                button(text(if state.warlock_manual { "Hide manual" } else { "Manual" }).size(13))
+                    .on_press(pressed(Action::WarlockManual)),
+            ].spacing(8).align_y(Alignment::Center),
+        ].spacing(8);
+        if state.warlock_manual {
+            let manual = hermes_engine::warlock_help(&json!({"topic":"manual"}));
+            warlock = warlock.push(text(manual["text"].as_str().unwrap_or_default().to_owned()).size(13));
+        }
+        col = col.push(container(warlock).padding(14).width(Fill).style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
     }
     col.into()
 }

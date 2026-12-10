@@ -1,0 +1,9 @@
+[package]
+name = "hermes-warlock-tools"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
+warlock-operations = { git = "https://github.com/Lokee86/warlock-toolchain.git", rev = "4e2df3290bc1dfaf7b75bfa4323e80ebf99c83c3" }

@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
+warlock = ["hermes-gateway/warlock", "hermes-engine/warlock"]
 default = ["reliquary"]
 reliquary = ["hermes-gateway/reliquary", "dep:hermes-reliquary-plugin"]
 embedded-herdr = ["hermes-engine/embedded-herdr"]

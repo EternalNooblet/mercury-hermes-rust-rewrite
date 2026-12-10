@@ -123,6 +123,13 @@ impl Context {
         next.checkpoints = if enabled { Some(crate::checkpoint::Store::open(profile_root, max_snapshots)?) } else { None };
         Ok(next)
     }
+    #[cfg(feature = "warlock")]
+    pub(crate) fn verify_workspace(&self) -> Result<()> {
+        let current = Dir::open_ambient_dir(&self.root, ambient_authority()).context("Workspace is unavailable")?;
+        ensure!(same_directory(&self.dir, &current)?, "The original workspace was replaced");
+        Ok(())
+    }
+
     pub fn workspace_root(&self) -> &Path {
         &self.root
     }
