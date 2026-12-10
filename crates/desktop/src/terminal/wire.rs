@@ -40,6 +40,11 @@ pub(super) struct SocketQuery<'a> {
     pub profile: Option<&'a str>,
 }
 
+/// A local terminal launches from its bookmark; a remote one has no bookmark to read.
+fn launches_from_bookmark(attach: bool, local: bool) -> bool {
+    !attach && local
+}
+
 /// The ticketed socket URL for one terminal request.
 pub(super) fn terminal_url(mut url: url::Url, query: &SocketQuery<'_>) -> url::Url {
     {
@@ -191,7 +196,7 @@ impl Request {
             "{}/api/host-terminal",
             url.path().trim_end_matches('/')
         ));
-        let launch_key = if self.attach.is_some() || !matches!(self.access, Access::Local { .. }) {
+        let launch_key = if !launches_from_bookmark(self.attach.is_some(), matches!(self.access, Access::Local { .. })) {
             None
         } else {
             Some(self.bookmark
@@ -382,6 +387,15 @@ mod tests {
         assert!(origin("https://hermes.example.com").is_ok());
         assert!(origin("ws://gateway.lan:6969").is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_local_unattached_session_reads_its_bookmark() {
+    assert!(launches_from_bookmark(false, true), "a new local session launches from its bookmark");
+    assert!(!launches_from_bookmark(true, true), "an attach names the terminal, not the bookmark");
+    assert!(!launches_from_bookmark(false, false), "a remote session has no local bookmark");
+    assert!(!launches_from_bookmark(true, false));
 }
 
 #[cfg(test)]

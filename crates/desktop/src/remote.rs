@@ -52,6 +52,11 @@ fn resume_error(error: ClientError) -> String {
 /// `<method>: <message>` plus the gateway's own refusal detail. The stock dispatcher answers
 /// `invalid_params` and puts the offending keys in `data.fields`/`data.field`/`data.detail`, so the
 /// banner alone never says which key it refused.
+/// Only a remote route that has not already switched dialects has an alternate shape to try.
+fn can_replay(remote: bool, polling: bool) -> bool {
+    remote && !polling
+}
+
 /// An activation the backend cannot serve is not a resume failure: the plain resume still can be
 /// tried, so a stale runtime id or a backend without `session.activate` both fall through.
 fn activation_is_recoverable(error: &ClientError) -> bool {
@@ -428,7 +433,7 @@ impl Connection {
     async fn replay_stock_shape(
         &self, method: &str, sent: &Value, polling: bool, asked_limit: Option<i64>,
     ) -> Option<Result<Value, ClientError>> {
-        if !matches!(&self.route, Route::Remote { .. }) || polling { return None; }
+        if !can_replay(matches!(&self.route, Route::Remote { .. }), polling) { return None; }
         // Build the other dialect's payload without touching the connection: a probe that is not
         // even different, or that the backend refuses too, must leave the canonical shape in place.
         // An unclassified remote probes the canonical shape (that is what the refusal proved it

@@ -158,6 +158,9 @@ fn a_folder_row_tints_only_while_hovered() {
         let idle = folder_style(dark, button::Status::Active);
         let hovered = folder_style(dark, button::Status::Hovered);
         assert!(idle.background.is_none(), "an idle folder row has no fill");
+        assert_eq!(idle.border.radius, Border { radius: 6.0.into(), ..Default::default() }.radius,
+            "the row keeps its rounded corners");
+        assert_eq!(hovered.border.radius, idle.border.radius, "hover changes the fill, not the shape");
         assert!(hovered.background.is_some(), "a hovered folder row is tinted");
         assert_eq!(idle.text_color, ui::palette(dark).foreground, "the folder reads as body text");
     }

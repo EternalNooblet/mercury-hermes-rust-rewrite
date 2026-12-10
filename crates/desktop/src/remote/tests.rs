@@ -545,6 +545,64 @@ async fn a_remote_that_refuses_the_mercury_shape_replays_as_stock_and_keeps_it()
     server.abort();
 }
 
+#[test]
+fn only_a_remote_that_has_not_switched_has_another_shape_to_try() {
+    assert!(can_replay(true, false), "a remote still speaking the canonical shape");
+    assert!(!can_replay(true, true), "a remote that already switched has nothing left to try");
+    assert!(!can_replay(false, false), "a local route never replays a stock shape");
+    assert!(!can_replay(false, true));
+}
+
+#[tokio::test]
+async fn a_refusal_that_is_not_about_the_contract_is_never_replayed() {
+    use axum::{
+        Json, Router,
+        extract::{State, WebSocketUpgrade, ws::Message as WsMessage},
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    async fn ticket(headers: HeaderMap) -> Json<Value> {
+        assert_eq!(headers["authorization"], "Bearer pasted-token");
+        Json(json!({"ticket":"refusal-fixture"}))
+    }
+    async fn socket(State(calls): State<Arc<AtomicUsize>>, ws: WebSocketUpgrade) -> axum::response::Response {
+        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+            while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                calls.fetch_add(1, Ordering::SeqCst);
+                let reply = match request["method"].as_str().unwrap() {
+                    "session.list" => json!({"jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":4003,"message":"permission_denied","data":{"reason":"permission_denied"}}}),
+                    method => panic!("unexpected method {method}"),
+                };
+                if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+            }
+        })
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route("/api/auth/ws-ticket", post(ticket))
+        .route("/api/ws", get(socket))
+        .with_state(calls.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let conn = Connection::new(root.path().to_owned(), Route::Remote {
+        profile: None, origin: base, stock_base: None, token: "pasted-token".into(),
+        binding: "pasted".into(), tls_ca: None, tls_pin: None,
+    }, Config::default());
+    let reply = conn.request("session.list", json!({"scope":"stored","limit":10})).await;
+    assert!(reply.is_err(), "a refusal about permissions is the answer");
+    assert!(reply.unwrap_err().contains("permission_denied"), "and it names the reason");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no second shape is tried for it");
+    conn.close();
+    server.abort();
+}
+
 #[tokio::test]
 async fn a_refused_replay_latches_nothing_and_the_fallback_keeps_the_page() {
     use axum::{
