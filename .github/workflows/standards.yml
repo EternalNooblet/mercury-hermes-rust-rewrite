@@ -43,6 +43,8 @@ jobs:
         run: |
           python -B scripts/check_crate_boundaries.py
           python -B scripts/test_standards.py
+      - name: Check the macOS notarization preflight
+        run: sh scripts/test-notary-preflight.sh
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           repository: Lokee86/demon-docs
