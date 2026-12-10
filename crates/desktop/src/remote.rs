@@ -180,6 +180,9 @@ pub(super) struct Connection {
     /// Set once a remote gateway refuses the Mercury shape, which proves it is stock: every
     /// later call on this connection is prepared in the stock dialect.
     stock: AtomicBool,
+    /// Set when the stock gateway refuses the canonical (`hermes-gateway-v1`) shape too, which
+    /// proves it speaks the older polling contract (`idempotency_key`, no `scope`/`query`).
+    legacy: AtomicBool,
     selection: AtomicU64,
     stop: CancellationToken,
 }
@@ -205,6 +208,7 @@ impl Connection {
             owner_instance: Mutex::new(None),
             stock_sessions: Mutex::new(HashMap::new()),
             stock: AtomicBool::new(false),
+            legacy: AtomicBool::new(false),
             selection: AtomicU64::new(0),
             stop: CancellationToken::new(),
         })
@@ -347,8 +351,8 @@ impl Connection {
             }
         } else {
             match self.client.request(method, params.clone()).await {
-                Err(error) if !self.is_stock() && stock_refusal(&error) =>
-                    self.retry_in_stock_dialect(method, &params).await.unwrap_or(Err(error)),
+                Err(error) if stock_refusal(&error) =>
+                    self.replay_stock_shape(method, &params).await.unwrap_or(Err(error)),
                 reply => reply,
             }
         }.map_err(|e| format!("{method}: {e}"))?;
@@ -359,15 +363,20 @@ impl Connection {
         }
         Ok(result)
     }
-    /// A remote gateway that would not answer the Mercury shape proved it is stock: replay the
-    /// call in the stock dialect and keep that dialect for the rest of the connection. `None`
-    /// when the stock shape is identical (nothing to learn) or the route is not remote.
-    async fn retry_in_stock_dialect(&self, method: &str, params: &Value) -> Option<Result<Value, ClientError>> {
+    /// A remote gateway that refuses a parameter contract is speaking the other stock dialect:
+    /// the Mercury shape proves it is stock, and the canonical shape being refused proves it is the
+    /// older polling one. Rebuild the payload for that dialect, replay the call once, and keep the
+    /// winner for the rest of the connection. `None` when there is no other shape to try.
+    async fn replay_stock_shape(&self, method: &str, sent: &Value) -> Option<Result<Value, ClientError>> {
         if !matches!(&self.route, Route::Remote { .. }) { return None; }
-        let mut stock = params.clone();
-        self.prepare_stock_request(method, &mut stock).await.ok()?;
-        if stock == *params { return None; }
-        let reply = self.client.request(method, stock).await;
+        let mut replay = sent.clone();
+        if self.is_stock() {
+            if self.legacy.load(Ordering::SeqCst) { return None; }
+            self.legacy.store(true, Ordering::SeqCst);
+        }
+        self.prepare_stock_request(method, &mut replay).await.ok()?;
+        if replay == *sent { return None; }
+        let reply = self.client.request(method, replay).await;
         if reply.is_ok() { self.stock.store(true, Ordering::SeqCst); }
         Some(reply)
     }
@@ -390,16 +399,47 @@ impl Connection {
     async fn prepare_stock_request(&self, method: &str, params: &mut Value) -> Result<(), String> {
         match method {
             "session.list" => {
+                // The canonical list contract is closed and its handler is strict: no `archive`,
+                // `limit` in 1..=200, and a `query` of 1..=200 characters beside `scope: "stored"`.
+                // Archived rows arrive with the page (the app filters them itself); the older
+                // polling dialect takes neither `scope` nor `query` and lists stored rows anyway.
+                let legacy = self.legacy.load(Ordering::SeqCst);
                 let input = params.as_object_mut().ok_or("Invalid stock session list parameters")?;
-                input.retain(|key, _| matches!(key.as_str(), "limit" | "title" | "include_hidden"));
+                let limit = input.get("limit").and_then(Value::as_i64).unwrap_or(200).clamp(1, 200);
+                let query = input.get("query").and_then(Value::as_str).map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| text.chars().take(200).collect::<String>());
+                let title = input.get("title").filter(|value| value.is_string()).cloned();
+                let hidden = input.get("include_hidden").filter(|value| value.is_boolean()).cloned();
+                input.clear();
+                match (title, legacy) {
+                    // A title is an identity lookup on both dialects, and the canonical one refuses
+                    // it beside a scope.
+                    (Some(title), _) => {
+                        input.insert("title".into(), title);
+                        input.insert("limit".into(), json!(limit));
+                    }
+                    (None, true) => { input.insert("limit".into(), json!(limit)); }
+                    (None, false) => {
+                        input.insert("scope".into(), json!("stored"));
+                        input.insert("limit".into(), json!(limit));
+                        if let Some(query) = query { input.insert("query".into(), json!(query)); }
+                    }
+                }
+                if let Some(hidden) = hidden { input.insert("include_hidden".into(), hidden); }
             }
             "session.create" => {
                 let input = params.as_object_mut().ok_or("Invalid stock session creation parameters")?;
-                if let Some(request) = input.remove("request_id") {
-                    input.insert("idempotency_key".into(), request);
-                }
+                input.remove("generation_options");
                 input.remove("profile");
-                input.remove("project_id");
+                // Both dialects key a creation, but by different names: the canonical gateway takes
+                // `request_id` (and `project_id`), the polling one only `idempotency_key`.
+                if self.legacy.load(Ordering::SeqCst) {
+                    if let Some(request) = input.remove("request_id") {
+                        input.insert("idempotency_key".into(), request);
+                    }
+                    input.remove("project_id");
+                }
             }
             "prompt.submit" | "session.title" | "session.interrupt" | "file.attach" | "approval.respond" => {
                 let stored = params["session_id"].as_str().ok_or("Missing stored session ID")?;
@@ -1089,13 +1129,13 @@ mod tests {
                         let params = &request["params"];
                         let outcome = match request["method"].as_str().unwrap() {
                             "session.list" => {
-                                assert_eq!(params, &json!({"limit":10}));
+                                assert_eq!(params, &json!({"scope":"stored","limit":10}));
                                 json!({"sessions":[{"id":"saved-old","title":"Saved chat"}]})
                             }
                             "session.create" => {
                                 match params["title"].as_str().unwrap() {
                                     "New chat" => {
-                                        assert_eq!(params, &json!({"title":"New chat","source":"gui","idempotency_key":"creation"}));
+                                        assert_eq!(params, &json!({"title":"New chat","source":"gui","request_id":"creation"}));
                                         json!({"stored_session_id":"saved-new","session_id":"live-new"})
                                     }
                                     "Legacy" if params.get("idempotency_key").is_some() => {
@@ -1108,7 +1148,7 @@ mod tests {
                                     "Legacy" => json!({"stored_session_id":"saved-legacy","session_id":"live-legacy"}),
                                     "Rejected" | "Unkeyed" => {
                                         let message = if params["title"] == "Rejected" {
-                                            if params.get("idempotency_key").is_some() { "bad title" } else { "unexpected retry" }
+                                            "bad title"
                                         } else {
                                             unkeyed_attempts += 1;
                                             if unkeyed_attempts == 1 { "idempotency_key requires a newer gateway" } else { "unexpected retry" }
@@ -1195,6 +1235,40 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = "http://127.0.0.1:1".to_owned();
+        let conn = Connection::new(root.path().to_owned(), Route::Remote {
+            origin: origin.clone(), stock_base: Some(origin), token: "fixture".into(),
+            binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        }, Config::default());
+        let list = || json!({"scope":"stored","query":"","archive":"active","limit":1000});
+        // The canonical gateway (`hermes-gateway-v1`) refuses `archive`, caps `limit` at 200 and
+        // treats an empty `query` as invalid; archived rows come back with the page.
+        let mut canonical = list();
+        conn.prepare_stock_request("session.list", &mut canonical).await.unwrap();
+        assert_eq!(canonical, json!({"scope":"stored","limit":200}));
+        let mut search = json!({"scope":"stored","query":"  inbox  ","limit":5000});
+        conn.prepare_stock_request("session.list", &mut search).await.unwrap();
+        assert_eq!(search, json!({"scope":"stored","limit":200,"query":"inbox"}));
+        let mut titled = json!({"scope":"stored","title":"Saved chat","limit":10});
+        conn.prepare_stock_request("session.list", &mut titled).await.unwrap();
+        assert_eq!(titled, json!({"title":"Saved chat","limit":10}), "a title lookup takes no scope");
+        // A creation is keyed by `request_id`, and only the polling dialect renames it.
+        let mut created = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p","generation_options":{}});
+        conn.prepare_stock_request("session.create", &mut created).await.unwrap();
+        assert_eq!(created, json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"}));
+        // The older polling contract: no `scope`/`query`, `idempotency_key`, no project.
+        conn.legacy.store(true, Ordering::SeqCst);
+        let mut polling = list();
+        conn.prepare_stock_request("session.list", &mut polling).await.unwrap();
+        assert_eq!(polling, json!({"limit":200}));
+        let mut legacy = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"});
+        conn.prepare_stock_request("session.create", &mut legacy).await.unwrap();
+        assert_eq!(legacy, json!({"title":"New chat","source":"gui","idempotency_key":"r"}));
+    }
+
     #[test]
     fn only_a_parameter_contract_refusal_is_read_as_a_stock_gateway() {
         let rpc = |message: &str| ClientError::Rpc { code: Some(4001), message: message.into(), data: Value::Null };
@@ -1225,16 +1299,16 @@ mod tests {
                     let params = request["params"].clone();
                     let reply = match request["method"].as_str().unwrap() {
                         "session.list" => {
-                            if ["scope", "query", "archive"].iter().any(|key| params.get(*key).is_some()) {
+                            if params.get("archive").is_some() {
                                 refusals.fetch_add(1, Ordering::SeqCst);
                                 json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
                             } else {
-                                assert_eq!(params, json!({"limit":10}), "a latched connection lists in the stock shape");
+                                assert_eq!(params, json!({"scope":"stored","limit":10}), "a latched connection lists in the stock shape");
                                 json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[{"id":"saved","title":"Saved chat"}]}})
                             }
                         }
                         "session.create" => {
-                            assert_eq!(params, json!({"title":"New chat","source":"gui","idempotency_key":"creation"}),
+                            assert_eq!(params, json!({"title":"New chat","source":"gui","request_id":"creation"}),
                                 "the refused list latched the dialect before the create");
                             json!({"jsonrpc":"2.0","id":request["id"],"result":{"stored_session_id":"saved","session_id":"live"}})
                         }
