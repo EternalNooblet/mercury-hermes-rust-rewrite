@@ -160,10 +160,12 @@ async fn mercury_sign_in_with(root: PathBuf, base: String, local_token: Option<S
 
 pub(super) async fn approve_handoff(root: &Path, base: &str, request: &str) -> Result<(), String> {
     let base = key(base);
-    let (saved, tokens) = sign_in_for(&read(root).map_err(ReadError::message)?, &base)
+    let tokens = read(root).map_err(ReadError::message)?.remove(&base)
         .ok_or_else(|| format!("No saved sign-in for {base}. Sign in to that gateway with your browser, then paste the link again."))?;
-    if tokens["mercury"] != true || tokens["provider"] != "google" { return Err(format!("Sign in to {saved} with Google, then paste the link again.")); }
-    let token = access_token(root, &saved).await?;
+    if tokens["mercury"] != true || tokens["provider"] != "google" {
+        return Err(format!("Sign in to {base} with Google, then paste the link again."));
+    }
+    let token = access_token(root, &base).await?;
     let response = client()?.post(format!("{base}/auth/mercury/handoff/approve"))
         .bearer_auth(token).json(&json!({"request": request})).send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() { return Err(format!("Could not approve browser sign-in ({}).", response.status())); }
@@ -205,22 +207,6 @@ fn parse(body: &Value) -> Result<Value, String> {
 fn stored_tokens(root: &Path, base: &str) -> Result<Value, String> {
     read(root).map_err(ReadError::message)?.remove(base)
         .ok_or_else(|| "Sign in to this gateway in Settings › Gateways.".into())
-}
-
-/// The origin of a gateway address, so a sign-in saved for an origin and a link that
-/// names that origin plus a mount path resolve to the same server.
-fn origin(base: &str) -> Option<String> {
-    reqwest::Url::parse(base.trim()).ok().map(|url| url.origin().ascii_serialization())
-}
-
-/// The stored sign-in to approve a browser session with: the entry saved for this exact
-/// gateway address, or else the one saved for the same origin.
-fn sign_in_for(all: &SignIns, base: &str) -> Option<(String, Value)> {
-    let base = key(base);
-    if let Some(tokens) = all.get(&base) { return Some((base, tokens.clone())); }
-    let wanted = origin(&base)?;
-    all.iter().find(|(saved, _)| origin(saved).as_deref() == Some(wanted.as_str()))
-        .map(|(saved, tokens)| (saved.clone(), tokens.clone()))
 }
 
 /// A non-secret, per-sign-in cache namespace. Old sign-ins are upgraded in place.
@@ -444,29 +430,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_approval_finds_the_sign_in_saved_for_the_gateways_origin() {
+    async fn browser_approval_uses_the_sign_in_for_the_full_gateway_address() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mounted = format!("{base}/mercury");
         let approved = Arc::new(AtomicUsize::new(0));
         let seen = approved.clone();
         let app = Router::new().route("/mercury/auth/mercury/handoff/approve", post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
             let seen = seen.clone();
             async move {
-                assert_eq!(headers["authorization"], "Bearer a1");
+                assert_eq!(headers["authorization"], "Bearer mounted-fixture");
                 assert_eq!(body["request"], "abcdefgh123");
                 seen.fetch_add(1, Ordering::Relaxed);
                 axum::http::StatusCode::NO_CONTENT
             }
         }));
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
         let root = tempfile::tempdir().unwrap();
-        // Signed in at the bare origin; the pasted link names the published mount path.
-        write(root.path(), &SignIns::from([(format!("http://127.0.0.1:{port}"),
-            json!({"access_token":"a1", "refresh_token":"r1", "expires_at":now()+3600, "provider":"google", "mercury":true}))])).unwrap();
-        approve_handoff(root.path(), &format!("http://127.0.0.1:{port}/mercury"), "abcdefgh123").await.unwrap();
+        let sign_in = |access, mercury, provider| json!({
+            "access_token": access, "expires_at": now() + 3600, "provider": provider, "mercury": mercury,
+        });
+        let mut entries = SignIns::from([(base, sign_in("root-fixture", true, "google"))]);
+        write(root.path(), &entries).unwrap();
+        let missing = approve_handoff(root.path(), &mounted, "abcdefgh123").await.unwrap_err();
+        assert!(missing.contains(&format!("No saved sign-in for {mounted}")), "{missing}");
+
+        for (mercury, provider) in [(false, "google"), (true, "other")] {
+            entries.insert(mounted.clone(), sign_in("mounted-fixture", mercury, provider));
+            write(root.path(), &entries).unwrap();
+            let wrong_sign_in = approve_handoff(root.path(), &mounted, "abcdefgh123").await.unwrap_err();
+            assert!(wrong_sign_in.contains("with Google"), "{wrong_sign_in}");
+        }
+        assert_eq!(approved.load(Ordering::Relaxed), 0);
+
+        entries.insert(mounted.clone(), sign_in("mounted-fixture", true, "google"));
+        write(root.path(), &entries).unwrap();
+        approve_handoff(root.path(), &format!(" {mounted}/ "), "abcdefgh123").await.unwrap();
         assert_eq!(approved.load(Ordering::Relaxed), 1);
-        let other = approve_handoff(root.path(), "https://other.example/mercury", "abcdefgh123").await.unwrap_err();
-        assert!(other.contains("No saved sign-in for https://other.example/mercury"), "{other}");
+        server.abort();
     }
 
     #[tokio::test]

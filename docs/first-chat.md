@@ -35,7 +35,9 @@ The **Agents** section of the chat sidebar lists profiles on the connected cloud
 
 ## Sign in to a remote gateway with the browser
 
-**Settings → Gateways → Remote** takes the gateway's address, then **Sign in with browser** opens its sign-in page and returns to Mercury. If that return cannot reach Mercury, the sign-in page offers a `mercury://gateway-sign-in?…` link: copy it and paste it into **Paste Mercury browser sign-in link**. The link names its own gateway and request, so approving it does not depend on the address in the Remote URL field; that address still decides which gateway Mercury connects to, including any mount path such as `/mercury`. Compare the code in the panel with the one the browser shows before choosing **Codes match — approve browser sign-in**, which spends the sign-in Mercury saved for that gateway. If the panel reports no saved sign-in, sign in to that gateway first.
+In **Settings → Gateways → Remote**, enter the full gateway address, including its mount path such as `/mercury`. Choose **Sign in with browser** to open its sign-in page. If the browser offers a `mercury://gateway-sign-in?…` link, copy it into **Paste Mercury browser sign-in link**. Compare the code with the one in the browser before choosing **Codes match — approve browser sign-in**.
+
+Approval uses the Google sign-in Mercury saved for the exact gateway address in the link. If the panel reports a missing sign-in, enter that full address in **Remote URL**, sign in there, then paste the link again. The **Remote URL** field controls which gateway the desktop connects to.
 
 ## Use OpenCode Go
 

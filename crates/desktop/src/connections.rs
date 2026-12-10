@@ -285,7 +285,7 @@ impl Handoff {
     /// Whether the Remote URL field already names this gateway. Approval does not
     /// depend on it; only the connection this desktop opens does.
     fn is_for(&self, selected: &str) -> bool {
-        !selected.trim().is_empty() && self.gateway == selected.trim().trim_end_matches('/')
+        self.gateway == selected.trim().trim_end_matches('/')
     }
 }
 
@@ -296,8 +296,10 @@ const NOT_A_SIGN_IN_LINK: &str = "That is not a Mercury sign-in link. Copy the w
 /// whitespace all describe the same request.
 fn parse_handoff(uri: &str) -> Result<Handoff, String> {
     let url = reqwest::Url::parse(uri.trim()).map_err(|_| NOT_A_SIGN_IN_LINK.to_owned())?;
-    let root_path = matches!(url.path(), "" | "/");
-    if url.scheme() != "mercury" || url.host_str() != Some("gateway-sign-in") || !root_path || url.fragment().is_some_and(|f| !f.is_empty()) {
+    if !matches!(
+        (url.scheme(), url.host_str(), url.path(), url.fragment()),
+        ("mercury", Some("gateway-sign-in"), "" | "/", None | Some(""))
+    ) {
         return Err(NOT_A_SIGN_IN_LINK.into());
     }
     let (mut gateway, mut request) = (None, None);
@@ -309,16 +311,18 @@ fn parse_handoff(uri: &str) -> Result<Handoff, String> {
         };
         if slot.replace(value.into_owned()).is_some() { return Err(NOT_A_SIGN_IN_LINK.into()); }
     }
-    let gateway = gateway.ok_or("The link names no gateway.")?.trim_end_matches('/').to_owned();
+    let gateway = gateway.ok_or("The link names no gateway.")?.trim().trim_end_matches('/').to_owned();
     let request = request.ok_or("The link carries no request.")?;
     // Approving spends this desktop's sign-in for that gateway, so the link may only
     // name an address such a sign-in could have been saved for.
     let address = reqwest::Url::parse(&gateway).map_err(|_| "The link's gateway is not an address.".to_owned())?;
-    let loopback = address.host_str().is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
-    if address.scheme() != "https" && !(address.scheme() == "http" && loopback) {
+    if !matches!(
+        (address.scheme(), address.host_str()),
+        ("https", _) | ("http", Some("localhost" | "127.0.0.1" | "[::1]"))
+    ) {
         return Err("The link's gateway is not an HTTPS address.".into());
     }
-    if request.len() < 8 || !request.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if request.len() < 8 || !request.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
         return Err("The link's request identifier is not valid.".into());
     }
     Ok(Handoff { gateway, request })
@@ -1036,18 +1040,60 @@ mod tests {
             assert_eq!(handoff.request, "abcdefgh123");
         }
         let handoff = parse_handoff(link).unwrap();
-        assert!(handoff.is_for("https://example.com/mercury/") && !handoff.is_for("https://example.com"));
+        assert!(handoff.is_for(" https://example.com/mercury/ "));
+        assert!(!handoff.is_for("https://example.com"));
+        for address in ["http://localhost:3000", "http://127.0.0.1:3000", "http://[::1]:3000"] {
+            let uri = format!("mercury://gateway-sign-in?gateway={address}&request=ab-cd_12");
+            let handoff = parse_handoff(&uri).unwrap();
+            assert_eq!(handoff.gateway, address);
+            assert_eq!(handoff.request, "ab-cd_12");
+        }
         for uri in [
             "https://example.com/mercury/login",
             "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abc",
             "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh&request=other",
             "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh123&extra=1",
             "mercury://gateway-sign-in?gateway=http%3A%2F%2Fexample.com&request=abcdefgh123",
-            "mercury://gateway-sign-in#approve?gateway=https%3A%2F%2Fexample.com&request=abcdefgh123",
+            "https://gateway-sign-in?gateway=https://example.com&request=abcdefgh123",
+            "mercury://launch?gateway=https://example.com&request=abcdefgh123",
+            "mercury://gateway-sign-in/pending?gateway=https://example.com&request=abcdefgh123",
+            "mercury://gateway-sign-in?gateway=https://example.com&request=abcdefgh123#bookmark",
+            "mercury://gateway-sign-in?gateway=https://example.com&request=abcd%2Bxyz",
         ] {
             assert!(parse_handoff(uri).is_err(), "{uri}");
         }
     }
+    #[test]
+    fn handoff_panel_shows_the_code_and_the_gateway_for_a_pasted_link() {
+        use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+        isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let waiting = "Browser sign-in is waiting. Open Remote to approve it.";
+            let code = "Compare this code with the browser: abcdefgh";
+            let other_gateway = "This link approves a browser sign-in to https://example.com/mercury.";
+            let shows = |app: &Hermes, text: &str| element_texts(view(app)).iter().any(|line| line.starts_with(text));
+
+            app.connections.selected_mode = Mode::Local;
+            assert!(!shows(&app, waiting));
+            app.connections.handoff_uri = "mercury://gateway-sign-in?gateway=https://example.com/mercury&request=abcdefgh123".into();
+            assert!(shows(&app, waiting));
+
+            app.connections.selected_mode = Mode::Remote;
+            app.connections.draft_url = "https://example.com".into();
+            assert!(!shows(&app, waiting));
+            assert!(shows(&app, code));
+            assert!(shows(&app, other_gateway));
+            app.connections.draft_url = "https://example.com/mercury/".into();
+            assert!(shows(&app, code));
+            assert!(!shows(&app, other_gateway));
+
+            app.connections.handoff_uri.clear();
+            assert!(!shows(&app, code));
+            assert!(!shows(&app, NOT_A_SIGN_IN_LINK));
+        });
+    }
+
     #[test]
     fn config_round_trips_and_token_is_private() {
         let dir = tempfile::tempdir().unwrap();
