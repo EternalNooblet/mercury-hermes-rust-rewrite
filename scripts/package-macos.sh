@@ -11,6 +11,10 @@ sign() {
         codesign --force --options runtime --timestamp --entitlements packaging/macos/entitlements.plist --sign "$identity" "$@"
     fi
 }
+# Check the notarization key before the release build rather than after signing.
+if [ "$identity" != - ] && [ -n "${NOTARY_KEY:-}" ]; then
+    scripts/notary-preflight.sh
+fi
 # hermes-python-host embeds this exact CPython; it ships in Contents/Resources/python.
 if [ -z "${PYO3_CONFIG_FILE:-}" ]; then
     python_settings=$(scripts/python-runtime.sh)

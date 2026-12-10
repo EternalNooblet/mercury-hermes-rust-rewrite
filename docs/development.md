@@ -45,7 +45,7 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 - [Security](../.github/workflows/security.yml) checks dependency sources and licenses, credentials and workflows. See the [security policy](../SECURITY.md) for reporting.
 - [CI review](../.github/workflows/ci-review.yml) keeps one comment on a pull request when a Build, Standards or Security job or workflow fails or is cancelled. For each failed job it lists what [the failure reader](../scripts/ci-failures.sh) finds in the log: failed tests and where they panicked, compiler and Clippy errors with their file and line, missed or timed-out mutants, Rust-only findings, and audit or secret findings. The comment updates as jobs finish and says so once everything passes. It runs from `main`, so a change to it takes effect after merging. Run `DRY_RUN=1 scripts/ci-review-comment.sh <owner/repo> <head-sha> <pr>` to print the comment.
 - [Main red tracker](../.github/workflows/main-red.yml) keeps one issue labelled `main-red` open while main's Build fails, listing the failed jobs the same way, and closes it when main's Build passes again. Run `DRY_RUN=1 scripts/main-red-tracker.sh <owner/repo> <run-id>` to preview it.
-- [Standards](../.github/workflows/standards.yml) checks documentation policy and PR impact, section links and orphan pages with Demon Docs, Cargo dependency direction, and Rust source boundaries. The two jobs can start independently. Both use the pinned setup-go v7.1.0 action to install Go 1.26.5 without dependency caching for the Demon Docs and Pitlord builds. See [documentation checks](documentation-procedure.md#verify-the-change) and [Pitlord operations](../tools/pitlord/README.md) to run these locally.
+- [Standards](../.github/workflows/standards.yml) checks documentation policy and PR impact, section links and orphan pages with Demon Docs, Cargo dependency direction, the [macOS notarization preflight](../scripts/test-notary-preflight.sh), and Rust source boundaries. The two jobs can start independently. Both use the pinned setup-go v7.1.0 action to install Go 1.26.5 without dependency caching for the Demon Docs and Pitlord builds. See [documentation checks](documentation-procedure.md#verify-the-change) and [Pitlord operations](../tools/pitlord/README.md) to run these locally.
 
 Update this page when a workflow change alters what CI runs, when it runs, or how a contributor diagnoses a failure. The PR change-impact check maps workflow files to this development guide. A new analysis tool revision must be available from its upstream repository before hosted CI can check it out.
 
@@ -60,6 +60,8 @@ Run the desktop with a disposable profile and a test provider. Follow [the first
 ## Publish and verify a package
 
 The [build instructions](../README.md#build-from-source) list the package scripts and version-tag behavior. Run the focused test and the applicable startup smoke before relying on a binary distribution. The workflow records package and smoke artifacts for each runner. Use a clean temporary profile when reproducing first-launch issues.
+
+A signed macOS package with `NOTARY_KEY` set first runs [the notarization preflight](../scripts/notary-preflight.sh), before compiling. It fails at once on a malformed `.p8` or on Apple rejecting the key (HTTP 401 or 403), naming the setting to check. A timeout, network error or other server error only warns, and notarization proceeds as before. Unsigned builds skip it.
 
 ## Related docs
 
