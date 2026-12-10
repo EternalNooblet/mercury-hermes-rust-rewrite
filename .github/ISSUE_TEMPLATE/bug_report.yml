@@ -1,0 +1,64 @@
+name: Bug report
+description: Something in Mercury does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security problem, use a [private advisory](https://github.com/itsflownium/mercury-hermes-rust-rewrite/security/advisories/new) instead. Leave out real keys, tokens and private chats.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you saw, and the exact error text if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Settings › Gateways and choose Remote
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Mercury version
+      description: Shown in Settings › About, or the release tag you downloaded (for example v0.2.0-main.1069).
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [macOS (Apple Silicon), macOS (Intel), Windows, Linux]
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Where the agent runs
+      description: The mode chosen in Settings › Gateways.
+      options:
+        - Local (on this computer)
+        - Remote (a gateway URL)
+        - Hermes Cloud (including a Nous portal VM)
+        - SSH
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Terminal output or screenshots
+      description: |
+        Starting Mercury from a terminal shows its log. On macOS run `/Applications/Hermes.app/Contents/MacOS/hermes-desktop`, then reproduce the problem and paste what it printed. Screenshots help for display problems.
+      render: text
