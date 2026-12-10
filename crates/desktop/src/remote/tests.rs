@@ -1103,3 +1103,35 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
     agent.close();
     server.abort();
 }
+
+#[tokio::test]
+async fn only_a_canonical_stock_listing_follows_a_cursor() {
+    use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+    // A Mercury gateway that happens to send a cursor: it is not the canonical paging contract.
+    let router = Router::new()
+        .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+        .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
+            ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    assert!(request["params"].get("cursor").is_none(), "a Mercury gateway is never paged: {request}");
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "sessions":[{"id":"first"}],"next_cursor":"more"}});
+                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                }
+            })
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let conn = Connection::new(root.path().to_owned(), Route::Remote {
+        profile: None,
+        origin: base, stock_base: None, token: "pasted-token".into(), binding: "pasted".into(), tls_ca: None, tls_pin: None,
+    }, Config::default());
+    let listed = conn.request("session.list", json!({"scope":"stored","limit":1000})).await.unwrap();
+    assert!(!conn.is_stock());
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    conn.close();
+    server.abort();
+}

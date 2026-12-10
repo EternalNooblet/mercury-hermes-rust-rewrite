@@ -410,8 +410,8 @@ impl Connection {
                 self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
             reply => reply,
         }.map_err(|e| describe_error(method, &e))?;
-        let result = match asked_limit {
-            Some(wanted) if method == "session.list" && self.is_stock() && !self.legacy.load(Ordering::SeqCst) =>
+        let result = match (method, asked_limit) {
+            ("session.list", Some(wanted)) if self.lists_canonically() =>
                 self.rest_of_stock_listing(result, &asked, wanted).await.map_err(|e| describe_error(method, &e))?,
             _ => result,
         };
@@ -421,6 +421,10 @@ impl Connection {
             self.remember_stock_session(stored, &result)?;
         }
         Ok(result)
+    }
+    /// A stock gateway on the canonical dialect, the only one whose listing hands back a cursor.
+    fn lists_canonically(&self) -> bool {
+        self.is_stock() && !self.legacy.load(Ordering::SeqCst)
     }
     /// The canonical gateway serves a stored listing at most 200 rows a call and hands back a
     /// `next_cursor` for the rest: follow it until the caller's own limit is met.
