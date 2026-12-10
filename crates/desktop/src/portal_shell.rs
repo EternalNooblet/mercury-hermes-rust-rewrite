@@ -92,6 +92,28 @@ fn portal_sidebar_keeps_new_sessions_and_routines_in_their_own_context() {
     });
 }
 
+/// A folder row is quiet at rest and tints on hover, like the section heads around it.
+fn folder_style(dark: bool, status: button::Status) -> button::Style {
+    button::Style {
+        background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.03).into()),
+        text_color: ui::palette(dark).foreground,
+        border: Border { radius: 6.0.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_row_tints_only_while_hovered() {
+    for dark in [false, true] {
+        let idle = folder_style(dark, button::Status::Active);
+        let hovered = folder_style(dark, button::Status::Hovered);
+        assert!(idle.background.is_none(), "an idle folder row has no fill");
+        assert!(hovered.background.is_some(), "a hovered folder row is tinted");
+        assert_eq!(idle.text_color, ui::palette(dark).foreground, "the folder reads as body text");
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn chats_group_under_the_workspace_folder_and_keep_unfiled_ones_last() {
@@ -620,7 +642,7 @@ impl Hermes {
 
     /// A folder row (the stock sidebar's project group): name, count, and a fold chevron.
     fn folder_head(&self, folder: &str, count: usize, open: bool, key: String) -> Element<'_, Message> {
-        let dark = self.dark; let p = ui::palette(dark);
+        let dark = self.dark;
         let muted = roles::ink(dark, 0.62);
         button(row![icon("folder", 13, roles::ink(dark, 0.5)), text(ui::short(folder, 20)).size(13).color(muted).width(Fill),
             text(count.to_string()).size(12).color(roles::ink(dark, 0.45)),
@@ -628,9 +650,7 @@ impl Hermes {
             .spacing(8).align_y(Alignment::Center))
             .height(30).padding([0, 10]).width(Fill)
             .on_press(Message::ToggleFolder(key))
-            .style(move |_, status| button::Style {
-                background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.03).into()),
-                text_color: p.foreground, border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() })
+            .style(move |_, status| folder_style(dark, status))
             .into()
     }
 

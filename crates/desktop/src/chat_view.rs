@@ -9,6 +9,14 @@ mod quick_entry_tests;
 #[cfg(test)]
 mod stock_transcript_tests;
 
+/// `(audience_available, project_scope_available)` from a session-list reply. Project scopes are a
+/// feature of the audience surface, so they stay off when it is off: a gateway that reports the one
+/// without the other never gets project-scoped listings.
+fn scope_flags(rows: &Value) -> (bool, bool) {
+    let audience = rows["audience_available"].as_bool() == Some(true);
+    (audience, rows["project_scope_available"].as_bool() == Some(true) && audience)
+}
+
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
@@ -992,8 +1000,9 @@ impl Hermes {
                 if let Some(remote::Route::Remote { .. }) =
                     self.chat.connection.as_ref().map(|c| &c.route)
                 {
-                    self.chat.audience_available = rows["audience_available"] == true;
-                    self.chat.scopes_available = rows["project_scope_available"] == true && self.chat.audience_available;
+                    let (audience_available, scopes_available) = scope_flags(&rows);
+                    self.chat.audience_available = audience_available;
+                    self.chat.scopes_available = scopes_available;
                     let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.is_stock());
                     let search = self.search.trim().to_lowercase();
                     let sessions: Vec<_> = rows["sessions"]
@@ -1809,3 +1818,15 @@ mod transcript_resend_tests {
 
 #[cfg(test)]
 mod remote_settings_tests;
+
+#[cfg(test)]
+#[test]
+fn project_scopes_need_the_audience_surface() {
+    let flags = |audience: bool, projects: bool| scope_flags(&json!({
+        "audience_available": audience, "project_scope_available": projects
+    }));
+    assert_eq!(flags(true, true), (true, true));
+    assert_eq!(flags(true, false), (true, false));
+    assert_eq!(flags(false, true), (false, false), "projects ride the audience surface");
+    assert_eq!(flags(false, false), (false, false));
+}

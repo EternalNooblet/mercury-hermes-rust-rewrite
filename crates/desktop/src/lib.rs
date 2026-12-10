@@ -189,8 +189,21 @@ fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
     assert!(!gateway_cli_needs_console(None, true, true));
 }
 
-/// The window title carries the build label, so a development build can be told apart from a
-/// release at a glance (the status bar can be hidden or crowded).
+/// The HUD band names itself; the app window carries the build label, so a development build can be
+/// told apart from a release at a glance (the status bar can be hidden or crowded).
+fn window_title(hud: Option<iced::window::Id>, id: iced::window::Id) -> String {
+    if hud == Some(id) { "Hermes HUD".to_owned() } else { build_title().to_owned() }
+}
+
+#[cfg(test)]
+#[test]
+fn the_hud_window_names_itself_and_the_app_window_carries_the_build() {
+    let hud = iced::window::Id::unique();
+    let app = iced::window::Id::unique();
+    assert_eq!(window_title(Some(hud), hud), "Hermes HUD");
+    assert_eq!(window_title(Some(hud), app), build_title());
+    assert_eq!(window_title(None, app), build_title());
+}
 pub(crate) fn build_title() -> &'static str {
     static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TITLE.get_or_init(|| match option_env!("HERMES_DESKTOP_VERSION") {
@@ -242,12 +255,8 @@ pub fn run() -> iced::Result {
     #[cfg(target_os = "macos")]
     let _macos_url_handler = macos_uri::install();
     // A daemon: the app window plus the HUD band (its own window, as in Electron).
-    // `HERMES_DESKTOP_RPC_LOG=1` announces the build and traces the RPC boundary on stderr.
-    if std::env::var_os("HERMES_DESKTOP_RPC_LOG").is_some() {
-        eprintln!("{} starting (rpc trace on)", build_title());
-    }
     iced::daemon(Hermes::new, Hermes::update_synced, Hermes::view_window)
-        .title(|app: &Hermes, id: iced::window::Id| if app.hud.window == Some(id) { "Hermes HUD".to_owned() } else { build_title().to_owned() })
+        .title(|app: &Hermes, id: iced::window::Id| window_title(app.hud.window, id))
         .subscription(Hermes::subscription).theme(|app: &Hermes, _: iced::window::Id| ui::theme_for(app.dark))
         // Windows paint their own backgrounds, so the pet and wake pill can be see-through.
         .style(|app: &Hermes, _theme: &iced::Theme| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: ui::palette(app.dark).foreground })

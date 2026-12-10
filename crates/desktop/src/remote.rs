@@ -72,23 +72,6 @@ fn describe_error(method: &str, error: &ClientError) -> String {
     }
     text
 }
-/// `HERMES_DESKTOP_RPC_LOG=1` traces the remote conversation into stderr: method, payload shape and
-/// every refusal, which is the only way to see what the client put on the wire.
-fn trace_rpc() -> bool { std::env::var_os("HERMES_DESKTOP_RPC_LOG").is_some() }
-fn preview(value: &Value) -> String { value.to_string().chars().take(240).collect() }
-/// Request payloads carry chat text, so the trace logs the shape and never the body of a prompt.
-fn redacted(params: &Value) -> Value {
-    let mut params = params.clone();
-    if let Some(input) = params.as_object_mut() {
-        if let Some(text) = input.get_mut("text") {
-            *text = json!(format!("<{} chars>", text.as_str().map(|text| text.chars().count()).unwrap_or(0)));
-        }
-        if let Some(files) = input.get_mut("attachments") {
-            *files = json!(format!("<{} attachments>", files.as_array().map(Vec::len).unwrap_or(0)));
-        }
-    }
-    params
-}
 /// Whether a refusal is a stock gateway's parameter contract turning down a key it does not
 /// declare: the canonical dispatcher answers `invalid_params` and the Pydantic fallback names
 /// the extra input. A Mercury gateway's refusal carries its own reason text instead.
@@ -402,9 +385,7 @@ impl Connection {
         if self.is_stock() {
             self.prepare_stock_request(method, &mut params).await?;
         }
-        let trace = trace_rpc();
-        if trace { eprintln!("rpc -> {} {method} {}", self.route.label(), preview(&redacted(&params))); }
-        let result = if self.is_stock() && method == "session.create" && params.get("idempotency_key").is_some() {
+        let result = if self.is_stock() && params.get("idempotency_key").is_some() {
             let result = self.client.request(method, params.clone()).await;
             match result {
                 Err(error @ ClientError::Rpc { code: Some(-32602), .. }) if error.to_string().contains("idempotency_key") => {
@@ -419,12 +400,7 @@ impl Connection {
                     self.replay_stock_shape(method, &params).await.unwrap_or(Err(error)),
                 reply => reply,
             }
-        }.map_err(|e| {
-            let described = describe_error(method, &e);
-            if trace { eprintln!("rpc <- {described}"); }
-            described
-        })?;
-        if trace { eprintln!("rpc <- {method} ok {}", preview(&result)); }
+        }.map_err(|e| describe_error(method, &e))?;
         if self.is_stock() && method == "session.create" {
             let stored = result["stored_session_id"].as_str()
                 .filter(|id| !id.is_empty()).ok_or("The gateway returned no stored session ID")?;
@@ -547,9 +523,7 @@ impl Connection {
         self.connect().await.map_err(|error| (error, None))?;
         self.client.request(method, params).await.map_err(|error| {
             let reason = error.reason().map(str::to_owned);
-            let described = describe_error(method, &error);
-            if trace_rpc() { eprintln!("rpc <- {described}"); }
-            (described, reason)
+            (describe_error(method, &error), reason)
         })
     }
     async fn selected_settings(
@@ -1389,10 +1363,56 @@ mod tests {
     #[test]
     fn only_a_parameter_contract_refusal_is_read_as_a_stock_gateway() {
         let rpc = |message: &str| ClientError::Rpc { code: Some(4001), message: message.into(), data: Value::Null };
+        // Each spelling the two stock dialects use, on its own, must be enough.
         assert!(stock_refusal(&rpc("invalid_params")));
-        assert!(stock_refusal(&rpc("invalid params for session.list: scope: Extra inputs are not permitted")));
+        assert!(stock_refusal(&rpc("invalid params for session.list: scope is unknown")));
+        assert!(stock_refusal(&rpc("scope: Extra inputs are not permitted")));
         assert!(!stock_refusal(&rpc("session scope is not available on this gateway")));
         assert!(!stock_refusal(&ClientError::Timeout));
+    }
+
+    #[test]
+    fn a_refusal_message_names_the_keys_the_gateway_refused() {
+        let refused = |data: Value| ClientError::Rpc { code: Some(4001), message: "invalid_params".into(), data };
+        assert_eq!(describe_error("session.list", &refused(json!({"fields":["archive"]}))),
+            "session.list: invalid_params [fields: [\"archive\"]]");
+        assert!(describe_error("session.list", &refused(json!({"field":"query"}))).contains("[field: query]"));
+        assert!(describe_error("prompt.submit", &refused(json!({"detail":"queued is not a boolean"})))
+            .contains("[detail: queued is not a boolean]"));
+        assert_eq!(describe_error("session.list", &refused(json!({"reason":"invalid_params"}))),
+            "session.list: invalid_params", "a bare reason adds nothing to the message");
+        assert_eq!(describe_error("session.list", &ClientError::Timeout), "session.list: gateway request timed out");
+    }
+
+    #[tokio::test]
+    async fn every_profile_bound_call_names_its_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = "https://stock.example".to_owned();
+        let conn = Connection::new(root.path().to_owned(), Route::Remote {
+            profile: Some("worker".into()), origin: origin.clone(), stock_base: Some(origin),
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        }, Config::default());
+        for method in ["session.list", "session.create", "session.resume", "prompt.submit",
+            "approval.respond", "session.interrupt", "session.title", "file.attach", "session.history"] {
+            let mut params = json!({"session_id":"s"});
+            conn.address_profile(method, &mut params);
+            assert_eq!(params["profile"], "worker", "{method} must name its profile");
+        }
+        for method in ["session.mutate", "session.context.refresh"] {
+            let mut params = json!({"session_id":"s"});
+            conn.address_profile(method, &mut params);
+            assert!(params.get("profile").is_none(), "{method} does not declare profile");
+        }
+    }
+
+    #[test]
+    fn a_backend_that_lacks_a_method_says_so_by_code_or_by_message() {
+        let rpc = |code: Option<i64>, message: &str| ClientError::Rpc { code, message: message.into(), data: Value::Null };
+        assert!(unknown_method(&rpc(Some(-32601), "no such method")), "the JSON-RPC code alone");
+        assert!(unknown_method(&rpc(Some(4001), "unknown method: session.activate - not available on this Hermes backend")),
+            "this backend's own wording alone");
+        assert!(!unknown_method(&rpc(Some(4007), "session not found")));
+        assert!(!unknown_method(&ClientError::Timeout));
     }
 
     #[tokio::test]
