@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mounted_profile_gets_its_own_terminal_scope_and_dashboard_sign_in() {
+    fn a_stock_profile_gets_its_own_terminal_scope_and_the_host_sign_in() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Hermes::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
@@ -802,9 +802,11 @@ mod tests {
             app.chat.ready = true;
             app.sync_terminal_context();
             let mounted = app.terminal.target.as_ref().unwrap();
-            assert_ne!(mounted.scope.route, default_scope);
+            assert_ne!(mounted.scope.route, default_scope, "each profile keeps its own terminal scope");
+            // The host's root serves every profile, so the terminal dials it and the profile rides on
+            // the scope; only a cookie-only `/p/<name>` mount would need another URL.
             assert!(matches!(&mounted.access, Access::Remote { url, auth_origin, .. }
-                if url == "https://stock.example/p/worker" && auth_origin == dashboard));
+                if url == dashboard && auth_origin == dashboard));
         });
     }
 
