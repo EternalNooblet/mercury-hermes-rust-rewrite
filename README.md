@@ -10,6 +10,8 @@
 - **Talk instead of typing.** Dictate or start a voice conversation. On Windows and Linux, the built-in recognizer runs locally and can listen for a wake phrase you choose.
 - **Pick up a running terminal.** Mercury embeds [Herdr](https://herdr.dev/tui/), so you can close the desktop window and reconnect to the same shell when you reopen it.
 
+<a name="mercury-vs-stock-hermes-desktop"></a>
+
 ## Benchmarks
 
 | Metric | Stock Hermes | Mercury | Difference |
