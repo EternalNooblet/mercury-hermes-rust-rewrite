@@ -53,6 +53,10 @@ Configure branch protection on `main` to require `Build passed`, both Standards 
 
 The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` when compiling packages. Set it to the registered Mercury Desktop OAuth client ID for a build that offers Google gateway sign-in. For a local package, set the same environment variable before compiling. See [Teams gateway setup](../crates/gateway/README.md#teams-member-profiles).
 
+## Cut a named release
+
+Bump `version` in `Cargo.toml` and `CFBundleShortVersionString` in `packaging/macos/Info.plist`, write `releases/v<version>.md` (its first line, `# <name>`, becomes the release title and the rest its notes), and merge. Then tag the merge commit `v<version>` and push the tag: the [Build workflow](../.github/workflows/build.yml) builds every package and publishes the release. A tag without a notes file gets GitHub's generated notes. The updater orders `v<version>` before that version's `-main.<run>` builds, so tag right after the bump merges.
+
 ## Refresh the desktop guide captures
 
 Run the desktop with a disposable profile and a test provider. Follow [the first-chat guide](first-chat.md) and capture the welcome screen, a chat reply, a pending tool approval, and **Settings → Keyboard Shortcuts**. Use a scratch workspace for the approval example. Replace the matching PNGs in [the documentation assets](../assets/docs) after checking that the captures show no credentials or personal data.

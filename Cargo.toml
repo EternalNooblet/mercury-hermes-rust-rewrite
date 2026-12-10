@@ -6,7 +6,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.2.0"
+version = "0.3.0"
 
 [workspace.dependencies]
 reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "e9fefc5e3d525aba4de6cf1179351962bf6a440e" }
