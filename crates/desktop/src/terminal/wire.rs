@@ -40,9 +40,18 @@ pub(super) struct SocketQuery<'a> {
     pub profile: Option<&'a str>,
 }
 
-/// A local terminal launches from its bookmark; a remote one has no bookmark to read.
-fn launches_from_bookmark(attach: bool, local: bool) -> bool {
-    !attach && local
+/// The launch key a terminal request carries: a local, unattached session launches from its
+/// bookmark, and anything else names a terminal instead.
+fn launch_key(attach: Option<&str>, local: bool, bookmark: &std::path::Path) -> Result<Option<uuid::Uuid>, String> {
+    if attach.is_some() || !local {
+        return Ok(None);
+    }
+    let key = bookmark
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .ok_or("Invalid terminal launch key")?;
+    Ok(Some(key))
 }
 
 /// The ticketed socket URL for one terminal request.
@@ -196,15 +205,11 @@ impl Request {
             "{}/api/host-terminal",
             url.path().trim_end_matches('/')
         ));
-        let launch_key = if !launches_from_bookmark(self.attach.is_some(), matches!(self.access, Access::Local { .. })) {
-            None
-        } else {
-            Some(self.bookmark
-                .file_stem()
-                .and_then(|v| v.to_str())
-                .and_then(|v| uuid::Uuid::parse_str(v).ok())
-                .ok_or("Invalid terminal launch key")?)
-        };
+        let launch_key = launch_key(
+            self.attach.as_deref(),
+            matches!(self.access, Access::Local { .. }),
+            &self.bookmark,
+        )?;
         let profile = match &self.access {
             Access::Local { .. } => None,
             Access::Remote { profile, .. } => profile.as_deref(),
@@ -392,10 +397,14 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn only_a_local_unattached_session_reads_its_bookmark() {
-    assert!(launches_from_bookmark(false, true), "a new local session launches from its bookmark");
-    assert!(!launches_from_bookmark(true, true), "an attach names the terminal, not the bookmark");
-    assert!(!launches_from_bookmark(false, false), "a remote session has no local bookmark");
-    assert!(!launches_from_bookmark(true, false));
+    let id = uuid::Uuid::new_v4();
+    let bookmark = std::path::PathBuf::from(format!("{}.json", id));
+    assert_eq!(launch_key(None, true, &bookmark).unwrap(), Some(id), "a new local session launches from it");
+    assert_eq!(launch_key(Some("A1B2"), true, &bookmark).unwrap(), None, "an attach names the terminal");
+    assert_eq!(launch_key(None, false, &bookmark).unwrap(), None, "a remote session has no local bookmark");
+    assert_eq!(launch_key(Some("A1B2"), false, &bookmark).unwrap(), None);
+    let broken = std::path::PathBuf::from("not-a-key.json");
+    assert!(launch_key(None, true, &broken).is_err(), "a local bookmark that is not a key is a refusal");
 }
 
 #[cfg(test)]
