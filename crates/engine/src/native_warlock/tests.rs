@@ -399,7 +399,11 @@ async fn stdio_review_refuses_revoked_or_cancelled_consent() {
                 cancel.cancel();
             }
         };
-        let (decision, ()) = tokio::join!(ask, respond);
+        let (decision, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(ask, respond)
+        })
+        .await
+        .expect("Warlock asked for and completed consent");
         assert_eq!(decision, accepted && !revoke && !interrupt);
     }
 }
