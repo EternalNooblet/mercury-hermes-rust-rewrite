@@ -57,13 +57,20 @@ async fn model(
             }]}),
             "tool_calls",
         ),
-        Some("skills") if last["role"] == "user" => (
-            json!({"tool_calls":[{
-                "index":0,"id":"warlock-skills","type":"function",
-                "function":{"name":"skills_list","arguments":"{}"}
-            }]}),
-            "tool_calls",
-        ),
+        Some(request @ ("skills" | "skills:managed" | "skills:WARLOCK"))
+            if last["role"] == "user" =>
+        {
+            let arguments = request
+                .split_once(':')
+                .map_or_else(|| json!({}), |(_, category)| json!({"category":category}));
+            (
+                json!({"tool_calls":[{
+                    "index":0,"id":"warlock-skills","type":"function",
+                    "function":{"name":"skills_list","arguments":arguments.to_string()}
+                }]}),
+                "tool_calls",
+            )
+        }
         _ => (json!({"content":"Done"}), "stop"),
     };
     let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
@@ -299,32 +306,32 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
             assert!(!repo.join(".lexicon").exists());
         }
     }
-    let (events, _receiver) = async_channel::unbounded();
-    session
-        .turn(
-            config.clone(),
-            "skills".into(),
-            events,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    let turn = session.history().turns.last().unwrap();
-    let skills = turn
-        .entries
-        .iter()
-        .find_map(|entry| match entry {
-            Entry::Tool { result, .. } => serde_json::from_str::<Value>(result).ok(),
-            _ => None,
-        })
-        .unwrap();
-    let bundled = skills["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|skill| skill["source"] == "warlock")
-        .collect::<Vec<_>>();
-    assert_eq!(bundled.len(), 5);
+    for (prompt, expected) in [("skills:managed", 0), ("skills", 5), ("skills:WARLOCK", 5)] {
+        let (events, _receiver) = async_channel::unbounded();
+        session
+            .turn(
+                config.clone(),
+                prompt.into(),
+                events,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let skills = last_tool(&session);
+        let bundled = skills["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|skill| skill["source"] == "warlock")
+            .collect::<Vec<_>>();
+        assert_eq!(bundled.len(), expected, "{prompt}");
+        assert!(bundled.iter().all(|skill| skill["category"] == "warlock"));
+        assert!(
+            bundled
+                .iter()
+                .all(|skill| { skill["description"].as_str().unwrap().chars().count() <= 60 })
+        );
+    }
     let (events, _receiver) = async_channel::unbounded();
     session
         .turn(

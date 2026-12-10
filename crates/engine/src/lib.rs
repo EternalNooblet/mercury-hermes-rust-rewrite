@@ -1641,7 +1641,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
                 merge_skills(profile, &call.name, &args, local).map(|mut value| {
                     #[cfg(feature = "warlock")]
                     if call.name == "skills_list" && contract.warlock.is_some_and(|turn| turn.allowed(&current)) {
-                        native_warlock::add_skills(&mut value);
+                        native_warlock::add_skills(profile, &args, &mut value);
                     }
                     // Capture native provenance before plugin hooks see or transform the public page.
                     if call.name == "skill_view" {

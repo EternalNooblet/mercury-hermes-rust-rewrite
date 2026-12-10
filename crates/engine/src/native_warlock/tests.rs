@@ -252,8 +252,9 @@ fn refresh_replaces_live_warlock_and_keeps_unrelated_pins() {
 
 #[test]
 fn skill_catalog_and_pages_are_bound_to_the_requested_skill() {
+    let profile = tempfile::tempdir().unwrap();
     let mut result = json!({"skills":[{"name":"local"}]});
-    add_skills(&mut result);
+    add_skills(profile.path(), &json!({}), &mut result);
     assert_eq!(result["skills"].as_array().unwrap().len(), 6);
     assert_eq!(result["skills"][0]["name"], "local");
     let skill = plugin::skills()
@@ -297,6 +298,13 @@ fn skill_catalog_and_pages_are_bound_to_the_requested_skill() {
         skill_view(&json!({"name":"warlock:arcana","limit":0}))
             .unwrap()
             .is_err()
+    );
+    assert_eq!(
+        skill_view(&json!({"name":"warlock:arcana","file_path":"references/missing.md"}))
+            .unwrap()
+            .unwrap_err()
+            .to_string(),
+        "A supporting file for this bundled skill is unavailable"
     );
 }
 

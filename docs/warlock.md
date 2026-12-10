@@ -25,7 +25,7 @@ In **Capabilities → Tools**, enable Warlock and save the bundle directory. A h
 }
 ```
 
-Open the checkout root or an authorized Git worktree. From the chat, use `/warlock help` for the manual, or ask the agent to call `warlock_status` and `warlock_lexicon_doctor`. The agent can discover the five bundled skills through `skills_list` and open them with `skill_view` or `warlock_help`.
+Open the checkout root or an authorized Git worktree. From the chat, use `/warlock help` for the manual, or ask the agent to call `warlock_status` and `warlock_lexicon_doctor`. The agent can discover the five bundled skills through `skills_list`, filter by the `warlock` category, and open them with `skill_view` or `warlock_help`.
 
 ## Use the MCP transport
 

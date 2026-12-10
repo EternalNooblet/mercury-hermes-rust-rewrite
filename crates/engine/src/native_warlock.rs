@@ -349,6 +349,10 @@ pub(super) fn skill_view(args: &Value) -> Option<Result<Value>> {
             .iter()
             .find(|skill| skill.name == name)
             .context("Unknown Warlock skill")?;
+        anyhow::ensure!(
+            args["file_path"].is_null(),
+            "A supporting file for this bundled skill is unavailable"
+        );
         let offset = args["offset"].as_u64().unwrap_or(1);
         let limit = args["limit"].as_u64().unwrap_or(200);
         anyhow::ensure!(
@@ -378,12 +382,21 @@ pub(super) fn skill_view(args: &Value) -> Option<Result<Value>> {
     })())
 }
 
-pub(super) fn add_skills(value: &mut Value) {
+pub(super) fn add_skills(profile: &Path, args: &Value, value: &mut Value) {
+    const CATEGORY: &str = "warlock";
+    if args["category"]
+        .as_str()
+        .is_some_and(|category| !category.eq_ignore_ascii_case(CATEGORY))
+    {
+        return;
+    }
     if let Some(skills) = value["skills"].as_array_mut() {
+        let limit = crate::managed_skills::description_limit(profile);
         skills.extend(plugin::skills().iter().map(|skill| {
             json!({
                 "id":format!("warlock:{}",skill.name), "name":skill.name,
-                "description":skill.description, "source":"warlock"
+                "description":crate::managed_skills::clip_description(skill.description, limit),
+                "category":CATEGORY, "source":"warlock"
             })
         }));
     }
