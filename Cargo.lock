@@ -3656,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-cliproxyapi-launcher"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "hermes-cliproxyapi-plugin",
@@ -3670,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-cliproxyapi-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3699,7 +3699,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-discord-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3789,7 +3789,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3832,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3861,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-gateway-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3906,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-library"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3925,7 +3925,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-python-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "pyo3",
@@ -3936,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-reliquary-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-slack-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3978,7 +3978,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-teams-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "reliquary-governance",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-telegram"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fs2",
  "futures-util",
@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-telegram-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4027,7 +4027,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-whatsapp-plugin"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5539,7 +5539,7 @@ dependencies = [
 
 [[package]]
 name = "mercury-native-speech"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "candle-core",
