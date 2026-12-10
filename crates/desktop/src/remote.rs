@@ -72,8 +72,8 @@ fn describe_error(method: &str, error: &ClientError) -> String {
     }
     text
 }
-/// `HERMES_DESKTOP_RPC_LOG=1` traces the remote conversation into stderr, which run-fresh.cmd
-/// captures: the only way to see what a shipped build really put on the wire.
+/// `HERMES_DESKTOP_RPC_LOG=1` traces the remote conversation into stderr: method, payload shape and
+/// every refusal, which is the only way to see what the client put on the wire.
 fn trace_rpc() -> bool { std::env::var_os("HERMES_DESKTOP_RPC_LOG").is_some() }
 fn preview(value: &Value) -> String { value.to_string().chars().take(240).collect() }
 /// Request payloads carry chat text, so the trace logs the shape and never the body of a prompt.
@@ -1217,6 +1217,7 @@ mod tests {
             .route("/p/worker/api/auth/ws-ticket", post(ticket))
             .route("/api/profiles", get(|headers: HeaderMap| async move {
                 assert_eq!(headers["authorization"], "Bearer stock-fixture");
+                // A host serves any number of profiles; three here, one of them invalid.
                 Json(json!({"profiles":[
                     {"name":"default","model":null},
                     {"name":"worker","model":"fixture-model"},

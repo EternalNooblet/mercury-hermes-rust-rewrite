@@ -189,8 +189,8 @@ fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
     assert!(!gateway_cli_needs_console(None, true, true));
 }
 
-/// The window title carries the build label, so a test build can be told apart from an older
-/// exe at a glance (the status bar can be hidden or crowded).
+/// The window title carries the build label, so a development build can be told apart from a
+/// release at a glance (the status bar can be hidden or crowded).
 pub(crate) fn build_title() -> &'static str {
     static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TITLE.get_or_init(|| match option_env!("HERMES_DESKTOP_VERSION") {
@@ -242,8 +242,10 @@ pub fn run() -> iced::Result {
     #[cfg(target_os = "macos")]
     let _macos_url_handler = macos_uri::install();
     // A daemon: the app window plus the HUD band (its own window, as in Electron).
-    eprintln!("{} starting (rpc trace {})", build_title(),
-        if std::env::var_os("HERMES_DESKTOP_RPC_LOG").is_some() { "on" } else { "off" });
+    // `HERMES_DESKTOP_RPC_LOG=1` announces the build and traces the RPC boundary on stderr.
+    if std::env::var_os("HERMES_DESKTOP_RPC_LOG").is_some() {
+        eprintln!("{} starting (rpc trace on)", build_title());
+    }
     iced::daemon(Hermes::new, Hermes::update_synced, Hermes::view_window)
         .title(|app: &Hermes, id: iced::window::Id| if app.hud.window == Some(id) { "Hermes HUD".to_owned() } else { build_title().to_owned() })
         .subscription(Hermes::subscription).theme(|app: &Hermes, _: iced::window::Id| ui::theme_for(app.dark))
