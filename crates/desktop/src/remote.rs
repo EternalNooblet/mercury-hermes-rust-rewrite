@@ -392,6 +392,9 @@ impl Connection {
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
         let polling = self.legacy.load(Ordering::SeqCst);
+        // The caller's own page size, before the canonical clamp narrows it: a replay on the
+        // polling dialect must not hand the sidebar a 200-row page it never asked for.
+        let asked_limit = params.get("limit").and_then(Value::as_i64);
         if self.is_stock() {
             self.prepare_stock_request_for(method, &mut params, polling).await?;
         }
@@ -407,7 +410,7 @@ impl Connection {
         } else {
             match self.client.request(method, params.clone()).await {
                 Err(error) if stock_refusal(&error) =>
-                    self.replay_stock_shape(method, &params, polling).await.unwrap_or(Err(error)),
+                    self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
                 reply => reply,
             }
         }.map_err(|e| describe_error(method, &e))?;
@@ -422,7 +425,9 @@ impl Connection {
     /// the Mercury shape proves it is stock, and the canonical shape being refused proves it is the
     /// older polling one. Rebuild the payload for that dialect, replay the call once, and keep the
     /// winner for the rest of the connection. `None` when there is no other shape to try.
-    async fn replay_stock_shape(&self, method: &str, sent: &Value, polling: bool) -> Option<Result<Value, ClientError>> {
+    async fn replay_stock_shape(
+        &self, method: &str, sent: &Value, polling: bool, asked_limit: Option<i64>,
+    ) -> Option<Result<Value, ClientError>> {
         if !matches!(&self.route, Route::Remote { .. }) || polling { return None; }
         // Build the other dialect's payload without touching the connection: a probe that is not
         // even different, or that the backend refuses too, must leave the canonical shape in place.
@@ -431,6 +436,11 @@ impl Connection {
         let target_polling = self.is_stock();
         let mut replay = sent.clone();
         self.prepare_stock_request_for(method, &mut replay, target_polling).await.ok()?;
+        if target_polling && method == "session.list"
+            && let Some(limit) = asked_limit
+            && let Some(input) = replay.as_object_mut() {
+            input.insert("limit".into(), json!(limit.clamp(1, 1_000)));
+        }
         if replay == *sent { return None; }
         let reply = self.client.request(method, replay).await;
         if reply.is_ok() {
@@ -1584,6 +1594,136 @@ mod tests {
         assert_eq!(conn.resume("saved", true).await.unwrap()["session_id"], "saved");
         conn.close();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_replay_latches_nothing_and_the_fallback_keeps_the_page() {
+        use axum::{
+            Json, Router,
+            extract::{State, WebSocketUpgrade, ws::Message as WsMessage},
+            http::HeaderMap,
+            routing::{get, post},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        // Mode 0: every list is refused, so both shapes fail. Mode 1: the canonical shape is
+        // refused and the polling shape is accepted, and it must still carry the asked page.
+        async fn ticket(headers: HeaderMap) -> Json<Value> {
+            assert_eq!(headers["authorization"], "Bearer pasted-token");
+            Json(json!({"ticket":"replay-fixture"}))
+        }
+        async fn socket(State(mode): State<Arc<AtomicUsize>>, ws: WebSocketUpgrade) -> axum::response::Response {
+            ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let params = request["params"].clone();
+                    let reply = match request["method"].as_str().unwrap() {
+                        "session.list" => {
+                            let polling = params.get("scope").is_none();
+                            let refuse = mode.load(Ordering::SeqCst) == 0 || !polling;
+                            if refuse {
+                                json!({"jsonrpc":"2.0","id":request["id"],
+                                    "error":{"code":4001,"message":"invalid_params","data":{"reason":"invalid_params"}}})
+                            } else {
+                                assert_eq!(params["limit"], json!(1_000),
+                                    "the fallback keeps the page the sidebar asked for");
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[]}})
+                            }
+                        }
+                        method => panic!("unexpected method {method}"),
+                    };
+                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                }
+            })
+        }
+
+        for (mode_value, expect_ok, expect_latched) in [(0usize, false, false), (1usize, true, true)] {
+            let mode = Arc::new(AtomicUsize::new(mode_value));
+            let router = Router::new()
+                .route("/api/auth/ws-ticket", post(ticket))
+                .route("/api/ws", get(socket))
+                .with_state(mode.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let root = tempfile::tempdir().unwrap();
+            let conn = Connection::new(root.path().to_owned(), Route::Remote {
+                profile: None, origin: base, stock_base: None, token: "pasted-token".into(),
+                binding: "pasted".into(), tls_ca: None, tls_pin: None,
+            }, Config::default());
+            // A route already known to be stock: its first listing is the canonical shape, which is
+            // what the older gateway refuses before the polling shape is tried.
+            conn.stock.store(true, Ordering::SeqCst);
+            let asked = json!({"scope":"stored","query":"","archive":"active","limit":1_000});
+            let reply = conn.request("session.list", asked).await;
+            assert_eq!(reply.is_ok(), expect_ok, "mode {mode_value}");
+            assert_eq!(conn.legacy.load(Ordering::SeqCst), expect_latched,
+                "only a replay that succeeded latches the dialect (mode {mode_value})");
+            conn.close();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_activation_the_backend_cannot_serve_falls_through_or_surfaces() {
+        use axum::{
+            Json, Router,
+            extract::{State, WebSocketUpgrade, ws::Message as WsMessage},
+            http::HeaderMap,
+            routing::{get, post},
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        // Mode 0: the backend has no `session.activate`; mode 1: it refuses it outright.
+        async fn ticket(headers: HeaderMap) -> Json<Value> {
+            assert_eq!(headers["authorization"], "Bearer pasted-token");
+            Json(json!({"ticket":"activate-fixture"}))
+        }
+        async fn socket(State(mode): State<Arc<AtomicUsize>>, ws: WebSocketUpgrade) -> axum::response::Response {
+            ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let reply = match request["method"].as_str().unwrap() {
+                        "session.activate" => match mode.load(Ordering::SeqCst) {
+                            0 => json!({"jsonrpc":"2.0","id":request["id"],
+                                "error":{"code":-32601,"message":"unknown method: session.activate"}}),
+                            _ => json!({"jsonrpc":"2.0","id":request["id"],
+                                "error":{"code":4003,"message":"permission_denied","data":{"reason":"permission_denied"}}}),
+                        },
+                        "session.resume" => json!({"jsonrpc":"2.0","id":request["id"],
+                            "result":{"stored_session_id":"saved","session_id":"saved","messages":[]}}),
+                        method => panic!("unexpected method {method}"),
+                    };
+                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                }
+            })
+        }
+
+        for (mode_value, expect_ok) in [(0usize, true), (1usize, false)] {
+            let mode = Arc::new(AtomicUsize::new(mode_value));
+            let router = Router::new()
+                .route("/api/auth/ws-ticket", post(ticket))
+                .route("/api/ws", get(socket))
+                .with_state(mode.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let root = tempfile::tempdir().unwrap();
+            let conn = Connection::new(root.path().to_owned(), Route::Remote {
+                profile: None, origin: base, stock_base: None, token: "pasted-token".into(),
+                binding: "pasted".into(), tls_ca: None, tls_pin: None,
+            }, Config::default());
+            // A polling connection with a live runtime: resume() takes the activation path.
+            conn.stock.store(true, Ordering::SeqCst);
+            conn.legacy.store(true, Ordering::SeqCst);
+            conn.remember_stock_session("saved", &json!({"session_id":"live"})).unwrap();
+            conn.connect().await.unwrap();
+            let resumed = conn.resume("saved", true).await;
+            assert_eq!(resumed.is_ok(), expect_ok, "mode {mode_value}: {resumed:?}");
+            if expect_ok { assert_eq!(resumed.unwrap()["session_id"], "saved"); }
+            conn.close();
+            server.abort();
+        }
     }
 
     #[tokio::test]
