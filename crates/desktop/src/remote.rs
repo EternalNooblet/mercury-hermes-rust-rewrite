@@ -52,6 +52,12 @@ fn resume_error(error: ClientError) -> String {
 /// `<method>: <message>` plus the gateway's own refusal detail. The stock dispatcher answers
 /// `invalid_params` and puts the offending keys in `data.fields`/`data.field`/`data.detail`, so the
 /// banner alone never says which key it refused.
+/// An activation the backend cannot serve is not a resume failure: the plain resume still can be
+/// tried, so a stale runtime id or a backend without `session.activate` both fall through.
+fn activation_is_recoverable(error: &ClientError) -> bool {
+    unknown_method(error) || matches!(error.reason(), Some("not_found"))
+}
+
 /// `unknown method`: the backend does not serve the call at all (`-32601`, or its own message),
 /// which is how a method from the other stock dialect reads.
 fn unknown_method(error: &ClientError) -> bool {
@@ -149,16 +155,16 @@ impl Route {
     pub fn is_stock(&self) -> bool {
         matches!(self, Self::Remote { stock_base: Some(_), .. })
     }
+    /// The profile this route addresses on a host-scoped stock socket, when it names one.
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::Remote { profile, .. } => profile.as_deref(),
+            Self::Local => None,
+        }
+    }
     /// The profile a host-scoped stock socket addresses, when the route names one.
     pub fn stock_profile(&self) -> Option<&str> {
         match self { Self::Remote { profile, .. } => profile.as_deref(), Self::Local => None }
-    }
-    /// Trace label: the route kind, and for a remote the origin with its stock classification.
-    pub fn label(&self) -> String {
-        match self {
-            Self::Local => "local".into(),
-            Self::Remote { origin, stock_base, .. } => format!("{origin}{}", if stock_base.is_some() { " (stock)" } else { "" }),
-        }
     }
     fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
         if let Self::Remote { stock_base: Some(_), profile: slot, .. } = &mut self {
@@ -205,9 +211,12 @@ fn token_binding(token: &str) -> String {
 impl Route {
     pub fn view_key(&self) -> Option<String> {
         match self {
-        Self::Remote { origin, binding, profile, .. } => Some(format!(
-            "{}:{}:{}:{}", origin.len(), origin, binding, profile.as_deref().unwrap_or("")
-        )),
+        Self::Remote { origin, binding, profile: Some(profile), .. } =>
+            Some(format!("{}:{}:{}:{}", origin.len(), origin, binding, profile)),
+        // A route without a named profile keeps the key it has always had: `gateway-views`
+        // directories and their saved `last-general-session` must survive the update.
+        Self::Remote { origin, binding, profile: None, .. } =>
+            Some(format!("{}:{}:{}", origin.len(), origin, binding)),
         Self::Local => None,
     }
     }
@@ -382,8 +391,9 @@ impl Connection {
     }
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
+        let polling = self.legacy.load(Ordering::SeqCst);
         if self.is_stock() {
-            self.prepare_stock_request(method, &mut params).await?;
+            self.prepare_stock_request_for(method, &mut params, polling).await?;
         }
         let result = if self.is_stock() && params.get("idempotency_key").is_some() {
             let result = self.client.request(method, params.clone()).await;
@@ -397,7 +407,7 @@ impl Connection {
         } else {
             match self.client.request(method, params.clone()).await {
                 Err(error) if stock_refusal(&error) =>
-                    self.replay_stock_shape(method, &params).await.unwrap_or(Err(error)),
+                    self.replay_stock_shape(method, &params, polling).await.unwrap_or(Err(error)),
                 reply => reply,
             }
         }.map_err(|e| describe_error(method, &e))?;
@@ -412,17 +422,21 @@ impl Connection {
     /// the Mercury shape proves it is stock, and the canonical shape being refused proves it is the
     /// older polling one. Rebuild the payload for that dialect, replay the call once, and keep the
     /// winner for the rest of the connection. `None` when there is no other shape to try.
-    async fn replay_stock_shape(&self, method: &str, sent: &Value) -> Option<Result<Value, ClientError>> {
-        if !matches!(&self.route, Route::Remote { .. }) { return None; }
+    async fn replay_stock_shape(&self, method: &str, sent: &Value, polling: bool) -> Option<Result<Value, ClientError>> {
+        if !matches!(&self.route, Route::Remote { .. }) || polling { return None; }
+        // Build the other dialect's payload without touching the connection: a probe that is not
+        // even different, or that the backend refuses too, must leave the canonical shape in place.
+        // An unclassified remote probes the canonical shape (that is what the refusal proved it
+        // speaks); only a route already listing canonically probes the older polling contract.
+        let target_polling = self.is_stock();
         let mut replay = sent.clone();
-        if self.is_stock() {
-            if self.legacy.load(Ordering::SeqCst) { return None; }
-            self.legacy.store(true, Ordering::SeqCst);
-        }
-        self.prepare_stock_request(method, &mut replay).await.ok()?;
+        self.prepare_stock_request_for(method, &mut replay, target_polling).await.ok()?;
         if replay == *sent { return None; }
         let reply = self.client.request(method, replay).await;
-        if reply.is_ok() { self.stock.store(true, Ordering::SeqCst); }
+        if reply.is_ok() {
+            self.stock.store(true, Ordering::SeqCst);
+            if target_polling { self.legacy.store(true, Ordering::SeqCst); }
+        }
         Some(reply)
     }
     fn stock_runtime(&self, stored: &str, attached: bool) -> Option<String> {
@@ -442,15 +456,19 @@ impl Connection {
         Ok(())
     }
     async fn prepare_stock_request(&self, method: &str, params: &mut Value) -> Result<(), String> {
+        self.prepare_stock_request_for(method, params, self.legacy.load(Ordering::SeqCst)).await
+    }
+    async fn prepare_stock_request_for(&self, method: &str, params: &mut Value, legacy: bool) -> Result<(), String> {
         match method {
             "session.list" => {
                 // The canonical list contract is closed and its handler is strict: no `archive`,
                 // `limit` in 1..=200, and a `query` of 1..=200 characters beside `scope: "stored"`.
                 // Archived rows arrive with the page (the app filters them itself); the older
-                // polling dialect takes neither `scope` nor `query` and lists stored rows anyway.
-                let legacy = self.legacy.load(Ordering::SeqCst);
+                // polling dialect takes neither `scope` nor `query`, lists stored rows anyway, and
+                // pages up to 1,000 - so it keeps the sidebar's wider history window.
                 let input = params.as_object_mut().ok_or("Invalid stock session list parameters")?;
-                let limit = input.get("limit").and_then(Value::as_i64).unwrap_or(200).clamp(1, 200);
+                let ceiling = if legacy { 1_000 } else { 200 };
+                let limit = input.get("limit").and_then(Value::as_i64).unwrap_or(ceiling).clamp(1, ceiling);
                 let query = input.get("query").and_then(Value::as_str).map(str::trim)
                     .filter(|text| !text.is_empty())
                     .map(|text| text.chars().take(200).collect::<String>());
@@ -481,7 +499,7 @@ impl Connection {
                 input.remove("profile");
                 // Both dialects key a creation, but by different names: the canonical gateway takes
                 // `request_id` (and `project_id`), the polling one only `idempotency_key`.
-                if self.legacy.load(Ordering::SeqCst) {
+                if legacy {
                     if let Some(request) = input.remove("request_id") {
                         input.insert("idempotency_key".into(), request);
                     }
@@ -656,7 +674,7 @@ impl Connection {
                         self.remember_stock_session(sid, &snapshot)?;
                         return Ok(snapshot);
                     }
-                    Err(error) if unknown_method(&error) || matches!(error.reason(), Some("not_found")) => {}
+                    Err(error) if activation_is_recoverable(&error) => {}
                     Err(ClientError::Rpc { code: Some(4007), .. }) => {}
                     Err(error) => return Err(resume_error(error)),
                 }
@@ -1354,7 +1372,7 @@ mod tests {
         conn.legacy.store(true, Ordering::SeqCst);
         let mut polling = list();
         conn.prepare_stock_request("session.list", &mut polling).await.unwrap();
-        assert_eq!(polling, json!({"limit":200}), "the polling dialect has no picker");
+        assert_eq!(polling, json!({"limit":1000}), "the polling dialect has no picker and pages to 1,000");
         let mut legacy = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"});
         conn.prepare_stock_request("session.create", &mut legacy).await.unwrap();
         assert_eq!(legacy, json!({"title":"New chat","source":"gui","idempotency_key":"r"}));
@@ -1403,6 +1421,64 @@ mod tests {
             conn.address_profile(method, &mut params);
             assert!(params.get("profile").is_none(), "{method} does not declare profile");
         }
+    }
+
+    #[test]
+    fn a_profile_less_route_keeps_the_view_key_it_wrote_before_profiles_existed() {
+        let route = |profile: Option<&str>| Route::Remote {
+            origin: "https://host".into(), stock_base: None, profile: profile.map(str::to_owned),
+            token: "t".into(), binding: "b".into(), tls_ca: None, tls_pin: None,
+        };
+        assert_eq!(route(None).view_key().unwrap(), format!("{}:{}:{}", 12, "https://host", "b"),
+            "an existing gateway-views directory keeps its name");
+        assert_eq!(route(Some("worker")).view_key().unwrap(), format!("{}:{}:{}:worker", 12, "https://host", "b"));
+        assert_eq!(route(Some("worker")).profile(), Some("worker"));
+        assert_eq!(route(None).profile(), None);
+    }
+
+    #[tokio::test]
+    async fn the_polling_dialect_keeps_the_sidebars_wide_history_window() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = "https://stock.example".to_owned();
+        let conn = Connection::new(root.path().to_owned(), Route::Remote {
+            profile: None, origin: origin.clone(), stock_base: Some(origin),
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        }, Config::default());
+
+        let mut polling = json!({"scope":"stored","limit":1000,"query":""});
+        conn.prepare_stock_request_for("session.list", &mut polling, true).await.unwrap();
+        assert_eq!(polling, json!({"limit":1000}), "the polling handler pages to 1,000");
+        let mut canonical = json!({"scope":"stored","limit":1000,"query":""});
+        conn.prepare_stock_request_for("session.list", &mut canonical, false).await.unwrap();
+        assert_eq!(canonical, json!({"scope":"stored","limit":200,"picker":true}), "the canonical page caps at 200");
+    }
+
+    #[tokio::test]
+    async fn building_the_other_shape_does_not_commit_the_connection_to_it() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = "https://stock.example".to_owned();
+        let conn = Connection::new(root.path().to_owned(), Route::Remote {
+            profile: None, origin: origin.clone(), stock_base: Some(origin),
+            token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+        }, Config::default());
+
+        let mut probe = json!({"scope":"stored","limit":10,"query":"x"});
+        conn.prepare_stock_request_for("session.list", &mut probe, true).await.unwrap();
+        assert!(!conn.legacy.load(Ordering::SeqCst), "a payload built for a probe latches nothing");
+        let mut next = json!({"scope":"stored","limit":10,"query":"x"});
+        conn.prepare_stock_request("session.list", &mut next).await.unwrap();
+        assert_eq!(next, json!({"scope":"stored","limit":10,"picker":true,"query":"x"}),
+            "the next canonical listing is intact");
+    }
+
+    #[test]
+    fn an_activation_the_backend_cannot_serve_still_resumes() {
+        let rpc = |code: Option<i64>, data: Value| ClientError::Rpc { code, message: "refused".into(), data };
+        assert!(activation_is_recoverable(&rpc(Some(-32601), Value::Null)), "no such method here");
+        assert!(activation_is_recoverable(&rpc(Some(4001), json!({"reason":"not_found"}))), "a stale runtime id");
+        assert!(!activation_is_recoverable(&rpc(Some(4003), json!({"reason":"permission_denied"}))),
+            "a refusal has to surface");
+        assert!(!activation_is_recoverable(&ClientError::Timeout));
     }
 
     #[test]

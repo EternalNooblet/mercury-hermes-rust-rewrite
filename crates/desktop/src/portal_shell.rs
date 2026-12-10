@@ -92,6 +92,12 @@ fn portal_sidebar_keeps_new_sessions_and_routines_in_their_own_context() {
     });
 }
 
+/// A workspace's display name: its final path component, so `/srv/alpha` reads `alpha`
+/// while the full path stays the group and fold key.
+fn workspace_label(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// A folder row is quiet at rest and tints on hover, like the section heads around it.
 fn folder_style(dark: bool, status: button::Status) -> button::Style {
     button::Style {
@@ -100,6 +106,49 @@ fn folder_style(dark: bool, status: button::Status) -> button::Style {
         border: Border { radius: 6.0.into(), ..Default::default() },
         ..Default::default()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_fold_closes_its_chats_until_a_search_or_a_click_opens_it() {
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+    use serde_json::json;
+
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let summary = |id: &str| crate::remote::remote_summary(&root, "fixture", &json!({"id": id, "title": id})).unwrap();
+        let (alpha, unfiled) = (summary("chat-a"), summary("unfiled"));
+        app.chat.remote_workspaces = [("chat-a".to_owned(), "/srv/alpha".to_owned())].into_iter().collect();
+        let sessions = vec![&alpha, &unfiled];
+
+        // A fold key belongs to one folder on one agent.
+        let key = app.folder_fold_key("/srv/alpha");
+        assert!(!key.is_empty(), "a fold key names something");
+        assert_eq!(key, app.folder_fold_key("/srv/alpha"), "the same folder folds the same way twice");
+        assert_ne!(key, app.folder_fold_key("/srv/beta"), "two folders fold apart");
+
+        // Open: the folder head, its chat, and the unfiled chat outside any fold.
+        let open = element_texts(app.portal_chat_list(sessions.clone(), 0, ""));
+        assert!(open.contains(&"chat-a".to_owned()), "an open folder lists its chat: {open:?}");
+        assert!(open.contains(&"unfiled".to_owned()), "{open:?}");
+
+        // Folded: its chat hides, the unfiled chat stays - it is inside no folder.
+        app.folded_folders.insert(key);
+        let closed = element_texts(app.portal_chat_list(sessions.clone(), 0, ""));
+        assert!(!closed.contains(&"chat-a".to_owned()), "a folded folder hides its chat: {closed:?}");
+        assert!(closed.contains(&"unfiled".to_owned()), "an unfiled chat is never folded away: {closed:?}");
+
+        // A search opens every fold: the match could be inside one.
+        let found = element_texts(app.portal_chat_list(sessions, 0, "  chat "));
+        assert!(found.contains(&"chat-a".to_owned()), "a search opens the fold: {found:?}");
+
+        // With no picker fields the list is flat: no head, both chats.
+        app.chat.remote_workspaces.clear();
+        app.folded_folders.clear();
+        let flat = element_texts(app.portal_chat_list(vec![&alpha, &unfiled], 0, ""));
+        assert_eq!(flat.iter().filter(|text| *text == "chat-a" || *text == "unfiled").count(), 2, "{flat:?}");
+    });
 }
 
 #[cfg(test)]
@@ -130,8 +179,12 @@ fn chats_group_under_the_workspace_folder_and_keep_unfiled_ones_last() {
             ("beta".to_owned(), "/srv/beta".to_owned()),
         ].into_iter().collect();
         let groups = app.workspace_groups(&[&alpha, &beta, &unfiled]);
-        assert_eq!(groups.iter().map(|(folder, _)| folder.as_str()).collect::<Vec<_>>(), ["alpha", "beta", ""],
+        assert_eq!(groups.iter().map(|(folder, _)| folder.as_str()).collect::<Vec<_>>(), ["/srv/alpha", "/srv/beta", ""],
             "folders keep the gateway's recency order and unfiled chats stay last");
+        assert_eq!(workspace_label("/srv/alpha"), "alpha", "the row shows the last component");
+        assert_eq!(workspace_label("/srv/beta/alpha"), "alpha", "two workspaces can share a name");
+        assert_ne!(app.folder_fold_key("/srv/alpha"), app.folder_fold_key("/srv/beta/alpha"),
+            "and they still fold apart");
         assert_eq!(groups[0].1.len(), 1);
         assert_eq!(groups[2].1[0].id, "unfiled");
 
@@ -544,8 +597,7 @@ impl Hermes {
         }
         lists = lists.push(agents_head).push(Space::new().height(8));
 
-        let searching_now = !self.search.trim().is_empty();
-        let mut chats = column![self.portal_chat_list(visible.iter().copied().filter(|s| !s.pinned).collect(), now, searching_now)].spacing(0);
+        let mut chats = column![self.portal_chat_list(visible.iter().copied().filter(|s| !s.pinned).collect(), now, &self.search)].spacing(0);
         if visible.is_empty() {
             chats = chats.push(container(text(if self.search.is_empty() { "No chats yet" } else { "No chats match this search" }).size(13).color(quiet)).padding([10, 14]));
         }
@@ -596,11 +648,11 @@ impl Hermes {
     /// Chats under a stock agent, grouped by the workspace folder the gateway reports for each row
     /// (`picker: true`). A gateway that sends no picker fields, or a local library, keeps the flat
     /// list. Folders keep the gateway's recency order; chats with no folder stay above them.
-    fn portal_chat_list<'a>(&'a self, sessions: Vec<&'a SessionSummary>, now: i64, searching: bool) -> Element<'a, Message> {
+    fn portal_chat_list<'a>(&'a self, sessions: Vec<&'a SessionSummary>, now: i64, query: &str) -> Element<'a, Message> {
+        let searching = !query.trim().is_empty();
         let groups = self.workspace_groups(&sessions);
         let mut list = column![].spacing(0);
-        let folders = groups.iter().filter(|(folder, _)| !folder.is_empty()).count();
-        if folders == 0 {
+        if groups.iter().all(|(folder, _)| folder.is_empty()) {
             for summary in sessions { list = list.push(self.portal_chat_row(summary, now)); }
             return list.into();
         }
@@ -611,7 +663,7 @@ impl Hermes {
             }
             let key = self.folder_fold_key(&folder);
             let open = searching || !self.folded_folders.contains(&key);
-            list = list.push(self.folder_head(&folder, rows.len(), open, key));
+            list = list.push(self.folder_head(workspace_label(&folder), rows.len(), open, key));
             if open {
                 for summary in rows { list = list.push(container(self.portal_chat_row(summary, now)).padding([0, 2])); }
             }
@@ -625,9 +677,10 @@ impl Hermes {
         let mut order: Vec<String> = Vec::new();
         let mut grouped: std::collections::HashMap<String, Vec<&'a SessionSummary>> = Default::default();
         for summary in sessions {
+            // The full path is the group and the fold identity: two checkouts that end
+            // in the same directory name are still two folders.
             let folder = self.chat.remote_workspaces.get(&summary.id)
                 .map(|path| path.trim_end_matches(['/', '\\']))
-                .and_then(|path| path.rsplit(['/', '\\']).next())
                 .unwrap_or_default()
                 .to_owned();
             if !grouped.contains_key(&folder) { order.push(folder.clone()); }

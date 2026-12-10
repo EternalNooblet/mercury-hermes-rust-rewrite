@@ -155,6 +155,7 @@ impl crate::Hermes {
                         else { self.chat.scope.as_deref().map(|id| format!("project:{id}")).unwrap_or_else(|| "general".into()) };
                     let route = format!("{}:scope:{scope}", selected.view_key()?);
                     let auth_origin = selected.auth_origin()?.to_owned();
+                    let profile = selected.profile().map(str::to_owned);
                     let (url, token, tls_ca, tls_pin) = match selected {
                         crate::remote::Route::Local => return None,
                         crate::remote::Route::Remote { origin, token, tls_ca, tls_pin, .. } => (origin, token, tls_ca, tls_pin),
@@ -166,6 +167,7 @@ impl crate::Hermes {
                             url,
                             auth_origin,
                             token,
+                            profile,
                             tls_ca,
                             tls_pin,
                         },
@@ -803,10 +805,10 @@ mod tests {
             app.sync_terminal_context();
             let mounted = app.terminal.target.as_ref().unwrap();
             assert_ne!(mounted.scope.route, default_scope, "each profile keeps its own terminal scope");
-            // The host's root serves every profile, so the terminal dials it and the profile rides on
-            // the scope; only a cookie-only `/p/<name>` mount would need another URL.
-            assert!(matches!(&mounted.access, Access::Remote { url, auth_origin, .. }
-                if url == dashboard && auth_origin == dashboard));
+            // The host's root serves every profile, so the terminal dials it; the profile rides on
+            // the scope and on the socket itself, where the host reads it to pick the session home.
+            assert!(matches!(&mounted.access, Access::Remote { url, auth_origin, profile, .. }
+                if url == dashboard && auth_origin == dashboard && profile.as_deref() == Some("worker")));
         });
     }
 

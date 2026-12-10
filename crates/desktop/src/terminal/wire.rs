@@ -18,9 +18,53 @@ pub(super) enum Access {
         url: String,
         auth_origin: String,
         token: String,
+        /// The profile whose home the host should start the session in.
+        profile: Option<String>,
         tls_ca: Option<PathBuf>,
         tls_pin: Option<Vec<u8>>,
     },
+}
+
+/// What a terminal socket asks the host for. The profile has to ride here: the host resolves the
+/// session's home directory from this parameter, so a sibling profile would otherwise open the
+/// server default home.
+#[derive(Default)]
+pub(super) struct SocketQuery<'a> {
+    pub ticket: &'a str,
+    pub attach: Option<&'a str>,
+    pub launch_key: Option<uuid::Uuid>,
+    pub cwd: Option<&'a std::path::Path>,
+    pub cols: u16,
+    pub rows: u16,
+    pub close: bool,
+    pub profile: Option<&'a str>,
+}
+
+/// The ticketed socket URL for one terminal request.
+pub(super) fn terminal_url(mut url: url::Url, query: &SocketQuery<'_>) -> url::Url {
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("ticket", query.ticket);
+        if let Some(id) = query.attach {
+            pairs.append_pair("attach", id);
+        } else {
+            if let Some(key) = query.launch_key {
+                pairs.append_pair("launch_key", &key.to_string());
+            }
+            if let Some(cwd) = query.cwd {
+                pairs.append_pair("cwd", &cwd.to_string_lossy());
+            }
+        }
+        pairs.append_pair("cols", &query.cols.to_string());
+        pairs.append_pair("rows", &query.rows.to_string());
+        if query.close {
+            pairs.append_pair("action", "close");
+        }
+        if let Some(profile) = query.profile {
+            pairs.append_pair("profile", profile);
+        }
+    }
+    url
 }
 
 const EXPIRED: &str = "Terminal exited or expired";
@@ -69,7 +113,7 @@ impl Access {
                 let (http, ticket) = owner.terminal_ticket().await.map_err(|e| e.to_string())?;
                 Ok((origin(&http)?, ticket))
             }
-            Self::Remote { root, url, auth_origin, token, tls_ca, tls_pin } => {
+            Self::Remote { root, url, auth_origin, token, profile: _, tls_ca, tls_pin } => {
                 let base = origin(url)?;
                 let mut endpoint = base.clone();
                 endpoint.set_path(&format!(
@@ -147,31 +191,29 @@ impl Request {
             "{}/api/host-terminal",
             url.path().trim_end_matches('/')
         ));
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("ticket", &ticket);
-            if let Some(id) = &self.attach {
-                query.append_pair("attach", id);
-            } else {
-                if matches!(self.access, Access::Local { .. }) {
-                    let key = self
-                        .bookmark
-                        .file_stem()
-                        .and_then(|v| v.to_str())
-                        .and_then(|v| uuid::Uuid::parse_str(v).ok())
-                        .ok_or("Invalid terminal launch key")?;
-                    query.append_pair("launch_key", &key.to_string());
-                }
-                if let Some(cwd) = &self.scope.workspace {
-                    query.append_pair("cwd", &cwd.to_string_lossy());
-                }
-            }
-            query.append_pair("cols", &self.cols.to_string());
-            query.append_pair("rows", &self.rows.to_string());
-            if close {
-                query.append_pair("action", "close");
-            }
-        }
+        let launch_key = if self.attach.is_some() || !matches!(self.access, Access::Local { .. }) {
+            None
+        } else {
+            Some(self.bookmark
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .and_then(|v| uuid::Uuid::parse_str(v).ok())
+                .ok_or("Invalid terminal launch key")?)
+        };
+        let profile = match &self.access {
+            Access::Local { .. } => None,
+            Access::Remote { profile, .. } => profile.as_deref(),
+        };
+        let url = terminal_url(url, &SocketQuery {
+            ticket: &ticket,
+            attach: self.attach.as_deref(),
+            launch_key,
+            cwd: self.scope.workspace.as_deref(),
+            cols: self.cols,
+            rows: self.rows,
+            close,
+            profile,
+        });
         let (tls_ca, tls_pin) = match &self.access {
             Access::Local { .. } => (None, None),
             Access::Remote { tls_ca, tls_pin, .. } => (tls_ca.as_deref(), tls_pin.as_deref()),
@@ -340,4 +382,14 @@ mod tests {
         assert!(origin("https://hermes.example.com").is_ok());
         assert!(origin("ws://gateway.lan:6969").is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_named_profile_rides_the_terminal_socket() {
+    let base = url::Url::parse("wss://host/api/host-terminal").unwrap();
+    let named = terminal_url(base.clone(), &SocketQuery { ticket: "t", profile: Some("worker"), ..Default::default() });
+    assert!(named.query().unwrap().contains("profile=worker"), "the host needs the profile to pick the home: {named}");
+    let plain = terminal_url(base, &SocketQuery { ticket: "t", profile: None, ..Default::default() });
+    assert!(!plain.query().unwrap().contains("profile="), "a default route asks for no profile: {plain}");
 }

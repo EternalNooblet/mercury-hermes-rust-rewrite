@@ -17,6 +17,22 @@ fn scope_flags(rows: &Value) -> (bool, bool) {
     (audience, rows["project_scope_available"].as_bool() == Some(true) && audience)
 }
 
+/// A draft belongs to a session that has nothing in it yet, and only to a local one: a remote chat
+/// exists on the backend the moment it is created, so opening it is never a draft.
+fn draft_after_open(empty: bool, remote: bool) -> bool {
+    empty && !remote
+}
+
+/// A draft survives a snapshot only while the session is still empty and nothing is running.
+fn still_draft(was_draft: bool, empty: bool, running: bool) -> bool {
+    was_draft && empty && !running
+}
+
+/// A workspace group needs a path to name itself after.
+fn has_workspace(path: &str) -> bool {
+    !path.trim().is_empty()
+}
+
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
@@ -538,7 +554,7 @@ impl Hermes {
                 }
             }
         }
-        self.fresh_draft = summary.is_empty_draft() && !self.chat.is_remote();
+        self.fresh_draft = draft_after_open(summary.is_empty_draft(), self.chat.is_remote());
         self.refresh_archived_availability();
         self.tabs.activate(&summary, self.fresh_draft);
         self.current = Some(summary);
@@ -1022,7 +1038,7 @@ impl Hermes {
                         true => rows["sessions"].as_array().into_iter().flatten()
                             .filter_map(|row| Some((row["id"].as_str()?.to_owned(),
                                 row["workspace"].as_str().or_else(|| row["cwd"].as_str())?.to_owned())))
-                            .filter(|(_, workspace)| !workspace.trim().is_empty())
+                            .filter(|(_, workspace)| has_workspace(workspace))
                             .collect(),
                         false => Default::default(),
                     };
@@ -1200,7 +1216,7 @@ impl Hermes {
                         })
                     })
                     .collect();
-                self.fresh_draft = self.fresh_draft && self.history.turns.is_empty() && !self.running;
+                self.fresh_draft = still_draft(self.fresh_draft, self.history.turns.is_empty(), self.running);
                 self.refresh_archived_availability();
                 if let Some(prompt) = self.chat.quick_prompt.take() {
                     return self.send_prompt(prompt, false);
@@ -1829,4 +1845,25 @@ fn project_scopes_need_the_audience_surface() {
     assert_eq!(flags(true, false), (true, false));
     assert_eq!(flags(false, true), (false, false), "projects ride the audience surface");
     assert_eq!(flags(false, false), (false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn a_draft_belongs_to_an_empty_local_session_only() {
+    assert!(draft_after_open(true, false), "an empty local session is a draft");
+    assert!(!draft_after_open(true, true), "a remote chat exists on the backend, so it is no draft");
+    assert!(!draft_after_open(false, false), "a chat with turns is no draft");
+
+    assert!(still_draft(true, true, false), "nothing said yet, nothing running");
+    assert!(!still_draft(false, true, false), "it was not a draft");
+    assert!(!still_draft(true, false, false), "it has turns now");
+    assert!(!still_draft(true, true, true), "a running turn is not a draft");
+}
+
+#[cfg(test)]
+#[test]
+fn a_workspace_group_needs_a_named_path() {
+    assert!(has_workspace("/srv/alpha"));
+    assert!(!has_workspace(""));
+    assert!(!has_workspace("   "));
 }

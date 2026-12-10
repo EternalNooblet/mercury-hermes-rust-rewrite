@@ -204,12 +204,41 @@ fn the_hud_window_names_itself_and_the_app_window_carries_the_build() {
     assert_eq!(window_title(Some(hud), app), build_title());
     assert_eq!(window_title(None, app), build_title());
 }
-pub(crate) fn build_title() -> &'static str {
-    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TITLE.get_or_init(|| match option_env!("HERMES_DESKTOP_VERSION") {
+/// The window title a build label makes, given the label this binary was compiled with.
+fn title_for(version: Option<&str>) -> String {
+    match version {
         Some(version) if !version.trim().is_empty() => format!("Hermes {}", version.trim()),
         _ => "Hermes".to_owned(),
-    })
+    }
+}
+
+pub(crate) fn build_title() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| title_for(option_env!("HERMES_DESKTOP_VERSION")))
+}
+
+#[cfg(test)]
+#[test]
+fn a_build_label_names_the_window_and_a_blank_one_falls_back() {
+    assert_eq!(title_for(None), "Hermes");
+    assert_eq!(title_for(Some("")), "Hermes", "an empty label is no label");
+    assert_eq!(title_for(Some("   ")), "Hermes", "nor is a blank one");
+    assert_eq!(title_for(Some(" 1.2.3 ")), "Hermes 1.2.3", "the label is trimmed");
+    assert_eq!(build_title(), title_for(option_env!("HERMES_DESKTOP_VERSION")));
+}
+
+#[cfg(test)]
+#[test]
+fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
+    use crate::interaction_tests::isolated_ui_test;
+
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::ToggleFolder("fold".to_owned()));
+        assert!(app.folded_folders.contains("fold"), "the first click folds");
+        let _ = app.update(Message::ToggleFolder("fold".to_owned()));
+        assert!(!app.folded_folders.contains("fold"), "the second click unfolds");
+    });
 }
 
 pub fn run() -> iced::Result {
