@@ -189,6 +189,16 @@ fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
     assert!(!gateway_cli_needs_console(None, true, true));
 }
 
+/// The window title carries the build label, so a test build can be told apart from an older
+/// exe at a glance (the status bar can be hidden or crowded).
+pub(crate) fn build_title() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| match option_env!("HERMES_DESKTOP_VERSION") {
+        Some(version) if !version.trim().is_empty() => format!("Hermes {}", version.trim()),
+        _ => "Hermes".to_owned(),
+    })
+}
+
 pub fn run() -> iced::Result {
     if let Some(code) = hermes_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
@@ -232,8 +242,10 @@ pub fn run() -> iced::Result {
     #[cfg(target_os = "macos")]
     let _macos_url_handler = macos_uri::install();
     // A daemon: the app window plus the HUD band (its own window, as in Electron).
+    eprintln!("{} starting (rpc trace {})", build_title(),
+        if std::env::var_os("HERMES_DESKTOP_RPC_LOG").is_some() { "on" } else { "off" });
     iced::daemon(Hermes::new, Hermes::update_synced, Hermes::view_window)
-        .title(|app: &Hermes, id: iced::window::Id| if app.hud.window == Some(id) { "Hermes HUD".to_owned() } else { "Hermes".to_owned() })
+        .title(|app: &Hermes, id: iced::window::Id| if app.hud.window == Some(id) { "Hermes HUD".to_owned() } else { build_title().to_owned() })
         .subscription(Hermes::subscription).theme(|app: &Hermes, _: iced::window::Id| ui::theme_for(app.dark))
         // Windows paint their own backgrounds, so the pet and wake pill can be see-through.
         .style(|app: &Hermes, _theme: &iced::Theme| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: ui::palette(app.dark).foreground })
