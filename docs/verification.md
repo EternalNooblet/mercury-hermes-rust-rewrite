@@ -51,7 +51,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | Allowed crate splits pass. Foundational reach-through and coupling stock adapters are rejected. | [Standards tests](../scripts/test_standards.py) and the [architecture rules](../tools/pitlord/README.md) |
 | Workspace tools, `@file` and `@folder` use the selected profile home to keep host migration files private. A separate project with the same directory name remains usable. | [Tool tests](../crates/engine/src/tools.rs) and [prompt and skill reference tests](../crates/engine/src/references.rs) |
 | Stock adapters stay within the messaging boundary. Imports and resolved calls into profile ownership and assembly fail the source gate. | [Pitlord's source rules](../tools/pitlord/semantic.json) |
-| A remote gateway that refuses the Mercury-only session parameters is replayed in the stock dialect, and the connection keeps that dialect for its lifetime, so a stock gateway's chats list even when its route was never recognized as stock. | `only_a_parameter_contract_refusal_is_read_as_a_stock_gateway` and `a_remote_that_refuses_the_mercury_shape_replays_as_stock_and_keeps_it` in [remote tests](../crates/desktop/src/remote.rs) |
+| A remote gateway that refuses the Mercury-only session parameters is replayed in the stock dialect, and the connection keeps that dialect for its lifetime, so a stock gateway's chats list even when its route was never recognized as stock, and a chat opens with `session.resume` on a backend that does not serve `session.activate`. | `only_a_parameter_contract_refusal_is_read_as_a_stock_gateway` and `a_remote_that_refuses_the_mercury_shape_replays_as_stock_and_keeps_it` in [remote tests](../crates/desktop/src/remote.rs) |
 
 ## Related docs
 

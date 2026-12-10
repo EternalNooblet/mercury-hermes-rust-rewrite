@@ -52,6 +52,14 @@ fn resume_error(error: ClientError) -> String {
 /// `<method>: <message>` plus the gateway's own refusal detail. The stock dispatcher answers
 /// `invalid_params` and puts the offending keys in `data.fields`/`data.field`/`data.detail`, so the
 /// banner alone never says which key it refused.
+/// `unknown method`: the backend does not serve the call at all (`-32601`, or its own message),
+/// which is how a method from the other stock dialect reads.
+fn unknown_method(error: &ClientError) -> bool {
+    match error {
+        ClientError::Rpc { code, message, .. } => *code == Some(-32601) || message.contains("unknown method"),
+        _ => false,
+    }
+}
 fn describe_error(method: &str, error: &ClientError) -> String {
     let mut text = format!("{method}: {error}");
     if let ClientError::Rpc { data, .. } = error {
@@ -630,7 +638,9 @@ impl Connection {
     }
     async fn resume(&self, sid: &str, detach_others: bool) -> Result<Value, String> {
         if self.is_stock() {
-            if let Some(runtime) = self.stock_runtime(sid, false) {
+            // The canonical gateway resumes a stored chat with `session.resume` alone and answers
+            // `session.activate` with `unknown method`; only the older polling dialect serves it.
+            if self.legacy.load(Ordering::SeqCst) && let Some(runtime) = self.stock_runtime(sid, false) {
                 if let Some(barrier) = self.client.session_replay_barrier(&runtime) {
                     match barrier.wait().await {
                         true => {}
@@ -642,6 +652,7 @@ impl Connection {
                         self.remember_stock_session(sid, &snapshot)?;
                         return Ok(snapshot);
                     }
+                    Err(error) if unknown_method(&error) || matches!(error.reason(), Some("not_found")) => {}
                     Err(ClientError::Rpc { code: Some(4007), .. }) => {}
                     Err(error) => return Err(resume_error(error)),
                 }
@@ -689,7 +700,7 @@ impl Connection {
                     Err(error) => error,
                     Ok(snap) => {
                         delay = 250;
-                        let stock = self.route.is_stock();
+                        let stock = self.is_stock();
                         let mut runtime = if stock { snap["session_id"].as_str().unwrap_or(&sid).to_owned() } else { sid.clone() };
                         let mut watermark = snap["last_sequence"].as_u64().unwrap_or(0);
                         if out.send(Update::Snapshot(snap)).await.is_err() {
@@ -1216,8 +1227,13 @@ mod tests {
                                 }
                             }
                             "session.resume" => {
-                                assert_eq!(params, &json!({"session_id":"saved-old"}));
-                                json!({"stored_session_id":"saved-old","session_id":"live-old","messages":[]})
+                                // The canonical gateway resumes by stored id and serves no
+                                // `session.activate`; this fixture answers both the same way.
+                                match params["session_id"].as_str() {
+                                    Some("saved-old") => json!({"stored_session_id":"saved-old","session_id":"live-old","messages":[]}),
+                                    Some("saved-new") => json!({"stored_session_id":"saved-new","session_id":"live-new","messages":[]}),
+                                    session => panic!("unexpected resume: {session:?}"),
+                                }
                             }
                             "prompt.submit" => {
                                 assert_eq!(params, &json!({"session_id":"live-old","text":"Hello"}));
@@ -1380,9 +1396,10 @@ mod tests {
                                 "the refused list latched the dialect before the create");
                             json!({"jsonrpc":"2.0","id":request["id"],"result":{"stored_session_id":"saved","session_id":"live"}})
                         }
-                        "session.activate" => {
-                            assert_eq!(params, json!({"session_id":"live"}), "resume addresses the runtime id");
-                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"stored_session_id":"saved","session_id":"live","messages":[]}})
+                        "session.resume" => {
+                            assert_eq!(params, json!({"session_id":"saved"}),
+                                "the canonical backend resumes by stored id, with no session.activate");
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"stored_session_id":"saved","session_id":"saved","messages":[]}})
                         }
                         method => panic!("unexpected method {method}"),
                     };
@@ -1414,7 +1431,7 @@ mod tests {
         assert_eq!(refusals.load(Ordering::SeqCst), 1, "a latched connection never asks twice");
         let created = conn.request("session.create", json!({"title":"New chat","source":"gui","request_id":"creation"})).await.unwrap();
         assert_eq!(created["stored_session_id"], "saved");
-        assert_eq!(conn.resume("saved", true).await.unwrap()["session_id"], "live");
+        assert_eq!(conn.resume("saved", true).await.unwrap()["session_id"], "saved");
         conn.close();
         server.abort();
     }
