@@ -108,8 +108,12 @@ pub(super) enum Route {
     Local,
     Remote {
         origin: String,
-        /// The authenticated dashboard URL for a stock gateway and its profile mounts.
+        /// The authenticated dashboard URL for a stock gateway.
         stock_base: Option<String>,
+        /// The profile a host-scoped stock socket addresses, carried as the `profile` parameter.
+        /// The dashboard authorizes the whole host, while a `/p/<name>` mount is a cookie-only
+        /// page a bearer client cannot open (it answers 302 to /auth/login).
+        profile: Option<String>,
         token: String,
         binding: String,
         tls_ca: Option<PathBuf>,
@@ -149,7 +153,7 @@ impl Route {
         let tls_ca = tls_ca(ca);
         let tls_pin = tls_ca.is_none().then(|| crate::tls_trust::pin(root, &origin)).flatten();
         let stock_base = stock.then(|| origin.clone());
-        Ok(Self::Remote { origin, stock_base, token, binding, tls_ca, tls_pin })
+        Ok(Self::Remote { origin, stock_base, profile: None, token, binding, tls_ca, tls_pin })
     }
     pub fn auth_origin(&self) -> Option<&str> {
         match self {
@@ -160,6 +164,10 @@ impl Route {
     pub fn is_stock(&self) -> bool {
         matches!(self, Self::Remote { stock_base: Some(_), .. })
     }
+    /// The profile a host-scoped stock socket addresses, when the route names one.
+    pub fn stock_profile(&self) -> Option<&str> {
+        match self { Self::Remote { profile, .. } => profile.as_deref(), Self::Local => None }
+    }
     /// Trace label: the route kind, and for a remote the origin with its stock classification.
     pub fn label(&self) -> String {
         match self {
@@ -168,14 +176,13 @@ impl Route {
         }
     }
     fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
-        if let Self::Remote { origin, stock_base: Some(base), .. } = &mut self {
+        if let Self::Remote { stock_base: Some(_), profile: slot, .. } = &mut self {
             if !valid_stock_profile(profile) {
                 return Err("Invalid gateway profile name.".into());
             }
-            *origin = match profile {
-                "default" => base.clone(),
-                _ => format!("{base}/p/{profile}"),
-            };
+            // One root socket addresses every profile the host serves; only the parameter says
+            // which, so the connection, its sign-in and its TLS pin stay the root's.
+            *slot = (profile != "default").then(|| profile.to_owned());
         }
         Ok(self)
     }
@@ -190,6 +197,7 @@ impl Route {
                 Ok(Self::Remote {
                     origin: tunnel.url.clone(),
                     stock_base: None,
+                    profile: None,
                     token: tunnel.token.clone(),
                     binding: token_binding(&tunnel.token),
                     tls_ca: tls_ca(&state.config.tls_ca),
@@ -211,7 +219,12 @@ fn token_binding(token: &str) -> String {
 
 impl Route {
     pub fn view_key(&self) -> Option<String> {
-        match self { Self::Remote { origin, binding, .. } => Some(format!("{}:{}:{}", origin.len(), origin, binding)), Self::Local => None }
+        match self {
+        Self::Remote { origin, binding, profile, .. } => Some(format!(
+            "{}:{}:{}:{}", origin.len(), origin, binding, profile.as_deref().unwrap_or("")
+        )),
+        Self::Local => None,
+    }
     }
 }
 
@@ -513,7 +526,18 @@ impl Connection {
             }
             _ => {}
         }
+        self.address_profile(method, params);
         Ok(())
+    }
+    /// Address the route's profile on the shared, host-scoped stock socket. Only the methods whose
+    /// contracts declare `profile` get it; the RPC trace shows it on the wire.
+    fn address_profile(&self, method: &str, params: &mut Value) {
+        if let Some(profile) = self.route.stock_profile()
+            && matches!(method, "session.list" | "session.create" | "session.resume" | "prompt.submit"
+                | "approval.respond" | "session.interrupt" | "session.title" | "file.attach" | "session.history")
+            && let Some(input) = params.as_object_mut() {
+            input.insert("profile".into(), json!(profile));
+        }
     }
     pub async fn request_reason(&self, method: &str, params: Value) -> Result<Value, (String, Option<String>)> {
         self.connect().await.map_err(|error| (error, None))?;
@@ -647,7 +671,9 @@ impl Connection {
                         false => return Err("Gateway disconnected during replay".into()),
                     }
                 }
-                match self.client.request("session.activate", json!({"session_id":runtime})).await {
+                let mut activate = json!({"session_id":runtime});
+                self.address_profile("session.activate", &mut activate);
+                match self.client.request("session.activate", activate).await {
                     Ok(snapshot) => {
                         self.remember_stock_session(sid, &snapshot)?;
                         return Ok(snapshot);
@@ -657,7 +683,9 @@ impl Connection {
                     Err(error) => return Err(resume_error(error)),
                 }
             }
-            let snapshot = self.client.request("session.resume", json!({"session_id":sid}))
+            let mut resume = json!({"session_id":sid});
+            self.address_profile("session.resume", &mut resume);
+            let snapshot = self.client.request("session.resume", resume)
                 .await.map_err(resume_error)?;
             self.remember_stock_session(sid, &snapshot)?;
             return Ok(snapshot);
@@ -1175,17 +1203,19 @@ mod tests {
                     {"name":"../other"},
                 ]}))
             }))
+            // The dashboard authorizes the whole host: one root socket serves every profile, and
+            // the frame's `profile` parameter picks the sibling (a `/p/<name>` mount is a
+            // cookie-only page a bearer client cannot open).
             .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
-                ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
-                    while socket.recv().await.is_some() {}
-                })
-            }))
-            .route("/p/worker/api/ws", get(|ws: WebSocketUpgrade| async move {
                 ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
                     let mut unkeyed_attempts = 0;
                     while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
                         let request: Value = serde_json::from_str(&text).unwrap();
-                        let params = &request["params"];
+                        let mut params = request["params"].clone();
+                        let profile = params.as_object_mut().and_then(|object| object.remove("profile"));
+                        assert_eq!(profile.as_ref().and_then(Value::as_str), Some("worker"),
+                            "the shared socket selects the profile by parameter");
+                        let params = &params;
                         let outcome = match request["method"].as_str().unwrap() {
                             "session.list" => {
                                 assert_eq!(params, &json!({"scope":"stored","limit":10}));
@@ -1304,6 +1334,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let origin = "http://127.0.0.1:1".to_owned();
         let conn = Connection::new(root.path().to_owned(), Route::Remote {
+            profile: None,
             origin: origin.clone(), stock_base: Some(origin), token: "fixture".into(),
             binding: "fixture".into(), tls_ca: None, tls_pin: None,
         }, Config::default());
@@ -1420,6 +1451,7 @@ mod tests {
         // A pasted token: the route has no sign-in record to read a dialect from, so its first
         // call is the Mercury shape and the gateway's refusal is the only evidence there is.
         let conn = Connection::new(root.path().to_owned(), Route::Remote {
+            profile: None,
             origin: base, stock_base: None, token: "pasted-token".into(), binding: "pasted".into(), tls_ca: None, tls_pin: None,
         }, Config::default());
         assert!(!conn.is_stock());
@@ -1437,11 +1469,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mounted_stock_socket_refreshes_only_a_rejected_dashboard_sign_in() {
+    async fn a_rejected_dashboard_sign_in_refreshes_the_root_ticket_once() {
         use axum::{Json, Router, extract::WebSocketUpgrade, http::{HeaderMap, StatusCode},
             response::IntoResponse, routing::{get, post}};
         use std::sync::atomic::AtomicUsize;
 
+        // One root socket serves every profile, so one sign-in and one ticket belong to the host,
+        // not to a `/p/<name>` mount: a rejected ticket rotates that gateway's token exactly once.
         let refreshes = Arc::new(AtomicUsize::new(0));
         let count = refreshes.clone();
         let router = Router::new()
@@ -1452,14 +1486,13 @@ mod tests {
                     Json(json!({"access_token":"renewed","expires_at":chrono::Utc::now().timestamp()+3600}))
                 }
             }))
-            .route("/p/worker/api/auth/ws-ticket", post(|headers: HeaderMap| async move {
+            .route("/api/auth/ws-ticket", post(|headers: HeaderMap| async move {
                 match headers["authorization"].to_str().unwrap() {
                     "Bearer renewed" => Json(json!({"ticket":"renewed-ticket"})).into_response(),
                     _ => StatusCode::UNAUTHORIZED.into_response(),
                 }
             }))
-            .route("/p/unavailable/api/auth/ws-ticket", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
-            .route("/p/worker/api/ws", get(|ws: WebSocketUpgrade| async move {
+            .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
                 ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
                     while socket.recv().await.is_some() {}
                 })
@@ -1471,21 +1504,12 @@ mod tests {
         super::super::gateway_oauth::save_stock_fixture_login(root.path(), &base);
         let dashboard = Route::remote(root.path(), &base, "").unwrap();
         let worker = dashboard.clone().for_stock_profile("worker").unwrap();
-        let unavailable = dashboard.for_stock_profile("unavailable").unwrap();
-        let connection = |route| Connection::new(root.path().into(), route, Config::default());
-        let unavailable = connection(unavailable);
-        assert!(unavailable.connect().await.unwrap_err().contains("ticket was refused"));
-        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
-
-        let static_token = Route::Remote {
-            origin: format!("{base}/p/worker"), stock_base: None, token: "static".into(),
-            binding: "static-fixture".into(), tls_ca: None, tls_pin: None,
-        };
-        assert_eq!(connection(static_token).connect().await.unwrap_err(), ClientError::Unauthorized.to_string());
-        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
-        let worker = connection(worker);
+        assert_eq!(worker.auth_origin(), Some(base.as_str()), "a profile shares the host's sign-in");
+        assert_ne!(dashboard.view_key(), worker.view_key(), "each profile is its own view");
+        assert_eq!(worker.stock_profile(), Some("worker"));
+        let worker = Connection::new(root.path().into(), worker, Config::default());
         worker.connect().await.unwrap();
-        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1, "one rejection rotates the token once");
         worker.close();
         server.abort();
     }
@@ -1524,8 +1548,8 @@ mod tests {
         let first = fixture("first").await;
         let second = fixture("second").await;
         let root = tempfile::tempdir().unwrap();
-        let a = Connection::new(root.path().to_owned(), Route::Remote { origin:first, stock_base: None, token:"first".into(), binding:"a".into(), tls_ca: None, tls_pin: None }, Config::default());
-        let b = Connection::new(root.path().to_owned(), Route::Remote { origin:second, stock_base: None, token:"second".into(), binding:"b".into(), tls_ca: None, tls_pin: None }, Config::default());
+        let a = Connection::new(root.path().to_owned(), Route::Remote { profile: None, origin:first, stock_base: None, token:"first".into(), binding:"a".into(), tls_ca: None, tls_pin: None }, Config::default());
+        let b = Connection::new(root.path().to_owned(), Route::Remote { profile: None, origin:second, stock_base: None, token:"second".into(), binding:"b".into(), tls_ca: None, tls_pin: None }, Config::default());
         let (a_result, b_result) = tokio::join!(a.request("session.list", json!({})), b.request("session.list", json!({})));
         assert_eq!(a_result.unwrap()["gateway"], "first");
         assert_eq!(b_result.unwrap()["gateway"], "second");
@@ -1581,6 +1605,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let root = tempfile::tempdir().unwrap();
         let connection = Connection::new(root.path().into(), Route::Remote {
+            profile: None,
             origin, stock_base: None, token: "fixture".into(), binding: "test".into(), tls_ca: None, tls_pin: None,
         }, Config::default());
         connection.connect().await.unwrap();
@@ -1608,7 +1633,7 @@ mod tests {
     #[test]
     fn remote_cache_isolated_by_gateway_and_sign_in() {
         let root = tempfile::tempdir().unwrap();
-        let route = |origin: &str, binding: &str| Route::Remote { origin: origin.into(), stock_base: None, token: String::new(), binding: binding.into(), tls_ca: None, tls_pin: None };
+        let route = |origin: &str, binding: &str| Route::Remote { profile: None, origin: origin.into(), stock_base: None, token: String::new(), binding: binding.into(), tls_ca: None, tls_pin: None };
         let a = route("https://a.example", "member-one");
         let b = route("https://b.example", "member-one");
         let c = route("https://a.example", "member-two");

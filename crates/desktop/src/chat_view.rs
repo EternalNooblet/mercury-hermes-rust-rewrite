@@ -319,7 +319,7 @@ impl Hermes {
         if let remote::Route::Remote { origin, binding, tls_ca, tls_pin, .. } = &route {
             let stale: Vec<_> = self.gateway_pool.keys().filter(|key| {
                 key.auth_origin() == route.auth_origin() && **key != route && matches!(
-                    key, remote::Route::Remote { origin: old, binding: old_binding, tls_ca: old_ca, tls_pin: old_pin, .. }
+                    key, remote::Route::Remote { profile: None, origin: old, binding: old_binding, tls_ca: old_ca, tls_pin: old_pin, .. }
                         if old == origin || old_binding != binding || old_ca != tls_ca || old_pin != tls_pin
                 )
             }).cloned().collect();
@@ -1534,7 +1534,7 @@ mod transcript_resend_tests {
             let root = app.library.as_ref().unwrap().root().to_owned();
             let base = "https://cloud.example";
             let other = "https://unrelated.example";
-            let stock = |origin: &str, dashboard: &str, binding: &str| remote::Route::Remote {
+            let stock = |origin: &str, dashboard: &str, binding: &str| remote::Route::Remote { profile: None,
                 origin: origin.into(), stock_base: Some(dashboard.into()), token: String::new(),
                 binding: binding.into(), tls_ca: None, tls_pin: None,
             };
@@ -1630,6 +1630,7 @@ mod transcript_resend_tests {
                 assert!(app.sessions.iter().any(|row| row.id == "missing"));
 
                 let native = remote::Connection::new(root, remote::Route::Remote {
+                    profile: None,
                     origin, stock_base: None, token: "native-fixture".into(),
                     binding: "native".into(), tls_ca: None, tls_pin: None,
                 }, Config::default());
