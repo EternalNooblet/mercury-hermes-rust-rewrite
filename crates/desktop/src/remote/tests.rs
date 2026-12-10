@@ -199,6 +199,13 @@ async fn stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids()
                                     assert_eq!(params, &json!({"title":"New chat","source":"gui","request_id":"creation"}));
                                     json!({"stored_session_id":"saved-new","session_id":"live-new"})
                                 }
+                                "Legacy" if params.get("request_id").is_some() => {
+                                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                                        "code":-32602,"message":"invalid params for session.create: request_id"
+                                    }});
+                                    socket.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                                    continue;
+                                }
                                 "Legacy" if params.get("idempotency_key").is_some() => {
                                     let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
                                         "code":-32602,"message":"Unknown parameter idempotency_key"
@@ -207,19 +214,37 @@ async fn stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids()
                                     continue;
                                 }
                                 "Legacy" => json!({"stored_session_id":"saved-legacy","session_id":"live-legacy"}),
-                                "Rejected" | "Unkeyed" => {
-                                    let message = if params["title"] == "Rejected" {
-                                        "bad title"
-                                    } else {
-                                        unkeyed_attempts += 1;
-                                        if unkeyed_attempts == 1 { "idempotency_key requires a newer gateway" } else { "unexpected retry" }
+                                "Rejected" | "Unkeyed" | "Unavailable" => {
+                                    let (code, message) = match params["title"].as_str().unwrap() {
+                                        "Rejected" => (-32602, "bad title"),
+                                        "Unavailable" if params.get("idempotency_key").is_some() =>
+                                            (4001, "idempotency_key service unavailable"),
+                                        "Unavailable" => (4001, "unexpected retry"),
+                                        _ => {
+                                            unkeyed_attempts += 1;
+                                            (-32602, if unkeyed_attempts == 1 {
+                                                "idempotency_key requires a newer gateway"
+                                            } else {
+                                                "unexpected retry"
+                                            })
+                                        }
                                     };
-                                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message}});
+                                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":code,"message":message}});
                                     socket.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
                                     continue;
                                 }
                                 title => panic!("unexpected creation title {title}"),
                             }
+                        }
+                        "session.history" => {
+                            let message = if params.get("idempotency_key").is_some() {
+                                "idempotency_key is only for creation"
+                            } else {
+                                "unexpected retry"
+                            };
+                            let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message}});
+                            socket.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
+                            continue;
                         }
                         "session.activate" => {
                             match params["session_id"].as_str() {
@@ -268,17 +293,31 @@ async fn stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids()
     assert_eq!(worker.auth_origin(), Some(base.as_str()));
     assert_ne!(route.view_key(), worker.view_key());
     assert!(worker.clone().for_stock_profile("default").unwrap() == route);
+
+    let polling = Connection::new(root.path().to_owned(), worker.clone(), Config::default());
+    // New Chat may be the first RPC, before listing has selected the polling dialect.
+    let legacy = polling.request("session.create", json!({"title":"Legacy","request_id":"legacy-key"})).await.unwrap();
+    assert_eq!(legacy["stored_session_id"], "saved-legacy");
+    assert!(polling.legacy.load(Ordering::SeqCst));
+    assert_eq!(polling.request("session.create", json!({"title":"Legacy","request_id":"next-key"}))
+        .await.unwrap()["stored_session_id"], "saved-legacy");
+    let bad = polling.request("session.create", json!({"title":"Rejected","request_id":"invalid"})).await.unwrap_err();
+    assert!(bad.contains("bad title"), "{bad}");
+    let unavailable = polling.request("session.create", json!({"title":"Unavailable","request_id":"unavailable"}))
+        .await.unwrap_err();
+    assert!(unavailable.contains("idempotency_key service unavailable"), "{unavailable}");
+    let unkeyed = polling.request("session.create", json!({"title":"Unkeyed"})).await.unwrap_err();
+    assert!(unkeyed.contains("idempotency_key requires a newer gateway"), "{unkeyed}");
+    let history = polling.request("session.history", json!({"session_id":"saved-old","idempotency_key":"fixture"}))
+        .await.unwrap_err();
+    assert!(history.contains("idempotency_key is only for creation"), "{history}");
+    polling.close();
+
     let worker = Connection::new(root.path().to_owned(), worker, Config::default());
     let list = worker.request("session.list", json!({"scope":"stored","archive":"active","query":"","limit":10})).await.unwrap();
     assert_eq!(list["sessions"][0]["id"], "saved-old");
     let created = worker.request("session.create", json!({"title":"New chat","source":"gui","request_id":"creation"})).await.unwrap();
     assert_eq!(created["stored_session_id"], "saved-new");
-    let legacy = worker.request("session.create", json!({"title":"Legacy","request_id":"legacy-key"})).await.unwrap();
-    assert_eq!(legacy["stored_session_id"], "saved-legacy");
-    let bad = worker.request("session.create", json!({"title":"Rejected","request_id":"invalid"})).await.unwrap_err();
-    assert!(bad.contains("bad title"), "{bad}");
-    let unkeyed = worker.request("session.create", json!({"title":"Unkeyed"})).await.unwrap_err();
-    assert!(unkeyed.contains("idempotency_key"), "{unkeyed}");
     assert_eq!(worker.resume("saved-new", true).await.unwrap()["session_id"], "live-new");
     assert_eq!(worker.resume("saved-old", true).await.unwrap()["session_id"], "live-old");
     assert_eq!(worker.stock_runtime("saved-old", true).as_deref(), Some("live-old"));

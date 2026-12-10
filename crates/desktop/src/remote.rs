@@ -396,28 +396,18 @@ impl Connection {
     }
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
+        let stock = self.is_stock();
         let polling = self.legacy.load(Ordering::SeqCst);
         // The caller's own page size, before the canonical clamp narrows it: a replay on the
         // polling dialect must not hand the sidebar a 200-row page it never asked for.
         let asked_limit = params.get("limit").and_then(Value::as_i64);
-        if self.is_stock() {
+        if stock {
             self.prepare_stock_request_for(method, &mut params, polling).await?;
         }
-        let result = if self.is_stock() && params.get("idempotency_key").is_some() {
-            let result = self.client.request(method, params.clone()).await;
-            match result {
-                Err(error @ ClientError::Rpc { code: Some(-32602), .. }) if error.to_string().contains("idempotency_key") => {
-                    params.as_object_mut().unwrap().remove("idempotency_key");
-                    self.client.request(method, params).await
-                }
-                result => result,
-            }
-        } else {
-            match self.client.request(method, params.clone()).await {
-                Err(error) if stock_refusal(&error) =>
-                    self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
-                reply => reply,
-            }
+        let result = match self.send_shape(method, params.clone(), stock).await {
+            Err(error) if stock_refusal(&error) =>
+                self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
+            reply => reply,
         }.map_err(|e| describe_error(method, &e))?;
         if self.is_stock() && method == "session.create" {
             let stored = result["stored_session_id"].as_str()
@@ -426,6 +416,21 @@ impl Connection {
         }
         Ok(result)
     }
+    /// Older stock gateways can create a chat without a key after explicitly rejecting the field.
+    async fn send_shape(&self, method: &str, mut params: Value, stock: bool) -> Result<Value, ClientError> {
+        if stock && method == "session.create" && params.get("idempotency_key").is_some() {
+            match self.client.request(method, params.clone()).await {
+                Err(error @ ClientError::Rpc { code: Some(-32602), .. })
+                    if error.to_string().contains("idempotency_key") =>
+                {
+                    params.as_object_mut().unwrap().remove("idempotency_key");
+                }
+                reply => return reply,
+            }
+        }
+        self.client.request(method, params).await
+    }
+
     /// A remote gateway that refuses a parameter contract is speaking the other stock dialect:
     /// the Mercury shape proves it is stock, and the canonical shape being refused proves it is the
     /// older polling one. Rebuild the payload for that dialect, replay the call once, and keep the
@@ -447,7 +452,7 @@ impl Connection {
             input.insert("limit".into(), json!(limit.clamp(1, 1_000)));
         }
         if replay == *sent { return None; }
-        let reply = self.client.request(method, replay).await;
+        let reply = self.send_shape(method, replay, target_polling).await;
         if reply.is_ok() {
             self.stock.store(true, Ordering::SeqCst);
             if target_polling { self.legacy.store(true, Ordering::SeqCst); }
