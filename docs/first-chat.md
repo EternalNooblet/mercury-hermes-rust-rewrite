@@ -33,6 +33,12 @@ Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, se
 
 The **Agents** section of the chat sidebar lists profiles on the connected cloud gateway. Select a profile to see its chats. Every profile on that gateway uses the same dashboard sign-in, and a chat opens with the history saved under its selected profile.
 
+## Sign in to a remote gateway with the browser
+
+In **Settings → Gateways → Remote**, enter the full gateway address, including its mount path such as `/mercury`. Choose **Sign in with browser** to open its sign-in page. If the browser offers a `mercury://gateway-sign-in?…` link, copy it into **Paste Mercury browser sign-in link**. Compare the code with the one in the browser before choosing **Codes match — approve browser sign-in**.
+
+Approval uses the Google sign-in Mercury saved for the exact gateway address in the link. If the panel reports a missing sign-in, enter that full address in **Remote URL**, sign in there, then paste the link again. The **Remote URL** field controls which gateway the desktop connects to.
+
 ## Use OpenCode Go
 
 **Settings → Providers → Accounts → OpenCode Go** (or **API keys → OpenCode Go**) opens the OpenCode Go key form; saving a key for `https://opencode.ai/inference/go`, then **Discover models** lists the models that key can use. Mercury also accepts the older `https://opencode.ai/zen/go/v1` URL, but the documented `/inference/go` base is the preferred and verified route.

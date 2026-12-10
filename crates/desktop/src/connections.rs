@@ -30,7 +30,7 @@ pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub sa
 pub(super) enum Action {
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
-    GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
+    GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(String, Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
     ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
     ProviderBaseUrl(String), ProviderModel(String), ProviderApiKey(String),
@@ -275,16 +275,57 @@ fn ssh_aliases() -> Vec<String> {
     out.sort(); out.dedup(); out
 }
 
-fn parse_handoff(uri: &str, selected: &str) -> Result<(String, String), String> {
-    let url = reqwest::Url::parse(uri).map_err(|_| "Invalid Mercury sign-in link.")?;
-    if url.scheme() != "mercury" || url.host_str() != Some("gateway-sign-in") || !url.path().is_empty() || url.fragment().is_some() { return Err("Invalid Mercury sign-in link.".into()); }
-    let pairs: Vec<_> = url.query_pairs().collect();
-    if pairs.len() != 2 { return Err("Invalid Mercury sign-in link.".into()); }
-    let gateway = pairs.iter().find(|(k, _)| k == "gateway").map(|(_, v)| v.to_string()).ok_or("Missing gateway.")?;
-    let request = pairs.iter().find(|(k, _)| k == "request").map(|(_, v)| v.to_string()).ok_or("Missing request.")?;
-    if gateway.trim_end_matches('/') != selected.trim().trim_end_matches('/') { return Err("This link is for a different gateway. Select that gateway first.".into()); }
-    if request.len() < 8 || !request.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return Err("Invalid request identifier.".into()); }
-    Ok((gateway, request))
+/// A browser sign-in link: the gateway the request belongs to, and the request itself.
+struct Handoff {
+    gateway: String,
+    request: String,
+}
+
+impl Handoff {
+    /// Whether the Remote URL field already names this gateway. Approval does not
+    /// depend on it; only the connection this desktop opens does.
+    fn is_for(&self, selected: &str) -> bool {
+        self.gateway == selected.trim().trim_end_matches('/')
+    }
+}
+
+const NOT_A_SIGN_IN_LINK: &str = "That is not a Mercury sign-in link. Copy the whole mercury://gateway-sign-in link from the browser.";
+
+/// Reads the link the gateway's sign-in page hands out. Browsers and chat clients
+/// re-serialize it, so an empty path ("/"), an empty fragment ("#") and surrounding
+/// whitespace all describe the same request.
+fn parse_handoff(uri: &str) -> Result<Handoff, String> {
+    let url = reqwest::Url::parse(uri.trim()).map_err(|_| NOT_A_SIGN_IN_LINK.to_owned())?;
+    if !matches!(
+        (url.scheme(), url.host_str(), url.path(), url.fragment()),
+        ("mercury", Some("gateway-sign-in"), "" | "/", None | Some(""))
+    ) {
+        return Err(NOT_A_SIGN_IN_LINK.into());
+    }
+    let (mut gateway, mut request) = (None, None);
+    for (name, value) in url.query_pairs() {
+        let slot = match name.as_ref() {
+            "gateway" => &mut gateway,
+            "request" => &mut request,
+            _ => return Err(NOT_A_SIGN_IN_LINK.into()),
+        };
+        if slot.replace(value.into_owned()).is_some() { return Err(NOT_A_SIGN_IN_LINK.into()); }
+    }
+    let gateway = gateway.ok_or("The link names no gateway.")?.trim().trim_end_matches('/').to_owned();
+    let request = request.ok_or("The link carries no request.")?;
+    // Approving spends this desktop's sign-in for that gateway, so the link may only
+    // name an address such a sign-in could have been saved for.
+    let address = reqwest::Url::parse(&gateway).map_err(|_| "The link's gateway is not an address.".to_owned())?;
+    if !matches!(
+        (address.scheme(), address.host_str()),
+        ("https", _) | ("http", Some("localhost" | "127.0.0.1" | "[::1]"))
+    ) {
+        return Err("The link's gateway is not an HTTPS address.".into());
+    }
+    if request.len() < 8 || !request.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return Err("The link's request identifier is not valid.".into());
+    }
+    Ok(Handoff { gateway, request })
 }
 
 /// GET {url}/api/status with the saved session token (fetchConnectionStatus).
@@ -515,10 +556,20 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::HandoffUri(uri) => { state.handoff_uri = uri; changed = false; }
         Action::HandoffApprove => {
-            let (base, request) = match parse_handoff(&state.handoff_uri, &state.config.url) { Ok(v) => v, Err(e) => { state.result = Some(Err(e)); return Task::none(); } };
-            return Task::perform(async move { gateway_oauth::approve_handoff(&root, &base, &request).await }, |r| Message::Connection(Action::HandoffApproved(r)));
+            let handoff = match parse_handoff(&state.handoff_uri) { Ok(handoff) => handoff, Err(error) => { state.result = Some(Err(error)); return Task::none(); } };
+            // The link names the gateway and the request, so approve them there. The Remote
+            // URL field only decides which connection this desktop opens afterwards.
+            let (root, gateway, request) = (root.clone(), handoff.gateway, handoff.request);
+            state.result = Some(Ok("Approving the browser sign-in…".into()));
+            let done = gateway.clone();
+            return Task::perform(async move { gateway_oauth::approve_handoff(&root, &gateway, &request).await },
+                move |result| Message::Connection(Action::HandoffApproved(done.clone(), result)));
         }
-        Action::HandoffApproved(result) => { changed = false; state.result = Some(result.map(|_| "Browser sign-in approved.".into())); if state.result.as_ref().is_some_and(Result::is_ok) { state.handoff_uri.clear(); } }
+        Action::HandoffApproved(gateway, result) => {
+            changed = false;
+            state.result = Some(result.map(|_| format!("Approved the browser sign-in for {gateway}.")));
+            if state.result.as_ref().is_some_and(Result::is_ok) { state.handoff_uri.clear(); }
+        }
         Action::AskResetGatewaySignIns(ask) => { state.confirm_reset = ask; changed = false; }
         Action::ResetUnreadableGatewaySignIns => {
             changed = false;
@@ -794,7 +845,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
     };
     let mut body = column![settings::section_title("Connection mode", dark), modes, text(description).size(13).color(p.muted)].spacing(10);
     if mode != Mode::Remote && !state.handoff_uri.is_empty() {
-        body = body.push(text("Browser sign-in is waiting. Select the matching Remote gateway to review it.").size(12).color(p.muted));
+        body = body.push(text("Browser sign-in is waiting. Open Remote to approve it.").size(12).color(p.muted));
     }
     match mode {
         Mode::Local => { body = body.push(Space::new().height(8)).push(super::local_gateway::view(app)); }
@@ -823,9 +874,12 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             }
             body = body.push(text_input("Paste Mercury browser sign-in link", &state.handoff_uri).size(12).padding([7, 10]).on_input(|v| Message::Connection(Action::HandoffUri(v))));
             if !state.handoff_uri.is_empty() {
-                match parse_handoff(&state.handoff_uri, &url) {
-                    Ok((_, request)) => {
-                        body = body.push(text(format!("Compare this code with the browser: {}", &request[..8])).size(12).color(p.muted));
+                match parse_handoff(&state.handoff_uri) {
+                    Ok(handoff) => {
+                        body = body.push(text(format!("Compare this code with the browser: {}", &handoff.request[..8])).size(12).color(p.muted));
+                        if !handoff.is_for(&url) {
+                            body = body.push(text(format!("This link approves a browser sign-in to {}. Set that as the Remote URL to connect here.", handoff.gateway)).size(12).color(p.muted));
+                        }
                         body = body.push(button(text("Codes match — approve browser sign-in").size(12)).padding([5, 12]).on_press(Message::Connection(Action::HandoffApprove)));
                     }
                     Err(error) => body = body.push(text(error).size(12).color(p.muted)),
@@ -974,13 +1028,72 @@ mod tests {
         assert_eq!(saved_token(dir.path(), "https://b.example").unwrap(), "second");
     }
     #[test]
-    fn handoff_binds_selected_gateway_and_validates_request() {
-        let link = "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh123";
-        assert_eq!(parse_handoff(link, "https://example.com/").unwrap().1, "abcdefgh123");
-        assert!(parse_handoff(link, "https://other.example").is_err());
-        assert!(parse_handoff("mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abc", "https://example.com").is_err());
-        assert!(parse_handoff("mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh&request=other", "https://example.com").is_err());
+    fn handoff_links_are_read_in_the_shapes_browsers_and_chat_clients_produce() {
+        let link = "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com%2Fmercury&request=abcdefgh123";
+        for uri in [
+            link,
+            " \nmercury://gateway-sign-in/?gateway=https%3A%2F%2Fexample.com%2Fmercury&request=abcdefgh123\n",
+            "mercury://gateway-sign-in?request=abcdefgh123&gateway=https://example.com/mercury/#",
+        ] {
+            let handoff = parse_handoff(uri).unwrap();
+            assert_eq!(handoff.gateway, "https://example.com/mercury", "{uri}");
+            assert_eq!(handoff.request, "abcdefgh123");
+        }
+        let handoff = parse_handoff(link).unwrap();
+        assert!(handoff.is_for(" https://example.com/mercury/ "));
+        assert!(!handoff.is_for("https://example.com"));
+        for address in ["http://localhost:3000", "http://127.0.0.1:3000", "http://[::1]:3000"] {
+            let uri = format!("mercury://gateway-sign-in?gateway={address}&request=ab-cd_12");
+            let handoff = parse_handoff(&uri).unwrap();
+            assert_eq!(handoff.gateway, address);
+            assert_eq!(handoff.request, "ab-cd_12");
+        }
+        for uri in [
+            "https://example.com/mercury/login",
+            "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abc",
+            "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh&request=other",
+            "mercury://gateway-sign-in?gateway=https%3A%2F%2Fexample.com&request=abcdefgh123&extra=1",
+            "mercury://gateway-sign-in?gateway=http%3A%2F%2Fexample.com&request=abcdefgh123",
+            "https://gateway-sign-in?gateway=https://example.com&request=abcdefgh123",
+            "mercury://launch?gateway=https://example.com&request=abcdefgh123",
+            "mercury://gateway-sign-in/pending?gateway=https://example.com&request=abcdefgh123",
+            "mercury://gateway-sign-in?gateway=https://example.com&request=abcdefgh123#bookmark",
+            "mercury://gateway-sign-in?gateway=https://example.com&request=abcd%2Bxyz",
+        ] {
+            assert!(parse_handoff(uri).is_err(), "{uri}");
+        }
     }
+    #[test]
+    fn handoff_panel_shows_the_code_and_the_gateway_for_a_pasted_link() {
+        use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+        isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let waiting = "Browser sign-in is waiting. Open Remote to approve it.";
+            let code = "Compare this code with the browser: abcdefgh";
+            let other_gateway = "This link approves a browser sign-in to https://example.com/mercury.";
+            let shows = |app: &Hermes, text: &str| element_texts(view(app)).iter().any(|line| line.starts_with(text));
+
+            app.connections.selected_mode = Mode::Local;
+            assert!(!shows(&app, waiting));
+            app.connections.handoff_uri = "mercury://gateway-sign-in?gateway=https://example.com/mercury&request=abcdefgh123".into();
+            assert!(shows(&app, waiting));
+
+            app.connections.selected_mode = Mode::Remote;
+            app.connections.draft_url = "https://example.com".into();
+            assert!(!shows(&app, waiting));
+            assert!(shows(&app, code));
+            assert!(shows(&app, other_gateway));
+            app.connections.draft_url = "https://example.com/mercury/".into();
+            assert!(shows(&app, code));
+            assert!(!shows(&app, other_gateway));
+
+            app.connections.handoff_uri.clear();
+            assert!(!shows(&app, code));
+            assert!(!shows(&app, NOT_A_SIGN_IN_LINK));
+        });
+    }
+
     #[test]
     fn config_round_trips_and_token_is_private() {
         let dir = tempfile::tempdir().unwrap();
