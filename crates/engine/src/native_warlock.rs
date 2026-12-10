@@ -349,10 +349,12 @@ pub(super) fn skill_view(args: &Value) -> Option<Result<Value>> {
             .iter()
             .find(|skill| skill.name == name)
             .context("Unknown Warlock skill")?;
-        anyhow::ensure!(
-            args["file_path"].is_null(),
-            "A supporting file for this bundled skill is unavailable"
-        );
+        if let Some(path) = args["file_path"].as_str() {
+            anyhow::ensure!(
+                crate::tools::local_path(path)? == Path::new("SKILL.md"),
+                "A supporting file for this bundled skill is unavailable"
+            );
+        }
         let offset = args["offset"].as_u64().unwrap_or(1);
         let limit = args["limit"].as_u64().unwrap_or(200);
         anyhow::ensure!(

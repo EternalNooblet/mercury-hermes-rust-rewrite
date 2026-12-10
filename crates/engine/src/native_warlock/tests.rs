@@ -277,6 +277,12 @@ fn skill_catalog_and_pages_are_bound_to_the_requested_skill() {
     assert_eq!(page["lines_returned"], 2);
     assert_eq!(page["next_offset"], 4);
     assert_eq!(page["truncated"], true);
+    let explicit = skill_view(&json!({
+        "name":"warlock:arcana", "file_path":"./SKILL.md", "offset":2, "limit":2
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(explicit, page);
     let end = skill_view(&json!({"name":"warlock:arcana","offset":page["total_lines"],"limit":2}))
         .unwrap()
         .unwrap();

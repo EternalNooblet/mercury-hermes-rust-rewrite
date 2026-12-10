@@ -650,7 +650,7 @@ fn relative_path(context: &Context, raw: &str) -> Result<PathBuf> {
     local_path(&relative.to_string_lossy())
 }
 
-fn local_path(raw: &str) -> Result<PathBuf> {
+pub(super) fn local_path(raw: &str) -> Result<PathBuf> {
     ensure!(
         !raw.is_empty() && raw.len() <= MAX_PATH_BYTES && !raw.chars().any(char::is_control),
         "Invalid relative path"

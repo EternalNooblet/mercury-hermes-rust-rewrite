@@ -53,7 +53,7 @@ async fn model(
         Some("skill") if last["role"] == "user" => (
             json!({"tool_calls":[{
                 "index":0,"id":"warlock-skill","type":"function",
-                "function":{"name":"skill_view","arguments":"{\"name\":\"warlock:arcana\"}"}
+                "function":{"name":"skill_view","arguments":r#"{"name":"warlock:arcana","file_path":"SKILL.md"}"#}
             }]}),
             "tool_calls",
         ),
