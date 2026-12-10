@@ -49,6 +49,38 @@ const POLICY_INVALID: &str = "Gateway permission changed";
 fn resume_error(error: ClientError) -> String {
     if matches!(error.reason(), Some("permission_denied" | "policy_changed")) { POLICY_INVALID.into() } else { error.to_string() }
 }
+/// `<method>: <message>` plus the gateway's own refusal detail. The stock dispatcher answers
+/// `invalid_params` and puts the offending keys in `data.fields`/`data.field`/`data.detail`, so the
+/// banner alone never says which key it refused.
+fn describe_error(method: &str, error: &ClientError) -> String {
+    let mut text = format!("{method}: {error}");
+    if let ClientError::Rpc { data, .. } = error {
+        for key in ["fields", "field", "detail"] {
+            if let Some(value) = data.get(key).filter(|value| !value.is_null()) {
+                let shown = match value { Value::String(text) => text.clone(), other => other.to_string() };
+                text.push_str(&format!(" [{key}: {}]", shown.chars().take(120).collect::<String>()));
+            }
+        }
+    }
+    text
+}
+/// `HERMES_DESKTOP_RPC_LOG=1` traces the remote conversation into stderr, which run-fresh.cmd
+/// captures: the only way to see what a shipped build really put on the wire.
+fn trace_rpc() -> bool { std::env::var_os("HERMES_DESKTOP_RPC_LOG").is_some() }
+fn preview(value: &Value) -> String { value.to_string().chars().take(240).collect() }
+/// Request payloads carry chat text, so the trace logs the shape and never the body of a prompt.
+fn redacted(params: &Value) -> Value {
+    let mut params = params.clone();
+    if let Some(input) = params.as_object_mut() {
+        if let Some(text) = input.get_mut("text") {
+            *text = json!(format!("<{} chars>", text.as_str().map(|text| text.chars().count()).unwrap_or(0)));
+        }
+        if let Some(files) = input.get_mut("attachments") {
+            *files = json!(format!("<{} attachments>", files.as_array().map(Vec::len).unwrap_or(0)));
+        }
+    }
+    params
+}
 /// Whether a refusal is a stock gateway's parameter contract turning down a key it does not
 /// declare: the canonical dispatcher answers `invalid_params` and the Pydantic fallback names
 /// the extra input. A Mercury gateway's refusal carries its own reason text instead.
@@ -119,6 +151,13 @@ impl Route {
     }
     pub fn is_stock(&self) -> bool {
         matches!(self, Self::Remote { stock_base: Some(_), .. })
+    }
+    /// Trace label: the route kind, and for a remote the origin with its stock classification.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Local => "local".into(),
+            Self::Remote { origin, stock_base, .. } => format!("{origin}{}", if stock_base.is_some() { " (stock)" } else { "" }),
+        }
     }
     fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
         if let Self::Remote { origin, stock_base: Some(base), .. } = &mut self {
@@ -340,6 +379,8 @@ impl Connection {
         if self.is_stock() {
             self.prepare_stock_request(method, &mut params).await?;
         }
+        let trace = trace_rpc();
+        if trace { eprintln!("rpc -> {} {method} {}", self.route.label(), preview(&redacted(&params))); }
         let result = if self.is_stock() && method == "session.create" && params.get("idempotency_key").is_some() {
             let result = self.client.request(method, params.clone()).await;
             match result {
@@ -355,7 +396,12 @@ impl Connection {
                     self.replay_stock_shape(method, &params).await.unwrap_or(Err(error)),
                 reply => reply,
             }
-        }.map_err(|e| format!("{method}: {e}"))?;
+        }.map_err(|e| {
+            let described = describe_error(method, &e);
+            if trace { eprintln!("rpc <- {described}"); }
+            described
+        })?;
+        if trace { eprintln!("rpc <- {method} ok {}", preview(&result)); }
         if self.is_stock() && method == "session.create" {
             let stored = result["stored_session_id"].as_str()
                 .filter(|id| !id.is_empty()).ok_or("The gateway returned no stored session ID")?;
@@ -465,7 +511,9 @@ impl Connection {
         self.connect().await.map_err(|error| (error, None))?;
         self.client.request(method, params).await.map_err(|error| {
             let reason = error.reason().map(str::to_owned);
-            (format!("{method}: {error}"), reason)
+            let described = describe_error(method, &error);
+            if trace_rpc() { eprintln!("rpc <- {described}"); }
+            (described, reason)
         })
     }
     async fn selected_settings(
@@ -1299,12 +1347,32 @@ mod tests {
                     let params = request["params"].clone();
                     let reply = match request["method"].as_str().unwrap() {
                         "session.list" => {
-                            if params.get("archive").is_some() {
-                                refusals.fetch_add(1, Ordering::SeqCst);
-                                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
+                            // The rules measured on the live canonical gateway: a closed key set,
+                            // `limit` in 1..=200, and a non-empty `query` only beside scope=stored.
+                            let declared = ["limit", "title", "include_hidden", "scope", "workspace", "picker", "query", "cursor"];
+                            let unknown: Vec<&str> = params.as_object().unwrap().keys()
+                                .map(String::as_str).filter(|key| !declared.contains(key)).collect();
+                            let limit = params.get("limit").and_then(Value::as_i64);
+                            let query = params.get("query").and_then(Value::as_str);
+                            let refusal = if !unknown.is_empty() {
+                                Some(json!({"reason":"invalid_params","fields":unknown}))
+                            } else if limit.is_none_or(|limit| !(1..=200).contains(&limit)) {
+                                Some(json!({"reason":"invalid_params"}))
+                            } else if params.get("query").is_some()
+                                && (params["scope"] != "stored" || query.is_none_or(|text| text.trim().is_empty())) {
+                                Some(json!({"reason":"invalid_params","field":"query"}))
                             } else {
-                                assert_eq!(params, json!({"scope":"stored","limit":10}), "a latched connection lists in the stock shape");
-                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[{"id":"saved","title":"Saved chat"}]}})
+                                None
+                            };
+                            match refusal {
+                                Some(data) => {
+                                    refusals.fetch_add(1, Ordering::SeqCst);
+                                    json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params","data":data}})
+                                }
+                                None => {
+                                    assert_eq!(params, json!({"scope":"stored","limit":10}), "a latched connection lists in the stock shape");
+                                    json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":[{"id":"saved","title":"Saved chat"}]}})
+                                }
                             }
                         }
                         "session.create" => {
