@@ -1049,3 +1049,57 @@ fn stock_snapshot_preserves_tool_identity() {
     );
     assert!(matches!(&h.turns[0].entries[1], Entry::Tool{id,..} if id == "x"));
 }
+
+#[tokio::test]
+async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
+    use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+    // The canonical gateway: stored scope, at most 200 rows a call, a cursor for the rest.
+    let router = Router::new()
+        .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+        .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
+            ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let params = &request["params"];
+                    let limit = params["limit"].as_u64().unwrap_or(200);
+                    let reply = if request["method"] != "session.list" || params["scope"] != "stored" || !(1..=200).contains(&limit) {
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
+                    } else {
+                        if params["cursor"] == "stuck" || limit == 3 {
+                            // A gateway whose cursor never advances: one row, then empty pages.
+                            let rows = if params["cursor"] == "stuck" { json!([]) } else { json!([{"id":"only"}]) };
+                            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":"stuck"}});
+                            if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                            continue;
+                        }
+                        let start: u64 = params["cursor"].as_str().map_or(0, |cursor| cursor.parse().unwrap());
+                        let end = (start + limit).min(250);
+                        let rows: Vec<_> = (start..end).map(|n| json!({"id":format!("chat-{n}")})).collect();
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"scope":"stored",
+                            "next_cursor": if end < 250 { json!(end.to_string()) } else { Value::Null }}})
+                    };
+                    if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                }
+            })
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    super::super::gateway_oauth::save_stock_fixture_login(root.path(), &base);
+    let agent = Connection::new(root.path().to_owned(), Route::remote(root.path(), &base, "").unwrap(), Config::default());
+
+    let ids = |listing: &Value| listing["sessions"].as_array().unwrap().iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let all = ids(&agent.request("session.list", json!({"scope":"stored","query":"","archive":"active","limit":1000})).await.unwrap());
+    assert_eq!(all.len(), 250, "the sidebar's 1,000-row window reaches past the first page");
+    assert_eq!((all[0].as_str(), all[249].as_str()), ("chat-0", "chat-249"));
+    let some = ids(&agent.request("session.list", json!({"scope":"stored","limit":220})).await.unwrap());
+    assert_eq!(some.len(), 220, "the next page asks only for what is still missing");
+    let one = ids(&agent.request("session.list", json!({"scope":"stored","limit":1})).await.unwrap());
+    assert_eq!(one, ["chat-0"], "a page that meets the limit stops there");
+    let stuck = ids(&agent.request("session.list", json!({"scope":"stored","limit":3})).await.unwrap());
+    assert_eq!(stuck, ["only"], "an empty page ends the listing even with a cursor");
+    agent.close();
+    server.abort();
+}
