@@ -698,7 +698,7 @@ fn about(app:&Hermes)->Element<'_,Message>{
     let p=ui::palette(app.dark);
     let revision=option_env!("HERMES_DESKTOP_SOURCE_REVISION").unwrap_or("0284ce17d9bf9ed2f1832ad8950dfac2394d45ab");
     let version=crate::updates::current();
-    let brand=iced::widget::image(ui::static_image(if app.dark {include_bytes!("../assets/nous-girl-dark.png").as_slice()} else {include_bytes!("../assets/nous-girl.png").as_slice()}))
+    let brand=iced::widget::image(ui::static_image(include_bytes!("../../../assets/icon.png").as_slice()))
         .width(Length::Fixed(64.0)).height(Length::Fixed(64.0));
     let hero=column![brand,
         column![text("Hermes").size(18).font(ui::medium()),text(format!("Version {version} · Native (Rust)")).size(12).color(p.muted)].spacing(4).align_x(Alignment::Center)]
