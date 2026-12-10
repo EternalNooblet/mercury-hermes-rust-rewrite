@@ -77,7 +77,7 @@ jobs:
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh
-        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never
       # restores a cache (the step is skipped), so nothing a pull request wrote reaches a release.
       - if: github.event_name == 'pull_request'
@@ -462,7 +462,7 @@ jobs:
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh
-        run: '"CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV'
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       # The linked WhatsApp tests run the bridge under Bun, which is not preinstalled.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
