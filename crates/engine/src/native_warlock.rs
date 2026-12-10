@@ -206,10 +206,8 @@ impl Turn {
             }
         };
         if call.name == "warlock_help" {
-            return Ok(match plugin::help(&Value::Object(args)) {
-                Ok(result) => (true, result),
-                Err(error) => (false, error.value()),
-            });
+            let result = super::warlock_help(&Value::Object(args));
+            return Ok((!result["error"].is_object(), result));
         }
         let Some(binding) = &self.binding else {
             if call.name == "warlock_status" && args.is_empty() {

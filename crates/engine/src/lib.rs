@@ -19,9 +19,7 @@ pub fn warlock_help(args: &Value) -> Value {
 
 /// Lists the native Warlock definitions for profile capability discovery.
 #[cfg(feature = "warlock")]
-pub fn warlock_tool_specs() -> impl Iterator<Item = Value> {
-    hermes_warlock_tools::tool_specs()
-}
+pub use hermes_warlock_tools::tool_specs as warlock_tool_specs;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 mod file_lock;

@@ -121,6 +121,23 @@ async fn native_turn_reuses_only_the_current_interactive_checkout() {
     );
     assert!(cache.is_none());
 
+    let other = fixture.root.with_file_name("other");
+    std::fs::create_dir(&other).unwrap();
+    let other_context = tools::Context::new(&other).unwrap();
+    let old_binding = fixture.open(&mut cache).await.binding.unwrap();
+    let new_binding = Turn::open(
+        &mut cache,
+        &other_context,
+        &fixture.profile,
+        &fixture.settings(),
+        true,
+    )
+    .await
+    .unwrap()
+    .binding
+    .unwrap();
+    assert!(!Arc::ptr_eq(&old_binding, &new_binding));
+
     let old = fixture.root.with_file_name("old");
     std::fs::rename(&fixture.root, old).unwrap();
     std::fs::create_dir(&fixture.root).unwrap();
@@ -345,7 +362,7 @@ async fn native_write_rechecks_profile_before_running() {
     })
     .await
     .unwrap();
-    assert!(!result.unwrap().0);
+    assert_eq!(result.unwrap(), (false, crate::unavailable_tool()));
     assert!(!fixture.root.join(".lexicon").exists());
 }
 
