@@ -189,6 +189,58 @@ fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
     assert!(!gateway_cli_needs_console(None, true, true));
 }
 
+/// The HUD band names itself; the app window carries the build label, so a development build can be
+/// told apart from a release at a glance (the status bar can be hidden or crowded).
+fn window_title(hud: Option<iced::window::Id>, id: iced::window::Id) -> String {
+    if hud == Some(id) { "Hermes HUD".to_owned() } else { build_title().to_owned() }
+}
+
+#[cfg(test)]
+#[test]
+fn the_hud_window_names_itself_and_the_app_window_carries_the_build() {
+    let hud = iced::window::Id::unique();
+    let app = iced::window::Id::unique();
+    assert_eq!(window_title(Some(hud), hud), "Hermes HUD");
+    assert_eq!(window_title(Some(hud), app), build_title());
+    assert_eq!(window_title(None, app), build_title());
+}
+/// The window title a build label makes, given the label this binary was compiled with.
+fn title_for(version: Option<&str>) -> String {
+    match version {
+        Some(version) if !version.trim().is_empty() => format!("Hermes {}", version.trim()),
+        _ => "Hermes".to_owned(),
+    }
+}
+
+pub(crate) fn build_title() -> &'static str {
+    static TITLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TITLE.get_or_init(|| title_for(option_env!("HERMES_DESKTOP_VERSION")))
+}
+
+#[cfg(test)]
+#[test]
+fn a_build_label_names_the_window_and_a_blank_one_falls_back() {
+    assert_eq!(title_for(None), "Hermes");
+    assert_eq!(title_for(Some("")), "Hermes", "an empty label is no label");
+    assert_eq!(title_for(Some("   ")), "Hermes", "nor is a blank one");
+    assert_eq!(title_for(Some(" 1.2.3 ")), "Hermes 1.2.3", "the label is trimmed");
+    assert_eq!(build_title(), title_for(option_env!("HERMES_DESKTOP_VERSION")));
+}
+
+#[cfg(test)]
+#[test]
+fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
+    use crate::interaction_tests::isolated_ui_test;
+
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        let _ = app.update(Message::ToggleFolder("fold".to_owned()));
+        assert!(app.folded_folders.contains("fold"), "the first click folds");
+        let _ = app.update(Message::ToggleFolder("fold".to_owned()));
+        assert!(!app.folded_folders.contains("fold"), "the second click unfolds");
+    });
+}
+
 pub fn run() -> iced::Result {
     if let Some(code) = hermes_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
@@ -233,7 +285,7 @@ pub fn run() -> iced::Result {
     let _macos_url_handler = macos_uri::install();
     // A daemon: the app window plus the HUD band (its own window, as in Electron).
     iced::daemon(Hermes::new, Hermes::update_synced, Hermes::view_window)
-        .title(|app: &Hermes, id: iced::window::Id| if app.hud.window == Some(id) { "Hermes HUD".to_owned() } else { "Hermes".to_owned() })
+        .title(|app: &Hermes, id: iced::window::Id| window_title(app.hud.window, id))
         .subscription(Hermes::subscription).theme(|app: &Hermes, _: iced::window::Id| ui::theme_for(app.dark))
         // Windows paint their own backgrounds, so the pet and wake pill can be see-through.
         .style(|app: &Hermes, _theme: &iced::Theme| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: ui::palette(app.dark).foreground })
@@ -405,7 +457,7 @@ enum Message {
     DraftIdle(u64), IntroSize(iced::Size),
     QueueCurrent, QueueResume, QueuePause,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
-    MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String),
+    MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
     ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, Option<String>),
     CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
     /// Reordering pinned chats by dragging (reorderable-list.tsx).
@@ -457,7 +509,7 @@ impl fmt::Debug for Message {
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
             Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
-            Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats",
+            Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
             Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
@@ -505,7 +557,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
+    session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -566,7 +618,7 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
+            session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
@@ -2093,6 +2145,9 @@ impl Hermes {
             Message::ToggleAgentChats(agent) => {
                 let key = self.agent_fold_key(&agent);
                 self.agent_chats_folded = if self.agent_chats_folded.as_ref() == Some(&key) { None } else { Some(key) };
+            }
+            Message::ToggleFolder(key) => {
+                if !self.folded_folders.remove(&key) { self.folded_folders.insert(key); }
             }
             Message::ToggleChatSearch => {
                 self.chat_search = !self.chat_search;

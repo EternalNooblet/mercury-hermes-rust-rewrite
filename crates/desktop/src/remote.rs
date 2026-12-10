@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -49,14 +49,65 @@ const POLICY_INVALID: &str = "Gateway permission changed";
 fn resume_error(error: ClientError) -> String {
     if matches!(error.reason(), Some("permission_denied" | "policy_changed")) { POLICY_INVALID.into() } else { error.to_string() }
 }
+/// `<method>: <message>` plus the gateway's own refusal detail. The stock dispatcher answers
+/// `invalid_params` and puts the offending keys in `data.fields`/`data.field`/`data.detail`, so the
+/// banner alone never says which key it refused.
+/// Only a remote route that has not already switched dialects has an alternate shape to try.
+fn can_replay(remote: bool, polling: bool) -> bool {
+    remote && !polling
+}
+
+/// An activation the backend cannot serve is not a resume failure: the plain resume still can be
+/// tried, so a stale runtime id or a backend without `session.activate` both fall through.
+fn activation_is_recoverable(error: &ClientError) -> bool {
+    unknown_method(error) || matches!(error.reason(), Some("not_found"))
+}
+
+/// `unknown method`: the backend does not serve the call at all (`-32601`, or its own message),
+/// which is how a method from the other stock dialect reads.
+fn unknown_method(error: &ClientError) -> bool {
+    match error {
+        ClientError::Rpc { code, message, .. } => *code == Some(-32601) || message.contains("unknown method"),
+        _ => false,
+    }
+}
+fn describe_error(method: &str, error: &ClientError) -> String {
+    let mut text = format!("{method}: {error}");
+    if let ClientError::Rpc { data, .. } = error {
+        for key in ["fields", "field", "detail"] {
+            if let Some(value) = data.get(key).filter(|value| !value.is_null()) {
+                let shown = match value { Value::String(text) => text.clone(), other => other.to_string() };
+                text.push_str(&format!(" [{key}: {}]", shown.chars().take(120).collect::<String>()));
+            }
+        }
+    }
+    text
+}
+/// Whether a refusal is a stock gateway's parameter contract turning down a key it does not
+/// declare: the canonical dispatcher answers `invalid_params` and the Pydantic fallback names
+/// the extra input. A Mercury gateway's refusal carries its own reason text instead.
+fn stock_refusal(error: &ClientError) -> bool {
+    match error {
+        ClientError::Rpc { message, .. } => {
+            let message = message.trim();
+            message == "invalid_params" || message.contains("invalid params for")
+                || message.contains("Extra inputs are not permitted")
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum Route {
     Local,
     Remote {
         origin: String,
-        /// The authenticated dashboard URL for a stock gateway and its profile mounts.
+        /// The authenticated dashboard URL for a stock gateway.
         stock_base: Option<String>,
+        /// The profile a host-scoped stock socket addresses, carried as the `profile` parameter.
+        /// The dashboard authorizes the whole host, while a `/p/<name>` mount is a cookie-only
+        /// page a bearer client cannot open (it answers 302 to /auth/login).
+        profile: Option<String>,
         token: String,
         binding: String,
         tls_ca: Option<PathBuf>,
@@ -74,13 +125,15 @@ pub(super) struct StockProfile {
     pub model: Option<String>,
 }
 
+/// A profile name is any single decoder-safe segment. The name travels as an RPC parameter, not a
+/// URL path, so the only names refused are ones that are empty, longer than the gateway accepts, or
+/// could address another directory (a separator, `.`/`..`, a control character). No cap on how
+/// many profiles a host serves, and no assumed naming scheme.
 fn valid_stock_profile(name: &str) -> bool {
-    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    match name.as_bytes() {
-        [first, rest @ ..] if alphanumeric(*first) && rest.len() < 64 =>
-            rest.iter().copied().all(|byte| alphanumeric(byte) || matches!(byte, b'-' | b'_')),
-        _ => false,
-    }
+    !name.is_empty() && name.len() <= 64 && !matches!(name, "." | "..")
+        && name.trim() == name
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
 }
 
 impl Route {
@@ -96,7 +149,7 @@ impl Route {
         let tls_ca = tls_ca(ca);
         let tls_pin = tls_ca.is_none().then(|| crate::tls_trust::pin(root, &origin)).flatten();
         let stock_base = stock.then(|| origin.clone());
-        Ok(Self::Remote { origin, stock_base, token, binding, tls_ca, tls_pin })
+        Ok(Self::Remote { origin, stock_base, profile: None, token, binding, tls_ca, tls_pin })
     }
     pub fn auth_origin(&self) -> Option<&str> {
         match self {
@@ -107,15 +160,25 @@ impl Route {
     pub fn is_stock(&self) -> bool {
         matches!(self, Self::Remote { stock_base: Some(_), .. })
     }
+    /// The profile this route addresses on a host-scoped stock socket, when it names one.
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            Self::Remote { profile, .. } => profile.as_deref(),
+            Self::Local => None,
+        }
+    }
+    /// The profile a host-scoped stock socket addresses, when the route names one.
+    pub fn stock_profile(&self) -> Option<&str> {
+        match self { Self::Remote { profile, .. } => profile.as_deref(), Self::Local => None }
+    }
     fn for_stock_profile(mut self, profile: &str) -> Result<Self, String> {
-        if let Self::Remote { origin, stock_base: Some(base), .. } = &mut self {
+        if let Self::Remote { stock_base: Some(_), profile: slot, .. } = &mut self {
             if !valid_stock_profile(profile) {
                 return Err("Invalid gateway profile name.".into());
             }
-            *origin = match profile {
-                "default" => base.clone(),
-                _ => format!("{base}/p/{profile}"),
-            };
+            // One root socket addresses every profile the host serves; only the parameter says
+            // which, so the connection, its sign-in and its TLS pin stay the root's.
+            *slot = (profile != "default").then(|| profile.to_owned());
         }
         Ok(self)
     }
@@ -130,6 +193,7 @@ impl Route {
                 Ok(Self::Remote {
                     origin: tunnel.url.clone(),
                     stock_base: None,
+                    profile: None,
                     token: tunnel.token.clone(),
                     binding: token_binding(&tunnel.token),
                     tls_ca: tls_ca(&state.config.tls_ca),
@@ -151,7 +215,15 @@ fn token_binding(token: &str) -> String {
 
 impl Route {
     pub fn view_key(&self) -> Option<String> {
-        match self { Self::Remote { origin, binding, .. } => Some(format!("{}:{}:{}", origin.len(), origin, binding)), Self::Local => None }
+        match self {
+        Self::Remote { origin, binding, profile: Some(profile), .. } =>
+            Some(format!("{}:{}:{}:{}", origin.len(), origin, binding, profile)),
+        // A route without a named profile keeps the key it has always had: `gateway-views`
+        // directories and their saved `last-general-session` must survive the update.
+        Self::Remote { origin, binding, profile: None, .. } =>
+            Some(format!("{}:{}:{}", origin.len(), origin, binding)),
+        Self::Local => None,
+    }
     }
 }
 
@@ -164,6 +236,12 @@ pub(super) struct Connection {
     configuration: tokio::sync::Mutex<()>,
     owner_instance: Mutex<Option<String>>,
     stock_sessions: Mutex<HashMap<String, StockSession>>,
+    /// Set once a remote gateway refuses the Mercury shape, which proves it is stock: every
+    /// later call on this connection is prepared in the stock dialect.
+    stock: AtomicBool,
+    /// Set when the stock gateway refuses the canonical (`hermes-gateway-v1`) shape too, which
+    /// proves it speaks the older polling contract (`idempotency_key`, no `scope`/`query`).
+    legacy: AtomicBool,
     selection: AtomicU64,
     stop: CancellationToken,
 }
@@ -188,12 +266,17 @@ impl Connection {
             configuration: Default::default(),
             owner_instance: Mutex::new(None),
             stock_sessions: Mutex::new(HashMap::new()),
+            stock: AtomicBool::new(false),
+            legacy: AtomicBool::new(false),
             selection: AtomicU64::new(0),
             stop: CancellationToken::new(),
         })
     }
     pub fn close(&self) { self.stop.cancel(); self.client.close(); }
     pub fn is_open(&self) -> bool { self.client.connection_state() == ConnectionState::Open }
+    /// Whether this connection speaks the stock gateway's dialect: the route recognized one,
+    /// or a refused Mercury-shaped call made the gateway prove it.
+    pub fn is_stock(&self) -> bool { self.route.is_stock() || self.stock.load(Ordering::SeqCst) }
     pub fn watch_policy(self: Arc<Self>) -> Task<Message> {
         let mut events = self.client.subscribe();
         let stop = self.stop.clone();
@@ -313,27 +396,68 @@ impl Connection {
     }
     pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
         self.connect().await?;
-        if self.route.is_stock() {
-            self.prepare_stock_request(method, &mut params).await?;
+        let stock = self.is_stock();
+        let polling = self.legacy.load(Ordering::SeqCst);
+        // The caller's own page size, before the canonical clamp narrows it: a replay on the
+        // polling dialect must not hand the sidebar a 200-row page it never asked for.
+        let asked_limit = params.get("limit").and_then(Value::as_i64);
+        if stock {
+            self.prepare_stock_request_for(method, &mut params, polling).await?;
         }
-        let result = if self.route.is_stock() && method == "session.create" && params.get("idempotency_key").is_some() {
-            let result = self.client.request(method, params.clone()).await;
-            match result {
-                Err(error @ ClientError::Rpc { code: Some(-32602), .. }) if error.to_string().contains("idempotency_key") => {
-                    params.as_object_mut().unwrap().remove("idempotency_key");
-                    self.client.request(method, params).await
-                }
-                result => result,
-            }
-        } else {
-            self.client.request(method, params).await
-        }.map_err(|e| format!("{method}: {e}"))?;
-        if self.route.is_stock() && method == "session.create" {
+        let result = match self.send_shape(method, params.clone(), stock).await {
+            Err(error) if stock_refusal(&error) =>
+                self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
+            reply => reply,
+        }.map_err(|e| describe_error(method, &e))?;
+        if self.is_stock() && method == "session.create" {
             let stored = result["stored_session_id"].as_str()
                 .filter(|id| !id.is_empty()).ok_or("The gateway returned no stored session ID")?;
             self.remember_stock_session(stored, &result)?;
         }
         Ok(result)
+    }
+    /// Older stock gateways can create a chat without a key after explicitly rejecting the field.
+    async fn send_shape(&self, method: &str, mut params: Value, stock: bool) -> Result<Value, ClientError> {
+        if stock && method == "session.create" && params.get("idempotency_key").is_some() {
+            match self.client.request(method, params.clone()).await {
+                Err(error @ ClientError::Rpc { code: Some(-32602), .. })
+                    if error.to_string().contains("idempotency_key") =>
+                {
+                    params.as_object_mut().unwrap().remove("idempotency_key");
+                }
+                reply => return reply,
+            }
+        }
+        self.client.request(method, params).await
+    }
+
+    /// A remote gateway that refuses a parameter contract is speaking the other stock dialect:
+    /// the Mercury shape proves it is stock, and the canonical shape being refused proves it is the
+    /// older polling one. Rebuild the payload for that dialect, replay the call once, and keep the
+    /// winner for the rest of the connection. `None` when there is no other shape to try.
+    async fn replay_stock_shape(
+        &self, method: &str, sent: &Value, polling: bool, asked_limit: Option<i64>,
+    ) -> Option<Result<Value, ClientError>> {
+        if !can_replay(matches!(&self.route, Route::Remote { .. }), polling) { return None; }
+        // Build the other dialect's payload without touching the connection: a probe that is not
+        // even different, or that the backend refuses too, must leave the canonical shape in place.
+        // An unclassified remote probes the canonical shape (that is what the refusal proved it
+        // speaks); only a route already listing canonically probes the older polling contract.
+        let target_polling = self.is_stock();
+        let mut replay = sent.clone();
+        self.prepare_stock_request_for(method, &mut replay, target_polling).await.ok()?;
+        if target_polling && method == "session.list"
+            && let Some(limit) = asked_limit
+            && let Some(input) = replay.as_object_mut() {
+            input.insert("limit".into(), json!(limit.clamp(1, 1_000)));
+        }
+        if replay == *sent { return None; }
+        let reply = self.send_shape(method, replay, target_polling).await;
+        if reply.is_ok() {
+            self.stock.store(true, Ordering::SeqCst);
+            if target_polling { self.legacy.store(true, Ordering::SeqCst); }
+        }
+        Some(reply)
     }
     fn stock_runtime(&self, stored: &str, attached: bool) -> Option<String> {
         self.stock_sessions.lock().unwrap().get(stored)
@@ -352,18 +476,55 @@ impl Connection {
         Ok(())
     }
     async fn prepare_stock_request(&self, method: &str, params: &mut Value) -> Result<(), String> {
+        self.prepare_stock_request_for(method, params, self.legacy.load(Ordering::SeqCst)).await
+    }
+    async fn prepare_stock_request_for(&self, method: &str, params: &mut Value, legacy: bool) -> Result<(), String> {
         match method {
             "session.list" => {
+                // The canonical list contract is closed and its handler is strict: no `archive`,
+                // `limit` in 1..=200, and a `query` of 1..=200 characters beside `scope: "stored"`.
+                // Archived rows arrive with the page (the app filters them itself); the older
+                // polling dialect takes neither `scope` nor `query`, lists stored rows anyway, and
+                // pages up to 1,000 - so it keeps the sidebar's wider history window.
                 let input = params.as_object_mut().ok_or("Invalid stock session list parameters")?;
-                input.retain(|key, _| matches!(key.as_str(), "limit" | "title" | "include_hidden"));
+                let ceiling = if legacy { 1_000 } else { 200 };
+                let limit = input.get("limit").and_then(Value::as_i64).unwrap_or(ceiling).clamp(1, ceiling);
+                let query = input.get("query").and_then(Value::as_str).map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| text.chars().take(200).collect::<String>());
+                let title = input.get("title").filter(|value| value.is_string()).cloned();
+                let hidden = input.get("include_hidden").filter(|value| value.is_boolean()).cloned();
+                input.clear();
+                match (title, legacy) {
+                    // A title is an identity lookup on both dialects, and the canonical one refuses
+                    // it beside a scope.
+                    (Some(title), _) => {
+                        input.insert("title".into(), title);
+                        input.insert("limit".into(), json!(limit));
+                    }
+                    (None, true) => { input.insert("limit".into(), json!(limit)); }
+                    (None, false) => {
+                        input.insert("scope".into(), json!("stored"));
+                        input.insert("limit".into(), json!(limit));
+                        // Per-row `workspace`/`cwd`: the sidebar groups chats by project folder.
+                        input.insert("picker".into(), json!(true));
+                        if let Some(query) = query { input.insert("query".into(), json!(query)); }
+                    }
+                }
+                if let Some(hidden) = hidden { input.insert("include_hidden".into(), hidden); }
             }
             "session.create" => {
                 let input = params.as_object_mut().ok_or("Invalid stock session creation parameters")?;
-                if let Some(request) = input.remove("request_id") {
-                    input.insert("idempotency_key".into(), request);
-                }
+                input.remove("generation_options");
                 input.remove("profile");
-                input.remove("project_id");
+                // Both dialects key a creation, but by different names: the canonical gateway takes
+                // `request_id` (and `project_id`), the polling one only `idempotency_key`.
+                if legacy {
+                    if let Some(request) = input.remove("request_id") {
+                        input.insert("idempotency_key".into(), request);
+                    }
+                    input.remove("project_id");
+                }
             }
             "prompt.submit" | "session.title" | "session.interrupt" | "file.attach" | "approval.respond" => {
                 let stored = params["session_id"].as_str().ok_or("Missing stored session ID")?;
@@ -383,13 +544,24 @@ impl Connection {
             }
             _ => {}
         }
+        self.address_profile(method, params);
         Ok(())
+    }
+    /// Address the route's profile on the shared, host-scoped stock socket. Only the methods whose
+    /// contracts declare `profile` get it; the RPC trace shows it on the wire.
+    fn address_profile(&self, method: &str, params: &mut Value) {
+        if let Some(profile) = self.route.stock_profile()
+            && matches!(method, "session.list" | "session.create" | "session.resume" | "prompt.submit"
+                | "approval.respond" | "session.interrupt" | "session.title" | "file.attach" | "session.history")
+            && let Some(input) = params.as_object_mut() {
+            input.insert("profile".into(), json!(profile));
+        }
     }
     pub async fn request_reason(&self, method: &str, params: Value) -> Result<Value, (String, Option<String>)> {
         self.connect().await.map_err(|error| (error, None))?;
         self.client.request(method, params).await.map_err(|error| {
             let reason = error.reason().map(str::to_owned);
-            (format!("{method}: {error}"), reason)
+            (describe_error(method, &error), reason)
         })
     }
     async fn selected_settings(
@@ -505,24 +677,31 @@ impl Connection {
         self.client.request("prompt.submit", params).await.map_err(|e| format!("prompt.submit: {e}"))
     }
     async fn resume(&self, sid: &str, detach_others: bool) -> Result<Value, String> {
-        if self.route.is_stock() {
-            if let Some(runtime) = self.stock_runtime(sid, false) {
+        if self.is_stock() {
+            // The canonical gateway resumes a stored chat with `session.resume` alone and answers
+            // `session.activate` with `unknown method`; only the older polling dialect serves it.
+            if self.legacy.load(Ordering::SeqCst) && let Some(runtime) = self.stock_runtime(sid, false) {
                 if let Some(barrier) = self.client.session_replay_barrier(&runtime) {
                     match barrier.wait().await {
                         true => {}
                         false => return Err("Gateway disconnected during replay".into()),
                     }
                 }
-                match self.client.request("session.activate", json!({"session_id":runtime})).await {
+                let mut activate = json!({"session_id":runtime});
+                self.address_profile("session.activate", &mut activate);
+                match self.client.request("session.activate", activate).await {
                     Ok(snapshot) => {
                         self.remember_stock_session(sid, &snapshot)?;
                         return Ok(snapshot);
                     }
+                    Err(error) if activation_is_recoverable(&error) => {}
                     Err(ClientError::Rpc { code: Some(4007), .. }) => {}
                     Err(error) => return Err(resume_error(error)),
                 }
             }
-            let snapshot = self.client.request("session.resume", json!({"session_id":sid}))
+            let mut resume = json!({"session_id":sid});
+            self.address_profile("session.resume", &mut resume);
+            let snapshot = self.client.request("session.resume", resume)
                 .await.map_err(resume_error)?;
             self.remember_stock_session(sid, &snapshot)?;
             return Ok(snapshot);
@@ -565,7 +744,7 @@ impl Connection {
                     Err(error) => error,
                     Ok(snap) => {
                         delay = 250;
-                        let stock = self.route.is_stock();
+                        let stock = self.is_stock();
                         let mut runtime = if stock { snap["session_id"].as_str().unwrap_or(&sid).to_owned() } else { sid.clone() };
                         let mut watermark = snap["last_sequence"].as_u64().unwrap_or(0);
                         if out.send(Update::Snapshot(snap)).await.is_err() {
@@ -729,7 +908,11 @@ pub fn remote_summary(
     }
     let profile = cache(&root.join("gateway-views"), origin);
     let directory = cache(&profile.join("sessions"), id);
-    let title = row["title"].as_str().unwrap_or("New chat").to_owned();
+    // A stored session can have no title yet (an empty chat the desktop created on launch, or a
+    // platform session that never got a message); the stock list sends "" and a blank row is a
+    // worse label than the composer's own placeholder.
+    let title = row["title"].as_str().filter(|title| !title.trim().is_empty())
+        .unwrap_or("New chat").to_owned();
     let created_at = session_timestamp(&row["started_at"]).unwrap_or_default();
     let last_active = session_timestamp(&row["last_active_at"])
         .or_else(|| session_timestamp(&row["last_active"]));
@@ -875,571 +1058,5 @@ pub(super) fn terminal_status(payload: &Value) -> Option<Status> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn remote_gateway_times_keep_fractional_creation_and_recent_activity() {
-        use crate::{date_groups, session_order::SessionOrder};
-
-        let active = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:00.125Z").unwrap();
-        for created in ["2026-12-05T12:00:00.125Z", "2026-11-01T12:00:00.375Z"] {
-            let created = chrono::DateTime::parse_from_rfc3339(created).unwrap();
-            // Match session.list's epoch_time serialization, including the JSON wire round trip.
-            let wire = serde_json::to_vec(&json!({
-                "id":"remote-chat", "session_id":"remote-chat", "title":"Remote chat",
-                "started_at":created.timestamp_millis() as f64 / 1000.0,
-                "last_active_at":active.timestamp_millis() as f64 / 1000.0,
-                "message_count":2, "project_id":null, "audience":{"kind":"general"},
-                "archived":false, "pinned":false,
-            }))
-            .unwrap();
-            let row: Value = serde_json::from_slice(&wire).unwrap();
-            let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
-            assert_eq!(
-                date_groups::millis(&summary.created_at),
-                created.timestamp_millis()
-            );
-            assert_eq!(
-                summary.last_active.as_deref(),
-                Some("2026-12-05T12:00:00.125000000Z")
-            );
-            assert_eq!(
-                date_groups::millis(SessionOrder::Updated.time(&summary).unwrap()),
-                active.timestamp_millis()
-            );
-            assert_eq!(
-                date_groups::millis(SessionOrder::Created.time(&summary).unwrap()),
-                created.timestamp_millis()
-            );
-            assert_eq!(summary.updated_at, summary.last_active.as_deref().unwrap());
-            let now = active.timestamp_millis() + 60_000;
-            assert_eq!(
-                now - date_groups::millis(summary.recency()),
-                60_000,
-                "the sidebar age follows the recent activity even for an older chat"
-            );
-        }
-    }
-
-    #[test]
-    fn stock_profile_names_fit_a_single_mount_segment() {
-        for name in ["a", "0", "staff-2_dev", &"a".repeat(64)] {
-            assert!(valid_stock_profile(name), "{name}");
-        }
-        for name in ["", "-staff", "_staff", "Staff", "a/b", "a%2fb", &"a".repeat(65)] {
-            assert!(!valid_stock_profile(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn remote_creation_time_accepts_integer_float_and_legacy_dates() {
-        use crate::date_groups;
-
-        for (started_at, expected) in [
-            (json!(1_796_472_000), 1_796_472_000_000),
-            (json!(1_796_472_000.0), 1_796_472_000_000),
-            (json!(1_796_472_000.125), 1_796_472_000_125),
-            (json!("2026-12-05T23:00:00.125+11:00"), 1_796_472_000_125),
-        ] {
-            let row = json!({"id":"remote-chat", "started_at":started_at});
-            let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
-            assert_eq!(date_groups::millis(&summary.created_at), expected);
-            assert_eq!(
-                summary.last_active, None,
-                "older gateways can omit activity"
-            );
-            assert_eq!(summary.updated_at, summary.created_at);
-            assert_eq!(summary.recency(), summary.created_at);
-        }
-    }
-
-    #[test]
-    fn remote_activity_prefers_the_canonical_field_and_accepts_legacy_dates() {
-        use crate::date_groups;
-
-        let mut row = json!({
-            "id":"remote-chat", "started_at":1_796_472_000,
-            "last_active_at":1_796_472_060.25,
-            "last_active":"2026-12-05T23:00:30+11:00",
-        });
-        let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
-        assert_eq!(date_groups::millis(summary.recency()), 1_796_472_060_250);
-        row["last_active_at"] = Value::Null;
-        let summary = remote_summary(Path::new("cache"), "gateway", &row).unwrap();
-        assert_eq!(
-            summary.last_active.as_deref(),
-            Some("2026-12-05T12:00:30.000000000Z")
-        );
-        assert_eq!(date_groups::millis(summary.recency()), 1_796_472_030_000);
-    }
-
-    #[test]
-    fn stock_continuations_keep_one_visible_reply_and_preserve_a_real_stop() {
-        let stop = json!({"role":"assistant","display_kind":"hidden","display_metadata":r#"{"interrupted":true}"#});
-        let mut rows = vec![json!({"role":"user","content":"question"}), json!({"role":"assistant","content":"Checking"}), stop];
-        let project = |rows: &[Value]| history(&json!({"messages":rows})).unwrap();
-        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
-        rows.push(json!({"role":"user","display_kind":"hidden","content":"Background heartbeat"}));
-        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
-        rows.push(json!({"role":"user","display_kind":"hidden","content":"Continue where you left off."}));
-        rows.push(json!({"role":"assistant","content":"  "}));
-        assert_eq!(project(&rows).turns[0].status, Status::Interrupted);
-        rows.pop();
-
-        let tool_start = json!({"role":"assistant","tool_calls":[{
-            "id":"lookup","function":{"name":"search","arguments":"{}"}
-        }]});
-        rows.push(tool_start);
-        assert_eq!(project(&rows).turns[0].status, Status::Complete);
-        rows.pop();
-
-        rows.push(json!({"role":"assistant","content":"Answer"}));
-        let continued = project(&rows);
-        assert_eq!(continued.turns.len(), 1);
-        assert_eq!(continued.turns[0].entries.len(), 2);
-        assert_eq!(continued.turns[0].status, Status::Complete);
-        rows.push(json!({"role":"assistant","content":"Stopped midway","display_metadata":{"interrupted":true}}));
-        rows.push(json!({"role":"tool","display_kind":"hidden","content":"Internal result"}));
-        rows.push(json!({"role":"user","content":"Next question"}));
-        let stopped = project(&rows);
-        assert_eq!(stopped.turns[0].status, Status::Interrupted);
-        assert_eq!(stopped.turns[0].entries.len(), 3);
-        assert_eq!(stopped.turns[1].prompt, "Next question");
-    }
-
-    #[test]
-    fn a_remote_row_keeps_the_gateway_pin() {
-        let root = tempfile::tempdir().unwrap();
-        let row = |pinned| remote_summary(root.path(), "view", &json!({"id":"a","pinned":pinned})).unwrap().pinned;
-        assert!(row(json!(true)));
-        assert!(!row(json!(false)));
-        assert!(!remote_summary(root.path(), "view", &json!({"id":"a"})).unwrap().pinned, "an older gateway sends no flag");
-    }
-    #[tokio::test]
-    async fn stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids() {
-        use axum::{
-            Json, Router,
-            extract::{WebSocketUpgrade, ws::Message as WsMessage},
-            http::HeaderMap,
-            routing::{get, post},
-        };
-
-        async fn ticket(headers: HeaderMap) -> Json<Value> {
-            assert_eq!(headers["authorization"], "Bearer stock-fixture");
-            Json(json!({"ticket":"profile-fixture"}))
-        }
-
-        let router = Router::new()
-            .route("/api/auth/ws-ticket", post(ticket))
-            .route("/p/worker/api/auth/ws-ticket", post(ticket))
-            .route("/api/profiles", get(|headers: HeaderMap| async move {
-                assert_eq!(headers["authorization"], "Bearer stock-fixture");
-                Json(json!({"profiles":[
-                    {"name":"default","model":null},
-                    {"name":"worker","model":"fixture-model"},
-                    {"name":"../other"},
-                ]}))
-            }))
-            .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
-                ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
-                    while socket.recv().await.is_some() {}
-                })
-            }))
-            .route("/p/worker/api/ws", get(|ws: WebSocketUpgrade| async move {
-                ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
-                    let mut unkeyed_attempts = 0;
-                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
-                        let request: Value = serde_json::from_str(&text).unwrap();
-                        let params = &request["params"];
-                        let outcome = match request["method"].as_str().unwrap() {
-                            "session.list" => {
-                                assert_eq!(params, &json!({"limit":10}));
-                                json!({"sessions":[{"id":"saved-old","title":"Saved chat"}]})
-                            }
-                            "session.create" => {
-                                match params["title"].as_str().unwrap() {
-                                    "New chat" => {
-                                        assert_eq!(params, &json!({"title":"New chat","source":"gui","idempotency_key":"creation"}));
-                                        json!({"stored_session_id":"saved-new","session_id":"live-new"})
-                                    }
-                                    "Legacy" if params.get("idempotency_key").is_some() => {
-                                        let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
-                                            "code":-32602,"message":"Unknown parameter idempotency_key"
-                                        }});
-                                        socket.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
-                                        continue;
-                                    }
-                                    "Legacy" => json!({"stored_session_id":"saved-legacy","session_id":"live-legacy"}),
-                                    "Rejected" | "Unkeyed" => {
-                                        let message = if params["title"] == "Rejected" {
-                                            if params.get("idempotency_key").is_some() { "bad title" } else { "unexpected retry" }
-                                        } else {
-                                            unkeyed_attempts += 1;
-                                            if unkeyed_attempts == 1 { "idempotency_key requires a newer gateway" } else { "unexpected retry" }
-                                        };
-                                        let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":message}});
-                                        socket.send(WsMessage::Text(reply.to_string().into())).await.unwrap();
-                                        continue;
-                                    }
-                                    title => panic!("unexpected creation title {title}"),
-                                }
-                            }
-                            "session.activate" => {
-                                match params["session_id"].as_str() {
-                                    Some("live-new") => json!({"stored_session_id":"saved-new","session_id":"live-new","messages":[]}),
-                                    Some("live-old") => json!({"stored_session_id":"saved-old","session_id":"live-old","messages":[]}),
-                                    session => panic!("unexpected activation: {session:?}"),
-                                }
-                            }
-                            "session.resume" => {
-                                assert_eq!(params, &json!({"session_id":"saved-old"}));
-                                json!({"stored_session_id":"saved-old","session_id":"live-old","messages":[]})
-                            }
-                            "prompt.submit" => {
-                                assert_eq!(params, &json!({"session_id":"live-old","text":"Hello"}));
-                                json!({"status":"streaming"})
-                            }
-                            "approval.respond" => {
-                                assert_eq!(params, &json!({"session_id":"live-old","choice":"once"}));
-                                json!({"ok":true})
-                            }
-                            method => panic!("unexpected method {method}"),
-                        };
-                        let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":outcome});
-                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
-                    }
-                })
-            }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
-        super::super::gateway_oauth::save_stock_fixture_login(root.path(), &base);
-        let route = Route::remote(root.path(), &base, "").unwrap();
-        assert!(route.is_stock());
-        assert!(route.clone().for_stock_profile("../other").is_err());
-        let dashboard = Connection::new(root.path().to_owned(), route.clone(), Config::default());
-        let profiles = dashboard.stock_profiles().await.unwrap();
-        assert_eq!(profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["default", "worker"]);
-
-        let worker = route.clone().for_stock_profile("worker").unwrap();
-        assert_eq!(worker.auth_origin(), Some(base.as_str()));
-        assert_ne!(route.view_key(), worker.view_key());
-        assert!(worker.clone().for_stock_profile("default").unwrap() == route);
-        let worker = Connection::new(root.path().to_owned(), worker, Config::default());
-        let list = worker.request("session.list", json!({"scope":"stored","archive":"active","query":"","limit":10})).await.unwrap();
-        assert_eq!(list["sessions"][0]["id"], "saved-old");
-        let created = worker.request("session.create", json!({"title":"New chat","source":"gui","request_id":"creation"})).await.unwrap();
-        assert_eq!(created["stored_session_id"], "saved-new");
-        let legacy = worker.request("session.create", json!({"title":"Legacy","request_id":"legacy-key"})).await.unwrap();
-        assert_eq!(legacy["stored_session_id"], "saved-legacy");
-        let bad = worker.request("session.create", json!({"title":"Rejected","request_id":"invalid"})).await.unwrap_err();
-        assert!(bad.contains("bad title"), "{bad}");
-        let unkeyed = worker.request("session.create", json!({"title":"Unkeyed"})).await.unwrap_err();
-        assert!(unkeyed.contains("idempotency_key"), "{unkeyed}");
-        assert_eq!(worker.resume("saved-new", true).await.unwrap()["session_id"], "live-new");
-        assert_eq!(worker.resume("saved-old", true).await.unwrap()["session_id"], "live-old");
-        assert_eq!(worker.stock_runtime("saved-old", true).as_deref(), Some("live-old"));
-        let submitted = worker.request("prompt.submit", json!({
-            "session_id":"saved-old","text":"Hello","submission_id":"send","client_model":"fixture"
-        })).await.unwrap();
-        assert_eq!(submitted["status"], "streaming");
-        let approval = worker.request("approval.respond", json!({
-            "session_id":"saved-old","choice":"once","prompt_id":"ui","execution_generation":3
-        })).await.unwrap();
-        assert_eq!(approval["ok"], true);
-        worker.stock_sessions.lock().unwrap().get_mut("saved-old").unwrap().attached = false;
-        assert!(worker.stock_runtime("saved-old", true).is_none());
-        assert_eq!(worker.stock_runtime("saved-old", false).as_deref(), Some("live-old"));
-        let attached = worker.request("prompt.submit", json!({"session_id":"saved-old","text":"Hello"})).await.unwrap();
-        assert_eq!(attached["status"], "streaming");
-        assert_eq!(worker.stock_runtime("saved-old", true).as_deref(), Some("live-old"));
-        worker.close();
-        dashboard.close();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_mounted_stock_socket_refreshes_only_a_rejected_dashboard_sign_in() {
-        use axum::{Json, Router, extract::WebSocketUpgrade, http::{HeaderMap, StatusCode},
-            response::IntoResponse, routing::{get, post}};
-        use std::sync::atomic::AtomicUsize;
-
-        let refreshes = Arc::new(AtomicUsize::new(0));
-        let count = refreshes.clone();
-        let router = Router::new()
-            .route("/auth/native/refresh", post(move |Json(body): Json<Value>| {
-                count.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    assert_eq!(body["refresh_token"], "stock-refresh-fixture");
-                    Json(json!({"access_token":"renewed","expires_at":chrono::Utc::now().timestamp()+3600}))
-                }
-            }))
-            .route("/p/worker/api/auth/ws-ticket", post(|headers: HeaderMap| async move {
-                match headers["authorization"].to_str().unwrap() {
-                    "Bearer renewed" => Json(json!({"ticket":"renewed-ticket"})).into_response(),
-                    _ => StatusCode::UNAUTHORIZED.into_response(),
-                }
-            }))
-            .route("/p/unavailable/api/auth/ws-ticket", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
-            .route("/p/worker/api/ws", get(|ws: WebSocketUpgrade| async move {
-                ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
-                    while socket.recv().await.is_some() {}
-                })
-            }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
-        super::super::gateway_oauth::save_stock_fixture_login(root.path(), &base);
-        let dashboard = Route::remote(root.path(), &base, "").unwrap();
-        let worker = dashboard.clone().for_stock_profile("worker").unwrap();
-        let unavailable = dashboard.for_stock_profile("unavailable").unwrap();
-        let connection = |route| Connection::new(root.path().into(), route, Config::default());
-        let unavailable = connection(unavailable);
-        assert!(unavailable.connect().await.unwrap_err().contains("ticket was refused"));
-        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
-
-        let static_token = Route::Remote {
-            origin: format!("{base}/p/worker"), stock_base: None, token: "static".into(),
-            binding: "static-fixture".into(), tls_ca: None, tls_pin: None,
-        };
-        assert_eq!(connection(static_token).connect().await.unwrap_err(), ClientError::Unauthorized.to_string());
-        assert_eq!(refreshes.load(Ordering::SeqCst), 0);
-        let worker = connection(worker);
-        worker.connect().await.unwrap();
-        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
-        worker.close();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn two_gateway_connections_remain_independent() {
-        use axum::{Router, Json, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, http::HeaderMap, routing::{get, post}};
-        async fn fixture(label: &'static str) -> String {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let app = Router::new().route("/api/auth/ws-ticket", post(|State(label): State<&'static str>, headers: HeaderMap| async move {
-                assert_eq!(headers["authorization"], format!("Bearer {label}"));
-                Json(json!({"ticket":label}))
-            })).route("/api/ws", get(|State(label): State<&'static str>, ws: WebSocketUpgrade| async move {
-                ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
-                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
-                        let request: Value = serde_json::from_str(&text).unwrap();
-                        let mut reply = json!({"jsonrpc":"2.0","id":request["id"]});
-                        if request["method"] == "session.create" {
-                            let message = if request["params"]["idempotency_key"] == "native-key" {
-                                "idempotency_key is a stock-only compatibility parameter"
-                            } else {
-                                "unexpected retry"
-                            };
-                            reply["error"] = json!({"code":-32602,"message":message});
-                        } else {
-                            reply["result"] = json!({"gateway":label});
-                        }
-                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
-                    }
-                })
-            })).with_state(label);
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-            base
-        }
-        let first = fixture("first").await;
-        let second = fixture("second").await;
-        let root = tempfile::tempdir().unwrap();
-        let a = Connection::new(root.path().to_owned(), Route::Remote { origin:first, stock_base: None, token:"first".into(), binding:"a".into(), tls_ca: None, tls_pin: None }, Config::default());
-        let b = Connection::new(root.path().to_owned(), Route::Remote { origin:second, stock_base: None, token:"second".into(), binding:"b".into(), tls_ca: None, tls_pin: None }, Config::default());
-        let (a_result, b_result) = tokio::join!(a.request("session.list", json!({})), b.request("session.list", json!({})));
-        assert_eq!(a_result.unwrap()["gateway"], "first");
-        assert_eq!(b_result.unwrap()["gateway"], "second");
-        assert!(a.is_open() && b.is_open());
-        assert_eq!(a.request("session.list", json!({})).await.unwrap()["gateway"], "first");
-        let error = a.request("session.create", json!({"idempotency_key":"native-key"})).await.unwrap_err();
-        assert!(error.contains("stock-only compatibility parameter"), "{error}");
-        a.close(); b.close();
-    }
-
-    #[tokio::test]
-    async fn remote_settings_retry_fences_and_return_other_errors_without_retrying() {
-        use axum::{Json, Router, extract::{State, WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
-        type Requests = Arc<std::sync::Mutex<Vec<Value>>>;
-        let requests: Requests = Arc::default();
-        let router = Router::new()
-            .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"settings-fixture"})) }))
-            .route("/api/ws", get(|State(requests): State<Requests>, ws: WebSocketUpgrade| async move {
-                ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
-                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
-                        let request: Value = serde_json::from_str(&text).unwrap();
-                        let method = request["method"].as_str().unwrap();
-                        let sid = &request["params"]["session_id"];
-                        let attempt = {
-                            let mut seen = requests.lock().unwrap();
-                            seen.push(request.clone());
-                            seen.iter().filter(|call| call["method"] == method && call["params"]["session_id"] == *sid).count()
-                        };
-                        let mut reply = json!({"jsonrpc":"2.0", "id":request["id"]});
-                        let conflict = match (method, sid.as_str(), attempt) {
-                            ("session.resume", _, attempt) => {
-                                reply["result"] = json!({"revision":attempt,"execution_generation":attempt+10,
-                                    "info":{"model":"gateway-model","generation_options":{"temperature":attempt as f64/10.0,"provider_group":"xai"}}});
-                                None
-                            }
-                            ("session.mutate", Some("chat"), 1) => Some("revision_conflict"),
-                            ("session.mutate", Some("chat"), 2) => Some("stale_generation"),
-                            ("session.mutate", Some("busy"), _) => Some("session_busy"),
-                            _ => {
-                                reply["result"] = json!({});
-                                None
-                            }
-                        };
-                        if let Some(reason) = conflict {
-                            reply["error"] = json!({"code":-32000, "message":reason, "data":{"reason":reason}});
-                        }
-                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
-                    }
-                })
-            })).with_state(requests.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
-        let connection = Connection::new(root.path().into(), Route::Remote {
-            origin, stock_base: None, token: "fixture".into(), binding: "test".into(), tls_ca: None, tls_pin: None,
-        }, Config::default());
-        connection.connect().await.unwrap();
-
-        let edits = json!({"max_output_tokens":72}).as_object().unwrap().clone();
-        let current = connection.configure_remote_options("chat", &edits).await.unwrap();
-        let error = connection.configure_remote_options("busy", &edits).await.unwrap_err();
-        assert!(error.contains("session_busy"), "{error}");
-        let seen = requests.lock().unwrap();
-        let edits: Vec<_> = seen.iter().filter(|call| call["method"] == "session.mutate").map(|call| &call["params"]).collect();
-        assert_eq!(edits.len(), 4);
-        for (revision, edit) in (1..=3).zip(&edits) {
-            assert_eq!(edit["expected_revision"], revision);
-            assert_eq!(edit["expected_generation"], revision + 10);
-            assert_eq!(edit["payload"]["model"], "gateway-model");
-            assert_eq!(edit["payload"]["generation_options"], json!({"max_output_tokens":72, "temperature":f64::from(revision)/10.0, "provider_group":"xai"}));
-        }
-        assert_eq!(edits[3]["session_id"], "busy");
-        assert_eq!(current["info"]["generation_options"], edits[2]["payload"]["generation_options"]);
-        drop(seen);
-        connection.close();
-        server.abort();
-    }
-
-    #[test]
-    fn remote_cache_isolated_by_gateway_and_sign_in() {
-        let root = tempfile::tempdir().unwrap();
-        let route = |origin: &str, binding: &str| Route::Remote { origin: origin.into(), stock_base: None, token: String::new(), binding: binding.into(), tls_ca: None, tls_pin: None };
-        let a = route("https://a.example", "member-one");
-        let b = route("https://b.example", "member-one");
-        let c = route("https://a.example", "member-two");
-        let path = |route: &Route| remote_summary(root.path(), &route.view_key().unwrap(), &json!({"id":"same"})).unwrap().directory;
-        assert_ne!(path(&a), path(&b));
-        assert_ne!(path(&a), path(&c));
-    }
-    #[test]
-    fn scope_selection_uses_the_gateway_project_id() {
-        let root = tempfile::tempdir().unwrap();
-        let rows = [json!({"id":"general","project_id":null}), json!({"id":"project","project_id":"p1"}), json!({"id":"other","project_id":"p2"})];
-        let sessions: Vec<_> = rows.iter().map(|row| remote_summary(root.path(), "binding", row).unwrap()).collect();
-        assert_eq!(scoped_sessions(sessions.clone(), None)[0].id, "general");
-        let selected = scoped_sessions(sessions, Some("p1"));
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, "project");
-    }
-    #[test]
-    fn typed_audiences_never_put_roster_or_retired_chats_in_general() {
-        let general=json!({"project_id":null,"audience":{"kind":"general"},"roster_audience":null});
-        let project=json!({"project_id":"p1","audience":{"kind":"project","project_id":"p1"},"roster_audience":null});
-        let bot=json!({"project_id":null,"audience":{"kind":"bot","registration_id":"b1","profile_name":"ada"}});
-        let group=json!({"project_id":null,"audience":{"kind":"group","group_id":"g1"}});
-        let retired=json!({"project_id":null,"audience":{"kind":"retired"}});
-        assert!(in_project_scope(&general,None)); assert!(in_project_scope(&project,Some("p1")));
-        for row in [&bot,&group,&retired,&json!({"project_id":null})] {assert!(!in_project_scope(row,None));}
-        let expected=hermes_library::RosterAudience::Bot{registration_id:"b1".into(),profile_name:"ada".into()};
-        assert!(snapshot_in_scope(&bot,None,Some(&expected),true));
-        assert!(!snapshot_in_scope(&group,None,Some(&expected),true));
-        assert!(!snapshot_in_scope(&json!({}),None,Some(&expected),false));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires HERMES_TEST_GATEWAY_EXE pointing at the bundled gateway worker"]
-    async fn real_gateway_roster_opens_typed_bot_and_group_chats() {
-        struct Worker(std::process::Child);
-        impl Drop for Worker { fn drop(&mut self) {let _=self.0.kill();let _=self.0.wait();} }
-        let home=tempfile::tempdir().unwrap();
-        let library=hermes_library::Library::open(home.path()).unwrap();
-        let a=library.create_bot("Ada", "", "", "").unwrap();
-        let b=library.create_bot("Bo", "", "", "").unwrap();
-        let a_id=library.bot_registration(&a.name).unwrap();
-        let b_id=library.bot_registration(&b.name).unwrap();
-        let workspace=home.path().join("project"); std::fs::create_dir(&workspace).unwrap();
-        let project=library.add_project(&workspace).unwrap();
-        let provider = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
-        let executable=std::env::var_os("HERMES_TEST_GATEWAY_EXE").expect("set HERMES_TEST_GATEWAY_EXE");
-        let mut command=std::process::Command::new(executable);
-        command.args(["gateway","run","--ephemeral-token","--port","0","--data-dir"]).arg(home.path())
-            .env("HERMES_HOME",home.path().join("stock-home")).env("HERMES_RUST_BASE_URL","http://127.0.0.1:1/v1").env("HERMES_RUST_MODEL","fixture")
-            .env_remove("HERMES_RUST_API_KEY").env_remove("OPENAI_API_KEY").env_remove("OPENROUTER_API_KEY").env_remove("ANTHROPIC_API_KEY")
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
-        let _worker=Worker(command.spawn().unwrap());
-        let deadline=tokio::time::Instant::now()+Duration::from_secs(15);
-        loop {if hermes_gateway::owner::discover(home.path()).await.unwrap().is_some(){break;} assert!(tokio::time::Instant::now()<deadline,"gateway did not start");tokio::time::sleep(Duration::from_millis(50)).await;}
-        let conn=Connection::new(home.path().to_owned(),Route::Local,provider);
-        let bots=conn.request("bots.list",json!({})).await.unwrap();
-        assert!(bots["bots"].as_array().unwrap().iter().any(|row|row["id"]==a_id));
-        let opened=conn.request("bots.open",json!({"bot_id":a_id})).await.unwrap();
-        let bot_session=opened["session_id"].as_str().unwrap();
-        let bot=conn.request("session.resume",json!({"session_id":bot_session})).await.unwrap();
-        let expected=hermes_library::RosterAudience::Bot{registration_id:a_id.clone(),profile_name:a.name};
-        assert!(snapshot_in_scope(&bot,None,Some(&expected),true));
-        let group=conn.request("groups.create",json!({"name":"Research","members":[a_id,b_id]})).await.unwrap();
-        let group_id=group["group"]["id"].as_str().unwrap().to_owned();
-        let updated=conn.request("groups.update",json!({"group_id":group_id,"name":"Research team","members":[a_id,b_id]})).await.unwrap();
-        assert_eq!(updated["group"]["name"],"Research team");
-        let groups=conn.request("groups.list",json!({})).await.unwrap();
-        assert!(groups["groups"].as_array().unwrap().iter().any(|row|row["id"]==group_id));
-        let opened=conn.request("groups.open",json!({"group_id":group_id})).await.unwrap();
-        let group_session=opened["session_id"].as_str().unwrap();
-        let snapshot=conn.request("session.resume",json!({"session_id":group_session})).await.unwrap();
-        let audience=hermes_library::RosterAudience::Group{group_id:group_id.clone()};
-        assert!(snapshot_in_scope(&snapshot,None,Some(&audience),true));
-        let general=conn.request("session.create",json!({"source":"gui","title":"General"})).await.unwrap();
-        let project_chat=conn.request("session.create",json!({"source":"gui","title":"Project","project_id":project.id})).await.unwrap();
-        let list=conn.request("session.list",json!({"scope":"stored"})).await.unwrap();
-        assert_eq!(list["audience_available"],true);
-        let rows=list["sessions"].as_array().unwrap();
-        let general_row=rows.iter().find(|row|row["id"]==general["session_id"]).unwrap();
-        let project_row=rows.iter().find(|row|row["id"]==project_chat["session_id"]).unwrap();
-        assert!(in_project_scope(general_row,None)); assert!(!in_project_scope(project_row,None));
-        assert!(in_project_scope(project_row,Some(&project.id)));
-        for row in list["sessions"].as_array().unwrap() { if row["id"]==bot_session || row["id"]==group_session {assert!(!in_project_scope(row,None));} }
-        conn.request("groups.delete",json!({"group_id":group_id})).await.unwrap();
-        let archived=conn.request("session.list",json!({"scope":"stored","archive":"all"})).await.unwrap();
-        let retired=archived["sessions"].as_array().unwrap().iter().find(|row|row["id"]==group_session).expect("deleted group chat is retained");
-        assert_eq!(retired["audience"]["kind"],"retired"); assert!(!in_project_scope(retired,None));
-        conn.close();
-    }
-    #[test]
-    fn failed_and_interrupted_completions_keep_their_outcomes() {
-        assert_eq!(
-            terminal_status(&json!({"status":"error","error":"provider offline"})),
-            Some(Status::Failed("provider offline".into()))
-        );
-        assert_eq!(
-            terminal_status(&json!({"status":"interrupted"})),
-            Some(Status::Interrupted)
-        );
-    }
-    #[test]
-    fn stock_snapshot_preserves_tool_identity() {
-        let h = history(&json!({"messages":[{"role":"user","content":"clock"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"time","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"ok"}]})).unwrap();
-        assert!(
-            matches!(&h.turns[0].entries[0], Entry::Assistant {calls,..} if calls[0].id == "x")
-        );
-        assert!(matches!(&h.turns[0].entries[1], Entry::Tool{id,..} if id == "x"));
-    }
-}
+#[path = "remote/tests.rs"]
+mod tests;

@@ -9,6 +9,30 @@ mod quick_entry_tests;
 #[cfg(test)]
 mod stock_transcript_tests;
 
+/// `(audience_available, project_scope_available)` from a session-list reply. Project scopes are a
+/// feature of the audience surface, so they stay off when it is off: a gateway that reports the one
+/// without the other never gets project-scoped listings.
+fn scope_flags(rows: &Value) -> (bool, bool) {
+    let audience = rows["audience_available"].as_bool() == Some(true);
+    (audience, rows["project_scope_available"].as_bool() == Some(true) && audience)
+}
+
+/// A draft belongs to a session that has nothing in it yet, and only to a local one: a remote chat
+/// exists on the backend the moment it is created, so opening it is never a draft.
+fn draft_after_open(empty: bool, remote: bool) -> bool {
+    empty && !remote
+}
+
+/// A draft survives a snapshot only while the session is still empty and nothing is running.
+fn still_draft(was_draft: bool, empty: bool, running: bool) -> bool {
+    was_draft && empty && !running
+}
+
+/// A workspace group needs a path to name itself after.
+fn has_workspace(path: &str) -> bool {
+    !path.trim().is_empty()
+}
+
 #[derive(Default)]
 pub(super) struct View {
     connection: Option<Arc<remote::Connection>>,
@@ -18,6 +42,8 @@ pub(super) struct View {
     pub(super) pause: super::reply_pause::ReplyPause,
     draft_loaded: bool,
     pub remote_projects: Vec<(String, String)>,
+    /// Session id -> the workspace folder the gateway reports for it (stock list `picker` fields).
+    pub remote_workspaces: std::collections::HashMap<String, String>,
     pub scope: Option<String>,
     pub scopes_available: bool,
     pub roster_audience: Option<hermes_library::RosterAudience>,
@@ -319,7 +345,7 @@ impl Hermes {
         if let remote::Route::Remote { origin, binding, tls_ca, tls_pin, .. } = &route {
             let stale: Vec<_> = self.gateway_pool.keys().filter(|key| {
                 key.auth_origin() == route.auth_origin() && **key != route && matches!(
-                    key, remote::Route::Remote { origin: old, binding: old_binding, tls_ca: old_ca, tls_pin: old_pin, .. }
+                    key, remote::Route::Remote { profile: None, origin: old, binding: old_binding, tls_ca: old_ca, tls_pin: old_pin, .. }
                         if old == origin || old_binding != binding || old_ca != tls_ca || old_pin != tls_pin
                 )
             }).cloned().collect();
@@ -528,7 +554,7 @@ impl Hermes {
                 }
             }
         }
-        self.fresh_draft = summary.is_empty_draft();
+        self.fresh_draft = draft_after_open(summary.is_empty_draft(), self.chat.is_remote());
         self.refresh_archived_availability();
         self.tabs.activate(&summary, self.fresh_draft);
         self.current = Some(summary);
@@ -618,7 +644,7 @@ impl Hermes {
         self.chat.tasks.push(Task::perform(
             async move {
                 let created = conn.request("session.create", params).await?;
-                let key = if conn.route.is_stock() { "stored_session_id" } else { "session_id" };
+                let key = if conn.is_stock() { "stored_session_id" } else { "session_id" };
                 created[key]
                     .as_str()
                     .map(str::to_owned)
@@ -638,7 +664,7 @@ impl Hermes {
         };
         let query = json!({"scope":"stored","query":self.search,"archive":archive,"limit":1000});
         let epoch = self.run_id;
-        if conn.route.is_stock() {
+        if conn.is_stock() {
             if self.connections.stock_profiles.is_empty() {
                 let profiles = conn.clone();
                 self.chat.tasks.push(Task::perform(
@@ -831,13 +857,13 @@ impl Hermes {
                         let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;
                         let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
                             "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
-                        if conn.route.is_stock() {
+                        if conn.is_stock() {
                             append_stock_attachment(&mut params, &upload)?;
                         } else {
                             refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
                         }
                     }
-                    if conn.route.is_stock() {
+                    if conn.is_stock() {
                         params.as_object_mut().unwrap().remove("attachments");
                     } else {
                         params["attachments"] = Value::Array(refs);
@@ -990,9 +1016,10 @@ impl Hermes {
                 if let Some(remote::Route::Remote { .. }) =
                     self.chat.connection.as_ref().map(|c| &c.route)
                 {
-                    self.chat.audience_available = rows["audience_available"] == true;
-                    self.chat.scopes_available = rows["project_scope_available"] == true && self.chat.audience_available;
-                    let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.route.is_stock());
+                    let (audience_available, scopes_available) = scope_flags(&rows);
+                    self.chat.audience_available = audience_available;
+                    self.chat.scopes_available = scopes_available;
+                    let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.is_stock());
                     let search = self.search.trim().to_lowercase();
                     let sessions: Vec<_> = rows["sessions"]
                         .as_array()
@@ -1007,6 +1034,14 @@ impl Hermes {
                         })
                         .filter_map(|row| remote::remote_summary(library.root(), &self.chat.connection.as_ref().unwrap().route.view_key().unwrap(), row))
                         .collect();
+                    self.chat.remote_workspaces = match stock {
+                        true => rows["sessions"].as_array().into_iter().flatten()
+                            .filter_map(|row| Some((row["id"].as_str()?.to_owned(),
+                                row["workspace"].as_str().or_else(|| row["cwd"].as_str())?.to_owned())))
+                            .filter(|(_, workspace)| has_workspace(workspace))
+                            .collect(),
+                        false => Default::default(),
+                    };
                     if self.chat.scopes_available {
                         for id in sessions.iter().filter_map(|s| s.project_id.as_ref()) {
                             if !self.chat.remote_projects.iter().any(|(known, _)| known == id) { self.chat.remote_projects.push((id.clone(), format!("Project {}", id.chars().take(8).collect::<String>()))); }
@@ -1181,7 +1216,7 @@ impl Hermes {
                         })
                     })
                     .collect();
-                self.fresh_draft = self.history.turns.is_empty() && !self.running;
+                self.fresh_draft = still_draft(self.fresh_draft, self.history.turns.is_empty(), self.running);
                 self.refresh_archived_availability();
                 if let Some(prompt) = self.chat.quick_prompt.take() {
                     return self.send_prompt(prompt, false);
@@ -1534,7 +1569,7 @@ mod transcript_resend_tests {
             let root = app.library.as_ref().unwrap().root().to_owned();
             let base = "https://cloud.example";
             let other = "https://unrelated.example";
-            let stock = |origin: &str, dashboard: &str, binding: &str| remote::Route::Remote {
+            let stock = |origin: &str, dashboard: &str, binding: &str| remote::Route::Remote { profile: None,
                 origin: origin.into(), stock_base: Some(dashboard.into()), token: String::new(),
                 binding: binding.into(), tls_ca: None, tls_pin: None,
             };
@@ -1630,6 +1665,7 @@ mod transcript_resend_tests {
                 assert!(app.sessions.iter().any(|row| row.id == "missing"));
 
                 let native = remote::Connection::new(root, remote::Route::Remote {
+                    profile: None,
                     origin, stock_base: None, token: "native-fixture".into(),
                     binding: "native".into(), tls_ca: None, tls_pin: None,
                 }, Config::default());
@@ -1798,3 +1834,36 @@ mod transcript_resend_tests {
 
 #[cfg(test)]
 mod remote_settings_tests;
+
+#[cfg(test)]
+#[test]
+fn project_scopes_need_the_audience_surface() {
+    let flags = |audience: bool, projects: bool| scope_flags(&json!({
+        "audience_available": audience, "project_scope_available": projects
+    }));
+    assert_eq!(flags(true, true), (true, true));
+    assert_eq!(flags(true, false), (true, false));
+    assert_eq!(flags(false, true), (false, false), "projects ride the audience surface");
+    assert_eq!(flags(false, false), (false, false));
+}
+
+#[cfg(test)]
+#[test]
+fn a_draft_belongs_to_an_empty_local_session_only() {
+    assert!(draft_after_open(true, false), "an empty local session is a draft");
+    assert!(!draft_after_open(true, true), "a remote chat exists on the backend, so it is no draft");
+    assert!(!draft_after_open(false, false), "a chat with turns is no draft");
+
+    assert!(still_draft(true, true, false), "nothing said yet, nothing running");
+    assert!(!still_draft(false, true, false), "it was not a draft");
+    assert!(!still_draft(true, false, false), "it has turns now");
+    assert!(!still_draft(true, true, true), "a running turn is not a draft");
+}
+
+#[cfg(test)]
+#[test]
+fn a_workspace_group_needs_a_named_path() {
+    assert!(has_workspace("/srv/alpha"));
+    assert!(!has_workspace(""));
+    assert!(!has_workspace("   "));
+}
