@@ -20,6 +20,8 @@ To change how chat titles work, open the [title test](crates/library/src/tests.r
 cargo test --locked -p hermes-library
 ```
 
+Looking for a first change? Issues labeled [good first issue](https://github.com/itsflownium/mercury-hermes-rust-rewrite/labels/good%20first%20issue) are small and self-contained.
+
 ## Find the code for your change
 
 Use the [maintainer map](docs/maintainer-map.md) to go from a change to the owning code and its tests. [How a chat runs](docs/architecture.md) follows a prompt through the desktop, gateway, engine, and storage.
@@ -31,3 +33,22 @@ For changes to ownership, persistence, or process boundaries, check the [archite
 Run the tests for the area you changed. If your change affects the app or spans crates, follow [Build from source](README.md#build-from-source) for the runtime setup and run `cargo test --locked --workspace`. The [Build workflow](.github/workflows/build.yml) runs that suite on Linux, Windows, and macOS.
 
 Describe the behavior that changed, how you verified it, and which platform you used. When a change affects setup, an interface, or a contributor workflow, update the page someone would use to learn it.
+
+## Read your PR's checks
+
+A bot keeps one comment on your pull request up to date while CI runs. For each failed job it quotes the failing tests, compiler or Clippy errors, and untested code, with a link to the log. Start there before opening the logs yourself.
+
+The checks most likely to surprise you:
+
+- **Changed code is tested.** [cargo-mutants](https://mutants.rs) makes small breaking edits to the Rust lines your PR changed, such as replacing `&&` with `||` or a function body with a default value, and runs the tests after each. Every edit has to make some test fail. A surviving edit appears as an annotation like `crates/desktop/src/remote.rs:414 replace && with || in Connection::request`: add a test that fails with that edit and passes without it. To run it locally:
+
+  ```sh
+  git diff origin/main -- '*.rs' > pr.diff
+  cargo mutants --workspace --in-diff pr.diff --profile mutants
+  ```
+
+- **Rust-only.** A new file in another language (Python, JavaScript and so on) or a new package manifest fails [the check](scripts/check-rust-only.sh). A genuinely needed one, such as a fixture or platform script, goes in [`.github/rust-only-allow`](.github/rust-only-allow) with the reason.
+- **Documentation impact.** Some files must change together with the page that documents them. The failure names the file you changed and the page to update, for example `changes to scripts/package-macos.sh require one of: README.md, docs/development.md`. Run `python3 -B .standards/docs_policy/check.py --repo . --changed-from origin/main` to check before pushing.
+- **Commit identity.** Commits must carry your GitHub identity, not a computer's account and host name. Set `user.name` and `user.email` (a GitHub noreply address works) before committing.
+
+[SECURITY.md](SECURITY.md#checks-on-pull-requests) lists the security checks.
