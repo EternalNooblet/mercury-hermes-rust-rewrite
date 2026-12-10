@@ -1,0 +1,63 @@
+name: Daily prerelease
+on:
+  schedule:
+    - cron: '15 9 * * *'
+      timezone: America/Vancouver
+
+permissions: {}
+concurrency:
+  group: daily-prerelease
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish the latest passing main build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow build.yml \
+            --branch main --event push --status success --limit 1 \
+            --json databaseId,headSha,number --jq '.[0] // empty | [.databaseId,.headSha,.number] | @tsv')
+          if [[ -z "$build" ]]; then
+            echo "No passing main build to publish."
+            exit 0
+          fi
+          read -r run_id sha run_number <<< "$build"
+
+          tagged_run=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq \
+            '[.[].ref | capture("^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+-main\\.(?<run>[0-9]+)$") | .run | tonumber] | max // 0')
+          if (( run_number <= tagged_run )); then
+            echo "No new build to publish. Latest passing build is $run_number and latest tagged build is $tagged_run."
+            exit 0
+          fi
+
+          version=$(gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$sha" |
+            python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a workspace version with three numeric parts."
+            exit 1
+          fi
+
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/prerelease" \
+            --name Hermes-Linux --name Hermes-macOS --name Hermes-Windows
+          shopt -s nullglob
+          packages=()
+          for platform in Linux macOS Windows; do
+            platform_packages=("$RUNNER_TEMP/prerelease/Hermes-$platform"/Hermes-*)
+            if (( ${#platform_packages[@]} == 0 )); then
+              echo "::error::Build $run_number has no $platform packages."
+              exit 1
+            fi
+            packages+=("${platform_packages[@]}")
+          done
+          gh release create "v${version}-main.${run_number}" "${packages[@]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$sha" --prerelease --generate-notes \
+            --title "Hermes (Rust) ${version} · build ${run_number}"

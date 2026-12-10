@@ -1,14 +1,13 @@
 //! Settings › About › Updates. Hermes looks for a newer release when asked, or, if that was turned
-//! on, at startup and every few hours while it runs, so a merged change (each merge to main is a
-//! release) reaches an open app. It downloads when asked. Nothing is installed by itself.
+//! on, at startup and every few hours while it runs. It downloads when asked. Nothing is installed
+//! by itself.
 use super::{Hermes, Message, Session};
 use iced::Task;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf, time::Duration};
 
 /// The Mercury repository, by ID, which a rename does not change. Download addresses carry the
-/// current name. Every release is listed, pre-releases included: each merge to main is published
-/// as `v<version>-main.<run>` (.github/workflows/build.yml), and `releases/latest` skips those.
+/// current name. The list includes the daily `v<version>-main.<run>` prereleases offered as updates.
 const LIST: &str = "https://api.github.com/repositories/1468454330/releases?per_page=30";
 const OWNER: &str = "https://github.com/itsflownium/";
 pub(super) const RELEASES: &str = "https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases";
