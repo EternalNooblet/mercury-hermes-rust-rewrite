@@ -205,9 +205,11 @@ fn save(root: &Path, list: &[Installed]) -> Result<()> {
     Ok(())
 }
 
+/// A plugin ID as the catalog publishes it. Upstream IDs such as `hermes_otel` use underscores, and
+/// an ID is kept exactly: `hermes_otel` and `hermes-otel` are different plugins.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.contains("--") && !name.contains("..")
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_'))
         && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
 }
 fn inside(base: &Path, relative: &str) -> Option<PathBuf> {
@@ -1025,7 +1027,7 @@ fn read_package(root: &Path) -> Result<Package> {
         ensure!(root.join("__init__.py").is_file(), "This Python plugin has no __init__.py");
         let text = fs::read_to_string(&yaml)?;
         let name = yaml_field(&text, "name");
-        ensure!(valid_name(&name.replace('_', "-")), "plugin.yaml has no valid name");
+        ensure!(valid_name(&name), "plugin.yaml has no valid name");
         let mut servers = std::collections::BTreeMap::new();
         servers.insert("python".to_owned(), Server::Python);
         let mut python_dependencies = yaml_list(&text, "python_dependencies");
@@ -1511,6 +1513,7 @@ mod tests {
         assert_eq!(package.servers.keys().collect::<Vec<_>>(), ["python"]);
         assert!(inside(&pkg, "../etc").is_none() && inside(&pkg, "/etc").is_none() && inside(&pkg, "plugins/mcp").is_some());
         assert!(!valid_name("../x") && valid_name("aave-mcp"));
+        assert!(valid_name("hermes_otel") && !valid_name("_hidden") && !valid_name("Hermes_Otel"));
     }
     #[tokio::test]
     async fn an_enabled_plugin_runs_its_stdio_server_and_a_disabled_one_does_not() {
