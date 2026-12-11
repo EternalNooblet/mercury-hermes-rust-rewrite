@@ -1519,20 +1519,14 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
         })
         .unwrap();
     let body = r#"{"event":"fixture"}"#;
-    let digest = ring::hmac::sign(
-        &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, hook.secret.as_bytes()),
-        body.as_bytes(),
-    );
-    let signature: String = digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let timestamp = chrono::Utc::now().timestamp();
+    let signature = hermes_library::webhooks::sign_v2(&hook.secret, timestamp, body.as_bytes());
     let client = reqwest::Client::new();
     let send = || {
         client
             .post(format!("{}/webhooks/{}", gateway.http_url(), hook.name))
-            .header("x-hermes-signature", &signature)
+            .header("x-webhook-timestamp", timestamp.to_string())
+            .header("x-webhook-signature-v2", &signature)
             .header("x-hermes-delivery-id", "webhook-once")
             .body(body)
             .send()
@@ -1681,6 +1675,241 @@ async fn scheduled_inbox_and_channel_jobs_isolate_destinations_and_sync_across_c
     assert_eq!(recovered_run.delivery.as_ref().map(|d| d.status), Some(DeliveryStatus::Delivered));
     assert!(timeout(Duration::from_millis(250), push_after.sent.recv()).await.is_err());
     restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn webhook_redelivery_across_restart_produces_one_turn_and_one_routed_effect() {
+    let root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "webhook-restart-dedupe", false);
+    let gateway = model
+        .gateway(root.path(), vec![push.config(policy())])
+        .await;
+    push.ready().await;
+    let route = push
+        .push(dm("route", "destination", "create route"))
+        .await
+        .route
+        .unwrap();
+    push.sent().await;
+    let destination = format!("channel:{route}");
+
+    let hook = gateway
+        .shared
+        .library
+        .create_webhook(hermes_library::webhooks::Webhook {
+            name: "deploy-events".into(),
+            prompt: "deploy event".into(),
+            deliver: destination,
+            ..Default::default()
+        })
+        .unwrap();
+    let body = r#"{"event":"deploy","release":"v1"}"#;
+    let client = reqwest::Client::new();
+    let post = |url: String, ts: i64| {
+        let sig = hermes_library::webhooks::sign_v2(&hook.secret, ts, body.as_bytes());
+        client
+            .post(url)
+            .header("x-webhook-timestamp", ts.to_string())
+            .header("x-webhook-signature-v2", sig)
+            .header("webhook-id", "stable-upstream-1")
+            .body(body)
+            .send()
+    };
+
+    let url = format!("{}/webhooks/{}", gateway.http_url(), hook.name);
+    let first = post(url.clone(), chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 202);
+    let first_json: Value = first.json().await.unwrap();
+    let first_admission = first_json["receipt"]["admission_id"].as_str().unwrap().to_owned();
+    let sent = push.sent().await;
+    assert_eq!(sent.attempt.payload.room.chat, "destination");
+    assert!(reply(&sent.attempt).starts_with("answer deploy event"));
+
+    let retry_before = post(url, chrono::Utc::now().timestamp()).await.unwrap();
+    assert_eq!(retry_before.status(), 202);
+    let retry_before_json: Value = retry_before.json().await.unwrap();
+    assert_eq!(retry_before_json["receipt"]["admission_id"], first_admission);
+    assert!(timeout(Duration::from_millis(250), push.sent.recv()).await.is_err());
+    gateway.shutdown().await.unwrap();
+
+    // Restart the gateway on the same profile root and redeliver the same upstream ID.
+    let push_after = Driver::new(Transport::Push, "webhook-restart-dedupe", false);
+    let restarted = model
+        .gateway(root.path(), vec![push_after.config(policy())])
+        .await;
+    push_after.ready().await;
+    let retry_url = format!("{}/webhooks/{}", restarted.http_url(), hook.name);
+    let retry_after = post(retry_url, chrono::Utc::now().timestamp() + 1)
+        .await
+        .unwrap();
+    assert_eq!(retry_after.status(), 202);
+    let retry_after_json: Value = retry_after.json().await.unwrap();
+    assert_eq!(retry_after_json["receipt"]["admission_id"], first_admission);
+    assert!(
+        timeout(Duration::from_millis(300), push_after.sent.recv())
+            .await
+            .is_err(),
+        "restarted gateway must not emit a duplicate routed delivery"
+    );
+    let saved_hook = restarted.shared.library.webhooks().unwrap().remove(0);
+    let session = restarted
+        .shared
+        .library
+        .session(saved_hook.session_id.as_deref().unwrap())
+        .unwrap();
+    let history = hermes_engine::read_history(&session.directory).unwrap();
+    assert_eq!(history.turns.len(), 1, "exactly one admitted turn across restart");
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn webhook_filters_coalescing_and_multi_profile_routes_isolate_destinations() {
+    use hermes_library::webhooks::{CoalesceConfig, Webhook, WebhookFilter, sign_v2};
+    let root_a = TempDir::new().unwrap();
+    let root_b = TempDir::new().unwrap();
+    let model = Model::new().await;
+
+    let push_a = Driver::new(Transport::Push, "profile-a-route", false);
+    let push_b = Driver::new(Transport::Push, "profile-b-route", false);
+    let gw_a = model
+        .gateway(root_a.path(), vec![push_a.config(policy())])
+        .await;
+    let gw_b = model
+        .gateway(root_b.path(), vec![push_b.config(policy())])
+        .await;
+    push_a.ready().await;
+    push_b.ready().await;
+
+    let route_a = push_a
+        .push(dm("route-a", "alpha-dest", "bind alpha"))
+        .await
+        .route
+        .unwrap();
+    push_a.sent().await;
+    let route_b = push_b
+        .push(dm("route-b", "beta-dest", "bind beta"))
+        .await
+        .route
+        .unwrap();
+    push_b.sent().await;
+
+    // Two similarly named routes ("deploys") on two separate profiles with distinct destinations.
+    let hook_a = gw_a
+        .shared
+        .library
+        .create_webhook(Webhook {
+            name: "deploys".into(),
+            prompt: "alpha deploy".into(),
+            deliver: format!("channel:{route_a}"),
+            filters: vec![WebhookFilter {
+                field: Some("ref".into()),
+                equals: Some(serde_json::json!("refs/heads/main")),
+                ..Default::default()
+            }],
+            coalesce: Some(CoalesceConfig {
+                key: "pr.number".into(),
+                window_seconds: 0.12,
+                max_wait_seconds: 1.0,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let hook_b = gw_b
+        .shared
+        .library
+        .create_webhook(Webhook {
+            name: "deploys".into(),
+            prompt: "beta deploy".into(),
+            deliver: format!("channel:{route_b}"),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    let now = chrono::Utc::now().timestamp();
+    let post = |base: &str, secret: &str, id: &str, body: &'static str| {
+        let sig = sign_v2(secret, now, body.as_bytes());
+        client
+            .post(format!("{base}/webhooks/deploys"))
+            .header("x-webhook-timestamp", now.to_string())
+            .header("x-webhook-signature-v2", sig)
+            .header("webhook-id", id)
+            .body(body)
+            .send()
+    };
+
+    // Profile B's secret cannot authenticate Profile A's identically named route.
+    let cross_profile = post(
+        &gw_a.http_url(),
+        &hook_b.secret,
+        "cross-1",
+        r#"{"ref":"refs/heads/main","pr":{"number":9}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cross_profile.status(), 401);
+
+    // A filtered event on Profile A yields no admission and no routed delivery.
+    let filtered = post(
+        &gw_a.http_url(),
+        &hook_a.secret,
+        "filtered-1",
+        r#"{"ref":"refs/heads/feature","pr":{"number":9}}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered.status(), 200);
+    assert!(timeout(Duration::from_millis(200), push_a.sent.recv()).await.is_err());
+
+    // Rapid distinct events on Profile A coalesce into one routed message on alpha-dest only.
+    let ev1 = post(
+        &gw_a.http_url(),
+        &hook_a.secret,
+        "burst-1",
+        r#"{"ref":"refs/heads/main","pr":{"number":9},"sha":"first"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ev1.status(), 202);
+    let ev2 = post(
+        &gw_a.http_url(),
+        &hook_a.secret,
+        "burst-2",
+        r#"{"ref":"refs/heads/main","pr":{"number":9},"sha":"second"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ev2.status(), 202);
+    let delivered_a = push_a.sent().await;
+    assert_eq!(delivered_a.attempt.payload.room.chat, "alpha-dest");
+    assert!(
+        reply(&delivered_a.attempt).contains("second")
+            && reply(&delivered_a.attempt).contains("2 webhook events"),
+        "coalesced reply carries latest event and count: {}",
+        reply(&delivered_a.attempt)
+    );
+    assert!(timeout(Duration::from_millis(250), push_b.sent.recv()).await.is_err());
+
+    // Profile B's identically named route delivers exclusively to beta-dest.
+    let ev_b = post(
+        &gw_b.http_url(),
+        &hook_b.secret,
+        "beta-1",
+        r#"{"release":"beta-only"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ev_b.status(), 202);
+    let delivered_b = push_b.sent().await;
+    assert_eq!(delivered_b.attempt.payload.room.chat, "beta-dest");
+    assert!(reply(&delivered_b.attempt).contains("beta-only"));
+    assert!(timeout(Duration::from_millis(250), push_a.sent.recv()).await.is_err());
+
+    gw_a.shutdown().await.unwrap();
+    gw_b.shutdown().await.unwrap();
 }
 
 #[tokio::test]

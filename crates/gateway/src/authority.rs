@@ -1217,7 +1217,7 @@ impl Shared {
         Ok(self.admission_value(&candidate, &sid))
     }
 
-    fn admission_value(&self, receipt: &Receipt, sid: &str) -> Value {
+    pub(super) fn admission_value(&self, receipt: &Receipt, sid: &str) -> Value {
         if receipt.peer_admission.is_some() {
             receipt.peer_value(&self.profile_id, sid, self.authority_epoch)
         } else {

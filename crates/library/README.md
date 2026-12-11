@@ -47,6 +47,8 @@ row, so a reply writes its own rows rather than the whole chat, and a chat's tra
 state are saved in one transaction. The database uses WAL, full syncing, and overwrites what is
 deleted. It is readable only by the user's account.
 
+Webhook subscriptions live per profile in `webhooks.json` (`Library::webhooks`, `create_webhook`, `rotate_webhook_secret`, `set_webhook_enabled`, `delete_webhook`). Each route pins a `SignatureScheme` (`generic` timestamped V2 / Standard Webhooks by default, or `github`, `gitlab`, `linear`), optional declarative `filters`, and optional entity `coalesce` settings. Obsolete body-only generic V1 signatures are rejected.
+
 Every named profile records a random id in `mercury-profile-identity.json`, minted the first time anything opens a profile that predates the record. Loading `SOUL.md` for editing and saving it or a plugin's settings run under the profile mutation lock, the same lock creation, rename, deletion and import take. A save refuses a home that no longer exists or records another id and asks the user to reopen the profile. Creation and import record a fresh id. Opening a retired home is refused.
 
 Named profile exports and imports omit the stock dashboard migration record and its backup directory at the profile root. Those files describe the source machine and can contain its launch environment. Files with the same names inside a project remain portable.

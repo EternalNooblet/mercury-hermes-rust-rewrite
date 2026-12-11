@@ -2434,7 +2434,7 @@ async fn signed_webhook_runs_the_agent_into_its_own_chat() {
     let root = TempDir::new().unwrap();
     let gateway = provider.gateway(&root).await;
     let library = hermes_library::Library::open(root.path()).unwrap();
-    let hook = library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), prompt: "Read the clock".into(), events: vec!["push".into()], ..Default::default() }).unwrap();
+    let hook = library.create_webhook(hermes_library::webhooks::Webhook { name: "deploys".into(), prompt: "Read the clock".into(), events: vec!["push".into()], signature: hermes_library::webhooks::SignatureScheme::Github, ..Default::default() }).unwrap();
     let body = br#"{"ref":"refs/heads/main"}"#.to_vec();
     let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, hook.secret.as_bytes()), &body);
     let signature = format!("sha256={}", tag.as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>());

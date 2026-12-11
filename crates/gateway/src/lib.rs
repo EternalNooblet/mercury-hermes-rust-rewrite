@@ -554,6 +554,7 @@ impl Gateway {
             scheduler_notify: tokio::sync::Notify::new(),
             skill_curator: skill_curator::SkillCurator::new(),
             webhook_watches: Mutex::new(std::collections::HashSet::new()),
+            webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
         });
         let restored: Result<()> = async {
             shared.recover_queued().await?;
@@ -758,6 +759,7 @@ struct Shared {
     scheduler_notify: tokio::sync::Notify,
     skill_curator: skill_curator::SkillCurator,
     webhook_watches: Mutex<std::collections::HashSet<(String, String)>>,
+    webhook_coalescer: Mutex<webhooks::Coalescer>,
     // Drop the scheduler and other owned resources before the profile becomes available.
     _owner_lock: owner::ProfileLock,
     // Fields drop in declaration order. Notify shutdown only after releasing the lock.
@@ -1161,6 +1163,7 @@ impl Shared {
 
     async fn stop_services(&self) {
         self.shutdown.cancel();
+        self.webhook_coalescer.lock().await.abort_all();
         self.telegram.shutdown().await;
         self.messaging.shutdown().await;
         self.stop_turns().await;

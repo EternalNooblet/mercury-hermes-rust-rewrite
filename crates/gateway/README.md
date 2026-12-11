@@ -545,6 +545,28 @@ The private profile client can start or stop the screen, fetch a thumbnail, and 
 
 A build with the `warlock` feature adds the Warlock capability inventory and `/warlock help` for the bundled manual. Each profile can select the matching stdio server through its Warlock configuration. [Warlock profile configuration](../../docs/warlock.md)
 
+## Webhooks
+
+`POST /webhooks/<name>` accepts signed inbound webhook deliveries for the served profile, filters them by event name and optional declarative payload rules, optionally coalesces bursts on the same logical entity, and routes accepted work through the profile's session authority and messaging delivery outbox. Each profile owns its own `webhooks.json` store and signing secrets, so identically named routes on different profiles stay isolated and deliver only to their own configured destination.
+
+Each subscription pins a `signature` scheme (defaulting to `generic`):
+
+- **`generic` (default)**: Hermes 1.0 timestamped V2 (`X-Webhook-Signature-V2` + `X-Webhook-Timestamp`, or `X-Hermes-Signature` + `X-Hermes-Timestamp`) computing HMAC-SHA256 over `<timestamp>.<raw_body>` with a ±300-second replay window, or Standard Webhooks / Svix (`webhook-id`, `webhook-timestamp`, `webhook-signature`, or `svix-*`) computing base64 `v1,<sig>` over `<id>.<timestamp>.<raw_body>`.
+- **`github`**: `X-Hub-Signature-256: sha256=<hex>` over the raw body.
+- **`gitlab`**: constant-time match on `X-Gitlab-Token`, or Standard Webhooks headers when `webhook-signature` is present.
+- **`linear`**: bare hex HMAC-SHA256 in `Linear-Signature` over the raw body.
+
+Requests with an expired or missing timestamp, invalid signature, or a header family that does not match the route's pinned scheme are rejected with HTTP `401` before taking any session lock. Disabled routes return HTTP `404` with no admission. Upstream delivery IDs (`X-GitHub-Delivery`, `X-Gitlab-Event-UUID`, `svix-id`, `webhook-id`, `X-Hermes-Delivery-ID`, `X-Webhook-ID`, `X-Request-ID`) deduplicate retries across restarts so a repeated delivery produces one admitted turn and one routed outbox effect.
+
+### Migrating generic senders from body-only V1
+
+Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signature` without a timestamp header) are rejected because captured requests remain valid indefinitely. To migrate an existing generic sender:
+
+1. Rotate the route's signing secret in **Connections → Webhooks → Rotate secret** (or via `Library::rotate_webhook_secret`) so any previously captured V1 MACs stop validating immediately.
+2. Compute `timestamp` as current Unix epoch seconds and sign the byte string `<timestamp>.<raw_body>` with HMAC-SHA256 using the new route secret.
+3. Send `X-Webhook-Timestamp: <timestamp>` and `X-Webhook-Signature-V2: <hex_digest>` (or Standard Webhooks `webhook-id`, `webhook-timestamp`, and `webhook-signature: v1,<base64>`), plus a stable delivery ID header such as `webhook-id` or `X-Request-ID` so retries deduplicate cleanly.
+4. For GitHub, GitLab, or Linear senders, open **Connections → Webhooks → Edit signature** on the existing subscription and choose its provider. The route keeps its secret, chat, and delivery history.
+
 ## Verification
 
 The launcher integration test allows a discovery probe to time out while the local owner starts. Subsequent probes share the original startup deadline. A permanent discovery error ends the test immediately. [Launcher integration tests](../providers/cliproxyapi-launcher/tests/gateway.rs)

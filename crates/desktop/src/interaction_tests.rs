@@ -759,9 +759,40 @@ fn connections_opens_webhooks_from_the_default_shell() {
         assert_eq!(app.screen, Screen::Webhooks);
         let shown = texts(&app);
         assert!(shown.iter().any(|label| label == "deployment-events"), "navigation loads saved subscriptions");
+        assert!(shown.iter().any(|label| label == "Generic V2"), "subscriptions display their signature scheme");
+        let original_secret = app.library.as_ref().unwrap().webhooks().unwrap()[0].secret.clone();
+        click(&mut app, "Edit signature");
+        click(&mut app, "GitLab");
+        let edited = app.library.as_ref().unwrap().webhooks().unwrap().pop().unwrap();
+        assert_eq!(edited.signature, hermes_library::webhooks::SignatureScheme::Gitlab);
+        assert_eq!(edited.secret, original_secret, "editing keeps the existing sender secret");
+        click(&mut app, "Rotate secret");
+        let rotated_secret = app.library.as_ref().unwrap().webhooks().unwrap()[0].secret.clone();
+        assert_ne!(rotated_secret, original_secret, "rotating replaces the saved secret");
+        assert!(texts(&app).iter().any(|label| label == &rotated_secret), "the new secret is shown once");
+        click(&mut app, "Done");
         click(&mut app, "New webhook");
         assert!(texts(&app).iter().any(|label| label == "Log only"), "the creation form is reachable");
-        click(&mut app, "Cancel");
+        click(&mut app, "GitHub");
+        for action in [
+            webhooks::Action::Name("gh-events".into()),
+            webhooks::Action::Description("Build completed".into()),
+            webhooks::Action::Prompt("Review the latest report.".into()),
+            webhooks::Action::Events("push, workflow_run".into()),
+            webhooks::Action::Skills("reports, checks".into()),
+            webhooks::Action::DeliverOnly(true),
+        ] {
+            let _ = app.update(Message::Webhook(action));
+        }
+        click(&mut app, "Create");
+        let hooks = app.library.as_ref().unwrap().webhooks().unwrap();
+        let saved = hooks.iter().find(|hook| hook.name == "gh-events").unwrap();
+        assert_eq!(saved.signature, hermes_library::webhooks::SignatureScheme::Github);
+        assert_eq!(saved.description, "Build completed");
+        assert_eq!(saved.prompt, "Review the latest report.");
+        assert_eq!(saved.events, ["push", "workflow_run"]);
+        assert_eq!(saved.skills, ["reports", "checks"]);
+        assert!(saved.deliver_only);
         click(&mut app, "Messaging");
         assert_eq!(app.screen, Screen::Messaging, "the tabs also return to messaging");
     });
