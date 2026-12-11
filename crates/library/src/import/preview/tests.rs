@@ -41,9 +41,9 @@ CREATE TABLE project_folders (
 
 const SECRET: &str = "sk-synthetic-secret-value-4f2a";
 
-struct Fixture {
+pub(in crate::import) struct Fixture {
     _directory: tempfile::TempDir,
-    root: PathBuf,
+    pub(in crate::import) root: PathBuf,
     /// Holds the WAL open so the newest rows live only in `state.db-wal`.
     _writer: Connection,
 }
@@ -69,7 +69,7 @@ fn add_session(
         .unwrap();
 }
 
-fn profile() -> Fixture {
+pub(in crate::import) fn profile() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("hermes-profile");
     let first = directory.path().join("work/first");

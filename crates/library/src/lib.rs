@@ -13,7 +13,7 @@ mod native_backup;
 
 pub use import::{
     Disposition, HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportPreview,
-    ImportReport, PreviewItem, PreviewKind, preview_hermes_profile,
+    ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_hermes_profile,
 };
 pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_TITLE};
 pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};

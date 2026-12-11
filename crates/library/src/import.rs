@@ -15,7 +15,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod apply;
 mod preview;
+pub use apply::ProfileImportReport;
 pub use preview::{Disposition, ImportPreview, PreviewItem, PreviewKind, preview_hermes_profile};
 
 const MAX_MESSAGES: usize = 20_000;

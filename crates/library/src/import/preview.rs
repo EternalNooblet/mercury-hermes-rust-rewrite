@@ -53,6 +53,12 @@ pub struct PreviewItem {
     /// Where the item lands in the Mercury profile, when it lands anywhere.
     pub destination: Option<String>,
     pub reason: String,
+    /// For a project: the folders that become Mercury projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<PathBuf>,
+    /// For a conversation: the project folder it continues in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
 }
 
 /// The plan a profile import consumes. It holds no credential values and no
@@ -178,6 +184,8 @@ fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<V
             });
             items.push(match skipped {
                 Some(reason) => PreviewItem {
+                    folders: vec![],
+                    workspace: None,
                     kind: PreviewKind::Continuation,
                     origin,
                     label: session_label(session),
@@ -186,6 +194,8 @@ fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<V
                     reason: reason.into(),
                 },
                 None => PreviewItem {
+                    folders: vec![],
+                    workspace: None,
                     kind: PreviewKind::Continuation,
                     origin,
                     label: session_label(session),
@@ -206,17 +216,18 @@ fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<V
                     .to_owned(),
             ),
         };
-        let destination = (disposition == Disposition::Transform).then(|| {
-            match session
-                .cwd
-                .as_deref()
-                .and_then(|cwd| projects.iter().find(|project| project.contains(cwd)))
-            {
-                Some(project) => format!("conversation in project {}", project.name),
-                None => "conversation".to_owned(),
-            }
+        let workspace = session
+            .cwd
+            .as_deref()
+            .filter(|_| disposition == Disposition::Transform)
+            .and_then(|cwd| projects.iter().find_map(|project| project.folder_for(cwd)));
+        let destination = (disposition == Disposition::Transform).then(|| match &workspace {
+            Some((project, _)) => format!("conversation in project {project}"),
+            None => "conversation".to_owned(),
         });
         items.push(PreviewItem {
+            folders: vec![],
+            workspace: workspace.map(|(_, folder)| folder),
             kind: PreviewKind::Conversation,
             origin,
             label: session_label(session),
@@ -329,9 +340,16 @@ impl Project {
         self.folders.iter().filter(|path| path.is_dir()).collect()
     }
 
-    /// Whether `cwd` lies in a folder this project brings into Mercury.
-    fn contains(&self, cwd: &Path) -> bool {
-        !self.archived && self.existing().iter().any(|folder| cwd.starts_with(folder))
+    /// The project's name and the deepest of its kept folders that holds `cwd`.
+    fn folder_for(&self, cwd: &Path) -> Option<(String, PathBuf)> {
+        if self.archived {
+            return None;
+        }
+        self.existing()
+            .into_iter()
+            .filter(|folder| cwd.starts_with(folder))
+            .max_by_key(|folder| folder.components().count())
+            .map(|folder| (self.name.clone(), folder.clone()))
     }
 
     fn item(&self) -> PreviewItem {
@@ -362,6 +380,12 @@ impl Project {
             )
         };
         PreviewItem {
+            folders: if disposition == Disposition::Skip {
+                vec![]
+            } else {
+                existing.into_iter().cloned().collect()
+            },
+            workspace: None,
             kind: PreviewKind::Project,
             origin: format!("hermes:project:{}", self.id),
             label: self.name.clone(),
@@ -461,6 +485,8 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
     let mut items = vec![];
     let file =
         |kind, relative: &str, disposition, destination: Option<&str>, reason: &str| PreviewItem {
+            folders: vec![],
+            workspace: None,
             kind,
             origin: format!("hermes:file:{relative}"),
             label: relative.to_owned(),
@@ -497,6 +523,8 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
     }
     for name in env_keys(&root.join(".env"))? {
         items.push(PreviewItem {
+            folders: vec![],
+            workspace: None,
             kind: PreviewKind::Credential,
             origin: format!("hermes:secret:{name}"),
             label: name,
@@ -529,6 +557,8 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
         if path.file_name().is_some_and(|name| name == "SKILL.md") {
             let skill = relative(root, path.parent().unwrap_or(root));
             items.push(PreviewItem {
+                folders: vec![],
+                workspace: None,
                 kind: PreviewKind::Skill,
                 origin: format!("hermes:skill:{skill}"),
                 label: skill.trim_start_matches("skills/").to_owned(),
@@ -663,6 +693,8 @@ fn routine_items(path: &Path) -> Result<Vec<PreviewItem>> {
                 .filter(|name| !name.trim().is_empty())
                 .map_or_else(|| id.clone(), str::to_owned);
             PreviewItem {
+                folders: vec![],
+                workspace: None,
                 kind: PreviewKind::Routine,
                 origin: format!("hermes:routine:{id}"),
                 label: name.clone(),
@@ -676,4 +708,4 @@ fn routine_items(path: &Path) -> Result<Vec<PreviewItem>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
