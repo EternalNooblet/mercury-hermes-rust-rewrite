@@ -580,18 +580,37 @@ fn file_items(root: &Path) -> Result<Vec<PreviewItem>> {
             ));
         }
     }
+    let disabled = disabled_skills(root);
     for path in walk(&root.join("skills"), 4)? {
         if path.file_name().is_some_and(|name| name == "SKILL.md") {
             let skill = relative(root, path.parent().unwrap_or(root));
+            let label = skill.trim_start_matches("skills/").to_owned();
+            let off = !disabled.is_empty()
+                && skill_names(&path, &label)
+                    .iter()
+                    .any(|name| disabled.contains(name));
+            let (disposition, destination, reason) = if off {
+                (
+                    Disposition::Skip,
+                    None,
+                    "It is turned off in Hermes, so it stays behind; turn it on there and import again to bring it",
+                )
+            } else {
+                (
+                    Disposition::Preserve,
+                    Some(skill.clone()),
+                    "The skill folder is copied as it is",
+                )
+            };
             items.push(PreviewItem {
                 folders: vec![],
                 workspace: None,
                 kind: PreviewKind::Skill,
                 origin: format!("hermes:skill:{skill}"),
-                label: skill.trim_start_matches("skills/").to_owned(),
-                disposition: Disposition::Preserve,
-                destination: Some(skill.clone()),
-                reason: "The skill folder is copied as it is".into(),
+                label,
+                disposition,
+                destination,
+                reason: reason.into(),
             });
         }
     }
@@ -624,6 +643,43 @@ fn relative(root: &Path, path: &Path) -> String {
 
 /// Regular files under `directory`, at most `depth` levels down, in a stable
 /// order. Symbolic links are not followed.
+/// Skills listed under `skills.disabled` in the profile's config.yaml. Hermes takes a list, one
+/// name, or a list written as a string, and never turns off its own `hermes-agent` skill.
+fn disabled_skills(root: &Path) -> BTreeSet<String> {
+    let Some(config) = fs::read_to_string(root.join("config.yaml"))
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok())
+    else {
+        return BTreeSet::new();
+    };
+    let names = match &config["skills"]["disabled"] {
+        serde_yaml::Value::Sequence(names) => names.clone(),
+        serde_yaml::Value::String(text) if text.trim_start().starts_with('[') => {
+            serde_yaml::from_str(text).unwrap_or_default()
+        }
+        name @ serde_yaml::Value::String(_) => vec![name.clone()],
+        _ => vec![],
+    };
+    names
+        .iter()
+        .filter_map(|name| Some(name.as_str()?.trim().to_owned()))
+        .filter(|name| !name.is_empty() && name != "hermes-agent")
+        .collect()
+}
+
+/// The names `skills.disabled` matches a skill by: its declared name, or the folder name when it
+/// declares none, and its path inside `skills/`.
+fn skill_names(skill_md: &Path, path: &str) -> Vec<String> {
+    let declared = fs::read_to_string(skill_md).ok().and_then(|text| {
+        let body = text.strip_prefix("---")?;
+        let front = &body[..body.find("\n---")?];
+        let front: serde_yaml::Value = serde_yaml::from_str(front).ok()?;
+        Some(front["name"].as_str()?.trim().to_owned())
+    });
+    let folder = path.rsplit('/').next().unwrap_or(path).to_owned();
+    vec![declared.unwrap_or(folder), path.to_owned()]
+}
+
 fn walk(directory: &Path, depth: usize) -> Result<Vec<PathBuf>> {
     let mut files = vec![];
     if fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
