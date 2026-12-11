@@ -165,7 +165,7 @@ jobs:
     timeout-minutes: 150
     env:
       MERCURY_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID }}
-      # The daily prerelease uses this build's run number in its tag. The app compares
+      # The scheduled prerelease uses this build's run number in its tag. The app compares
       # that number with the one compiled into the installed build.
       HERMES_BUILD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || '' }}
     steps:
@@ -607,7 +607,7 @@ jobs:
             RESULTS="${RESULTS/skipped/success}"
           fi
           for result in $RESULTS; do [[ "$result" == success ]] || exit 1; done
-  # Version tags publish here. The daily workflow publishes main prereleases.
+  # Version tags publish here. Scheduled prereleases use the installers from successful main builds.
   release:
     # Build passed already handles the expected skip of the PR-only mutation job.
     if: >-

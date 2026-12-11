@@ -3,7 +3,7 @@ name: Upstream sync
 # upstream/UPSTREAM_REF and opens a draft PR here to port them to Rust. The PR starts with the
 # porting brief (scripts/upstream-brief.sh) and the new upstream ref; the Rust-only check in
 # build.yml fails it until the port is in Rust, or its brief says no port is needed. Merging it
-# makes it eligible for the daily prerelease the app offers as an update.
+# makes it eligible for a scheduled prerelease the app offers as an update.
 #
 # One sync PR is open at a time, so batches land in order. PRs opened with the default token do not
 # start other workflows; set a SYNC_TOKEN secret (a fine-grained token with contents and pull
