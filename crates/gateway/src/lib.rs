@@ -1374,6 +1374,12 @@ impl Shared {
                     format!("Could not open session: {e:#}"),
                 )
             })?;
+        // Opening the engine now holds the same conversation lock as workspace remapping.
+        if matches!(&summary.source, hermes_library::SessionSource::Hermes { .. }) && settings.source != "scheduled"
+            && self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()) != workspace
+        {
+            return Err(RpcError::new(4001, "session_busy", "The imported chat's workspace changed while opening. Open it again."));
+        }
         let processes = engine.enable_local_processes(id).map_err(RpcError::internal)?;
         let delegations = engine.delegation_controls();
         if operator_conversation(&summary, &settings) {

@@ -69,6 +69,9 @@ pub struct ImportPreview {
     pub version: u32,
     pub schema_version: Option<i64>,
     pub items: Vec<PreviewItem>,
+    /// Digests of the supported attachment files included in this preview.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attachment_digests: BTreeMap<String, String>,
 }
 
 impl ImportPreview {
@@ -130,11 +133,27 @@ fn read_preview(root: &Path) -> Result<ImportPreview> {
     }
     items.extend(projects.iter().map(Project::item));
     items.extend(file_items(root)?);
+    let mut attachment_digests = BTreeMap::new();
+    let mut attachment_bytes = 0;
+    for item in items.iter_mut().filter(|item| item.kind == PreviewKind::Attachment) {
+        let Some(path) = item.destination.as_deref() else { continue };
+        if let Ok(bytes) = attachments::read(root, path)
+            && attachment_bytes + bytes.len() <= MAX_TRANSCRIPT_BYTES
+        {
+            attachment_bytes += bytes.len();
+            attachment_digests.insert(path.to_owned(), crate::native_backup::sha256(&bytes));
+        } else {
+            item.disposition = Disposition::Skip;
+            item.destination = None;
+            item.reason = "Recover this file manually. The preview could not verify it within the native attachment limits".into();
+        }
+    }
     items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.origin.cmp(&b.origin)));
     Ok(ImportPreview {
         version: 1,
         schema_version,
         items,
+        attachment_digests,
     })
 }
 
@@ -208,7 +227,7 @@ fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<V
             });
             continue;
         }
-        let (disposition, reason) = match skip_reason(session) {
+        let (disposition, mut reason) = match skip_reason(session) {
             Some(reason) => (Disposition::Skip, reason.to_owned()),
             None => (
                 Disposition::Transform,
@@ -225,9 +244,17 @@ fn conversation_items(history: &HermesHistory, projects: &[Project]) -> Result<V
             Some((project, _)) => format!("conversation in project {project}"),
             None => "conversation".to_owned(),
         });
+        let workspace = workspace.map(|(_, folder)| folder).or_else(|| {
+            let unavailable = session.cwd.as_ref()
+                .filter(|folder| disposition == Disposition::Transform && !folder.is_dir());
+            if unavailable.is_some() {
+                reason.push_str(". Remap the unavailable workspace or continue without a project");
+            }
+            unavailable.cloned()
+        });
         items.push(PreviewItem {
             folders: vec![],
-            workspace: workspace.map(|(_, folder)| folder),
+            workspace,
             kind: PreviewKind::Conversation,
             origin,
             label: session_label(session),

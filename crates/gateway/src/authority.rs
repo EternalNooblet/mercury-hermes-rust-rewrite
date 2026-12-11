@@ -1738,6 +1738,83 @@ mod publication_tests {
         gateway.shutdown().await.unwrap(); server.abort();
     }
     #[tokio::test]
+    async fn a_resumed_import_sends_the_remapped_workspace_and_original_attachment() {
+        use base64::Engine as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let missing = root.path().join("retired-workspace");
+        let workspace = root.path().join("replacement-workspace");
+        std::fs::create_dir_all(source.join("attachments")).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join(".hermes.md"), "Use the resumed project instructions.").unwrap();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX6kAAAAASUVORK5CYII=";
+        let media = base64::engine::general_purpose::STANDARD.decode(png).unwrap();
+        std::fs::write(source.join("attachments/pixel.png"), &media).unwrap();
+        let db = rusqlite::Connection::open(source.join("state.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, started_at REAL, cwd TEXT);
+             CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO messages VALUES (1,'imported','user','Read @file:attachments/pixel.png',2),
+                 (2,'imported','assistant','Prior answer',3);",
+        ).unwrap();
+        db.execute("INSERT INTO sessions VALUES ('imported','cli',1,?1)", [missing.to_str().unwrap()]).unwrap();
+        drop(db);
+
+        let library = Library::open(root.path().join("native")).unwrap();
+        let reviewed = hermes_library::preview_hermes_profile(&source).unwrap();
+        let remaps = std::collections::BTreeMap::from([(missing, workspace)]);
+        let imported = library.import_hermes_profile_with_workspaces(&source, &reviewed, &remaps).unwrap();
+        assert!(imported.pending.iter().all(|item| item.kind != hermes_library::PreviewKind::Attachment));
+        let sid = &imported.conversations[0].session.id;
+
+        let requests = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let captured = requests.clone();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(move |Json(body): Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    lock(&captured).push(body);
+                    ([(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"continued\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let gateway = Gateway::start(GatewayConfig::new(library.root(), Config {
+            base_url: format!("http://{address}/v1"), model: "fixture".into(), api_key: String::new(),
+            ..Default::default()
+        })).await.unwrap();
+        let session = gateway.shared.session(sid).await.unwrap_or_else(|e| panic!("{}", e.message));
+        gateway.shared.submit_background(session.clone(), "Continue the project.".into(), "resume-import".into(), false, false)
+            .await.unwrap_or_else(|e| panic!("{}", e.message));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while lock(&session.view).running { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        {
+            let requests = lock(&requests);
+            assert_eq!(requests.len(), 1);
+            let body = requests[0]["messages"].to_string();
+            assert!(body.contains("Use the resumed project instructions."));
+            assert!(body.contains("Prior answer"));
+            assert!(body.contains(&format!("data:image/png;base64,{png}")));
+        }
+        gateway.shutdown().await.unwrap();
+        server.abort();
+
+        let repeated = library.import_hermes_profile_with_workspaces(&source, &reviewed, &remaps).unwrap();
+        assert_eq!(&repeated.conversations[0].session.id, sid);
+        let directory = library.session_dir(sid).unwrap();
+        let (history, _) = hermes_engine::read_conversation(&directory).unwrap();
+        assert_eq!(history.turns.len(), 2);
+        assert_eq!(history.turns[0].attachments.len(), 1);
+        assert_eq!(history.turns[0].attachments[0].data(&directory).unwrap(), media);
+        assert_eq!(history.turns[1].prompt, "Continue the project.");
+    }
+
+    #[tokio::test]
     async fn legacy_parked_group_expands_atomically_at_resume() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };

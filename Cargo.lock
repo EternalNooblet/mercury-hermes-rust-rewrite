@@ -4031,6 +4031,7 @@ name = "hermes-library"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "cap-std",
  "base64 0.22.1",
  "chrono",
  "flate2",

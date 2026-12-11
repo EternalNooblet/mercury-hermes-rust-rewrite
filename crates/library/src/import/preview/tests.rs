@@ -537,6 +537,28 @@ fn small_files_are_read_up_to_the_preview_limit() {
 }
 
 #[test]
+fn the_preview_counts_all_reviewed_attachment_bytes() {
+    let fixture = tempfile::tempdir().unwrap();
+    write(&fixture.path().join("config.yaml"), "{}\n");
+    let folder = fixture.path().join("attachments");
+    fs::create_dir(&folder).unwrap();
+    let max_file = hermes_engine::MAX_ATTACHMENT_BYTES as usize;
+    let count = super::MAX_TRANSCRIPT_BYTES / max_file;
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(max_file, 0);
+    for index in 0..=count {
+        fs::write(folder.join(format!("image-{index:02}.png")), &png).unwrap();
+    }
+
+    let preview = preview_hermes_profile(fixture.path()).unwrap();
+    assert_eq!(preview.attachment_digests.len(), count);
+    let skipped = preview.items.iter()
+        .filter(|item| item.kind == PreviewKind::Attachment && item.disposition == Disposition::Skip)
+        .count();
+    assert_eq!(skipped, 1);
+}
+
+#[test]
 fn a_profile_with_settings_only_previews_without_a_history() {
     let directory = tempfile::tempdir().unwrap();
     write(&directory.path().join("config.yaml"), "{}\n");
@@ -618,7 +640,9 @@ fn conversations_join_only_projects_the_import_keeps() {
     let fixture = profile();
     let parent = fixture.root.parent().unwrap().to_owned();
     let archived = parent.join("work/archived");
+    let unlisted = parent.join("work/unlisted");
     fs::create_dir_all(&archived).unwrap();
+    fs::create_dir_all(&unlisted).unwrap();
     let projects = Connection::open(fixture.root.join("projects.db")).unwrap();
     projects
         .execute(
@@ -628,14 +652,16 @@ fn conversations_join_only_projects_the_import_keeps() {
         .unwrap();
     drop(projects);
     let state = Connection::open(fixture.root.join("state.db")).unwrap();
-    for (id, cwd) in [
-        ("in-archived", archived.join("src")),
-        ("in-missing-folder", parent.join("work/gone/src")),
+    for (id, cwd, hidden) in [
+        ("in-archived", archived.join("src"), false),
+        ("in-missing-folder", parent.join("work/gone/src"), false),
+        ("in-unlisted-folder", unlisted, false),
+        ("hidden-with-missing-folder", parent.join("work/gone"), true),
     ] {
         state
             .execute(
-                "INSERT INTO sessions(id, source, title, cwd, started_at) VALUES (?1, 'cli', 'Chat', ?2, 3.0)",
-                params![id, cwd.display().to_string()],
+                "INSERT INTO sessions(id, source, title, cwd, hidden, started_at) VALUES (?1, 'cli', 'Chat', ?2, ?3, 3.0)",
+                params![id, cwd.display().to_string(), hidden],
             )
             .unwrap();
     }
@@ -649,6 +675,11 @@ fn conversations_join_only_projects_the_import_keeps() {
             Some("conversation"),
             "{id}"
         );
+    }
+    for id in ["in-unlisted-folder", "hidden-with-missing-folder"] {
+        let conversation = item(&preview, &format!("hermes:session:{id}"));
+        assert!(conversation.workspace.is_none(), "{id}: no workspace remap is needed");
+        assert!(!conversation.reason.contains("Remap the unavailable workspace"), "{id}");
     }
 }
 
