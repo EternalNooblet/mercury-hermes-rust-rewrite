@@ -1,6 +1,9 @@
 //! Applies a reviewed profile preview to a Mercury library: the projects and
-//! conversations it keeps. Other kept items are reported as still pending.
+//! conversations it keeps, its persona and notes, and its skills as reviews.
+//! Other kept items are reported as still pending.
+use super::stage::Staged;
 use super::*;
+use hermes_engine::managed_skills::ReviewSummary;
 
 /// What one profile import brought into the library.
 #[derive(Debug, Clone)]
@@ -8,8 +11,18 @@ pub struct ProfileImportReport {
     /// One native project per kept Hermes project folder, new or reused.
     pub projects: Vec<Project>,
     pub conversations: Vec<ImportReport>,
-    /// Kept items this import does not bring over yet, such as attachments,
-    /// skills and routines. Callers show them so nothing is silently dropped.
+    /// The persona and note files now in the Mercury profile, and skills it
+    /// already held unchanged.
+    pub copied: Vec<PreviewItem>,
+    /// Skills waiting in a managed-skill review. None is used until its review
+    /// is accepted.
+    pub reviews: Vec<(PreviewItem, ReviewSummary)>,
+    /// Routines now in Mercury, paused, with their Mercury ids. The reason
+    /// says what changed, such as a delivery target to choose again.
+    pub routines: Vec<(PreviewItem, String)>,
+    /// Kept items this import does not bring over, such as attachments,
+    /// routines and files Mercury already has its own version of. Each reason
+    /// says what to do. Callers show them so nothing is silently dropped.
     pub pending: Vec<PreviewItem>,
 }
 
@@ -56,22 +69,35 @@ impl Library {
                 conversations.push(self.import_hermes(&history, id, project)?);
             }
         }
-        let pending = current
-            .items
-            .into_iter()
-            .filter(|item| {
-                item.disposition != Disposition::Skip
-                    && !matches!(
-                        item.kind,
-                        PreviewKind::Project
-                            | PreviewKind::Conversation
-                            | PreviewKind::Continuation
-                    )
-            })
-            .collect();
+        let (mut copied, mut reviews, mut routines, mut pending) = (vec![], vec![], vec![], vec![]);
+        for staged in self.stage_profile_files(root, &current)? {
+            match staged {
+                Staged::Copied(item) => copied.push(item),
+                Staged::Review(item, review) => reviews.push((item, review)),
+                Staged::Routine(item, id) => routines.push((item, id)),
+                Staged::Pending(item) => pending.push(item),
+            }
+        }
+        pending.extend(current.items.into_iter().filter(|item| {
+            item.disposition != Disposition::Skip
+                && !matches!(
+                    item.kind,
+                    PreviewKind::Project
+                        | PreviewKind::Conversation
+                        | PreviewKind::Continuation
+                        | PreviewKind::Persona
+                        | PreviewKind::Memory
+                        | PreviewKind::Skill
+                        | PreviewKind::Routine
+                        | PreviewKind::Settings
+                )
+        }));
         Ok(ProfileImportReport {
             projects,
             conversations,
+            copied,
+            reviews,
+            routines,
             pending,
         })
     }

@@ -72,7 +72,6 @@ fn a_reviewed_plan_brings_projects_and_conversations_and_reports_the_rest() {
     let pending: Vec<_> = report.pending.iter().map(|item| item.kind).collect();
     for kind in [
         PreviewKind::Attachment,
-        PreviewKind::Persona,
         PreviewKind::Skill,
         PreviewKind::Routine,
         PreviewKind::Credential,

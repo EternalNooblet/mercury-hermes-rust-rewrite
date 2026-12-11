@@ -4012,6 +4012,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tar",
  "tempfile",
  "windows-sys 0.61.2",
