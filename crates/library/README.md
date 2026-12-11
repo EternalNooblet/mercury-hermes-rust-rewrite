@@ -135,6 +135,33 @@ unsupported sources fail without creating or modifying them. Reimporting an
 already copied conversation returns the existing native copy; later upstream
 changes do not overwrite native conversation progress.
 
+## Preview a whole Hermes profile
+
+`preview_hermes_profile(folder)` is the preflight for importing a stock Hermes
+Agent profile. It reads the folder and returns an `ImportPreview`: one item per
+conversation, compression continuation, project, attachment, persona, memory
+file, skill, routine, settings file and credential, each with a disposition and
+its intended destination in the Mercury profile.
+
+- **Preserve**: copied as it is. Projects whose folders all exist, `SOUL.md`,
+  `memories/`, `skills/` and `attachments/`.
+- **Transform**: converted. Conversations become native conversations, and a
+  compression continuation is joined into its conversation. A project with
+  missing folders keeps the existing ones. `config.yaml` keeps supported
+  settings. Routines from `cron/jobs.json` arrive paused.
+- **Skip**: left behind with a reason. Subagent and hidden sessions, archived
+  projects, projects with no folder on this computer, `cache/` and `logs/`.
+- **Sign in**: each `.env` variable name and `auth.json`. The operator adds the
+  secret or signs in again in Mercury.
+
+The preview opens no Mercury profile and writes nothing. `state.db` and
+`projects.db` go through the same private snapshot as conversation import. The
+preview retries a profile that changes while it is read, then refuses with a
+request to finish the active turn or close Hermes. Each item's `origin`
+(`hermes:<kind>:<row id or profile-relative path>`) is the same on every
+preview of the same source. The preview holds no credential values. It shows no
+private path except project folders, which the operator confirms.
+
 ## Intentional follow-up scope
 
 - Media attachments are preserved as upstream row references, not copied or
