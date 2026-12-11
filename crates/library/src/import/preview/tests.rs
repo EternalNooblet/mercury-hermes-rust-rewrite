@@ -387,33 +387,25 @@ fn an_unsupported_source_is_refused_with_a_reason() {
 #[test]
 fn a_profile_that_keeps_changing_is_refused_with_a_retry() {
     let fixture = profile();
-    let stop = Arc::new(AtomicBool::new(false));
-    let churn = {
-        let stop = stop.clone();
-        let soul = fixture.root.join("SOUL.md");
-        thread::spawn(move || {
-            let mut round = 0usize;
-            while !stop.load(Ordering::SeqCst) {
-                round += 1;
-                fs::write(&soul, "x".repeat(1 + round % 7)).unwrap();
-            }
-        })
-    };
-    let refusals = (0..5)
-        .filter_map(|_| preview_hermes_profile(&fixture.root).err())
-        .map(|error| error.to_string())
-        .collect::<Vec<_>>();
-    stop.store(true, Ordering::SeqCst);
-    churn.join().unwrap();
+    let soul = fixture.root.join("SOUL.md");
+    let mut contents = fs::read(&soul).unwrap();
+    let mut reads = 0;
+    let error = stable_read(
+        || profile_stamps(&fixture.root),
+        || {
+            let preview = read_preview(&fixture.root)?;
+            // Change the file's length between the two stamps on every attempt.
+            contents.push(b'\n');
+            fs::write(&soul, &contents)?;
+            reads += 1;
+            Ok(preview)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(reads, ATTEMPTS);
     assert!(
-        !refusals.is_empty(),
-        "a changing profile was previewed as stable"
-    );
-    assert!(
-        refusals
-            .iter()
-            .all(|error| error.contains("changed during the preview")),
-        "{refusals:?}"
+        error.to_string().contains("changed during the preview"),
+        "{error:#}"
     );
 }
 
