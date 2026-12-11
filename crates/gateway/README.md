@@ -324,6 +324,14 @@ Wakeups use the conversation’s durable queue and unattended approval policy. A
 
 `/heartbeat` and `/hb` return a migration hint for `/loop … --later --forever`. Check the catalog for commands available in this build.
 
+### Standing goals
+
+`/goal <objective>` sets a standing goal on a private owner connection with the conversation attached. A goal is a session loop that continues right after each turn. Its objective is criterion 1. `/subgoal <criterion>` adds a criterion, `/subgoal remove <number>` removes one, and `/subgoal clear` keeps only the objective. Use `/goal -- <objective>` for an objective that starts with a control word. `/goal status`, `/goal pause`, `/goal resume` and `/goal clear` control it like `/loop`. A conversation has one loop or one goal; setting either replaces the other.
+
+After each wakeup a judge reads the reply against the goal's criteria and records evidence, with the wakeup number, for each criterion the reply proves met. The goal completes only when every criterion has evidence. Each criteria edit advances the goal's `revision`. A judgment made against an older revision records nothing, and a wakeup of a replaced goal cannot settle its replacement. Adding a criterion to an achieved goal reopens it with a fresh budget.
+
+The judge can park the goal while the reply waits on a background operation. A parked goal shows its reason and wakes after one minute to one hour. A `blocked` judgment pauses the goal, and so do an interrupted wakeup or one with an unknown outcome; settle its receipt before resuming. The goal pauses after 20 wakeups, and `/goal resume` grants another 20. The criteria, evidence and parked state are saved with the conversation, so every attached client and a restarted gateway see the same goal.
+
 ## Persistence and limits
 
 A local owner binds its control socket before restoration. Discovery keeps that connection open within one 15-second startup budget shared by the direct and parent-profile routes. Commands to an attached owner retain their three-second control deadline.
