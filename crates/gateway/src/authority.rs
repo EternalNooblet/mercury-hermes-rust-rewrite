@@ -99,9 +99,28 @@ pub(super) struct Receipt {
     pub(super) verified_login: Option<auth::mercury::VerifiedLogin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) governed_memory: Option<governed_memory::ProtectedRoute>,
+    /// Who asked for this turn and where it runs. Recorded at admission so every
+    /// later effect the owner performs for it, including after restart, can prove
+    /// which profile, session, workspace, actor and generation it speaks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) actor: Option<EffectActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workspace: Option<String>,
 }
 
 impl Receipt {
+    /// The identity an effect of this turn is performed under.
+    pub(super) fn effect_identity(&self, profile: &str, sid: &str, route_generation: u64) -> Option<EffectIdentity> {
+        self.actor.as_ref().map(|actor| EffectIdentity {
+            profile: profile.to_owned(),
+            session: sid.to_owned(),
+            workspace: self.workspace.clone(),
+            actor: actor.clone(),
+            execution_generation: self.generation,
+            route_generation: Some(route_generation),
+        })
+    }
+
     fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
         let status = match self.status.as_str() {
             "queued" => "pending",
@@ -364,6 +383,8 @@ impl Authority {
                 capture: None,
                 memory_retention: None,
                 group: None,
+                actor: Some(EffectActor::producer("legacy-queue")),
+                workspace: settings.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
             });
         }
         Ok(())
@@ -547,7 +568,7 @@ struct LegacyEntry {
 
 enum AdmissionOrigin {
     Loop(LoopOccurrence),
-    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64> },
+    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor },
     Member {
         actor: teams::MemberTurn,
         login: auth::mercury::VerifiedLogin,
@@ -560,6 +581,20 @@ enum AdmissionOrigin {
 }
 
 impl AdmissionOrigin {
+    /// The actor this admission belongs to. A producer class is never an operator:
+    /// only an operator may settle its approvals or publish on its behalf.
+    fn actor(&self) -> EffectActor {
+        match self {
+            Self::Chat { actor, .. } => actor.clone(),
+            Self::Member { actor, .. } => EffectActor::Member { account: EffectActor::account(actor.account()) },
+            Self::Peer { admission, .. } => EffectActor::Peer { actor: admission.identity.actor.clone() },
+            Self::Loop(_) => EffectActor::producer("scheduled"),
+            Self::Background { .. } => EffectActor::producer("delegated"),
+            Self::Channel => EffectActor::producer("channel"),
+            Self::Telegram => EffectActor::producer("telegram"),
+        }
+    }
+
     fn check_route(&self, view: &View, hosted_rooms: bool) -> Result<(), RpcError> {
         let authority = &view.authority;
         let allowed = match self {
@@ -751,7 +786,10 @@ impl Shared {
             let actor = self.member_turn_at_admission(&actor, login.identity().clone(), &summary, !attachments.is_empty())?;
             AdmissionOrigin::Member { actor, login, expected_route_generation }
         } else {
-            AdmissionOrigin::Chat { login, expected_route_generation }
+            let actor = peer.map(Peer::effect_actor).unwrap_or_else(|| EffectActor::operator(
+                login.as_ref().map(|login| EffectActor::account(login.identity())),
+            ));
+            AdmissionOrigin::Chat { login, expected_route_generation, actor }
         };
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
@@ -886,8 +924,12 @@ impl Shared {
         turn: &hermes_engine::Turn,
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
+        // Read the workspace before taking the view: `info`/`snapshot` hold settings
+        // while waiting for view, so a publish must never take them the other way round.
+        let workspace = lock(&session.settings).cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned());
         let mut view = lock(&session.view);
         let owns_route = view.authority.allows_background();
+        let producer = EffectActor::producer(source);
         let source = format!("producer-result:{source}");
         let payload = serde_json::to_value(turn)?;
         if let Some(existing) = view.authority.receipts.iter().find(|r| r.input_id.as_deref() == Some(&source)) {
@@ -922,6 +964,8 @@ impl Shared {
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
+            actor: Some(producer),
+            workspace,
         });
         authority.persist(&session.writer, Some(&history))?;
         engine.accept_committed_history(history.clone());
@@ -973,15 +1017,17 @@ impl Shared {
         }
         let sid = summary.id.clone();
         let config = lock(&session.config).clone();
-        let (options, accepts_profile_memory) = {
+        let (options, accepts_profile_memory, workspace) = {
             let settings = lock(&session.settings);
-            (settings.generation_options.clone(), settings.accepts_profile_memory())
+            (settings.generation_options.clone(), settings.accepts_profile_memory(),
+             settings.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()))
         };
         let (member_turn, verified_login) = match &origin {
             AdmissionOrigin::Chat { login, .. } => (None, login.clone()),
             AdmissionOrigin::Member { actor, login, .. } => (Some(actor.clone()), Some(login.clone())),
             _ => (None, None),
         };
+        let actor = origin.actor();
         let governed_memory = accepts_profile_memory.then(|| {
             self.prepare_governed_memory(&session, &summary, verified_login.as_ref())
         }).flatten();
@@ -1045,6 +1091,8 @@ impl Shared {
             member_turn,
             verified_login,
             governed_memory,
+            actor: Some(actor),
+            workspace,
         };
         let started = {
             let _admissions = lock(&self.admissions);
@@ -1975,6 +2023,41 @@ mod publication_tests {
         assert_eq!(lock(&session.view).history.turns.len(), 1);
         let mut changed = turn; changed.prompt = "different".into();
         assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &changed, || Ok(())).is_err());
+        drop(session);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publishing_a_routine_result_never_waits_for_settings_under_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let chat = gateway.shared.library.create_session(None, None).unwrap();
+        let session = gateway.shared.session(&chat.id).await.unwrap();
+        let turn = hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete };
+        // A session read holds settings while waiting for view, so publication must not
+        // need settings after it has taken view.
+        let settings = lock(&session.settings);
+        let shared = gateway.shared.clone();
+        let live = session.clone();
+        let (sent, wait) = std::sync::mpsc::channel();
+        let (begun, running) = std::sync::mpsc::channel();
+        let publish = std::thread::spawn(move || {
+            let _ = begun.send(());
+            let result = shared.try_publish_background_turn(&live, "run-1", &turn, || Ok(()));
+            let _ = sent.send(result.is_ok());
+        });
+        running.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // While publication waits for settings it must not hold the view: a session read
+        // that already has settings would then block here and never release them.
+        let view_is_free = session.view.try_lock().is_ok();
+        drop(settings);
+        let published = wait.recv_timeout(std::time::Duration::from_secs(5));
+        publish.join().unwrap();
+        assert!(view_is_free, "publication held the view while waiting for the settings lock");
+        assert_eq!(published, Ok(true));
+        assert_eq!(lock(&session.view).history.turns.len(), 1);
         drop(session);
         gateway.shutdown().await.unwrap();
     }
