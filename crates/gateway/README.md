@@ -314,6 +314,8 @@ Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to des
 
 `/cron list` is available to native callers. Adding a routine with `/cron add <schedule> -- <prompt>` and changing routines require the private profile connection, as do changes to `/approvals`. Checkpoint commands require the profile’s checkpoint setting. Restoring checkpoints and compressing history require an idle chat. `/cpa` and `/identity` require their profile features and a private connection with an active local chat. Existing plugin commands use that same attachment policy.
 
+An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history.
+
 ### Session loops
 
 Use `/loop 5m check the fixture --times 3` on a private owner connection with the conversation attached. The first wakeup is due immediately. Add `--later` to wait one period, or omit the interval for a cadence that backs off when replies stay the same. `--forever` removes the default budget, and an explicit `--times` still limits the number of wakeups. `--until` takes an evidence-based stop condition.

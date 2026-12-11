@@ -6,7 +6,7 @@ mod runner;
 mod schedule;
 mod script;
 mod store;
-pub use runner::{execute, prepare_job};
+pub use runner::{assistant_output, execute, prepare_job};
 pub use script::{Preflight, has_preflight, preflight, preflight_with_cancel};
 pub use schedule::{Schedule, instant, stamp};
 use serde::{Deserialize, Serialize};
