@@ -19,6 +19,7 @@ use std::{collections::BTreeMap, fs, path::{Component, Path, PathBuf}, process::
 mod provenance;
 mod python_packages;
 mod runtime;
+pub mod contract;
 pub mod updates;
 mod desktop;
 #[cfg(test)]
@@ -1722,6 +1723,23 @@ def register(ctx):
         assert_eq!(crate::plugin_hooks::pre_tool_call(&mut live, &call(r#"{"command":"ls"}"#)).await, None);
         assert_eq!(crate::plugin_hooks::after_tool_call(&mut live, &call("{}"), "ok".into()).await, "ok [seen]");
         live[0].close().await;
+    }
+
+    /// A package that needs an interface this host does not have reports why: the host answers
+    /// the client instead of exiting, so the reason reaches `plugins.list` as the plugin's issue.
+    #[tokio::test]
+    async fn a_python_plugin_that_needs_an_unavailable_interface_reports_why() {
+        assert!(python_host().is_some(), "build hermes-python-host first (cargo test --workspace builds it)");
+        let root = tempfile::tempdir().unwrap();
+        shout_plugin(root.path(), "from agent.browser import Browse\n\ndef register(ctx):\n    pass\n");
+        let runtime = PluginRuntime::new(root.path().to_path_buf(), None);
+        let inventory = runtime.inventory().await;
+        let issue = inventory[0].issue.clone().unwrap_or_default();
+        assert!(issue.contains("agent.browser"), "names the module the package needs: {issue}");
+        assert!(issue.contains("hermes.plugin.sdk 1"), "names the contract and its version: {issue}");
+        assert!(issue.contains("browser_provider"), "names the class it declared unsupported: {issue}");
+        assert!(issue.contains("Stock modules available here"), "lists what the host does provide: {issue}");
+        runtime.close().await.unwrap();
     }
 
     #[cfg(windows)]
