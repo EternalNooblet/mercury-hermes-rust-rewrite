@@ -364,9 +364,17 @@ Check [native operations](#supported-operations) and the [parity inventory](../.
 
 ## Scheduled output
 
-The gateway commits a successful script or agent result to run history before publishing it to the saved channel. The scheduler can resume publication after restart from that record and reuse its outbox intent by run ID.
+The gateway commits a successful script or agent result to run history before publishing it to the saved channel or profile Inbox. The scheduler can resume publication after restart from that record and reuse its outbox intent or Inbox item by run ID.
 
-Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`. The record includes the route and the outbox intent ID when one exists. Use that ID in `messaging.status` to inspect later transport outcomes.
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
+
+### Profile Inbox consumer contract
+
+Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
+
+- `inbox.list` accepts `limit` (1–200, default 50) and `offset` (default 0). It returns `{items, unread_count, total_count, offset, next_offset}` newest-first for the served profile. Each item includes `id`, `run_id`, `job_id`, `job_name`, `session_id` (run chat), `routine_session_id` (originating routine chat), `delivered_at`, `preview` (up to 280 characters), `output`, `unread`, and `read_at`.
+- `inbox.read` (`id`, `run_id`, or `session_id`; optional `read` boolean, default `true`) updates the profile's shared read state and returns `{id, run_id, session_id, routine_session_id, unread, read_at}`. Use the run chat's session ID to acknowledge an individual result. Identifiers outside the profile or for a shared routine chat return `not_found`.
+- Native CLI access: `hermes-gateway gateway admin inbox list` and `hermes-gateway gateway admin inbox read --params '{"id":"<run_id>","read":true}'`.
 
 ## Managed skills
 

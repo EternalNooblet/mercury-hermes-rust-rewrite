@@ -373,6 +373,10 @@ fn chat_removed(shared: &Shared, id: &str) -> Result<bool> {
 async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
     if let Some(delivery) = claim.run.delivery.as_ref().filter(|delivery| delivery.status == DeliveryStatus::Pending) {
         if shared.shutdown.is_cancelled() { return Ok(()); }
+        if delivery.route == "inbox" {
+            store.publish_inbox_delivery(&claim.run.id, chrono::Utc::now())?;
+            return Ok(());
+        }
         let notification = shared.messaging.notify_route(
             &delivery.route,
             &("cron", &claim.run.id),
@@ -535,6 +539,9 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
     match (outcome, delivery) {
         (Outcome::Completed { output }, Some(delivery)) => {
             store.finish_gateway_publication(&claim, output, delivery, now)
+        }
+        (Outcome::Completed { output }, None) if claim.job.delivers_to_inbox() && !output.trim().is_empty() => {
+            store.finish_gateway_inbox(&claim, output, now).map(|_| ())
         }
         (outcome, _) => store.finish(&claim, outcome, now),
     }

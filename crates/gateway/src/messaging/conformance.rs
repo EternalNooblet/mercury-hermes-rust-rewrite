@@ -1552,6 +1552,138 @@ async fn scheduler_and_signed_webhook_use_the_same_delivery_path() {
 }
 
 #[tokio::test]
+async fn scheduled_inbox_and_channel_jobs_isolate_destinations_and_sync_across_clients() {
+    use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
+    let root = TempDir::new().unwrap();
+    let other_root = TempDir::new().unwrap();
+    let model = Model::new().await;
+    let push = Driver::new(Transport::Push, "inbox-isolation", false);
+    let gateway = model
+        .gateway(root.path(), vec![push.config(policy())])
+        .await;
+    let other_gateway = model.gateway(other_root.path(), vec![]).await;
+    push.ready().await;
+    let route = push
+        .push(dm("route", "destination", "create route"))
+        .await
+        .route
+        .unwrap();
+    push.sent().await;
+    let destination = format!("channel:{route}");
+
+    let make_peer = |id: &str, local_native: bool| super::super::Peer {
+        id: id.into(),
+        events: Arc::default(),
+        stop: tokio_util::sync::CancellationToken::new(),
+        canonical: true,
+        local_native,
+        provider_admin: local_native,
+        verified_identity: None,
+        member: None,
+        principal: None,
+        allow_unattached: false,
+    };
+    let client_a = make_peer("client-a", true);
+    let client_b = make_peer("client-b", false);
+    let other_client = make_peer("other", true);
+
+    // 1. Schedule one Inbox job and one channel-bound job.
+    let inbox_job = gateway.shared.dispatch("cron.manage", &json!({
+        "action": "create", "name": "Daily Inbox Digest", "prompt": "inbox summary",
+        "schedule": "every 1h", "deliver": "inbox"
+    }), &client_a).await.unwrap();
+    let inbox_job_id = inbox_job["job_id"].as_str().unwrap().to_owned();
+    let channel_job = gateway.shared.dispatch("cron.manage", &json!({
+        "action": "create", "name": "Channel Alert", "prompt": "channel alert",
+        "schedule": "every 1h", "deliver": destination
+    }), &client_a).await.unwrap();
+    let channel_job_id = channel_job["job_id"].as_str().unwrap().to_owned();
+
+    gateway.shared.dispatch("cron.manage", &json!({"action": "run", "name": inbox_job_id}), &client_a).await.unwrap();
+    let inbox_item = timeout(Duration::from_secs(10), async {
+        loop {
+            let list = gateway.shared.dispatch("inbox.list", &json!({}), &client_a).await.unwrap();
+            if list["items"].as_array().is_some_and(|items| !items.is_empty()) {
+                break list;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(inbox_item["items"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox_item["unread_count"], 1);
+    let item = &inbox_item["items"][0];
+    assert_eq!(item["job_id"], inbox_job_id);
+    assert_eq!(item["job_name"], "Daily Inbox Digest");
+    assert!(item["output"].as_str().unwrap().contains("answer inbox summary"));
+    assert!(item["session_id"].as_str().is_some(), "item links its run chat");
+    assert!(item["routine_session_id"].as_str().is_some(), "item links its originating routine chat");
+    assert!(timeout(Duration::from_millis(250), push.sent.recv()).await.is_err(), "Inbox job must not emit to external channel");
+
+    // Channel-bound job delivers only to its channel and creates no Inbox item.
+    gateway.shared.dispatch("cron.manage", &json!({"action": "run", "name": channel_job_id}), &client_a).await.unwrap();
+    let sent = push.sent().await;
+    assert_eq!(sent.attempt.payload.room.chat, "destination");
+    assert_eq!(reply(&sent.attempt), "answer channel alert");
+    assert_eq!(gateway.shared.dispatch("inbox.list", &json!({}), &client_a).await.unwrap()["items"].as_array().unwrap().len(), 1);
+
+    // 2. Two clients on the same profile share read state; another profile cannot see or acknowledge it.
+    let item_id = item["id"].as_str().unwrap().to_owned();
+    let seen_by_b = gateway.shared.dispatch("inbox.list", &json!({}), &client_b).await.unwrap();
+    assert_eq!(seen_by_b["unread_count"], 1);
+    assert_eq!(seen_by_b["items"][0]["id"], item_id);
+
+    let ack = gateway.shared.dispatch("inbox.read", &json!({"id": item_id, "read": true}), &client_a).await.unwrap();
+    assert_eq!(ack["unread"], false);
+    assert_eq!(gateway.shared.dispatch("inbox.list", &json!({}), &client_b).await.unwrap()["unread_count"], 0);
+
+    assert_eq!(other_gateway.shared.dispatch("inbox.list", &json!({}), &other_client).await.unwrap()["items"].as_array().unwrap().len(), 0);
+    let foreign_ack = other_gateway.shared.dispatch("inbox.read", &json!({"id": item_id, "read": false}), &other_client).await.unwrap_err();
+    assert_eq!(foreign_ack.data["reason"], "not_found");
+
+    // 3. Interrupt an Inbox run after output commits and before publication; restart resolves to one item.
+    let pending_job = gateway.shared.scheduler.create(Draft {
+        name: "Crash Recovery Brief".into(),
+        script: "absent.py".into(),
+        no_agent: true,
+        deliver: "inbox".into(),
+        paused: true,
+        ..Default::default()
+    }, chrono::Utc::now()).unwrap();
+    let pending_claim = gateway.shared.scheduler.claim_gateway_now(&pending_job.id, "crash-inbox-once", chrono::Utc::now()).unwrap();
+    gateway.shared.scheduler.begin(&pending_claim, chrono::Utc::now()).unwrap();
+    gateway.shared.scheduler.finish_gateway_output(&pending_claim, "recovered inbox result".into(), chrono::Utc::now()).unwrap();
+    gateway.shutdown().await.unwrap();
+    other_gateway.shutdown().await.unwrap();
+
+    let push_after = Driver::new(Transport::Push, "inbox-isolation", false);
+    let restarted = model.gateway(root.path(), vec![push_after.config(policy())]).await;
+    restarted.shared.scheduler_notify.notify_one();
+    let after = timeout(Duration::from_secs(10), async {
+        loop {
+            let list = restarted.shared.dispatch("inbox.list", &json!({}), &client_a).await.unwrap();
+            if list["items"].as_array().is_some_and(|items| items.len() == 2) {
+                break list;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(after["unread_count"], 1, "first item stays read, recovered item is unread");
+    assert_eq!(after["total_count"], 2);
+    assert_eq!(after["offset"], 0);
+    let page1 = restarted.shared.dispatch("inbox.list", &json!({"limit": 1, "offset": 0}), &client_a).await.unwrap();
+    assert_eq!((page1["items"].as_array().unwrap().len(), page1["next_offset"].as_u64()), (1, Some(1)));
+    let page2 = restarted.shared.dispatch("inbox.list", &json!({"limit": 1, "offset": 1}), &client_a).await.unwrap();
+    assert_eq!((page2["items"].as_array().unwrap().len(), page2["next_offset"].is_null()), (1, true));
+    assert_ne!(page1["items"][0]["id"], page2["items"][0]["id"]);
+    assert!(restarted.shared.dispatch("inbox.list", &json!({"offset": -1}), &client_a).await.is_err());
+    let recovered_run = restarted.shared.scheduler.runs(&pending_job.id).unwrap().remove(0);
+    assert_eq!(recovered_run.status, RunStatus::Completed);
+    assert_eq!(recovered_run.delivery.as_ref().map(|d| d.status), Some(DeliveryStatus::Delivered));
+    assert!(timeout(Duration::from_millis(250), push_after.sent.recv()).await.is_err());
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn scheduler_recovers_a_committed_script_notification_without_rerunning_the_script() {
     use hermes_engine::cron::{DeliveryStatus, Draft, RunStatus};
     let root = TempDir::new().unwrap();
