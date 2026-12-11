@@ -398,6 +398,18 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 
 ## Headless Telegram
 
+### Tools and approvals
+
+With the profile gateway running, add `--tools` to the configure command to use the native Telegram adapter. This enables tools for the allowlisted direct users. Mercury uses the profile's tool and approval settings. Specify an allowlisted user with `--operator-id` to answer approval requests through Telegram's inline buttons.
+
+```sh
+hermes-gateway gateway telegram configure --tools --data-dir /path/to/profile --bot-token-file /path/to/private-token --allow-id 123456789 --operator-id 123456789
+```
+
+If the legacy bridge has saved polling state for a bot, use a separate bot for the native adapter. Both connections keep their own delivery history. The native adapter polls Telegram and needs a bot without an active webhook.
+
+### Plain-text replies
+
 A native profile can opt in to automatic plain-text replies to unthreaded private DMs from allowlisted Telegram users. Each bot and chat has a durable conversation in that profile. The conversation uses the configured model and profile persona. Incoming text is literal, and these turns have no tools, file or URL expansion, workspace context, plugins, or profile memory.
 
 Stop the profile gateway before configuring it. Put the BotFather token in a private file and use numeric Telegram user IDs in the allowlist. Telegram long polling requires a bot without a webhook. Give each bot one active consumer.
