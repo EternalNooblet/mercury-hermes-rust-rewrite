@@ -36,6 +36,7 @@ Findings summary (details in §4):
 | F-6 | Info | Deployment context: `backend/` run script binds `0.0.0.0` with `--allow-remote` + TLS; secrets there are correctly permissioned |
 | F-7 | Info | Host-terminal `cwd` is client-supplied (owner-trust design, members excluded) |
 | F-8 | Info | 3 dead-code warnings (`issue_scoped_ticket`, `prepare_stock_request`, unused `server`) — health, not security |
+| F-9 | Info | Build-time git dependencies live in personal GitHub accounts, not org repos; dependency sources were outside this review's audit scope |
 
 ## 2. Scope and methodology
 
@@ -209,6 +210,50 @@ and one test binds an unused `server` variable. Either wire them up or remove th
 authorization-adjacent code (`issue_scoped_ticket`) is worth a second look in case a call site
 was dropped during a refactor.
 
+### F-9 (Info) — Build-time dependencies come from personal accounts
+
+**Location:** root `Cargo.toml:12,51`, `crates/engine/Cargo.toml:13`,
+`crates/plugins/reliquary/Cargo.toml:17`, `crates/support/warlock/Cargo.toml:9`,
+`vendor/reliquary-project-environment/Cargo.toml:11`.
+
+The five build-time git dependencies are hosted in personal GitHub accounts, not
+organization repositories:
+
+| Repo | Account | Provides |
+|---|---|---|
+| `Lokee86/Reliquary` | personal | `reliquary-governance`, `reliquary-memory`, `reliquary-archive` |
+| `Lokee86/hermes-rust-rewrite` | personal | `glib` 0.18 backport (`[patch.crates-io]`) |
+| `Lokee86/warlock-toolchain` | personal | `warlock-operations` |
+| `herdrdev/herdr-core` | personal | `herdr-core` (`embedded-herdr` feature) |
+
+Repository history shows `Lokee86` and `Brian Fernstrom` commit from the same email
+(`otstructures@gmail.com`) — two identities of one contributor — and the documentation was
+authored by several identities (Brian Fernstrom, itsflownium, Lokee86, StrikeRougeAgent), so
+the "personal repos" and the project's own governance overlap heavily but are not identical
+(`herdrdev` is a separate account).
+
+Implications:
+
+- **Pins contain the risk.** Full 40-char SHA pins plus `Cargo.lock` mean an account
+  compromise or force-push after pinning cannot change existing builds. Exposure concentrates
+  in *future* rev-bumps (code from a personal account entering the build without org review)
+  and in cold builds (a deleted or renamed repo breaks them; cargo's git cache is the only
+  fallback).
+- **Audit scope.** This review covered Mercury's own code. The pinned dependency *sources*
+  (Reliquary, warlock, herdr-core, the glib backport) live in cargo's git cache outside the
+  repository and were not audited line-by-line here; their contents are trusted by pin, not
+  by review.
+- **Existing mitigations:** Reliquary is MPL-2.0 with each package carrying its exact source
+  revision and NOTICE (`README.md:57`); the lint job audits git-sourced `glib` against
+  crates.io advisories (`SECURITY.md:19`); backports that needed changes are vendored with
+  documented rationale rather than rev-pinned.
+
+**Recommendation:** for the four load-bearing pins, either mirror the pinned revisions to a
+fork/org the project controls, or vendor them the way the Discord-voice backports already
+are. At minimum, require a second review of any future rev-bump of these dependencies, and
+record the cold-build dependency (GitHub reachability for five personal repos) in the
+contributor docs.
+
 ## 5. Verified controls by area
 
 ### 5.1 Authentication and session management — strong
@@ -364,6 +409,9 @@ native SQLite state, Python host process, saved catalog).
 6. **(Forward-looking)** If Python plugin provenance ever widens beyond user-installed,
    revisit sandboxing the `hermes-python-host` process (ADR-0003 notes the current
    same-account access explicitly).
+7. **(Info, F-9)** Mirror or vendor the four load-bearing personal-repo pins (Reliquary,
+   warlock-toolchain, the glib backport, herdr-core), or at minimum require second review
+   on future rev-bumps and document the GitHub-reachability dependency for cold builds.
 
 ## 7. Verification commands
 
