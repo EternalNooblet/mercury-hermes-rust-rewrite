@@ -1023,8 +1023,10 @@ fn member_profile_read(method: &str) -> bool {
             | "command.resolve"
             | "command.complete"
             | "tools.list"
+            | "tools.show"
             | "toolsets.list"
             | "memory.providers"
+            | "config.get"
             | "config.show"
     )
 }
@@ -1036,6 +1038,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.history"
         | "session.info"
         | "session.status"
+        | "session.export"
         | "session.events.since"
         | "session.context_breakdown"
         | "session.usage"
@@ -1076,7 +1079,7 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 148);
+        assert_eq!(methods.len(), 152);
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {

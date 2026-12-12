@@ -246,6 +246,9 @@ pub fn tool_specs() -> Vec<Value> {
     specs
 }
 
+mod catalog;
+pub use catalog::{builtin_tool_spec, builtin_tool_specs, tool_spec};
+
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","function":{
         "name":name,"description":description,
@@ -1954,4 +1957,5 @@ mod tests {
         assert!(invoke("write_file", &args, &context.with_write_approval(true)).is_err());
         assert!(!outside.path().join("new").exists());
     }
+
 }
