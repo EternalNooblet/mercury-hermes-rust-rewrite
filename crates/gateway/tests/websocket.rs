@@ -1769,6 +1769,12 @@ async fn legacy_desktop_reads_readiness_before_opening_a_session() {
     let setup = desktop.ok("setup.status", json!({})).await;
     assert_eq!(setup["provider_configured"], true);
     assert_eq!(setup["ready"], true);
+    // A profile outside the app's data folder reports where its credentials go instead.
+    assert_eq!(setup["credentials"]["storage"], "owner_only_files");
+    assert!(setup["credentials"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("outside the app's data folder"));
 
     let runtime = desktop.ok("setup.runtime_check", json!({})).await;
     assert_eq!(runtime["ok"], true);

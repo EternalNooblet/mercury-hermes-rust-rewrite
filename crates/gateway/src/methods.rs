@@ -634,7 +634,8 @@ impl Shared {
             "onboarding.state" => Ok(json!({"run":false,"eligible":false})),
             "setup.status" => {
                 let ready = self.provider().validate().is_ok();
-                Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true}))
+                let credentials = blocking(move || Ok(hermes_engine::secret::policy(library.root()))).await?;
+                Ok(json!({"provider_configured":ready,"ready":ready,"profile":self.profile_name,"ok":true,"credentials":credentials}))
             }
             "setup.runtime_check" => {
                 let provider = self.provider();
