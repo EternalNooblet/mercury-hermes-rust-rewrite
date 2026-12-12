@@ -47,6 +47,8 @@ pub struct Context {
     profile_homes: crate::migration_files::ProfileHomes,
     dir: Arc<Dir>,
     observations: Arc<Mutex<VecDeque<Observation>>>,
+    /// Folders already checked for project instruction hints in this session.
+    hinted: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     write_approved: bool,
     checkpoints: Option<crate::checkpoint::Store>,
     redact_secrets:bool,
@@ -91,6 +93,7 @@ impl Context {
             profile_homes: crate::migration_files::ProfileHomes::configured(),
             dir: Arc::new(dir),
             observations: Arc::new(Mutex::new(VecDeque::new())),
+            hinted: Arc::default(),
             write_approved: false,
             checkpoints: None, redact_secrets:false, read_chars:100_000,output_bytes:MAX_OUTPUT_BYTES, output_lines:2000, line_chars:MAX_LINE_BYTES,
         })
@@ -132,6 +135,12 @@ impl Context {
 
     pub fn workspace_root(&self) -> &Path {
         &self.root
+    }
+
+    /// Instruction files from the subfolders this tool call reaches, the first time each is reached.
+    pub(crate) fn project_hints(&self, arguments: &str) -> Option<String> {
+        let mut hinted = self.hinted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::project_instructions::hints(&self.root, arguments, &mut hinted)
     }
 
     pub(crate) fn terminal_checkpoint_store(&self) -> Result<&crate::checkpoint::Store> {
