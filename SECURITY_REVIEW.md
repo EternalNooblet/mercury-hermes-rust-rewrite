@@ -216,6 +216,13 @@ was dropped during a refactor.
 `crates/plugins/reliquary/Cargo.toml:17`, `crates/support/warlock/Cargo.toml:9`,
 `vendor/reliquary-project-environment/Cargo.toml:11`.
 
+**Follow-up (2026-12-12):** the pinned dependency sources were subsequently reviewed at
+their trust boundaries — see [`SECURITY_REVIEW_DEPENDENCIES.md`](SECURITY_REVIEW_DEPENDENCIES.md).
+That review found the linked surface is larger than the table below (five source repos, 43
+linked crates, including transitive `Lokee86/lodestone` and the `ghostty-vt` fork in
+`herdrdev/herdr-core`), verified all pins exact, and produced no Critical/High/Medium
+findings. The "trusted by pin, not by review" gap noted below is now closed.
+
 The five build-time git dependencies are hosted in personal GitHub accounts, not
 organization repositories:
 
