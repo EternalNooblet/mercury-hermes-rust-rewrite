@@ -388,7 +388,7 @@ The native `skill_manage` tool lists and reads profile-managed skills and stages
 
 In a private native conversation, `/learn <material>` drafts a skill from supplied text and native `@` references on the first line. `/refine [focus]` drafts a lesson from recent completed prompts and replies. Add `--skill <name>` before the material or focus to propose an edit to an active managed skill. The command returns the pending review ID and revision for the existing approval flow.
 
-`gateway skills graph` shows managed revision history, proposal origins, and skill reads. `gateway skills curator status` shows the owner profile’s next pass and last outcome. `curator pause` and `curator resume` control background maintenance. Pin or protect a skill with its current revision to keep it eligible for normal discovery as it ages. `gateway skills restore <name> <revision>` recovers an archived skill with its saved files.
+`gateway skills graph` shows managed revision history, proposal origins, and skill reads. `gateway skills curator status` shows the owner profile’s next pass and last outcome. `curator pause` and `curator resume` control background maintenance. Pin or protect a skill with its current revision to keep it eligible for normal discovery as it ages. `gateway skills restore <name> <revision>` recovers an archived skill with its saved files. `gateway skills rollback <name> <revision>` proposes returning an active skill to the files it held at an earlier revision; like any other change, it waits for review. Mercury keeps a copy of a skill's files each time an approved change alters them, so a rollback can reach any revision approved since then, or the files a skill held just before its first such change.
 
 Use `gateway skills curator consolidate <target> <member>...` to request a model-assisted consolidation of selected eligible skills. Review and approve the pending target edit and any recoverable member archives through the managed skill review flow. The regular idle curator uses deterministic rules.
 
@@ -406,7 +406,7 @@ Run `hermes-gateway gateway skills --help` for rejection and protection commands
 
 Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
 
-`skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
+`skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
 ## Headless Telegram
 

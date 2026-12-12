@@ -166,7 +166,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "skill.review.approve"
         | "skill.review.get"
         | "skill.review.list"
-        | "skill.review.reject" => on(UnscopedProfile, &[]),
+        | "skill.review.reject"
+        | "skill.rollback" => on(UnscopedProfile, &[]),
         "insights.get" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),

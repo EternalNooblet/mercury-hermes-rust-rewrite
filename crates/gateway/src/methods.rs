@@ -67,6 +67,7 @@ pub(super) const METHODS: &[&str] = &[
     "skill.review.get",
     "skill.review.list",
     "skill.review.reject",
+    "skill.rollback",
     "skills.reload",
     "system.battery",
     "tools.list",
@@ -82,7 +83,7 @@ const PRIVATE: &[&str] = &[
     "skill.curator.resume", "skill.curator.status", "skill.learning.graph",
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
-    "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject",
+    "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
 ];
 
 fn require_idle_context(view: &View) -> std::result::Result<(), RpcError> {
@@ -687,7 +688,7 @@ impl Shared {
             "command.resolve" => self.command_resolve(params, peer).await,
             "skill.curator.consolidate" => self.consolidate_skills(params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
-            | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
+            | "skill.rollback" | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
             | "skill.curator.resume" | "skill.curator.status" | "skill.learning.graph" => {
                 self.skill_review(method, params).await
             }
@@ -1347,6 +1348,18 @@ mod tests {
         }]).unwrap();
         store.resolve(&archive.id, &archive.revision, true).unwrap();
         assert_eq!(call("skill.curator.restore", json!({"name":"restore-fixture","expected_revision":2})).await.unwrap()["archived"], false);
+        let edit = store.propose(vec![Operation {
+            name: "restore-fixture".into(),
+            action: SkillAction::Edit,
+            expected_revision: Some(3),
+            files: vec![FileEdit::Put {
+                path: "SKILL.md".into(),
+                content: "---\nname: restore-fixture\ndescription: Method fixture\n---\nA changed procedure.\n".into(),
+            }],
+        }]).unwrap();
+        store.resolve(&edit.id, &edit.revision, true).unwrap();
+        let rollback = call("skill.rollback", json!({"name":"restore-fixture","revision":1})).await.unwrap();
+        assert_eq!((rollback["status"].as_str(), rollback["skills"][0].as_str()), (Some("pending"), Some("restore-fixture")));
         let review = propose("rejection-fixture");
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
@@ -1359,7 +1372,7 @@ mod tests {
             "inbox.read",
             "profiles.create", "projects.create", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
-            "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject",
+            "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject", "skill.rollback",
         ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
             && !exercised_with_arguments.contains(name))
